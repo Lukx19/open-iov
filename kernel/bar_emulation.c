@@ -1227,6 +1227,25 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
 			return 0;
 		}
+		/*
+		 * Synchronous GSP falcon ENGINE reset (0x1103c0 bit 0) on GB202:
+		 * RmInitAdapter failure unwinds by pulsing FALCON_ENGINE=1 then 0
+		 * faster than gsp_emu_poll_boot() polls, leaving stale WPR2_HI
+		 * on the next probe ("unexpected WPR2 already up"). Clear WPR2
+		 * and RISCV_CPUCTL synchronously on reset assert.
+		 */
+		if (offset == 0x1103c0ULL && (w & 1u)) {
+			spin_lock_irqsave(&ctx->shadow_lock, flags);
+			*(u32 *)((u8 *)ctx->bar0_shadow + 0x1103c0ULL) = w;
+			*(u32 *)((u8 *)ctx->bar0_shadow + 0x1fa824ULL) = 0;
+			*(u32 *)((u8 *)ctx->bar0_shadow + 0x1fa828ULL) = 0;
+			*(u32 *)((u8 *)ctx->bar0_shadow + 0x111388ULL) = 0x10u;
+			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
+			if (vgpu->gsp_comm_ctx)
+				gsp_emu_clear_boot_state(vgpu->gsp_comm_ctx,
+							 "GB202 synchronous FALCON_ENGINE reset");
+			return 0;
+		}
 		/* SCI timer offset 0 write clears TRIGGER bit 0 */
 		if (offset == 0x118df4ULL) {
 			spin_lock_irqsave(&ctx->shadow_lock, flags);

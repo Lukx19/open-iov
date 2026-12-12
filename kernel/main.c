@@ -1558,7 +1558,9 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 
 		kfree(irq_set_ptr);
 		return -EINVAL;
-	case VFIO_DEVICE_RESET:
+	}
+
+	if (cmd == VFIO_DEVICE_RESET) {
 		nv_vgpu_info(vgpu, "VFIO_DEVICE_RESET: clearing emulated GSP/WPR2 and BAR1 state");
 		if (vgpu->gsp_comm_ctx) {
 			gsp_emu_clear_boot_state(vgpu->gsp_comm_ctx, "VFIO_DEVICE_RESET");
