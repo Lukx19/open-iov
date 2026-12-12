@@ -1048,7 +1048,10 @@ struct tu104_gr_static_info {
  * rax=0x0, hs_hs3d_fail_block).  Warps/threads are the TU104 limits.
  */
 #define TU104_GR_INFO_SM_VERSION_7_5		0x00000705
-#define TU104_MAX_WARPS_PER_SM			64
+/* Turing (sm_75) supports 32 resident warps/SM (1024 threads/SM), not Volta's 64.
+ * Reporting 64 makes R620+ D3D11 UMDs compute NVC597_SET_PS_WARP_WATERMARKS
+ * HIGH=128 (0x00800008), triggering HW Class Error 0x0004 on 0x1450. */
+#define TU104_MAX_WARPS_PER_SM			32
 #define TU104_MAX_THREADS_PER_WARP		32
 #define TU104_THREAD_STACK_SCALING_FACTOR	TU104_NUM_SM
 

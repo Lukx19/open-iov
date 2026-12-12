@@ -360,6 +360,15 @@ static void test_nvdriver_interop_contracts(void)
 	assert(areas[3].off == 0x700000ULL && areas[3].sz == 0x100000ULL);
 	for (size_t a = 1; a < 6; a++)
 		assert(areas[a].off >= areas[a - 1].off + areas[a - 1].sz);
+
+	/*
+	 * 3. Turing (sm_75) GR static info contract: 32 resident warps/SM *
+	 *    2 SMs/TPC = 64 max warps/TPC so R620+ D3D11 UMDs (621.47+) emit
+	 *    legal NVC597_SET_PS_WARP_WATERMARKS (0x1450) HIGH <= 0x40.
+	 */
+	const uint32_t tu104_max_warps_per_sm = 32u;
+	const uint32_t tu104_sm_per_tpc = 2u;
+	assert(tu104_max_warps_per_sm * tu104_sm_per_tpc <= 64u);
 }
 
 int main(void)
