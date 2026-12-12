@@ -11,6 +11,8 @@
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
+#include <linux/vfio.h>
+#include <linux/vfio_pci_core.h>
 
 #include "nvidia-vgpu-vfio.h"
 #include "bar_emulation.h"
@@ -535,6 +537,11 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x000) = 0x164000a1;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x004) = 0x00000000;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0xa00) = 0x164a1000;
+		/* NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS = 1 (production fused, not debug) */
+		*(u32 *)((u8 *)ctx->bar0_shadow + 0x2174c) = 0x00000001;
+		/* NV_P{GSP,SEC}_FALCON_HWCFG: 64 KiB IMEM (0x100) | 64 KiB DMEM (0x100 << 9) */
+		*(u32 *)((u8 *)ctx->bar0_shadow + 0x110108) = 0x00020100;
+		*(u32 *)((u8 *)ctx->bar0_shadow + 0x840108) = 0x00020100;
 	}
 
 	/*
@@ -768,6 +775,11 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 		}
 	}
 
+	init_rwsem(&vgpu->pramin_sem);
+	mutex_init(&vgpu->pramin_mapping_lock);
+	vgpu->pramin_mapping = NULL;
+	vgpu->pramin_vma_count = 0;
+
 	vgpu->bar_emul_ctx = ctx;
 	WRITE_ONCE(nv_vgpu_vdisp_dbg_ctx, ctx);
 	nv_vgpu_vdisp_debugfs_init();
@@ -891,6 +903,29 @@ int nv_vgpu_bar_emul_read(struct nv_vgpu_device *vgpu, int bar_idx,
 			*val32 = (u32)v;
 		else if (size == 8)
 			*val64 = v;
+		return 0;
+	}
+
+	/*
+	 * Direct-coherent PRAMIN read (BAR0+0x700000..0x7fffff -> VIDMEM):
+	 * read live from bars[1].vaddr at (bar0_win_base << 16) + pramin_off
+	 * so PRAMIN and BAR1 share the exact same backing on every access.
+	 */
+	if (!vgpu->is_gb10b && offset >= 0x700000ULL &&
+	    offset + size <= 0x800000ULL &&
+	    ctx->bar0_win_valid && ctx->bar0_win_target == 0 &&
+	    vgpu->bars[1].vaddr) {
+		u64 fb_off = ((u64)ctx->bar0_win_base << 16) +
+			     (offset - 0x700000ULL);
+		u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
+
+		if (fb_off + size <= fb_size) {
+			gsp_phys_verbatim_fb_require_sysmem(vgpu, fb_off,
+							    size, false);
+			memcpy(val, (u8 *)vgpu->bars[1].vaddr + fb_off, size);
+			return 0;
+		}
+		memset(val, 0, size);
 		return 0;
 	}
 
@@ -1062,61 +1097,67 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 	}
 
 	/*
-	 * Synchronous NV_PBUS_BAR0_WINDOW (0x1700) sliding PRAMIN window
-	 * (BAR0+0x700000..0x7fffff, 1 MiB) <-> emulated VIDMEM (bars[1].vaddr).
-	 * On each window switch, save the current PRAMIN contents back to the
-	 * old VIDMEM base and load the new VIDMEM base into PRAMIN so multi-base
-	 * BAR2/PRAMIN sequences (e.g. Windows WDDM kbusVerifyBar2 0x7ffc -> 0x30
-	 * -> 0x7ffc) see exact hardware PRAMIN persistence.
+	 * NV_UFLUSH_FB_FLUSH (BAR0+0x70000) / NV_UFLUSH_L2_FLUSH_DIRTY (0x70010):
+	 * self-clearing hardware flush registers (bits 1:0 return 0 once complete).
+	 */
+	if (size == 4 && (offset == 0x70000ULL || offset == 0x70010ULL)) {
+		spin_lock_irqsave(&ctx->shadow_lock, flags);
+		*(u32 *)((u8 *)ctx->bar0_shadow + offset) = 0;
+		spin_unlock_irqrestore(&ctx->shadow_lock, flags);
+		return 0;
+	}
+
+	/*
+	 * Direct-coherent PRAMIN write (BAR0+0x700000..0x7fffff -> VIDMEM):
+	 * write live to bars[1].vaddr at (bar0_win_base << 16) + pramin_off
+	 * (and mirror to bar0_shadow) so BAR1/BAR2 page tables and PRAMIN/BAR1
+	 * coherence tests see every write immediately without waiting for a
+	 * BAR0_WINDOW switch.
+	 */
+	if (!vgpu->is_gb10b && offset >= 0x700000ULL &&
+	    offset + size <= 0x800000ULL) {
+		if (offset + size <= ctx->bar0_shadow_size)
+			memcpy((u8 *)ctx->bar0_shadow + offset, val, size);
+		if (ctx->bar0_win_valid && ctx->bar0_win_target == 0 &&
+		    vgpu->bars[1].vaddr) {
+			u64 fb_off = ((u64)ctx->bar0_win_base << 16) +
+				     (offset - 0x700000ULL);
+			u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
+
+			if (fb_off + size <= fb_size) {
+				gsp_phys_verbatim_fb_require_sysmem(vgpu, fb_off,
+								    size, false);
+				memcpy((u8 *)vgpu->bars[1].vaddr + fb_off, val, size);
+			}
+		}
+		return 0;
+	}
+
+	/*
+	 * Synchronous NV_PBUS_BAR0_WINDOW (0x1700) / NV_XAL_EP_ZB_BAR0_WINDOW
+	 * (0x10fd40) base tracking. PRAMIN reads/writes go directly to VIDMEM
+	 * above, so switching the window only updates the tracked base/target
+	 * and refreshes the shadow mirror if needed.
 	 */
 	if (!vgpu->is_gb10b && size == 4 &&
 	    (offset == 0x1700ULL ||
 	     (vgpu->arch == VGSP_ARCH_GB202 && offset == 0x10fd40ULL))) {
 		u32 w = *val32;
-		/*
-		 * NV_PBUS_BAR0_WINDOW (0x1700) packs TARGET in bits 25:24 and
-		 * 64 KiB-shifted BASE in bits 23:0.
-		 * NV_XAL_EP_ZB_BAR0_WINDOW (0x10fd40 on GB202) is VIDMEM-only
-		 * (target = 0) with BASE in bits 24:0 (no target field).
-		 */
 		u32 new_base = (offset == 0x10fd40ULL) ? (w & 0x01FFFFFFu) :
 							 (w & 0x00FFFFFFu);
 		u32 new_target = (offset == 0x10fd40ULL) ? 0u : ((w >> 24) & 0x3u);
-		u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
-		u8 *fb = vgpu->bars[1].vaddr;
-		u8 *pramin = (u8 *)ctx->bar0_shadow + 0x700000ULL;
+		bool changed;
 
-		if (fb && ctx->bar0_shadow_size >= 0x800000ULL &&
-		    (!ctx->bar0_win_valid || new_base != ctx->bar0_win_base ||
-		     new_target != ctx->bar0_win_target)) {
-			if (ctx->bar0_win_valid && ctx->bar0_win_target == 0) {
-				u64 old_off = (u64)ctx->bar0_win_base << 16;
-
-				if (old_off < fb_size) {
-					size_t len = (size_t)min_t(u64, 0x100000ULL,
-								   fb_size - old_off);
-					gsp_phys_verbatim_fb_require_sysmem(
-						vgpu, old_off, len, false);
-					memcpy(fb + old_off, pramin, len);
-				}
-			}
-			if (new_target == 0) {
-				u64 new_off = (u64)new_base << 16;
-
-				if (new_off < fb_size) {
-					size_t len = (size_t)min_t(u64, 0x100000ULL,
-								   fb_size - new_off);
-					gsp_phys_verbatim_fb_require_sysmem(
-						vgpu, new_off, len, false);
-					memcpy(pramin, fb + new_off, len);
-				} else {
-					memset(pramin, 0, 0x100000ULL);
-				}
-			}
-			ctx->bar0_win_base = new_base;
-			ctx->bar0_win_target = new_target;
-			ctx->bar0_win_valid = true;
-		}
+		down_write(&vgpu->pramin_sem);
+		changed = !ctx->bar0_win_valid ||
+			  ctx->bar0_win_base != new_base ||
+			  ctx->bar0_win_target != new_target;
+		ctx->bar0_win_base = new_base;
+		ctx->bar0_win_target = new_target;
+		ctx->bar0_win_valid = true;
+		up_write(&vgpu->pramin_sem);
+		if (changed)
+			nv_vgpu_pramin_zap_vmas(vgpu);
 	}
 
 	/*
@@ -1553,4 +1594,141 @@ int nv_vgpu_bar_emul_handle_fault(struct nv_vgpu_device *vgpu,
 	}
 
 	return ret;
+}
+
+/* ============================================================
+ * Demand-paged BAR0 PRAMIN ([0x700000..0x800000)) VMA
+ *
+ * Maps the 1 MiB PRAMIN window directly to the guest VIDMEM pages selected by
+ * NV_PBUS_BAR0_WINDOW (0x1700), zapping the 1 MiB VMA on every window switch.
+ * Gives PRAMIN native memory bandwidth (no per-dword VM exits on bulk clears)
+ * while preserving strict byte-for-byte coherence with BAR1 and physical GDDR6.
+ * ============================================================ */
+
+void nv_vgpu_pramin_zap_vmas(struct nv_vgpu_device *vgpu)
+{
+	struct address_space *mapping;
+	u64 pramin_file_off =
+		VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR0_REGION_INDEX) +
+		0x700000ULL;
+
+	if (!vgpu)
+		return;
+	mutex_lock(&vgpu->pramin_mapping_lock);
+	mapping = vgpu->pramin_mapping;
+	mutex_unlock(&vgpu->pramin_mapping_lock);
+	if (mapping)
+		unmap_mapping_range(mapping, pramin_file_off, 0x100000ULL, 1);
+}
+
+static void nv_vgpu_pramin_vma_open(struct vm_area_struct *vma)
+{
+	struct nv_vgpu_device *vgpu = vma->vm_private_data;
+
+	if (!vgpu)
+		return;
+	mutex_lock(&vgpu->pramin_mapping_lock);
+	if (vma->vm_file)
+		vgpu->pramin_mapping = vma->vm_file->f_mapping;
+	vgpu->pramin_vma_count++;
+	mutex_unlock(&vgpu->pramin_mapping_lock);
+}
+
+static void nv_vgpu_pramin_vma_close(struct vm_area_struct *vma)
+{
+	struct nv_vgpu_device *vgpu = vma->vm_private_data;
+
+	if (!vgpu)
+		return;
+	mutex_lock(&vgpu->pramin_mapping_lock);
+	if (vgpu->pramin_vma_count > 0)
+		vgpu->pramin_vma_count--;
+	if (vgpu->pramin_vma_count == 0)
+		vgpu->pramin_mapping = NULL;
+	mutex_unlock(&vgpu->pramin_mapping_lock);
+}
+
+static vm_fault_t nv_vgpu_pramin_vma_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct nv_vgpu_device *vgpu = vma->vm_private_data;
+	struct nv_vgpu_bar_emul_ctx *ctx;
+	u64 region_base = VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR0_REGION_INDEX);
+	u64 file_off = (u64)vmf->pgoff << PAGE_SHIFT;
+	u64 pramin_off;
+	unsigned long pfn;
+	vm_fault_t ret;
+	int retries = 0;
+
+	if (!vgpu)
+		return VM_FAULT_SIGBUS;
+	ctx = vgpu->bar_emul_ctx;
+	if (!ctx || !ctx->bar0_shadow)
+		return VM_FAULT_SIGBUS;
+	if (file_off < region_base + 0x700000ULL ||
+	    file_off >= region_base + 0x800000ULL)
+		return VM_FAULT_SIGBUS;
+	pramin_off = file_off - (region_base + 0x700000ULL);
+
+retry_fault:
+	down_read(&vgpu->pramin_sem);
+	if (ctx->bar0_win_valid && ctx->bar0_win_target == 0 &&
+	    vgpu->bars[1].vaddr) {
+		u64 fb_off = ((u64)ctx->bar0_win_base << 16) + pramin_off;
+		u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
+
+		if (fb_off + PAGE_SIZE >= fb_off &&
+		    fb_off + PAGE_SIZE <= fb_size) {
+			if (retries < 8 &&
+			    gsp_phys_verbatim_fb_needs_sysmem(
+					vgpu, fb_off, PAGE_SIZE, false)) {
+				up_read(&vgpu->pramin_sem);
+				gsp_phys_verbatim_fb_require_sysmem(
+					vgpu, fb_off, PAGE_SIZE, false);
+				retries++;
+				goto retry_fault;
+			}
+			pfn = vmalloc_to_pfn((u8 *)vgpu->bars[1].vaddr +
+					     fb_off);
+		} else {
+			pfn = vmalloc_to_pfn((u8 *)ctx->bar0_shadow +
+					     0x700000ULL + pramin_off);
+		}
+	} else {
+		pfn = vmalloc_to_pfn((u8 *)ctx->bar0_shadow +
+				     0x700000ULL + pramin_off);
+	}
+
+	ret = vmf_insert_pfn(vma, vmf->address, pfn);
+	up_read(&vgpu->pramin_sem);
+	return ret;
+}
+
+static const struct vm_operations_struct nv_vgpu_pramin_vm_ops = {
+	.open  = nv_vgpu_pramin_vma_open,
+	.close = nv_vgpu_pramin_vma_close,
+	.fault = nv_vgpu_pramin_vma_fault,
+};
+
+int nv_vgpu_pramin_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma)
+{
+	struct nv_vgpu_bar_emul_ctx *ctx;
+
+	if (!vgpu)
+		return -ENODEV;
+	ctx = vgpu->bar_emul_ctx;
+	if (!ctx || !ctx->bar0_shadow)
+		return -ENODEV;
+
+	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+	vma->vm_private_data = vgpu;
+	vma->vm_ops = &nv_vgpu_pramin_vm_ops;
+
+	mutex_lock(&vgpu->pramin_mapping_lock);
+	if (vma->vm_file)
+		vgpu->pramin_mapping = vma->vm_file->f_mapping;
+	vgpu->pramin_vma_count++;
+	mutex_unlock(&vgpu->pramin_mapping_lock);
+
+	return 0;
 }

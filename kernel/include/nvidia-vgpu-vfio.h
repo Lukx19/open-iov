@@ -249,6 +249,11 @@ struct nv_vgpu_device {
 	struct mutex bar1_mapping_lock;
 	struct address_space *bar1_mapping;
 	u32 bar1_vma_count;
+	/* Demand-paged BAR0 PRAMIN ([0x700000..0x800000)) direct-coherent with VIDMEM */
+	struct rw_semaphore pramin_sem;
+	struct mutex pramin_mapping_lock;
+	struct address_space *pramin_mapping;
+	u32 pramin_vma_count;
 	struct page *bar1_sparse_page;
 	bool bar1_pd2_valid;
 	u64 bar1_pd2_pa;
@@ -366,8 +371,11 @@ void nv_vgpu_bar1_mmu_cleanup(struct nv_vgpu_device *vgpu);
 void nv_vgpu_bar1_reset(struct nv_vgpu_device *vgpu);
 void nv_vgpu_bar1_on_mmu_invalidate(struct nv_vgpu_device *vgpu, u64 pdb_gpa,
 				    bool pdb_sys, bool all_pdb, u32 val);
+void nv_vgpu_bar1_unpin_for_gddr6(struct nv_vgpu_device *vgpu);
 bool nv_vgpu_bar1_mmu_active(const struct nv_vgpu_device *vgpu);
 int nv_vgpu_bar1_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
+int nv_vgpu_pramin_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
+void nv_vgpu_pramin_zap_vmas(struct nv_vgpu_device *vgpu);
 int nv_vgpu_bar1_read(struct nv_vgpu_device *vgpu, u64 bar1_off,
 		      void *dst, size_t count);
 int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,

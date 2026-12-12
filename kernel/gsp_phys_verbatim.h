@@ -114,6 +114,7 @@ void gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
 					       bool pin_bar1, u64 bar1_epoch);
 bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 					u64 fb_off, size_t len);
+bool gsp_phys_verbatim_fb_has_bar1_pins(const struct nv_vgpu_device *vgpu);
 void gsp_phys_verbatim_fb_unpin_bar1_before(struct nv_vgpu_device *vgpu,
 					    u64 epoch);
 

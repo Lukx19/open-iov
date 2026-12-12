@@ -5417,6 +5417,135 @@ static bool gsp_rm_grobj_retire(u32 h, u32 *class_id, unsigned long *at)
 	return false;
 }
 
+static u32 gsp_rm_chan_obj_engine_for_class(u32 class_id, const u8 *params,
+					    u32 params_size)
+{
+	switch (class_id) {
+	case 0x902du: /* FERMI_TWOD_A */
+	case 0xa040u: /* KEPLER_INLINE_TO_MEMORY_A */
+	case 0xa140u: /* KEPLER_INLINE_TO_MEMORY_B */
+	case 0xcd40u: /* BLACKWELL_INLINE_TO_MEMORY_A */
+	case 0xc597u: /* TURING_A */
+	case 0xc797u: /* AMPERE_B */
+	case 0xc997u: /* ADA_A */
+	case 0xcb97u: /* HOPPER_A */
+	case 0xce97u: /* BLACKWELL_A */
+	case 0xc5c0u: /* TURING_COMPUTE_A */
+	case 0xc7c0u: /* AMPERE_COMPUTE_B */
+	case 0xc9c0u: /* ADA_COMPUTE_A */
+	case 0xcbc0u: /* HOPPER_COMPUTE_A */
+	case 0xcec0u: /* BLACKWELL_COMPUTE_A */
+		return TU104_RM_ENGINE_GR0;
+	case 0xc5b5u: /* TURING_DMA_COPY_A */
+	case 0xc6b5u: /* AMPERE_DMA_COPY_A */
+	case 0xc7b5u: /* AMPERE_DMA_COPY_B */
+	case 0xc8b5u: /* HOPPER_DMA_COPY_A */
+	case 0xc9b5u: /* BLACKWELL_DMA_COPY_A */
+	case 0xcab5u: /* BLACKWELL_DMA_COPY_B */
+		if (params && params_size >= 8u) {
+			u32 ver = 0, eng = 0;
+
+			memcpy(&ver, params + 0, 4);
+			memcpy(&eng, params + 4, 4);
+			if (ver == 1u && eng != 0u)
+				return eng;
+		}
+		return TU104_RM_ENGINE_CE0;
+	case 0xc4b0u:
+	case 0xc6b0u:
+	case 0xc7b0u:
+	case 0xc9b0u:
+	case 0xcfb0u:
+		return TU104_RM_ENGINE_NVDEC0;
+	case 0xc4b7u:
+	case 0xc7b7u:
+	case 0xc9b7u:
+	case 0xcfb7u:
+		return TU104_RM_ENGINE_NVENC0;
+	case 0xc4d1u:
+	case 0xc9d1u:
+	case 0xcfd1u:
+		return TU104_RM_ENGINE_NVJPG0;
+	case 0xc6fau:
+	case 0xc7fau:
+	case 0xc9fau:
+	case 0xcffau:
+		return 0x3eu; /* NV2080_ENGINE_TYPE_OFA */
+	default:
+		return 0u;
+	}
+}
+
+static void gsp_rm_chan_obj_note(struct gsp_rm_emu *rm, u32 h_client,
+				 u32 h_parent, u32 h_object, u32 class_id,
+				 u32 engine_id)
+{
+	u32 i, slot = GSPRM_MAX_CHAN_OBJS;
+
+	if (!rm || !h_object || !engine_id)
+		return;
+	for (i = 0; i < GSPRM_MAX_CHAN_OBJS; i++) {
+		if (rm->chan_objs[i].valid &&
+		    rm->chan_objs[i].h_client == h_client &&
+		    rm->chan_objs[i].h_object == h_object) {
+			slot = i;
+			break;
+		}
+		if (!rm->chan_objs[i].valid && slot == GSPRM_MAX_CHAN_OBJS)
+			slot = i;
+	}
+	if (slot == GSPRM_MAX_CHAN_OBJS)
+		slot = rm->chan_objs_next++ % GSPRM_MAX_CHAN_OBJS;
+	rm->chan_objs[slot].h_client = h_client;
+	rm->chan_objs[slot].h_parent = h_parent;
+	rm->chan_objs[slot].h_object = h_object;
+	rm->chan_objs[slot].class_id = class_id;
+	rm->chan_objs[slot].engine_id = engine_id;
+	rm->chan_objs[slot].valid = true;
+}
+
+static const struct gsp_rm_chan_obj *gsp_rm_chan_obj_find(
+	const struct gsp_rm_emu *rm, u32 h_client, u32 h_parent, u32 h_object)
+{
+	u32 i;
+
+	if (!rm || !h_object)
+		return NULL;
+	for (i = 0; i < GSPRM_MAX_CHAN_OBJS; i++) {
+		const struct gsp_rm_chan_obj *e = &rm->chan_objs[i];
+
+		if (!e->valid || e->h_object != h_object)
+			continue;
+		if (h_client && e->h_client != h_client)
+			continue;
+		if (h_parent && e->h_parent && e->h_parent != h_parent)
+			continue;
+		return e;
+	}
+	return NULL;
+}
+
+static void gsp_rm_chan_obj_retire(struct gsp_rm_emu *rm, u32 h_root,
+				   u32 h_obj_old)
+{
+	u32 i;
+
+	if (!rm || !h_obj_old)
+		return;
+	for (i = 0; i < GSPRM_MAX_CHAN_OBJS; i++) {
+		struct gsp_rm_chan_obj *e = &rm->chan_objs[i];
+
+		if (!e->valid)
+			continue;
+		if ((h_obj_old == h_root && e->h_client == h_root) ||
+		    (e->h_object == h_obj_old &&
+		     (!h_root || e->h_client == h_root)) ||
+		    (e->h_parent == h_obj_old &&
+		     (!h_root || e->h_client == h_root)))
+			e->valid = false;
+	}
+}
+
 /*
  * GSP_RM_ALLOC (103) - rpc_gsp_rm_alloc_v03_00 (32 byte header) followed by
  * the class-specific allocation parameters.
@@ -5840,6 +5969,12 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 	 */
 	{
 		bool verbatim_promoted = false;
+		u32 chan_obj_eng = gsp_rm_chan_obj_engine_for_class(
+			class_id, params, params_size);
+
+		if (chan_obj_eng)
+			gsp_rm_chan_obj_note(rm, hc, hp, ho, class_id,
+					     chan_obj_eng);
 
 		if (class_id == 0x902du || class_id == 0xc5b5u ||
 		    class_id == 0xc9b5u || class_id == 0xcab5u ||
@@ -7988,11 +8123,21 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case GSPRM_VGPU_CTRL_VGPU_GET_CONFIG: {
 		u8 *rp = reply + ctrl_hdr;
 
-		/* All caps off: no PCIe blit, no SRIOV, no UVM features. */
-		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize)
+		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize) {
+			u32 one = 1u;
+			u32 caps = BIT(1); /* VGPU_DEV_CAPS_CUDA_ENABLED */
+			u32 uvm = BIT(1);  /* UVM_FEATURES_API_ENABLED */
+
 			memset(rp, 0, req.paramsSize);
+			if (req.paramsSize >= 0x0cu)
+				memcpy(rp + 0x08, &one, 4);  /* cudaEnabled */
+			if (req.paramsSize >= 0x38u)
+				memcpy(rp + 0x34, &caps, 4); /* vgpuDeviceCapsBits */
+			if (req.paramsSize >= 0x40u)
+				memcpy(rp + 0x3c, &uvm, 4);  /* uvmEnabledFeatures */
+		}
 		nv_vgpu_info(ctx->vgpu,
-			     "vgsp-rm: VGPU_GET_CONFIG -> zero caps (params=%u)",
+			     "vgsp-rm: VGPU_GET_CONFIG -> cudaEnabled=1 caps=0x2 uvm=0x2 (params=%u)",
 			     req.paramsSize);
 		out_status = 0;
 		out_params_size = req.paramsSize;
@@ -8033,6 +8178,288 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		out_status = 0;
 		out_params_size = 0;
 		break;
+
+	case 0x2080121bu: /* NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER */
+	{
+		bool r620_sm = (req.paramsSize >= 10264u);
+		u32 stride = r620_sm ? 20u : 18u;
+		u32 tail_off = r620_sm ? 0x2800u : 0x2400u;
+		u32 route_off = r620_sm ? 0x2808u : 0x2408u;
+		u16 n_gpc = TU104_NUM_GPC, tpc_per = TU104_TPC_PER_GPC, sm_per = TU104_SM_PER_TPC;
+		u16 gpc, ltpc, lsm, gtpc = 0, nsm = 0;
+		u8 *dst = reply + ctrl_hdr;
+
+		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
+			n_gpc = 7; tpc_per = 6; sm_per = 2; /* 84 -> capped at 82 */
+		} else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202) {
+			n_gpc = 11; tpc_per = 8; sm_per = 2;
+		}
+		if (req.paramsSize >= tail_off + 4u) {
+			for (gpc = 0; gpc < n_gpc; gpc++) {
+				for (ltpc = 0; ltpc < tpc_per; ltpc++) {
+					for (lsm = 0; lsm < sm_per && nsm < 512u; lsm++) {
+						u8 *e = dst + (u32)nsm * stride;
+
+						memcpy(e + 0, &gpc, 2);
+						memcpy(e + 2, &ltpc, 2);
+						memcpy(e + 4, &lsm, 2);
+						memcpy(e + 6, &gtpc, 2);
+						memcpy(e + 8, &gpc, 2); /* virtualGpcId */
+						if (r620_sm) {
+							memcpy(e + 12, &gtpc, 2); /* migratableTpcId */
+							memcpy(e + 18, &gtpc, 2); /* virtualTpcId */
+						} else {
+							memcpy(e + 10, &gtpc, 2); /* migratableTpcId */
+							memcpy(e + 16, &gtpc, 2); /* virtualTpcId */
+						}
+						nsm++;
+					}
+					gtpc++;
+				}
+			}
+			memcpy(dst + tail_off + 0, &nsm, 2);
+			memcpy(dst + tail_off + 2, &gtpc, 2);
+			if (req.paramsSize >= route_off + 16u)
+				memcpy(dst + route_off, req_data + ctrl_hdr + route_off, 16u);
+		}
+		out_status = 0;
+		out_params_size = req.paramsSize;
+		break;
+	}
+
+	case 0x20801228u: /* NV2080_CTRL_CMD_GR_GET_INFO_V2 */
+	case 0x00801110u: /* NV0080_CTRL_CMD_GR_GET_INFO_V2 */
+	{
+		u8 *dst = reply + ctrl_hdr;
+		const u8 *src = req_data + ctrl_hdr;
+		u8 *kgr_buf = kvzalloc(4096, GFP_KERNEL);
+
+		if (kgr_buf && req.paramsSize >= 12u) {
+			u32 snap_n = 0, dummy_st = 0, dummy_sz = 0;
+			u32 list_cnt = 0, i;
+			u32 max_req = (req.paramsSize - 4u) / 8u;
+			u32 kgr_entries;
+
+			if (gsp_phys_kgr_snap_get(TU104_CTRL_STATIC_KGR_GET_INFO,
+						  kgr_buf, 4096, &snap_n) ||
+			    snap_n < 464u) {
+				gsp_rm_handle_kgr_get_info(ctx, sequence, 3712u,
+							   &dummy_st, kgr_buf,
+							   &dummy_sz);
+				snap_n = dummy_sz;
+			}
+			kgr_entries = (snap_n / TU104_GR_INFO_MAX_ENGINES) / 8u;
+			memcpy(dst, src, req.paramsSize);
+			memcpy(&list_cnt, src, 4);
+			if (list_cnt > max_req)
+				list_cnt = max_req;
+			for (i = 0; i < list_cnt; i++) {
+				u32 idx = 0, val = 0;
+
+				memcpy(&idx, src + 4u + i * 8u, 4);
+				if (idx < kgr_entries)
+					memcpy(&val, kgr_buf + idx * 8u + 4u, 4);
+				memcpy(dst + 4u + i * 8u + 4u, &val, 4);
+			}
+		}
+		kvfree(kgr_buf);
+		out_status = 0;
+		out_params_size = req.paramsSize;
+		break;
+	}
+
+	case 0x20801227u: /* NV2080_CTRL_CMD_GR_GET_CAPS_V2 */
+	case 0x00801109u: /* NV0080_CTRL_CMD_GR_GET_CAPS_V2 */
+	{
+		u8 *dst = reply + ctrl_hdr;
+
+		if (req.paramsSize >= 48u) {
+			memcpy(dst, req_data + ctrl_hdr, req.paramsSize);
+			dst[40] = 1; /* bCapsPopulated = NV_TRUE */
+		}
+		out_status = 0;
+		out_params_size = req.paramsSize;
+		break;
+	}
+
+	case 0x20801701u: /* NV2080_CTRL_CMD_MC_GET_ARCH_INFO */
+	{
+		u32 arch = 0x160u, impl = 0x4u, rev = 0xa1u;
+
+		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
+			arch = 0x170u;
+			impl = 0x2u;
+		} else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202) {
+			arch = 0x1b0u;
+			impl = 0x2u;
+		} else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB10B) {
+			arch = 0x1b0u;
+			impl = 0xbu;
+		}
+		if (req.paramsSize >= 12u) {
+			u8 *dst = reply + ctrl_hdr;
+
+			memcpy(dst + 0, &arch, 4);
+			memcpy(dst + 4, &impl, 4);
+			memcpy(dst + 8, &rev, 4);
+		}
+		out_status = 0;
+		out_params_size = req.paramsSize;
+		break;
+	}
+
+	case 0x20801801u: /* NV2080_CTRL_CMD_BUS_GET_PCI_INFO */
+	{
+		u32 dev_id = 0x1ed310deu, sub_id = 0x12b410deu, rev_id = 0xa1u, ext_id = 0x1ed3u;
+
+		if (ctx->vgpu) {
+			memcpy(&dev_id, ctx->vgpu->pci_config + 0x00, 4);
+			memcpy(&sub_id, ctx->vgpu->pci_config + 0x2c, 4);
+			rev_id = ctx->vgpu->pci_config[0x08];
+			ext_id = dev_id >> 16;
+		}
+		if (req.paramsSize >= 16u) {
+			u8 *dst = reply + ctrl_hdr;
+
+			memcpy(dst + 0, &dev_id, 4);
+			memcpy(dst + 4, &sub_id, 4);
+			memcpy(dst + 8, &rev_id, 4);
+			memcpy(dst + 12, &ext_id, 4);
+		}
+		out_status = 0;
+		out_params_size = req.paramsSize;
+		break;
+	}
+
+	case 0x20800170u: /* NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 */
+	{
+		u32 cnt = 0, ei;
+		u8 *dst = reply + ctrl_hdr;
+
+		if (req.paramsSize >= 4u) {
+			u32 max_ent = (req.paramsSize - 4u) / 4u;
+
+			for (ei = 0; ei < TU104_ENGINE_TABLE_SIZE && cnt < max_ent; ei++) {
+				u32 eng = tu104_engine_table[ei].engineData[EI_RM_ENGINE_TYPE];
+
+				memcpy(dst + 4u + cnt * 4u, &eng, 4);
+				cnt++;
+			}
+			memcpy(dst + 0, &cnt, 4);
+		}
+		out_status = 0;
+		out_params_size = req.paramsSize;
+		break;
+	}
+
+	case 0x2080014au: /* NV2080_CTRL_CMD_GPU_GET_GID_INFO */
+	{
+		u8 uuid[16] = {
+			0x4f, 0x50, 0x45, 0x4e, 0x49, 0x4f, 0x56, 0x31,
+			0x10, 0xde, 0x1e, 0xd3, 0x00, 0x00, 0x00, 0x01,
+		};
+		u32 index = 0, flags = 0;
+
+		if (ctx->vgpu && ctx->vgpu->mdev)
+			memcpy(uuid, &ctx->vgpu->mdev->uuid, 16);
+		if (req.paramsSize >= 8u) {
+			memcpy(&index, req_data + ctrl_hdr + 0, 4);
+			memcpy(&flags, req_data + ctrl_hdr + 4, 4);
+		}
+		if (req.paramsSize >= 268u) {
+			u8 *dst = reply + ctrl_hdr;
+			u32 len;
+
+			memcpy(dst + 0, &index, 4);
+			memcpy(dst + 4, &flags, 4);
+			if (flags & 2u) { /* NV2080_GPU_CMD_GPU_GET_GID_FLAGS_FORMAT_BINARY */
+				len = 16u;
+				memcpy(dst + 8, &len, 4);
+				memcpy(dst + 12, uuid, 16);
+			} else {
+				int n = snprintf((char *)(dst + 12), 256,
+						 "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+						 uuid[0], uuid[1], uuid[2], uuid[3],
+						 uuid[4], uuid[5], uuid[6], uuid[7],
+						 uuid[8], uuid[9], uuid[10], uuid[11],
+						 uuid[12], uuid[13], uuid[14], uuid[15]);
+				len = (u32)(n + 1);
+				memcpy(dst + 8, &len, 4);
+			}
+		}
+		out_status = 0;
+		out_params_size = req.paramsSize;
+		break;
+	}
+
+	case 0x906f0101u: /* NV906F_CTRL_GET_CLASS_ENGINEID */
+	{
+		u32 h_obj = 0;
+		const struct gsp_rm_chan_obj *co;
+
+		if (req.paramsSize < 16u) {
+			out_status = 0x1cu; /* NV_ERR_INVALID_PARAM_STRUCT */
+			out_params_size = req.paramsSize;
+			break;
+		}
+		memcpy(&h_obj, req_data + ctrl_hdr, 4);
+		if (!h_obj) {
+			out_status = 0x39u; /* NV_ERR_OBJECT_NOT_FOUND */
+			out_params_size = req.paramsSize;
+			break;
+		}
+		co = gsp_rm_chan_obj_find(rm, req.hClient, req.hObject, h_obj);
+		if (!co) {
+			out_status = 0x39u; /* NV_ERR_OBJECT_NOT_FOUND */
+			out_params_size = req.paramsSize;
+			break;
+		}
+		{
+			u8 *dst = reply + ctrl_hdr;
+			u32 ceid = co->class_id & 0xffffu;
+
+			memcpy(dst + 0, &h_obj, 4);
+			memcpy(dst + 4, &ceid, 4);
+			memcpy(dst + 8, &co->class_id, 4);
+			memcpy(dst + 12, &co->engine_id, 4);
+		}
+		out_status = 0;
+		out_params_size = req.paramsSize;
+		break;
+	}
+
+	case 0x20800110u: /* NV2080_CTRL_CMD_GPU_GET_NAME_STRING */
+	{
+		const char *name = "NVIDIA GeForce RTX 2080 SUPER";
+		u32 flags = 0;
+
+		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102)
+			name = "NVIDIA GeForce RTX 3090";
+		else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202)
+			name = "NVIDIA GeForce RTX 5090";
+		else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB10B)
+			name = "NVIDIA GB10";
+		if (req.paramsSize >= 4u)
+			memcpy(&flags, req_data + ctrl_hdr, 4);
+		if (req.paramsSize >= 68u) {
+			u8 *dst = reply + ctrl_hdr;
+
+			memcpy(dst, &flags, 4);
+			if (flags == 1u && req.paramsSize >= 132u) {
+				size_t k;
+
+				for (k = 0; k < 63 && name[k]; k++) {
+					dst[4 + k * 2] = (u8)name[k];
+					dst[4 + k * 2 + 1] = 0;
+				}
+			} else {
+				strscpy((char *)(dst + 4), name, 64);
+			}
+		}
+		out_status = 0;
+		out_params_size = req.paramsSize;
+		break;
+	}
 
 	case 0x00801813u: /* NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY */
 		if (req.paramsSize >= 20) {
@@ -9008,6 +9435,15 @@ rm_control_reply:
 				     req.cmd, off, out_params_size, out_status);
 		}
 	}
+	/*
+	 * Real GSP-RM always returns the full requested paramsSize on NV_OK
+	 * (zero-padded beyond populated entries). Strict clients such as
+	 * nvdriver require n >= hdr + req.paramsSize before copying back.
+	 */
+	if (out_status == 0 && out_params_size < req.paramsSize &&
+	    ctrl_hdr + req.paramsSize <= reply_data_len)
+		out_params_size = req.paramsSize;
+
 	/* Build the reply header */
 	memcpy(reply + 0, &req.hClient, 4);
 	memcpy(reply + 4, &req.hObject, 4);
@@ -9204,6 +9640,7 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 				  (hRoot ^ hObjOld) : hObjOld);
 	gsp_rm_tsg_vas_retire(ctx->vgpu, hRoot, hObjOld);
 	gsp_rm_ctxshare_vas_retire(ctx->vgpu, hRoot, hObjOld);
+	gsp_rm_chan_obj_retire(rm, hRoot, hObjOld);
 
 	/*
 	 * Retire event records that refer to the object being freed. Posting an
@@ -10443,6 +10880,8 @@ void gsp_rm_emu_reset(struct gsp_emu_context *ctx)
 			stale++;
 		}
 	}
+	memset(rm->chan_objs, 0, sizeof(rm->chan_objs));
+	rm->chan_objs_next = 0;
 	if (stale)
 		nv_vgpu_info(ctx->vgpu,
 			     "vgsp-rm: reset dropped %u stale event record(s)",

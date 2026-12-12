@@ -67,6 +67,16 @@ struct gsp_emu_context;
  * USERD objects live at once; retired slots are reused.
  */
 #define GSPRM_MAX_MEM_OBJECTS			2048
+#define GSPRM_MAX_CHAN_OBJS			512
+
+struct gsp_rm_chan_obj {
+	u32	h_client;
+	u32	h_parent;
+	u32	h_object;
+	u32	class_id;
+	u32	engine_id;
+	bool	valid;
+};
 
 /* Address-space tag for a remembered memory object (NV_ADDR_* values). */
 enum gsp_rm_mem_as {
@@ -268,6 +278,8 @@ struct gsp_rm_emu {
 	struct gsp_rm_mem_object mem_objects[GSPRM_MAX_MEM_OBJECTS];
 	u32		mem_objects_n;
 	u32		mem_objects_next;	/* eviction cursor when full */
+	struct gsp_rm_chan_obj chan_objs[GSPRM_MAX_CHAN_OBJS];
+	u32		chan_objs_next;
 	u32		mem_object_logs;	/* bounded mem-object witness budget */
 	u32		mem_object_evictions;	/* bounded diagnostic counter */
 	u32		gb10b_carveout_queries;	/* FB_GET_CARVEOUT_REGION_INFO count */

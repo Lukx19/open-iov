@@ -270,6 +270,9 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			nv_vgpu_bar1_on_mmu_invalidate(ctx->vgpu, pdb_gpa,
 						       pdb_sys, all_pdb, val);
 			if (gsp_phys_verbatim_active()) {
+				if (ctx->vgpu && !ctx->vgpu->is_wddm_guest &&
+				    !all_pdb)
+					nv_vgpu_bar1_unpin_for_gddr6(ctx->vgpu);
 				gsp_phys_verbatim_on_mmu_invalidate(ctx->vgpu,
 								    pdb_gpa,
 								    pdb_sys,
@@ -881,7 +884,7 @@ void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector)
 		gsp_emu_shadow_write32(ctx, top_off,
 				       top_before | (1U << top_bit));
 
-		if (ctx->vgpu && ctx->vgpu->is_gb10b) {
+		if (ctx->vgpu && !ctx->vgpu->is_wddm_guest) {
 			fire = !!(leaf_en & (1U << leaf_bit)) &&
 			       !!(top_en & (1U << top_bit));
 		}

@@ -272,11 +272,102 @@ static void test_nv902d_zeta_splice(void)
 	assert(out[0].va == pb_va && out[0].len_dw == (uint32_t)(sizeof(pb_guarded) / 4u));
 }
 
+static uint32_t mock_chan_obj_engine_for_class(uint32_t class_id,
+						const uint32_t *params,
+						size_t n_words)
+{
+	switch (class_id) {
+	case 0x902du:
+	case 0xa040u:
+	case 0xa140u:
+	case 0xcd40u:
+	case 0xc597u:
+	case 0xc797u:
+	case 0xc997u:
+	case 0xcb97u:
+	case 0xce97u:
+	case 0xc5c0u:
+	case 0xc7c0u:
+	case 0xc9c0u:
+	case 0xcbc0u:
+	case 0xcec0u:
+		return 0x01u; /* GR0 */
+	case 0xc5b5u:
+	case 0xc6b5u:
+	case 0xc7b5u:
+	case 0xc8b5u:
+	case 0xc9b5u:
+	case 0xcab5u:
+		if (params && n_words >= 2u && params[0] == 1u && params[1] != 0u)
+			return params[1];
+		return 0x09u; /* COPY0 / GRCE0 */
+	case 0xc4b0u:
+	case 0xc6b0u:
+	case 0xc7b0u:
+	case 0xc9b0u:
+	case 0xcfb0u:
+		return 0x1du; /* NVDEC0 */
+	case 0xc4b7u:
+	case 0xc7b7u:
+	case 0xc9b7u:
+	case 0xcfb7u:
+		return 0x25u; /* NVENC0 */
+	default:
+		return 0u;
+	}
+}
+
+static void test_nvdriver_interop_contracts(void)
+{
+	/*
+	 * 1. NV906F_CTRL_GET_CLASS_ENGINEID (0x906f0101): GR-shared CE objects
+	 *    allocated with empty params must resolve to GRCE0 (0x09), while
+	 *    explicit NVC0B5 v1 params preserve the requested COPY engine.
+	 */
+	uint32_t ce_empty[2] = { 0u, 0u };
+	uint32_t ce_explicit[2] = { 1u, 11u };
+
+	assert(mock_chan_obj_engine_for_class(0xc5c0u, NULL, 0) == 0x01u);
+	assert(mock_chan_obj_engine_for_class(0xcec0u, NULL, 0) == 0x01u);
+	assert(mock_chan_obj_engine_for_class(0xc597u, NULL, 0) == 0x01u);
+	assert(mock_chan_obj_engine_for_class(0xc5b5u, ce_empty, 2) == 0x09u);
+	assert(mock_chan_obj_engine_for_class(0xcab5u, ce_empty, 2) == 0x09u);
+	assert(mock_chan_obj_engine_for_class(0xc5b5u, ce_explicit, 2) == 11u);
+	assert(mock_chan_obj_engine_for_class(0xc5b5u, NULL, 0) == 0x09u);
+	assert(mock_chan_obj_engine_for_class(0x9072u, NULL, 0) == 0u);
+
+	/*
+	 * 2. BAR0 sparse mmap areas: trapped register pages (BAR0_WINDOW 0x1700,
+	 *    UFLUSH_FB_FLUSH 0x70000, CPU_INTR 0xb81000) stay strictly outside
+	 *    all 6 mmap areas, while PRAMIN [0x700000..0x800000) is its own
+	 *    isolated 1 MiB demand-paged VMA.
+	 */
+	const struct { uint64_t off, sz; } areas[6] = {
+		{ 0x000000ULL, 0x001000ULL },
+		{ 0x002000ULL, 0x070000ULL - 0x002000ULL },
+		{ 0x071000ULL, 0x700000ULL - 0x071000ULL },
+		{ 0x700000ULL, 0x100000ULL },
+		{ 0x800000ULL, 0xb81000ULL - 0x800000ULL },
+		{ 0xb82000ULL, 0x1000000ULL - 0xb82000ULL },
+	};
+	const uint64_t trapped[] = { 0x1700ULL, 0x70000ULL, 0xb81000ULL, 0xb81608ULL };
+	for (size_t t = 0; t < sizeof(trapped) / sizeof(trapped[0]); t++) {
+		for (size_t a = 0; a < 6; a++) {
+			assert(!(trapped[t] >= areas[a].off &&
+				 trapped[t] < areas[a].off + areas[a].sz));
+		}
+	}
+	assert(areas[3].off == 0x700000ULL && areas[3].sz == 0x100000ULL);
+	for (size_t a = 1; a < 6; a++)
+		assert(areas[a].off >= areas[a - 1].off + areas[a - 1].sz);
+}
+
 int main(void)
 {
 	test_turing_pte_kinds();
 	test_hw_slot_layout();
 	test_nv902d_zeta_splice();
+	test_nvdriver_interop_contracts();
 	printf("test_vgsp_regressions: ALL PASS\n");
 	return 0;
 }

@@ -24,6 +24,7 @@
 #define pr_fmt(fmt) "cuda-bridge: " fmt
 
 #include <linux/module.h>
+#include "vgsp_debug.h"
 #include <linux/kernel.h>
 #include <linux/debugfs.h>
 #include <linux/fs.h>

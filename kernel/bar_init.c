@@ -1,4 +1,5 @@
 #include <linux/slab.h>
+#include "vgsp_debug.h"
 #include <linux/pci.h>
 #include <linux/iommu.h>
 #include <linux/vmalloc.h>

@@ -1324,7 +1324,7 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 				struct {
 					struct vfio_region_info info;
 					struct vfio_region_info_cap_sparse_mmap sparse;
-					struct vfio_region_sparse_mmap_area areas[3];
+					struct vfio_region_sparse_mmap_area areas[6];
 				} __packed cap_reply;
 
 				info.flags |= VFIO_REGION_INFO_FLAG_MMAP |
@@ -1340,15 +1340,28 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 						VFIO_REGION_INFO_CAP_SPARSE_MMAP;
 					cap_reply.sparse.header.version = 1;
 					cap_reply.sparse.header.next = 0;
-					cap_reply.sparse.nr_areas = 3;
-					/* Exclude [0x1000..0x2000) (BAR0_WINDOW 0x1700)
-					 * and [0xb81000..0xb82000) (CPU_INTR_LEAF/TOP W1C/W1S). */
+					cap_reply.sparse.nr_areas = 6;
+					/*
+					 * Exclude:
+					 *  - [0x1000..0x2000): BAR0_WINDOW (0x1700)
+					 *  - [0x70000..0x71000): NV_UFLUSH_FB_FLUSH (0x70000 self-clearing)
+					 *  - [0xb81000..0xb82000): CPU_INTR_LEAF/TOP (W1C/W1S)
+					 * Map [0x700000..0x800000) (PRAMIN) as its own dedicated
+					 * 1 MiB demand-paged VMA backed directly by VIDMEM pages
+					 * and zapped on every BAR0_WINDOW switch.
+					 */
 					cap_reply.areas[0].offset = 0x0;
 					cap_reply.areas[0].size = 0x1000;
 					cap_reply.areas[1].offset = 0x2000;
-					cap_reply.areas[1].size = 0xb81000 - 0x2000;
-					cap_reply.areas[2].offset = 0xb82000;
-					cap_reply.areas[2].size = info.size - 0xb82000;
+					cap_reply.areas[1].size = 0x70000 - 0x2000;
+					cap_reply.areas[2].offset = 0x71000;
+					cap_reply.areas[2].size = 0x700000 - 0x71000;
+					cap_reply.areas[3].offset = 0x700000;
+					cap_reply.areas[3].size = 0x100000;
+					cap_reply.areas[4].offset = 0x800000;
+					cap_reply.areas[4].size = 0xb81000 - 0x800000;
+					cap_reply.areas[5].offset = 0xb82000;
+					cap_reply.areas[5].size = info.size - 0xb82000;
 					return copy_to_user((void __user *)arg,
 							    &cap_reply,
 							    sizeof(cap_reply)) ?
@@ -1677,6 +1690,9 @@ static int nv_vgpu_vfio_dev_mmap(struct vfio_device *vdev, struct vm_area_struct
 			return -ENODEV;
 		if (offset + size > region_base + region_size)
 			return -EINVAL;
+		if (!vgpu->is_gb10b && shadow_off == 0x700000UL &&
+		    size == 0x100000UL)
+			return nv_vgpu_pramin_mmap(vgpu, vma);
 		/* bar0_shadow is vzalloc'd: physically non-contiguous pages, so
 		 * map one page at a time via vmalloc_to_pfn(). */
 		vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);

@@ -24,6 +24,7 @@
  */
 
 #include <linux/module.h>
+#include "vgsp_debug.h"
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
@@ -1371,6 +1372,30 @@ void nv_vgpu_bar1_on_mmu_invalidate(struct nv_vgpu_device *vgpu, u64 pdb_gpa,
 	bar1_sys_pins_release(old_pins, old_pin_count);
 }
 
+/*
+ * Release stale BAR1_PIN marks for guest drivers (such as nvdriver) that
+ * maintain a static 1:1 BAR1 window and zero newly allocated VRAM via BAR1
+ * before mapping it into a user GPU VAS without issuing a BAR1-PDB
+ * MMU_INVALIDATE. Zapping the BAR1 VMAs first preserves strict coherence: any
+ * subsequent CPU access through BAR1 transparently faults and demotes the
+ * touched 64 KiB block back from physical GDDR6.
+ */
+void nv_vgpu_bar1_unpin_for_gddr6(struct nv_vgpu_device *vgpu)
+{
+	u64 new_epoch;
+
+	if (!vgpu || !vgpu->bar1_sparse_page || !READ_ONCE(nv_vgpu_bar1_mmu) ||
+	    !gsp_phys_verbatim_fb_has_bar1_pins(vgpu))
+		return;
+
+	down_write(&vgpu->bar1_mmu_sem);
+	new_epoch = (u64)atomic64_inc_return(&vgpu->bar1_invals);
+	up_write(&vgpu->bar1_mmu_sem);
+
+	bar1_zap_vmas(vgpu);
+	gsp_phys_verbatim_fb_unpin_bar1_before(vgpu, new_epoch);
+}
+
 void nv_vgpu_bar1_reset(struct nv_vgpu_device *vgpu)
 {
 	u64 *old_snap = NULL;
@@ -1410,6 +1435,7 @@ void nv_vgpu_bar1_reset(struct nv_vgpu_device *vgpu)
 	up_write(&vgpu->bar1_mmu_sem);
 
 	bar1_zap_vmas(vgpu);
+	nv_vgpu_pramin_zap_vmas(vgpu);
 	bar1_sys_pins_release(old_pins, old_pin_count);
 	kvfree(old_snap);
 	clear_page(page_address(vgpu->bar1_sparse_page));

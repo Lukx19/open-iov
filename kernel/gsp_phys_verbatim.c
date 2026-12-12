@@ -1624,6 +1624,24 @@ out_unlock:
 	return handled;
 }
 
+bool gsp_phys_verbatim_fb_has_bar1_pins(const struct nv_vgpu_device *vgpu)
+{
+	const u8 *blk;
+	u32 cnt, b;
+
+	if (!vgpu || !gsp_phys_gddr6_enabled())
+		return false;
+	blk = READ_ONCE(vgpu->gddr6_blk);
+	cnt = READ_ONCE(vgpu->gddr6_blk_count);
+	if (!blk || !cnt)
+		return false;
+	for (b = 0; b < cnt; b++) {
+		if (READ_ONCE(blk[b]) == GDDR6_BLK_BAR1_PIN)
+			return true;
+	}
+	return false;
+}
+
 void gsp_phys_verbatim_fb_unpin_bar1_before(struct nv_vgpu_device *vgpu,
 					    u64 epoch)
 {
@@ -8060,6 +8078,11 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			upgraded = lane->ring_frontier_active;
 			lane->guest_userd_pa = lane->guest_userd_wire_pa;
 			lane->guest_userd_as = lane->guest_userd_wire_as;
+			if (lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
+			    gsp_phys_gddr6_enabled())
+				verbatim_fb_ensure_sysmem_locked(
+					vgpu, lane->guest_userd_pa, PAGE_SIZE,
+					GDDR6_BLK_PT_PIN, 0, NULL);
 			smp_wmb();
 			WRITE_ONCE(lane->guest_userd_latched, true);
 			if (!upgraded) {
@@ -8204,7 +8227,7 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 	if (!vas) {
 		vas = verbatim_vas_find_locked(lane->vgpu, lane->h_client,
 					       lane->h_vaspace);
-		if (!vas && lane->h_vaspace)
+		if (!vas && lane->h_vaspace && lane->vgpu->is_wddm_guest)
 			vas = verbatim_vas_find_locked(lane->vgpu, 0,
 						       lane->h_vaspace);
 		/*
@@ -9236,9 +9259,25 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			/* Pre-submission incremental VAS mirror sync. */
 			mutex_lock(&lane->vas->mirror_lock);
 			if (!vgpu->is_wddm_guest &&
+			    lane->batches_submitted > 0 &&
 			    lane->vas->nwins > 0 && lane->vas->last_sync_ns &&
 			    !READ_ONCE(lane->vas->unmap_deferred) &&
 			    !READ_ONCE(lane->vas->promote_pending)) {
+				bool inv_pending = false;
+
+				if (vgpu->gsp_comm_ctx) {
+					struct gsp_emu_context *ectx =
+						vgpu->gsp_comm_ctx;
+
+					if ((gsp_emu_shadow_read32(ectx,
+						GSP_EMU_REG_MMU_INVALIDATE) &
+					     GSP_EMU_MMU_INVALIDATE_TRIGGER) ||
+					    (gsp_emu_shadow_read32(ectx,
+						GSP_EMU_REG_MMU_INVALIDATE_WIN) &
+					     GSP_EMU_MMU_INVALIDATE_TRIGGER))
+						inv_pending = true;
+				}
+				if (!inv_pending) {
 				u64 delta = perf_start_ns >=
 					    lane->vas->last_sync_ns ?
 					    (perf_start_ns -
@@ -9262,6 +9301,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 					    lane->vas->last_sync_start_ns >=
 					    dirty_ns + settle_ns)
 						skip_mirror = true;
+				}
 				}
 			}
 			if (!skip_mirror) {
@@ -10027,8 +10067,7 @@ post_unlock:
 	 * shotgun-broadcasting to other clients, and never injecting host
 	 * physical chid into guest OS_ERROR_LOG / global subdevice RC).
 	 */
-	if (do_nonstall_irq && (vgpu->is_gb10b || vgpu->is_wddm_guest) &&
-	    vgpu->gsp_comm_ctx) {
+	if (do_nonstall_irq && vgpu->gsp_comm_ctx) {
 		u32 vec = U32_MAX;
 
 		if (!nonstall_is_ce) {
