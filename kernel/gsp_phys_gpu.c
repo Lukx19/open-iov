@@ -75,6 +75,8 @@
 
 #include "nvidia-vgpu-vfio.h"
 #include "gsp_phys_gpu.h"
+#include "vgsp_debug.h"
+#include <linux/xarray.h>
 #include "gsp_phys_boot.h"
 #include "gsp_phys_booter.h"
 #include "gsp_phys_verbatim.h"
@@ -165,8 +167,8 @@ MODULE_PARM_DESC(gsp_phys_mdev_owned,
  * stay emulated in this phase. One-line rollback: gsp_phys_static_live=0.
  */
 static bool gsp_phys_static_live_param;
-module_param_named(gsp_phys_static_live, gsp_phys_static_live_param, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_static_live,
+vgsp_dbg_param_named(gsp_phys_static_live, gsp_phys_static_live_param, bool, 0644);
+vgsp_dbg_param_desc(gsp_phys_static_live,
 		 "Overlay the live GPU name/short-name/VBIOS identity onto the emulated GET_GSP_STATIC_INFO reply (default 0: emulated reply unchanged; falls back on any miss)");
 
 bool gsp_phys_static_live_enabled(void)
@@ -185,8 +187,8 @@ EXPORT_SYMBOL_GPL(gsp_phys_static_live_enabled);
  * rollback: gsp_phys_ctrl_forward=0.
  */
 static bool gsp_phys_ctrl_forward_param;
-module_param_named(gsp_phys_ctrl_forward, gsp_phys_ctrl_forward_param, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_ctrl_forward,
+vgsp_dbg_param_named(gsp_phys_ctrl_forward, gsp_phys_ctrl_forward_param, bool, 0644);
+vgsp_dbg_param_desc(gsp_phys_ctrl_forward,
 		 "Forward a whitelist of read-only GSP_RM_CONTROL queries to the live backend session (default 0: emulated control replies unchanged; falls back on any miss)");
 
 bool gsp_phys_ctrl_forward_enabled(void)
@@ -205,8 +207,8 @@ EXPORT_SYMBOL_GPL(gsp_phys_ctrl_forward_enabled);
  * prime; a runtime change has no effect until the next boot.
  */
 static bool gsp_phys_srv_ctxbuf_param;
-module_param_named(gsp_phys_srv_ctxbuf, gsp_phys_srv_ctxbuf_param, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_srv_ctxbuf,
+vgsp_dbg_param_named(gsp_phys_srv_ctxbuf, gsp_phys_srv_ctxbuf_param, bool, 0644);
+vgsp_dbg_param_desc(gsp_phys_srv_ctxbuf,
 		 "Send the SET_REGISTRY profile with RMSetClientRMAllocatedCtxBuffer=0 so the GSP-RM manages the GR context buffers (default 0: host default profile, client-managed ctx buffers)");
 
 bool gsp_phys_srv_ctxbuf_value(void)
@@ -244,9 +246,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_srv_ctxcommit_value);
  * then returns 0x1f and aborts the ladder).
  */
 static bool gsp_phys_srv_main_ignore_param;
-module_param_named(gsp_phys_rmcall_srv_main_ignore,
+vgsp_dbg_param_named(gsp_phys_rmcall_srv_main_ignore,
 		   gsp_phys_srv_main_ignore_param, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_srv_main_ignore,
+vgsp_dbg_param_desc(gsp_phys_rmcall_srv_main_ignore,
 		 "1 = ignore the server-reported MAIN ctx buffer in the srv-ctx commit and force the client INITIALIZE_CTX+VA promote fallback");
 
 bool gsp_phys_srv_main_ignore_value(void)
@@ -269,9 +271,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_srv_ctxcommit_mode);
  * promote can add and commit the engine context VA).
  */
 static int gsp_phys_rmcall_channel_param;
-module_param_named(gsp_phys_rmcall_channel, gsp_phys_rmcall_channel_param,
+vgsp_dbg_param_named(gsp_phys_rmcall_channel, gsp_phys_rmcall_channel_param,
 		   int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_channel,
+vgsp_dbg_param_desc(gsp_phys_rmcall_channel,
 		 "Force one GR channel-alloc variant id (1/3/4/5/6); 0 = mode-selected default walk");
 
 int gsp_phys_rmcall_channel_value(void)
@@ -309,9 +311,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_fwclient_mask_value);
  * shape attached, so the poison must be bisected without a rebuild per step.
  */
 static u32 gsp_phys_rmcall_golden_exec_shape_param = 7u;
-module_param_named(gsp_phys_rmcall_golden_exec_shape,
+vgsp_dbg_param_named(gsp_phys_rmcall_golden_exec_shape,
 		   gsp_phys_rmcall_golden_exec_shape_param, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_golden_exec_shape,
+vgsp_dbg_param_desc(gsp_phys_rmcall_golden_exec_shape,
 		 "Mode-28 golden execution channel shape bitmask (default 7): bit0 GPFIFO ring at VA_GPFIFO, bit1 gpFifoEntries=8 (else 32), bit2 sysmem USERD chunk (else FBMEM slice)");
 
 u32 gsp_phys_rmcall_golden_exec_shape_value(void)
@@ -350,9 +352,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_golden_enabled);
  * the QMD-dispatch discriminator. Requires gsp_phys_rmcall_vas_shared=1.
  */
 static bool gsp_phys_rmcall_ctxshare_force_param;
-module_param_named(gsp_phys_rmcall_ctxshare_force,
+vgsp_dbg_param_named(gsp_phys_rmcall_ctxshare_force,
 		   gsp_phys_rmcall_ctxshare_force_param, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_ctxshare_force,
+vgsp_dbg_param_desc(gsp_phys_rmcall_ctxshare_force,
 		 "Force FERMI_CONTEXT_SHARE_A allocation before the golden replay for any GR promote mode (default 0; requires gsp_phys_rmcall_vas_shared=1)");
 
 bool gsp_phys_rmcall_ctxshare_force_value(void)
@@ -411,9 +413,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_guest_mem_enabled);
  * rollback: gsp_phys_work_defer_release=0.
  */
 static bool gsp_phys_work_defer_release_param;
-module_param_named(gsp_phys_work_defer_release, gsp_phys_work_defer_release_param,
+vgsp_dbg_param_named(gsp_phys_work_defer_release, gsp_phys_work_defer_release_param,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_work_defer_release,
+vgsp_dbg_param_desc(gsp_phys_work_defer_release,
 		 "Defer a forwarded CE push's guest-visible release until its hardware copy completes (default 0: releases apply inline, byte-identical wave-1 behavior; requires gsp_phys_work_forward=1 and gsp_phys_guest_mem=1)");
 
 bool gsp_phys_work_defer_release_enabled(void)
@@ -462,8 +464,8 @@ EXPORT_SYMBOL_GPL(gsp_phys_work_hw_primary_enabled);
  * gsp_phys_relay=0.
  */
 static bool gsp_phys_relay_param;
-module_param_named(gsp_phys_relay, gsp_phys_relay_param, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_relay,
+vgsp_dbg_param_named(gsp_phys_relay, gsp_phys_relay_param, bool, 0644);
+vgsp_dbg_param_desc(gsp_phys_relay,
 		 "Let the forwarded guest CE copy author the selected guest-visible semaphore release into the guest semaphore page (default 0: software release stays the sole author; requires gsp_phys_work_forward=1 and gsp_phys_guest_mem=1 and gsp_phys_work_defer_release=1)");
 
 bool gsp_phys_relay_enabled(void)
@@ -487,8 +489,8 @@ EXPORT_SYMBOL_GPL(gsp_phys_relay_enabled);
  * byte-identical to C0+C1. One-line rollback: gsp_phys_fault_relay=0.
  */
 static bool gsp_phys_fault_relay_param;
-module_param_named(gsp_phys_fault_relay, gsp_phys_fault_relay_param, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_fault_relay,
+vgsp_dbg_param_named(gsp_phys_fault_relay, gsp_phys_fault_relay_param, bool, 0644);
+vgsp_dbg_param_desc(gsp_phys_fault_relay,
 		 "Relay a real CE engine fault to the guest channel notifier when a forwarded relay copy times out (default 0: software fallback only; requires gsp_phys_relay=1 and gsp_phys_work_forward=1 and gsp_phys_guest_mem=1 and gsp_phys_work_defer_release=1)");
 
 bool gsp_phys_fault_relay_enabled(void)
@@ -504,14 +506,20 @@ EXPORT_SYMBOL_GPL(gsp_phys_fault_relay_enabled);
  * drain/decode/relay path can be observed on demand. Only a relayed pair
  * (nonzero sem_hpa) is affected; with 0 the PTE write is byte-identical.
  */
+#if VGSP_DEBUG
 static bool gsp_phys_fault_inject_param;
 module_param_named(gsp_phys_fault_inject, gsp_phys_fault_inject_param, bool, 0644);
 MODULE_PARM_DESC(gsp_phys_fault_inject,
 		 "Write the relayed pair's source PTE as zero to force an engine fault on the next relay submission (debug, default 0: program the real source HPA)");
+#endif
 
 bool gsp_phys_fault_inject_enabled(void)
 {
+#if VGSP_DEBUG
 	return gsp_phys_fault_inject_param;
+#else
+	return false;
+#endif
 }
 EXPORT_SYMBOL_GPL(gsp_phys_fault_inject_enabled);
 
@@ -639,9 +647,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_promote_value);
  * verbatim prelude exactly as before. Read at each launch.
  */
 static int gsp_phys_rmcall_gr_prelude_param;
-module_param_named(gsp_phys_rmcall_gr_prelude,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_prelude,
 		   gsp_phys_rmcall_gr_prelude_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_prelude,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_prelude,
 		 "GR launch verbatim-prelude gate (default 0: skip the captured guest prelude and emit the rebuilt inline-QMD window; 1: replay the verbatim prelude)");
 
 int gsp_phys_rmcall_gr_prelude_value(void)
@@ -658,9 +666,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_prelude_value);
  * only the wait method groups and leaves the proven window in place.
  */
 static int gsp_phys_rmcall_gr_acq_param;
-module_param_named(gsp_phys_rmcall_gr_acq, gsp_phys_rmcall_gr_acq_param,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_acq, gsp_phys_rmcall_gr_acq_param,
 		   int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_acq,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_acq,
 		 "Emit the captured prelude's SEM_EXECUTE ACQUIRE groups ahead of the rebuilt GR window (default 0)");
 
 int gsp_phys_rmcall_gr_acq_value(void)
@@ -679,9 +687,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_acq_value);
  * each launch (controlled A/B knob only).
  */
 static int gsp_phys_rmcall_gr_qmdvirt_param;
-module_param_named(gsp_phys_rmcall_gr_qmdvirt,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_qmdvirt,
 		   gsp_phys_rmcall_gr_qmdvirt_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_qmdvirt,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_qmdvirt,
 		 "Emit NVC5C0_SET_QMD_VIRTUALIZATION_CONTROL (0x29c = IQ2M_ADDR_ENABLE|SEND_PCAS_ENABLE) in the GR launch block (default 0; 1 enables the A/B method pair)");
 
 int gsp_phys_rmcall_gr_qmdvirt_value(void)
@@ -705,9 +713,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_qmdvirt_value);
  * grid executes twice).
  */
 static int gsp_phys_rmcall_gr_pcas_param;
-module_param_named(gsp_phys_rmcall_gr_pcas,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_pcas,
 		   gsp_phys_rmcall_gr_pcas_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_pcas,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_pcas,
 		 "Emit the explicit SEND_PCAS_A/SEND_SIGNALING_PCAS_B pair in the GR launch block (default 1 = vendor turingPushPcas copy form; 0 = window-only stock form)");
 
 int gsp_phys_rmcall_gr_pcas_value(void)
@@ -728,9 +736,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_pcas_value);
  * Read per launch; -1 restores the historical preamble byte-for-byte.
  */
 static int gsp_phys_rmcall_gr_cwd_slot_param = -1;
-module_param_named(gsp_phys_rmcall_gr_cwd_slot,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_cwd_slot,
 		   gsp_phys_rmcall_gr_cwd_slot_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_cwd_slot,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_cwd_slot,
 		 "r434: enable the CWD slot count PRI (SKED_DEBUG_1 bit11) and emit SET_CWD_SLOT_COUNT with this value in the GR init preamble (-1 = off, default)");
 
 int gsp_phys_rmcall_gr_cwd_slot_value(void)
@@ -746,9 +754,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_cwd_slot_value);
  * dependent-QMD flow (cuda_device.h:1108-1113).
  */
 static int gsp_phys_rmcall_gr_pcas_two_step_param;
-module_param_named(gsp_phys_rmcall_gr_pcas_two_step,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_pcas_two_step,
 		   gsp_phys_rmcall_gr_pcas_two_step_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_pcas_two_step,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_pcas_two_step,
 		 "Two-step PCAS: set QMD REQUIRE_SCHEDULING_PCAS and emit copy PCAS then schedule-only PCAS (default 0; requires gsp_phys_rmcall_gr_pcas=1)");
 
 int gsp_phys_rmcall_gr_pcas_two_step_value(void)
@@ -807,9 +815,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_qmdwin_value);
  * one-line rollback: echo 0 > .../parameters/gsp_phys_rmcall_gr_rel_mod.
  */
 static int gsp_phys_rmcall_gr_rel_mod_param = 1;
-module_param_named(gsp_phys_rmcall_gr_rel_mod,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_rel_mod,
 		   gsp_phys_rmcall_gr_rel_mod_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_rel_mod,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_rel_mod,
 		 "Force the forwarded GR QMD release0 to the module semaphore; guest release authored only on the post-copy-out completion edge (default 1 since r453; 0 = historical engine-authored guest release)");
 
 int gsp_phys_rmcall_gr_rel_mod_value(void)
@@ -827,9 +835,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_rel_mod_value);
  * otherwise identical.
  */
 static int gsp_phys_rmcall_faultbuf_sys_param;
-module_param_named(gsp_phys_rmcall_faultbuf_sys,
+vgsp_dbg_param_named(gsp_phys_rmcall_faultbuf_sys,
 		   gsp_phys_rmcall_faultbuf_sys_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_faultbuf_sys,
+vgsp_dbg_param_desc(gsp_phys_rmcall_faultbuf_sys,
 		 "Register the mode-35 TSG fault buffers as host sysmem (captured aperture; default 0 = FBMEM first)");
 
 int gsp_phys_rmcall_faultbuf_sys_value(void)
@@ -865,9 +873,9 @@ int gsp_phys_rmcall_gr_lmem_en_value(void)
 EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_lmem_en_value);
 
 static unsigned int gsp_phys_rmcall_gr_lmem_base_param = 0x3000000u;
-module_param_named(gsp_phys_rmcall_gr_lmem_base,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_lmem_base,
 		   gsp_phys_rmcall_gr_lmem_base_param, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_lmem_base,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_lmem_base,
 		 "Local-memory window/base VAS address for the m72 lmem block (default 0x3000000)");
 
 unsigned int gsp_phys_rmcall_gr_lmem_base_value(void)
@@ -877,9 +885,9 @@ unsigned int gsp_phys_rmcall_gr_lmem_base_value(void)
 EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_lmem_base_value);
 
 static unsigned int gsp_phys_rmcall_gr_lmem_tpc_size_param = 0x320000u;
-module_param_named(gsp_phys_rmcall_gr_lmem_tpc_size,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_lmem_tpc_size,
 		   gsp_phys_rmcall_gr_lmem_tpc_size_param, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_lmem_tpc_size,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_lmem_tpc_size,
 		 "Local-memory size per TPC for the m72 lmem block (default 0x320000)");
 
 unsigned int gsp_phys_rmcall_gr_lmem_tpc_size_value(void)
@@ -897,9 +905,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_lmem_tpc_size_value);
  * the override survives every module reload without a debugfs write.
  */
 static char *gsp_phys_rmcall_gr_override_hex_param;
-module_param_named(gsp_phys_rmcall_gr_override_hex,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_override_hex,
 		   gsp_phys_rmcall_gr_override_hex_param, charp, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_override_hex,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_override_hex,
 		 "Hex bytes applied to the forwarded launch's program page at the QMD offset (default empty)");
 
 const char *gsp_phys_rmcall_gr_override_hex_value(void)
@@ -916,9 +924,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_override_hex_value);
  * re-binds GR0. Diagnostic only; each failure is logged and ignored.
  */
 static int gsp_phys_rmcall_gr_img_probe_param;
-module_param_named(gsp_phys_rmcall_gr_img_probe,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_img_probe,
 		   gsp_phys_rmcall_gr_img_probe_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_img_probe,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_img_probe,
 		 "Stage-4 CE read-back of the GR context image header + VEID0 subctx header (default 0)");
 
 int gsp_phys_rmcall_gr_img_probe_value(void)
@@ -936,9 +944,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_img_probe_value);
  * the GPC exception are readable (dumped in the launch post-mortem).
  */
 static int gsp_phys_rmcall_gr_notifier_sys_param;
-module_param_named(gsp_phys_rmcall_gr_notifier_sys,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_notifier_sys,
 		   gsp_phys_rmcall_gr_notifier_sys_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_notifier_sys,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_notifier_sys,
 		 "Mode-35 error notifier as host sysmem (RM fault records readable; default 0)");
 
 int gsp_phys_rmcall_gr_notifier_sys_value(void)
@@ -955,9 +963,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_notifier_sys_value);
  * state that ends in the dispatch-time context save.
  */
 static int gsp_phys_rmcall_gr_lane_skip_param;
-module_param_named(gsp_phys_rmcall_gr_lane_skip,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_lane_skip,
 		   gsp_phys_rmcall_gr_lane_skip_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_lane_skip,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_lane_skip,
 		 "Skip lane-enable controls: 1=#1059 CILP, 2=#1061 timeslice, 4=#1063 device-sched (default 0)");
 
 int gsp_phys_rmcall_gr_lane_skip_value(void)
@@ -976,9 +984,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_lane_skip_value);
  * ends in a save/unload instead of execution.
  */
 static int gsp_phys_rmcall_gr_lane_tail_param;
-module_param_named(gsp_phys_rmcall_gr_lane_tail,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_lane_tail,
 		   gsp_phys_rmcall_gr_lane_tail_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_lane_tail,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_lane_tail,
 		 "Send the R2 #1073/#1075/#1077 lane tail after the mode-35 lane enable (default 0)");
 
 int gsp_phys_rmcall_gr_lane_tail_value(void)
@@ -1018,9 +1026,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_r1_first_value);
  *   2 = 3D only, 3 = compute only.
  */
 static int gsp_phys_rmcall_gr_lane_class_param;
-module_param_named(gsp_phys_rmcall_gr_lane_class,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_lane_class,
 		   gsp_phys_rmcall_gr_lane_class_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_lane_class,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_lane_class,
 		 "Mode-35 V7 GR class object(s): 0 = compute then 3D (default), 1 = 3D then compute, 2 = 3D only, 3 = compute only");
 
 int gsp_phys_rmcall_gr_lane_class_value(void)
@@ -1084,9 +1092,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_skedrec_value);
  * first outcome unconditionally.
  */
 static int gsp_phys_rmcall_gr_nowrite_retry_param = 1;
-module_param_named(gsp_phys_rmcall_gr_nowrite_retry,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_nowrite_retry,
 		   gsp_phys_rmcall_gr_nowrite_retry_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_nowrite_retry,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_nowrite_retry,
 		 "Re-execute a forwarded GR launch whose retirement wait saw zero/wrong-place engine writes (default 1)");
 
 int gsp_phys_rmcall_gr_nowrite_retry_value(void)
@@ -1105,9 +1113,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_nowrite_retry_value);
  * historical timeout ladder continue. Set to 0 for today's exact behavior.
  */
 static int gsp_phys_gr_retry_fast_param = 1;
-module_param_named(gsp_phys_gr_retry_fast,
+vgsp_dbg_param_named(gsp_phys_gr_retry_fast,
 		   gsp_phys_gr_retry_fast_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_retry_fast,
+vgsp_dbg_param_desc(gsp_phys_gr_retry_fast,
 		 "On the first GR launch timeout, run the extended re-arm + a fresh ring entry immediately and re-poll briefly (default 1; 0 = legacy ladder timing)");
 
 int gsp_phys_gr_retry_fast_value(void)
@@ -1130,9 +1138,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_gr_retry_fast_value);
  * the window's job is only to observe the release, not to wait out a fault.
  */
 static unsigned int gsp_phys_gr_first_poll_ms_param = 2500u;
-module_param_named(gsp_phys_gr_first_poll_ms,
+vgsp_dbg_param_named(gsp_phys_gr_first_poll_ms,
 		   gsp_phys_gr_first_poll_ms_param, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_first_poll_ms,
+vgsp_dbg_param_desc(gsp_phys_gr_first_poll_ms,
 		 "First GR launch poll window in ms, clamped [50,30000], read when gsp_phys_gr_retry_fast=1 (default 2500)");
 
 unsigned int gsp_phys_gr_first_poll_ms_value(void)
@@ -1165,9 +1173,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_gr_first_poll_ms_value);
  * exact pre-change QMD for a one-flip A/B.
  */
 static int gsp_phys_gr_icache_inv_param = 1;
-module_param_named(gsp_phys_gr_icache_inv, gsp_phys_gr_icache_inv_param,
+vgsp_dbg_param_named(gsp_phys_gr_icache_inv, gsp_phys_gr_icache_inv_param,
 		   int, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_icache_inv,
+vgsp_dbg_param_desc(gsp_phys_gr_icache_inv,
 		 "Set QMDV02_03 INVALIDATE_INSTRUCTION_CACHE (word5 bit30) on forwarded GR launches whose QMD has the driver cache-control signature (default 1; 0 = pre-m91 QMD words)");
 
 int gsp_phys_gr_icache_inv_value(void)
@@ -1192,9 +1200,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_gr_icache_inv_value);
  * historical behaviour) for a one-flip A/B; read per launch.
  */
 static int gsp_phys_gr_rel_membar_param;
-module_param_named(gsp_phys_gr_rel_membar, gsp_phys_gr_rel_membar_param,
+vgsp_dbg_param_named(gsp_phys_gr_rel_membar, gsp_phys_gr_rel_membar_param,
 		   int, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_rel_membar,
+vgsp_dbg_param_desc(gsp_phys_gr_rel_membar,
 		 "r433: force QMD RELEASE_MEMBAR_TYPE=FE_SYSMEMBAR (word11 bit14) on forwarded GR launches (default 0 = guest's captured FE_NONE)");
 
 int gsp_phys_gr_rel_membar_value(void)
@@ -1218,9 +1226,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_gr_rel_membar_value);
  * 8-entry GPFIFO ring.
  */
 static int gsp_phys_gr_nowrite_retries_param = 3;
-module_param_named(gsp_phys_gr_nowrite_retries,
+vgsp_dbg_param_named(gsp_phys_gr_nowrite_retries,
 		   gsp_phys_gr_nowrite_retries_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_nowrite_retries,
+vgsp_dbg_param_desc(gsp_phys_gr_nowrite_retries,
 		 "Dedicated re-execution budget for a data-bearing GR launch that wrote nothing tracked, clamped [0,4] (default 3)");
 
 /*
@@ -1239,9 +1247,9 @@ MODULE_PARM_DESC(gsp_phys_gr_nowrite_retries,
  * the default does not change green behavior.
  */
 static unsigned int gsp_phys_gr_wait_max_ms_param = 60000u;
-module_param_named(gsp_phys_gr_wait_max_ms,
+vgsp_dbg_param_named(gsp_phys_gr_wait_max_ms,
 		   gsp_phys_gr_wait_max_ms_param, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_wait_max_ms,
+vgsp_dbg_param_desc(gsp_phys_gr_wait_max_ms,
 		 "Absolute per-launch GR submit budget in ms, clamped [10000,600000]; 0 = only the built-in per-ladder bounds (default 60000)");
 
 unsigned int gsp_phys_gr_wait_max_ms_value(void)
@@ -1283,9 +1291,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_gr_nowrite_retries_value);
  * episode. Off by default for A/B.
  */
 static int gsp_phys_gr_wedge_rearm_param;
-module_param_named(gsp_phys_gr_wedge_rearm, gsp_phys_gr_wedge_rearm_param,
+vgsp_dbg_param_named(gsp_phys_gr_wedge_rearm, gsp_phys_gr_wedge_rearm_param,
 		   int, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_wedge_rearm,
+vgsp_dbg_param_desc(gsp_phys_gr_wedge_rearm,
 		 "r445: on the proven engine-wedged sem probe, attempt a bounded preempt+resched hard re-arm before giving up (default 0=off)");
 
 int gsp_phys_gr_wedge_rearm_value(void)
@@ -1309,9 +1317,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_gr_wedge_rearm_value);
  * invalidate set. Read at submission time, so it can be A/B'd at runtime.
  */
 static int gsp_phys_gr_ccache_inv_param;
-module_param_named(gsp_phys_gr_ccache_inv, gsp_phys_gr_ccache_inv_param,
+vgsp_dbg_param_named(gsp_phys_gr_ccache_inv, gsp_phys_gr_ccache_inv_param,
 		   int, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_ccache_inv,
+vgsp_dbg_param_desc(gsp_phys_gr_ccache_inv,
 		 "r449: forwarded-QMD shader-constant-cache invalidate: 0=off, 1=bit31, 2=all invalidate bits (default 0)");
 
 unsigned int gsp_phys_gr_ccache_inv_value(void)
@@ -1340,9 +1348,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_gr_ccache_inv_value);
  * quiet window is recovery-only: a launch that wrote anything never enters it.
  */
 static unsigned int gsp_phys_gr_wedge_quiet_ms_param = 40000u;
-module_param_named(gsp_phys_gr_wedge_quiet_ms,
+vgsp_dbg_param_named(gsp_phys_gr_wedge_quiet_ms,
 		   gsp_phys_gr_wedge_quiet_ms_param, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_wedge_quiet_ms,
+vgsp_dbg_param_desc(gsp_phys_gr_wedge_quiet_ms,
 		 "Quiet-window ms before retrying a launch on a lane whose previous launch also no-wrote (0=disable, default 40000; r417: a 20 s hold did not heal, 40 s healed)");
 
 unsigned int gsp_phys_gr_wedge_quiet_ms_value(void)
@@ -1389,9 +1397,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_shadow_win0_value);
  * carries.
  */
 static int gsp_phys_rmcall_gr_ptr_guest_param;
-module_param_named(gsp_phys_rmcall_gr_ptr_guest,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_ptr_guest,
 		   gsp_phys_rmcall_gr_ptr_guest_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_ptr_guest,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_ptr_guest,
 		 "Keep forwarded QMD pointer pairs at the guest VAs (SM walk appears to use the guest subctx PDB; default 0)");
 
 int gsp_phys_rmcall_gr_ptr_guest_value(void)
@@ -1415,9 +1423,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_ptr_guest_value);
  * old guest-VA behaviour for a one-flip A/B.
  */
 static int gsp_phys_gr_codesrc_reloc_param = 1;
-module_param_named(gsp_phys_gr_codesrc_reloc,
+vgsp_dbg_param_named(gsp_phys_gr_codesrc_reloc,
 		   gsp_phys_gr_codesrc_reloc_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_codesrc_reloc,
+vgsp_dbg_param_desc(gsp_phys_gr_codesrc_reloc,
 		 "Relocate a CODESRC-SUSPECT GR program page to an engine-mapped shadow page and rewrite the QMD pointer (default 1; 0 = keep the old guest-VA behaviour)");
 
 int gsp_phys_gr_codesrc_reloc_value(void)
@@ -1433,9 +1441,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_gr_codesrc_reloc_value);
  * Default 0 = keep the historical kind-0 encoding.
  */
 static int gsp_phys_rmcall_gr_pte_kind_param;
-module_param_named(gsp_phys_rmcall_gr_pte_kind,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_pte_kind,
 		   gsp_phys_rmcall_gr_pte_kind_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_pte_kind,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_pte_kind,
 		 "KIND (63:56) for window-0 shadow PTEs; 6 = GENERIC_MEMORY (default 0)");
 
 int gsp_phys_rmcall_gr_pte_kind_value(void)
@@ -1451,9 +1459,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_pte_kind_value);
  * Default 0.
  */
 static int gsp_phys_rmcall_gr_mail_patch_param;
-module_param_named(gsp_phys_rmcall_gr_mail_patch,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_mail_patch,
 		   gsp_phys_rmcall_gr_mail_patch_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_mail_patch,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_mail_patch,
 		 "Inject the mail_kernel message page when bank-4 is empty (default 0)");
 
 int gsp_phys_rmcall_gr_mail_patch_value(void)
@@ -1471,9 +1479,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_mail_patch_value);
  * into these freshly installed PT pages. Default 0.
  */
 static int gsp_phys_rmcall_gr_data_prewin_param;
-module_param_named(gsp_phys_rmcall_gr_data_prewin,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_data_prewin,
 		   gsp_phys_rmcall_gr_data_prewin_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_data_prewin,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_data_prewin,
 		 "Pre-install the data PT window pool in stage 3 (default 0)");
 
 int gsp_phys_rmcall_gr_data_prewin_value(void)
@@ -1493,9 +1501,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_data_prewin_value);
  * insmod, not at runtime.
  */
 static int gsp_phys_gr_data_region_param = 1;
-module_param_named(gsp_phys_gr_data_region,
+vgsp_dbg_param_named(gsp_phys_gr_data_region,
 		   gsp_phys_gr_data_region_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_data_region,
+vgsp_dbg_param_desc(gsp_phys_gr_data_region,
 		 "Use the grown 64 MiB data-bounce region for GR operands (default 1; 0 = legacy 205-page window)");
 
 int gsp_phys_gr_data_region_value(void)
@@ -1511,9 +1519,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_gr_data_region_value);
  * late writes (leaf or table) are invisible. Default 0.
  */
 static int gsp_phys_rmcall_gr_recommit_param;
-module_param_named(gsp_phys_rmcall_gr_recommit,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_recommit,
 		   gsp_phys_rmcall_gr_recommit_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_recommit,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_recommit,
 		 "Re-register the VAS page directory after planting data (default 0)");
 
 int gsp_phys_rmcall_gr_recommit_value(void)
@@ -1529,9 +1537,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_recommit_value);
  * resolve; a GPC/hub MMU_CTRL mismatch is one candidate. Default 0.
  */
 static int gsp_phys_rmcall_gr_gpc_mmu_init_param;
-module_param_named(gsp_phys_rmcall_gr_gpc_mmu_init,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_gpc_mmu_init,
 		   gsp_phys_rmcall_gr_gpc_mmu_init_param, int, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_gpc_mmu_init,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_gpc_mmu_init,
 		 "Program GPC MMU_CTRL from PFB MMU_CTRL matching fields before a forwarded launch (default 0)");
 
 int gsp_phys_rmcall_gr_gpc_mmu_init_value(void)
@@ -1841,8 +1849,8 @@ EXPORT_SYMBOL_GPL(gsp_phys_gpu_fw_crc32);
  * same file may be added.
  */
 #define GSP_PHYS_GUEST_RAM_RANGES	4
-/* Per-mdev guest-RAM records (a handful of guests; 4 is far beyond 1.0). */
-#define GSP_PHYS_GUEST_RAM_MDEVS	4
+/* Per-mdev guest-RAM records (up to 16 concurrent VMs). */
+#define GSP_PHYS_GUEST_RAM_MDEVS	16
 
 struct gsp_phys_guest_ram_range {
 	u64 gpa_base;
@@ -1856,6 +1864,8 @@ struct gsp_phys_guest_ram_rec {
 	char path[128];
 	struct gsp_phys_guest_ram_range ranges[GSP_PHYS_GUEST_RAM_RANGES];
 	unsigned int ranges_n;
+	struct xarray vfio_pages;	/* gpa_pfn -> struct page * (vfio_pin_pages fallback) */
+	bool vfio_xa_init;
 };
 
 static struct gsp_phys_guest_ram_rec guest_ram_legacy;
@@ -2105,6 +2115,47 @@ int gsp_phys_guest_ram_configure_vgpu(struct nv_vgpu_device *vgpu,
 }
 EXPORT_SYMBOL_GPL(gsp_phys_guest_ram_configure_vgpu);
 
+/* Unpin all vfio_pin_pages() cached entries for one record without holding guest_ram_lock. */
+static void gsp_phys_guest_ram_unpin_rec(struct gsp_phys_guest_ram_rec *rec)
+{
+	struct nv_vgpu_device *vgpu;
+	unsigned long idx;
+	void *entry;
+	u64 batch[64];
+	unsigned int n, unpinned = 0;
+
+	for (;;) {
+		n = 0;
+		mutex_lock(&guest_ram_lock);
+		vgpu = rec->vgpu;
+		if (!rec->vfio_xa_init) {
+			mutex_unlock(&guest_ram_lock);
+			break;
+		}
+		xa_for_each(&rec->vfio_pages, idx, entry) {
+			xa_erase(&rec->vfio_pages, idx);
+			batch[n++] = (u64)idx << PAGE_SHIFT;
+			if (n == ARRAY_SIZE(batch))
+				break;
+		}
+		mutex_unlock(&guest_ram_lock);
+
+		if (!n)
+			break;
+		if (vgpu) {
+			unsigned int j;
+
+			for (j = 0; j < n; j++)
+				vfio_unpin_pages(&vgpu->vfio_dev,
+						 (dma_addr_t)batch[j], 1);
+		}
+		unpinned += n;
+	}
+	if (unpinned)
+		pr_info("vgsp: unpinned %u vfio_pin_pages() guest RAM page(s)\n",
+			unpinned);
+}
+
 /* Lock held: close one record's file and drop its ranges. */
 static void gsp_phys_guest_ram_rec_close(struct gsp_phys_guest_ram_rec *rec,
 					 const char *release_log)
@@ -2130,6 +2181,9 @@ void gsp_phys_guest_ram_clear(void)
 {
 	unsigned int i;
 
+	for (i = 0; i < GSP_PHYS_GUEST_RAM_MDEVS; i++)
+		gsp_phys_guest_ram_unpin_rec(&guest_ram_mdevs[i]);
+
 	mutex_lock(&guest_ram_lock);
 	gsp_phys_guest_ram_rec_close(&guest_ram_legacy,
 				     "vgsp: guest RAM released");
@@ -2154,6 +2208,15 @@ void gsp_phys_guest_ram_vgpu_clear(struct nv_vgpu_device *vgpu)
 
 	if (!vgpu)
 		return;
+	for (i = 0; i < GSP_PHYS_GUEST_RAM_MDEVS; i++) {
+		mutex_lock(&guest_ram_lock);
+		if (guest_ram_mdevs[i].vgpu != vgpu) {
+			mutex_unlock(&guest_ram_lock);
+			continue;
+		}
+		mutex_unlock(&guest_ram_lock);
+		gsp_phys_guest_ram_unpin_rec(&guest_ram_mdevs[i]);
+	}
 	mutex_lock(&guest_ram_lock);
 	for (i = 0; i < GSP_PHYS_GUEST_RAM_MDEVS; i++) {
 		if (guest_ram_mdevs[i].vgpu == vgpu) {
@@ -2415,10 +2478,72 @@ int gsp_phys_gpa_to_hpa_vgpu(struct nv_vgpu_device *vgpu, u64 gpa,
 			return 0;
 		}
 	}
+	/* Check per-vGPU vfio_pin_pages() cache before dropping guest_ram_lock. */
+	if (rec && rec->vfio_xa_init) {
+		struct page *cached = xa_load(&rec->vfio_pages, gpa >> PAGE_SHIFT);
+
+		if (cached) {
+			p = page_to_phys(cached) + (gpa & (PAGE_SIZE - 1));
+			mutex_unlock(&guest_ram_lock);
+			if (!pfn_valid(p >> PAGE_SHIFT))
+				return -ERANGE;
+			*hpa_out = (u64)p;
+			return 0;
+		}
+	}
 	mutex_unlock(&guest_ram_lock);
 
 	/*
-	 * Fallback: no RAM file range matched. With the emulated-IOMMU mdev
+	 * Universal VFIO page-pinning fallback (Issue #6): works transparently
+	 * with standard anonymous QEMU RAM on discrete GPUs with zero debugfs
+	 * gsp-phys-guest-ram setup and supports up to GSP_PHYS_GUEST_RAM_MDEVS
+	 * (16) concurrent VMs.
+	 */
+	if (!vgpu->is_gb10b && !in_atomic()) {
+		struct page *page = NULL;
+		u64 gpa_page = gpa & PAGE_MASK;
+		int npin = -ENODEV;
+
+		down_read(&vgpu->vfio_io_rwsem);
+		if (!atomic_read(&vgpu->vfio_closing) &&
+		    atomic_read(&vgpu->vfio_dev_open_count) > 0)
+			npin = vfio_pin_pages(&vgpu->vfio_dev,
+					      (dma_addr_t)gpa_page, 1,
+					      IOMMU_READ | IOMMU_WRITE, &page);
+		up_read(&vgpu->vfio_io_rwsem);
+
+		if (npin == 1 && page) {
+			bool keep = false;
+
+			mutex_lock(&guest_ram_lock);
+			rec = gsp_phys_guest_ram_rec_find_locked(vgpu);
+			if (!rec)
+				rec = gsp_phys_guest_ram_rec_alloc_locked(vgpu);
+			if (rec) {
+				if (!rec->vfio_xa_init) {
+					xa_init(&rec->vfio_pages);
+					rec->vfio_xa_init = true;
+				}
+				if (xa_cmpxchg(&rec->vfio_pages,
+					       gpa_page >> PAGE_SHIFT,
+					       NULL, page, GFP_KERNEL) == NULL)
+					keep = true;
+			}
+			mutex_unlock(&guest_ram_lock);
+
+			p = page_to_phys(page) + (gpa & (PAGE_SIZE - 1));
+			if (!keep)
+				vfio_unpin_pages(&vgpu->vfio_dev,
+						 (dma_addr_t)gpa_page, 1);
+			if (!pfn_valid(p >> PAGE_SHIFT))
+				return -ERANGE;
+			*hpa_out = (u64)p;
+			return 0;
+		}
+	}
+
+	/*
+	 * Fallback: no RAM file range or VFIO pin matched. With the emulated-IOMMU mdev
 	 * there is no domain, so this is inert; kept for a real-domain setup.
 	 */
 	dom = iommu_get_domain_for_dev(vgpu->vfio_dev.dev);

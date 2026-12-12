@@ -29,7 +29,9 @@ vgsp-y := \
 	architecture/architecture.o \
 	version/version.o
 
-ccflags-y := -I$(src)/include -I$(src)/architecture -I$(src)/version -Wall -Wextra -Wno-error -Wno-unused-parameter -Wno-unused-function
+VGSP_DEBUG ?= 0
+
+ccflags-y := -I$(src)/include -I$(src)/architecture -I$(src)/version -DVGSP_DEBUG=$(VGSP_DEBUG) -Wall -Wextra -Wno-error -Wno-unused-parameter -Wno-unused-function
 
 # mdev dependencies
 KBUILD_MODPOST_WARN := 1
@@ -53,4 +55,21 @@ install:
 	$(MAKE) -C /lib/modules/$(shell uname -r)/build M=$(CURDIR) modules_install
 	depmod -a
 
-.PHONY: all clean install
+# Verify release builds (VGSP_DEBUG=0) strip arbitrary guest memory, fault
+# injection, and diagnostic debugfs/module_param attack surfaces.
+elf-audit: vgsp.ko
+	@echo "Auditing vgsp.ko (VGSP_DEBUG=$(VGSP_DEBUG))..."
+	@if [ "$(VGSP_DEBUG)" != "0" ]; then \
+		echo "SKIP: elf-audit enforces release surface (VGSP_DEBUG=0)"; \
+	else \
+		BAD=$$(strings vgsp.ko | grep -E '^(parm=)?(poke_guest|dump_guest|scan_guest_ram|scan_vidmem|scan_seq|shadow_dump|shadow_scan|poke_fill|poke_vidmem|fill_vidmem|dump_vidmem|dump_bar0|scan_bar0|gsp_phys_fault_inject|grfaultpoke|oserrlog|inject_irq|rmpost|vgsp-vdisp|gsp-phys-va-read|gsp-phys-pgraph-rw|gsp-phys-gr-raw|gsp-phys-gr-override|gsp-phys-mme-dump|gsp-phys-ds-spy|gsp-phys-ctx-read|gsp-phys-ctx-dump|gsp-phys-pbdma|gsp-phys-userd-set)(:|$$)' | sort -u); \
+		if [ -n "$$BAD" ]; then \
+			echo "ELF AUDIT FAIL: forbidden debug hooks present in release vgsp.ko:"; \
+			echo "$$BAD"; \
+			exit 1; \
+		fi; \
+		NPARAMS=$$(modinfo -p vgsp.ko | wc -l); \
+		echo "ELF AUDIT PASS: 0 forbidden debug hooks, $$NPARAMS operational module_params"; \
+	fi
+
+.PHONY: all clean install elf-audit

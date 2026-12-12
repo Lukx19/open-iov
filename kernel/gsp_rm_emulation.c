@@ -6,6 +6,7 @@
  */
 
 #include <linux/module.h>
+#include "vgsp_debug.h"
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/vfio.h>
@@ -3584,8 +3585,8 @@ static void gsp_rm_handle_gmmu_get_static_info(struct gsp_emu_context *ctx,
  * Param memsys_static_config=0 restores the legacy zero reply.
  */
 static bool gsp_rm_memsys_static_config = true;
-module_param_named(memsys_static_config, gsp_rm_memsys_static_config, bool, 0644);
-MODULE_PARM_DESC(memsys_static_config,
+vgsp_dbg_param_named(memsys_static_config, gsp_rm_memsys_static_config, bool, 0644);
+vgsp_dbg_param_desc(memsys_static_config,
 	"Serve the TU104 MEMSYS_GET_STATIC_CONFIG (comprPageSize=128K) instead of the legacy zero reply (default 1)");
 
 static void gsp_rm_handle_memsys_get_static_config(struct gsp_emu_context *ctx,
@@ -3949,8 +3950,8 @@ static void gsp_rm_handle_kgr_get_context_buffers_info(
  * 0 = the historic "no compression" reply.
  */
 static uint gsp_rm_fb_compr_mb = 128;
-module_param_named(wall2_fb_compr_mb, gsp_rm_fb_compr_mb, uint, 0644);
-MODULE_PARM_DESC(wall2_fb_compr_mb, "FB_GET_INFO_V2 COMPRESSION_SIZE in MiB (default 128, 0 = none)");
+vgsp_dbg_param_named(wall2_fb_compr_mb, gsp_rm_fb_compr_mb, uint, 0644);
+vgsp_dbg_param_desc(wall2_fb_compr_mb, "FB_GET_INFO_V2 COMPRESSION_SIZE in MiB (default 128, 0 = none)");
 
 static u32 tu104_fb_info_data(struct gsp_emu_context *ctx, u32 index)
 {
@@ -6210,8 +6211,8 @@ gsp_rm_handle_promote_fault_method_buffers(struct gsp_emu_context *ctx,
  * boot); this one command is what the GL surface init needs answered.
  */
 static bool gsp_rm_binapi07_fwd_param;
-module_param_named(gsp_rm_binapi07_fwd, gsp_rm_binapi07_fwd_param, bool, 0644);
-MODULE_PARM_DESC(gsp_rm_binapi07_fwd,
+vgsp_dbg_param_named(gsp_rm_binapi07_fwd, gsp_rm_binapi07_fwd_param, bool, 0644);
+vgsp_dbg_param_desc(gsp_rm_binapi07_fwd,
 	"Forward only the guest GL core's BINAPI 0x20810107 query to the live GSP session (default 0; diagnostic/experiment)");
 
 /*
@@ -6223,8 +6224,8 @@ MODULE_PARM_DESC(gsp_rm_binapi07_fwd,
  * historical {0,0} reply.
  */
 static uint gsp_rm_binapi07_rep = 0x0101;
-module_param_named(binapi07_rep, gsp_rm_binapi07_rep, uint, 0644);
-MODULE_PARM_DESC(binapi07_rep,
+vgsp_dbg_param_named(binapi07_rep, gsp_rm_binapi07_rep, uint, 0644);
+vgsp_dbg_param_desc(binapi07_rep,
 	"reply word (LE u16) for BINAPI cmd 0x20810107; the GL client reads byte[1] as a feature flag (default 0x0101; 0 = legacy disabled)");
 
 /*
@@ -6235,14 +6236,14 @@ MODULE_PARM_DESC(binapi07_rep,
  * control. Defaults: flag=1 (the request sets it to 0), the other words 0.
  */
 static uint gsp_rm_a097_flag = 1;
-module_param_named(wall2_a097_flag, gsp_rm_a097_flag, uint, 0644);
-MODULE_PARM_DESC(wall2_a097_flag, "0x2080a097 reply word at params+0x204 (default 1)");
+vgsp_dbg_param_named(wall2_a097_flag, gsp_rm_a097_flag, uint, 0644);
+vgsp_dbg_param_desc(wall2_a097_flag, "0x2080a097 reply word at params+0x204 (default 1)");
 static uint gsp_rm_a097_v488;
-module_param_named(wall2_a097_v488, gsp_rm_a097_v488, uint, 0644);
-MODULE_PARM_DESC(wall2_a097_v488, "0x2080a097 reply word at params+0x488 (default 0)");
+vgsp_dbg_param_named(wall2_a097_v488, gsp_rm_a097_v488, uint, 0644);
+vgsp_dbg_param_desc(wall2_a097_v488, "0x2080a097 reply word at params+0x488 (default 0)");
 static uint gsp_rm_a097_v48c;
-module_param_named(wall2_a097_v48c, gsp_rm_a097_v48c, uint, 0644);
-MODULE_PARM_DESC(wall2_a097_v48c, "0x2080a097 reply word at params+0x48c (default 0)");
+vgsp_dbg_param_named(wall2_a097_v48c, gsp_rm_a097_v48c, uint, 0644);
+vgsp_dbg_param_desc(wall2_a097_v48c, "0x2080a097 reply word at params+0x48c (default 0)");
 
 /*
  * session 76: the 0x2080a097 reply's RECORD area (params+4..+0x23). The
@@ -6257,28 +6258,28 @@ MODULE_PARM_DESC(wall2_a097_v48c, "0x2080a097 reply word at params+0x48c (defaul
  * record matrix without rebuilding.
  */
 static uint gsp_rm_a097_count = ~0u;
-module_param_named(wall2_a097_count, gsp_rm_a097_count, uint, 0644);
-MODULE_PARM_DESC(wall2_a097_count, "0x2080a097 reply count word at params+0 (0xffffffff = echo)");
+vgsp_dbg_param_named(wall2_a097_count, gsp_rm_a097_count, uint, 0644);
+vgsp_dbg_param_desc(wall2_a097_count, "0x2080a097 reply count word at params+0 (0xffffffff = echo)");
 static uint gsp_rm_a097_rec0 = ~0u, gsp_rm_a097_rec1 = ~0u;
 static uint gsp_rm_a097_rec2 = ~0u, gsp_rm_a097_rec3 = ~0u;
 static uint gsp_rm_a097_rec4 = ~0u, gsp_rm_a097_rec5 = ~0u;
 static uint gsp_rm_a097_rec6 = ~0u, gsp_rm_a097_rec7 = ~0u;
-module_param_named(wall2_a097_rec0, gsp_rm_a097_rec0, uint, 0644);
-MODULE_PARM_DESC(wall2_a097_rec0, "0x2080a097 reply word at params+0x4 (0xffffffff = echo)");
-module_param_named(wall2_a097_rec1, gsp_rm_a097_rec1, uint, 0644);
-MODULE_PARM_DESC(wall2_a097_rec1, "0x2080a097 reply word at params+0x8 (0xffffffff = echo)");
-module_param_named(wall2_a097_rec2, gsp_rm_a097_rec2, uint, 0644);
-MODULE_PARM_DESC(wall2_a097_rec2, "0x2080a097 reply word at params+0xc (0xffffffff = echo)");
-module_param_named(wall2_a097_rec3, gsp_rm_a097_rec3, uint, 0644);
-MODULE_PARM_DESC(wall2_a097_rec3, "0x2080a097 reply word at params+0x10 (0xffffffff = echo)");
-module_param_named(wall2_a097_rec4, gsp_rm_a097_rec4, uint, 0644);
-MODULE_PARM_DESC(wall2_a097_rec4, "0x2080a097 reply word at params+0x14 (0xffffffff = echo)");
-module_param_named(wall2_a097_rec5, gsp_rm_a097_rec5, uint, 0644);
-MODULE_PARM_DESC(wall2_a097_rec5, "0x2080a097 reply word at params+0x18 (0xffffffff = echo)");
-module_param_named(wall2_a097_rec6, gsp_rm_a097_rec6, uint, 0644);
-MODULE_PARM_DESC(wall2_a097_rec6, "0x2080a097 reply word at params+0x1c (0xffffffff = echo)");
-module_param_named(wall2_a097_rec7, gsp_rm_a097_rec7, uint, 0644);
-MODULE_PARM_DESC(wall2_a097_rec7, "0x2080a097 reply word at params+0x20 (0xffffffff = echo)");
+vgsp_dbg_param_named(wall2_a097_rec0, gsp_rm_a097_rec0, uint, 0644);
+vgsp_dbg_param_desc(wall2_a097_rec0, "0x2080a097 reply word at params+0x4 (0xffffffff = echo)");
+vgsp_dbg_param_named(wall2_a097_rec1, gsp_rm_a097_rec1, uint, 0644);
+vgsp_dbg_param_desc(wall2_a097_rec1, "0x2080a097 reply word at params+0x8 (0xffffffff = echo)");
+vgsp_dbg_param_named(wall2_a097_rec2, gsp_rm_a097_rec2, uint, 0644);
+vgsp_dbg_param_desc(wall2_a097_rec2, "0x2080a097 reply word at params+0xc (0xffffffff = echo)");
+vgsp_dbg_param_named(wall2_a097_rec3, gsp_rm_a097_rec3, uint, 0644);
+vgsp_dbg_param_desc(wall2_a097_rec3, "0x2080a097 reply word at params+0x10 (0xffffffff = echo)");
+vgsp_dbg_param_named(wall2_a097_rec4, gsp_rm_a097_rec4, uint, 0644);
+vgsp_dbg_param_desc(wall2_a097_rec4, "0x2080a097 reply word at params+0x14 (0xffffffff = echo)");
+vgsp_dbg_param_named(wall2_a097_rec5, gsp_rm_a097_rec5, uint, 0644);
+vgsp_dbg_param_desc(wall2_a097_rec5, "0x2080a097 reply word at params+0x18 (0xffffffff = echo)");
+vgsp_dbg_param_named(wall2_a097_rec6, gsp_rm_a097_rec6, uint, 0644);
+vgsp_dbg_param_desc(wall2_a097_rec6, "0x2080a097 reply word at params+0x1c (0xffffffff = echo)");
+vgsp_dbg_param_named(wall2_a097_rec7, gsp_rm_a097_rec7, uint, 0644);
+vgsp_dbg_param_desc(wall2_a097_rec7, "0x2080a097 reply word at params+0x20 (0xffffffff = echo)");
 
 /*
  * m112b: the NV04_VID_HEAP_CONTROL enumeration pair 0x90960106/0x90960107
@@ -6297,23 +6298,23 @@ MODULE_PARM_DESC(wall2_a097_rec7, "0x2080a097 reply word at params+0x20 (0xfffff
  */
 static uint gsp_rm_9096_lo;		/* 0x90960106 firstIdx */
 static uint gsp_rm_9096_hi = 1;		/* 0x90960106 lastIdx */
-module_param_named(wall2_9096_lo, gsp_rm_9096_lo, uint, 0644);
-MODULE_PARM_DESC(wall2_9096_lo, "0x90960106 reply firstIdx (default 0)");
-module_param_named(wall2_9096_hi, gsp_rm_9096_hi, uint, 0644);
-MODULE_PARM_DESC(wall2_9096_hi, "0x90960106 reply lastIdx (default 1)");
+vgsp_dbg_param_named(wall2_9096_lo, gsp_rm_9096_lo, uint, 0644);
+vgsp_dbg_param_desc(wall2_9096_lo, "0x90960106 reply firstIdx (default 0)");
+vgsp_dbg_param_named(wall2_9096_hi, gsp_rm_9096_hi, uint, 0644);
+vgsp_dbg_param_desc(wall2_9096_hi, "0x90960106 reply lastIdx (default 1)");
 static uint gsp_rm_9096_ent_addr;	/* 0x90960107 entry +0x00 (u64) */
-module_param_named(wall2_9096_ent_addr, gsp_rm_9096_ent_addr, uint, 0644);
-MODULE_PARM_DESC(wall2_9096_ent_addr, "0x90960107 entry word at +0x00 (default 0)");
+vgsp_dbg_param_named(wall2_9096_ent_addr, gsp_rm_9096_ent_addr, uint, 0644);
+vgsp_dbg_param_desc(wall2_9096_ent_addr, "0x90960107 entry word at +0x00 (default 0)");
 static uint gsp_rm_9096_ent_size = 0x80000000u;	/* entry +0x08 (u64) */
-module_param_named(wall2_9096_ent_size, gsp_rm_9096_ent_size, uint, 0644);
-MODULE_PARM_DESC(wall2_9096_ent_size, "0x90960107 entry word at +0x08 (default 0x80000000)");
+vgsp_dbg_param_named(wall2_9096_ent_size, gsp_rm_9096_ent_size, uint, 0644);
+vgsp_dbg_param_desc(wall2_9096_ent_size, "0x90960107 entry word at +0x08 (default 0x80000000)");
 static uint gsp_rm_9096_ent_type = 3;	/* entry +0x28 (u32) */
-module_param_named(wall2_9096_ent_type, gsp_rm_9096_ent_type, uint, 0644);
-MODULE_PARM_DESC(wall2_9096_ent_type, "0x90960107 entry word at +0x28 (default 3)");
+vgsp_dbg_param_named(wall2_9096_ent_type, gsp_rm_9096_ent_type, uint, 0644);
+vgsp_dbg_param_desc(wall2_9096_ent_type, "0x90960107 entry word at +0x28 (default 3)");
 static uint gsp_rm_9096_ent_flag = 1;	/* entry +0x30 (u8) */
 
-module_param_named(wall2_9096_ent_flag, gsp_rm_9096_ent_flag, uint, 0644);
-MODULE_PARM_DESC(wall2_9096_ent_flag, "0x90960107 entry flag byte at +0x30 (default 1)");
+vgsp_dbg_param_named(wall2_9096_ent_flag, gsp_rm_9096_ent_flag, uint, 0644);
+vgsp_dbg_param_desc(wall2_9096_ent_flag, "0x90960107 entry flag byte at +0x30 (default 1)");
 
 
 /*
@@ -6732,9 +6733,9 @@ static int gsp_rm_send_rm_control(struct gsp_emu_context *ctx, u32 sequence,
  * 8x26 table, decline the snapshot so the emulated handler answers.
  */
 static bool gsp_rm_kgr_snap_ctxbuf_sanitize = true;
-module_param_named(kgr_snap_ctxbuf_sanitize,
+vgsp_dbg_param_named(kgr_snap_ctxbuf_sanitize,
 		   gsp_rm_kgr_snap_ctxbuf_sanitize, bool, 0644);
-MODULE_PARM_DESC(kgr_snap_ctxbuf_sanitize,
+vgsp_dbg_param_desc(kgr_snap_ctxbuf_sanitize,
 	"Clamp NV_U32_MAX entries in the live-GSP KGR ctx-buffer snapshot to 0 (default 1; 0 = legacy physical bytes)");
 
 static bool gsp_rm_kgr_snap_sanitize_ctxbuf(struct gsp_emu_context *ctx,
@@ -7000,13 +7001,13 @@ static void gsp_rm_handle_vgpu_surface(struct gsp_emu_context *ctx,
 }
 
 static bool gsp_rm_log_ffff_param;
-module_param_named(gsp_rm_log_ffff, gsp_rm_log_ffff_param, bool, 0644);
-MODULE_PARM_DESC(gsp_rm_log_ffff,
+vgsp_dbg_param_named(gsp_rm_log_ffff, gsp_rm_log_ffff_param, bool, 0644);
+vgsp_dbg_param_desc(gsp_rm_log_ffff,
 	"Log every RM_CONTROL reply carrying a 0xFFFFFFFF word in its params (default 0, read-only)");
 
 static bool gsp_rm_vgpu_ctrl_log = 1;
-module_param_named(vgpu_ctrl_log, gsp_rm_vgpu_ctrl_log, bool, 0644);
-MODULE_PARM_DESC(vgpu_ctrl_log,
+vgsp_dbg_param_named(vgpu_ctrl_log, gsp_rm_vgpu_ctrl_log, bool, 0644);
+vgsp_dbg_param_desc(vgpu_ctrl_log,
 	"Log every NVA080/NVA081/NVA084 control the guest RM forwards (default 1, read-only)");
 
 static bool gsp_rm_gb10b_ctrl_should_forward(u32 cmd, bool is_gb10b)

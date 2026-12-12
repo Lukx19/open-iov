@@ -20,6 +20,7 @@
  */
 
 #include <linux/atomic.h>
+#include "vgsp_debug.h"
 #include <linux/bitmap.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -88,27 +89,27 @@ MODULE_PARM_DESC(gsp_phys_verb_pte_settle_ms,
 	"Post-dirty settle window in ms before pte_smart may skip full PDB walk (default 100; covers post-RPC guest CPU PTE writes on GB10B)");
 
 static bool gsp_phys_verb_pipeline = true;
-module_param_named(gsp_phys_verb_pipeline, gsp_phys_verb_pipeline,
+vgsp_dbg_param_named(gsp_phys_verb_pipeline, gsp_phys_verb_pipeline,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_verb_pipeline,
+vgsp_dbg_param_desc(gsp_phys_verb_pipeline,
 	"Allow up to 32 simultaneous pipelined GPFIFO submissions per lane on GB10B (default 1; 0 = single-inflight serialization)");
 
 uint gsp_phys_verb_full_mirror = 1u;
-module_param_named(gsp_phys_verb_full_mirror, gsp_phys_verb_full_mirror,
+vgsp_dbg_param_named(gsp_phys_verb_full_mirror, gsp_phys_verb_full_mirror,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verb_full_mirror,
+vgsp_dbg_param_desc(gsp_phys_verb_full_mirror,
 	"M1: mirror every populated 2 MiB window of the guest VAS (0 = legacy incremental-only window set, 1 = full-PDB mirror [default])");
 
 static uint gsp_phys_verbatim_max_lanes = 128u;
-module_param_named(gsp_phys_verbatim_max_lanes, gsp_phys_verbatim_max_lanes,
+vgsp_dbg_param_named(gsp_phys_verbatim_max_lanes, gsp_phys_verbatim_max_lanes,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verbatim_max_lanes,
+vgsp_dbg_param_desc(gsp_phys_verbatim_max_lanes,
 	"M0.1: maximum concurrent logical promoted verbatim GR0 lanes backed by 64 physical HW slots (default 64, clamped 1..64)");
 
 static uint gsp_phys_verbatim_tenant_quota = 1u;
-module_param_named(gsp_phys_verbatim_tenant_quota, gsp_phys_verbatim_tenant_quota,
+vgsp_dbg_param_named(gsp_phys_verbatim_tenant_quota, gsp_phys_verbatim_tenant_quota,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verbatim_tenant_quota,
+vgsp_dbg_param_desc(gsp_phys_verbatim_tenant_quota,
 	"Multi-tenant fair-share HW lane/VAS quota when >1 vGPU is active (1 = enabled [default], 0 = disabled)");
 
 static uint gsp_phys_verbatim_debug;
@@ -118,20 +119,20 @@ MODULE_PARM_DESC(gsp_phys_verbatim_debug,
 	"M0.1: bounded verbatim engine diagnostics (0 = lifecycle/faults, 1 = first 64 sync/USERD/batch/inval events, 2 = verbose first 32 GPFIFO entries)");
 
 static uint gsp_phys_verbatim_pid;
-module_param_named(gsp_phys_verbatim_pid, gsp_phys_verbatim_pid, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verbatim_pid,
+vgsp_dbg_param_named(gsp_phys_verbatim_pid, gsp_phys_verbatim_pid, uint, 0644);
+vgsp_dbg_param_desc(gsp_phys_verbatim_pid,
 	"M0.1: optional guest ProcessID filter for verbatim promotion (0 = any qualifying client)");
 
 static uint gsp_phys_verbatim_pte_mode = 1u;
-module_param_named(gsp_phys_verbatim_pte_mode, gsp_phys_verbatim_pte_mode,
+vgsp_dbg_param_named(gsp_phys_verbatim_pte_mode, gsp_phys_verbatim_pte_mode,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verbatim_pte_mode,
+vgsp_dbg_param_desc(gsp_phys_verbatim_pte_mode,
 	"M0.1: host mirror leaf PTE sysmem flags (1 = 0xd SYS_COH|VOL=1 [default], 2 = 0x5 SYS_COH|VOL=0)");
 
 static uint gsp_phys_verbatim_timeout_ms = 60000u;
-module_param_named(gsp_phys_verbatim_timeout_ms, gsp_phys_verbatim_timeout_ms,
+vgsp_dbg_param_named(gsp_phys_verbatim_timeout_ms, gsp_phys_verbatim_timeout_ms,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verbatim_timeout_ms,
+vgsp_dbg_param_desc(gsp_phys_verbatim_timeout_ms,
 	"M0.1: per-batch completion watchdog timeout in ms (default 5000, clamped 500..60000)");
 
 /*
@@ -179,9 +180,9 @@ MODULE_PARM_DESC(gsp_phys_verbatim_grwd,
  * the existing watchdog timeout; on timeout the legacy tail is appended.
  */
 static uint gsp_phys_verbatim_tail_guard;
-module_param_named(gsp_phys_verbatim_tail_guard,
+vgsp_dbg_param_named(gsp_phys_verbatim_tail_guard,
 		   gsp_phys_verbatim_tail_guard, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verbatim_tail_guard,
+vgsp_dbg_param_desc(gsp_phys_verbatim_tail_guard,
 	"M1: bit0=withhold the flush tail while the guest's final method run is still open (default 0 = legacy byte-identical)");
 
 #define GSP_VERBATIM_TAIL_GUARD_OPEN_METHOD	BIT(0)
@@ -200,39 +201,39 @@ MODULE_PARM_DESC(gsp_phys_verbatim_tail_guard,
  * completion signal, which is what this A/B is meant to measure.
  */
 static uint gsp_phys_verbatim_no_tail;
-module_param_named(gsp_phys_verbatim_no_tail, gsp_phys_verbatim_no_tail,
+vgsp_dbg_param_named(gsp_phys_verbatim_no_tail, gsp_phys_verbatim_no_tail,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verbatim_no_tail,
+vgsp_dbg_param_desc(gsp_phys_verbatim_no_tail,
 	"M1 A/B: 1 = never append the synthetic flush tail, replay only the guest's committed entries (default 0 = legacy tail)");
 
 bool gsp_sema_verbatim_fast_poll = true;
-module_param_named(gsp_sema_verbatim_fast_poll, gsp_sema_verbatim_fast_poll,
+vgsp_dbg_param_named(gsp_sema_verbatim_fast_poll, gsp_sema_verbatim_fast_poll,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_sema_verbatim_fast_poll,
+vgsp_dbg_param_desc(gsp_sema_verbatim_fast_poll,
 	"Fast-poll inflight verbatim lanes and defer heavy guest-RAM/BAR1 scans while verbatim is busy (default 1)");
 
 static bool gsp_phys_verbatim_thread = true;
-module_param_named(gsp_phys_verbatim_thread, gsp_phys_verbatim_thread,
+vgsp_dbg_param_named(gsp_phys_verbatim_thread, gsp_phys_verbatim_thread,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_verbatim_thread,
+vgsp_dbg_param_desc(gsp_phys_verbatim_thread,
 	"Run a dedicated low-latency gsp-verbatim polling kthread decoupled from gsp-sema-svc housekeeping (default 1)");
 
 static bool gsp_phys_verb_gb10b_huge = true;
-module_param_named(gsp_phys_verb_gb10b_huge, gsp_phys_verb_gb10b_huge,
+vgsp_dbg_param_named(gsp_phys_verb_gb10b_huge, gsp_phys_verb_gb10b_huge,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_verb_gb10b_huge,
+vgsp_dbg_param_desc(gsp_phys_verb_gb10b_huge,
 	"GB10B: map full 2 MiB windows as contiguous SMMUv3 sg_table + Blackwell GMMU v3 2 MiB huge leaf PTEs (default 1)");
 
 static uint gsp_phys_verb_gb10b_pte_mode = 1u;
-module_param_named(gsp_phys_verb_gb10b_pte_mode, gsp_phys_verb_gb10b_pte_mode,
+vgsp_dbg_param_named(gsp_phys_verb_gb10b_pte_mode, gsp_phys_verb_gb10b_pte_mode,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verb_gb10b_pte_mode,
+vgsp_dbg_param_desc(gsp_phys_verb_gb10b_pte_mode,
 	"GB10B leaf PTE attribute mode: 0=force SYSMEM_COH (0x5), 1=preserve guest aperture+PCF [default], 2=preserve + clear UNCACHED on non-coh, 3=force NON_COH+CACHED on 2 MiB huge leaves");
 
 static uint gsp_phys_verb_mirror_debounce_ms;
-module_param_named(gsp_phys_verb_mirror_debounce_ms,
+vgsp_dbg_param_named(gsp_phys_verb_mirror_debounce_ms,
 		   gsp_phys_verb_mirror_debounce_ms, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verb_mirror_debounce_ms,
+vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
 	"Optional A/B debounce (ms) for pre-submit PDB mirror re-walks (default 0 = always walk; guest may write new PTEs without MMU_INVALIDATE)");
 
 /* ============================================================
@@ -2266,7 +2267,8 @@ static struct page *verbatim_pt_cache_get_locked(struct gsp_verbatim_vas *vas,
 	    (!vas->vgpu->is_gb10b && !vas->vgpu->is_wddm_guest))
 		return NULL;
 	if (vas->vgpu->is_gb10b &&
-	    atomic_read(&vas->vgpu->vfio_dev_open_count) <= 0)
+	    (atomic_read(&vas->vgpu->vfio_closing) ||
+	     atomic_read(&vas->vgpu->vfio_dev_open_count) <= 0))
 		return NULL;
 	if (vas->pt_cache_last_pg && vas->pt_cache_last_gpa == gpa_page)
 		return vas->pt_cache_last_pg;

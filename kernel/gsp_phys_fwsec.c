@@ -19,6 +19,7 @@
  */
 
 #include <linux/module.h>
+#include "vgsp_debug.h"
 #include <linux/kernel.h>
 #include <linux/pci.h>
 #include <linux/io.h>
@@ -54,9 +55,9 @@ MODULE_PARM_DESC(gsp_phys_fwsec_dryrun,
  * falcon ports, which is only for post-mortem/compare purposes.
  */
 static bool gsp_phys_fwsec_verbose_param;
-module_param_named(gsp_phys_fwsec_verbose, gsp_phys_fwsec_verbose_param,
+vgsp_dbg_param_named(gsp_phys_fwsec_verbose, gsp_phys_fwsec_verbose_param,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_fwsec_verbose,
+vgsp_dbg_param_desc(gsp_phys_fwsec_verbose,
 		 "Also dump the bounded read-only FWSEC kick state (falcon regs, scratch, DMEM/IMEM readback) after a successful halt (default 0)");
 
 bool gsp_phys_fwsec_enabled(void)

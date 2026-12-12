@@ -54,6 +54,7 @@
 #include "bar_emulation.h"
 #include "gsp_emulation.h"
 #include "gsp_sema_service.h"
+#include "vgsp_debug.h"
 #include "gsp_rm_emulation.h"
 #include "gsp_display_engine.h"
 #include "gsp_phys_booter.h"
@@ -270,8 +271,8 @@ struct sema_map_entry {
  * while registration provides the acceptance truth.
  */
 unsigned long long gsp_sema_gr_scan_top = 0x300000000ULL;
-module_param_named(sema_gr_scan_top, gsp_sema_gr_scan_top, ullong, 0644);
-MODULE_PARM_DESC(sema_gr_scan_top,
+vgsp_dbg_param_named(sema_gr_scan_top, gsp_sema_gr_scan_top, ullong, 0644);
+vgsp_dbg_param_desc(sema_gr_scan_top,
 	"Guest-RAM ring/USERD content-scan top, guest-physical bytes (default 0x300000000 = 12 GiB); shrink to the boot's RAM top");
 
 /*
@@ -282,8 +283,8 @@ MODULE_PARM_DESC(sema_gr_scan_top,
  * is unchanged once a ring is latched or a submission is observed).
  */
 static bool gsp_sema_gr_ram_keep = true;
-module_param_named(sema_gr_ram_keep, gsp_sema_gr_ram_keep, bool, 0644);
-MODULE_PARM_DESC(sema_gr_ram_keep,
+vgsp_dbg_param_named(sema_gr_ram_keep, gsp_sema_gr_ram_keep, bool, 0644);
+vgsp_dbg_param_desc(sema_gr_ram_keep,
 	"Refresh the beef GR ring content-scan budget while the ring is unresolved and no submission was observed; default 1");
 
 /*
@@ -296,8 +297,8 @@ MODULE_PARM_DESC(sema_gr_ram_keep,
  * gates both sites; default 1, 0 restores the pre-r77 behaviour for A/B.
  */
 static bool gsp_sema_ring_written = true;
-module_param_named(sema_ring_written, gsp_sema_ring_written, bool, 0644);
-MODULE_PARM_DESC(sema_ring_written,
+vgsp_dbg_param_named(sema_ring_written, gsp_sema_ring_written, bool, 0644);
+vgsp_dbg_param_desc(sema_ring_written,
 	"Gate USERD adoption and the free-running-put walk seed on the newest GPFIFO slot being written (ring-empty sentinel); default 1");
 
 /*
@@ -1303,8 +1304,8 @@ static u8 svc_sess_flush_work;		/* execute flush when only persistent desktop/bg
  * glxgears pacer without guessing at windows.
  */
 unsigned long long gsp_sema_trace_h;
-module_param_named(sema_trace_h, gsp_sema_trace_h, ullong, 0644);
-MODULE_PARM_DESC(sema_trace_h,
+vgsp_dbg_param_named(sema_trace_h, gsp_sema_trace_h, ullong, 0644);
+vgsp_dbg_param_desc(sema_trace_h,
 		 "Trace one channel handle (0x...; 0=off): 1/s state + publish gates");
 static unsigned long svc_perf_last;
 static u8 svc_sess_active;	/* a channel of a session has registered (until flush) */
@@ -1503,8 +1504,8 @@ static struct svc_scrub svc_scrubs[SVC_MAX_GUESTS * SVC_SCRUB_RECS];
  * in every cycle and author exactly its count (tracked in the handoff).
  */
 static bool gsp_sema_scrub_ramp = true;
-module_param_named(sema_scrub_ramp, gsp_sema_scrub_ramp, bool, 0644);
-MODULE_PARM_DESC(sema_scrub_ramp,
+vgsp_dbg_param_named(sema_scrub_ramp, gsp_sema_scrub_ramp, bool, 0644);
+vgsp_dbg_param_desc(sema_scrub_ramp,
 	"scrub finish release: 1 = real submitted counts only (default), 0 = legacy all-ones");
 
 /*
@@ -1514,8 +1515,8 @@ MODULE_PARM_DESC(sema_scrub_ramp,
  * blocked scrub wait is recoverable; an underflowed scrubListSize is not).
  */
 static bool gsp_sema_scrub_ring = true;
-module_param_named(sema_scrub_ring, gsp_sema_scrub_ring, bool, 0644);
-MODULE_PARM_DESC(sema_scrub_ring,
+vgsp_dbg_param_named(sema_scrub_ring, gsp_sema_scrub_ring, bool, 0644);
+vgsp_dbg_param_desc(sema_scrub_ring,
 	"scrub fin ledger from the channel GPFIFO ring: 1 = enabled (default), 0 = A/B off");
 
 static u32 svc_scrub_fin_next(struct svc_scrub *s, u32 cur)
@@ -2281,6 +2282,10 @@ static bool svc_setup_demand_root_owned;
 
 static int svc_setup_demand_debugfs_init(void)
 {
+#if !VGSP_DEBUG
+	svc_setup_demand_root_owned = false;
+	return 0;
+#else
 	struct dentry *root, *f;
 
 	svc_setup_demand_root_owned = false;
@@ -2307,6 +2312,7 @@ static int svc_setup_demand_debugfs_init(void)
 	dput(root);
 	pr_info("sema-svc: debugfs /sys/kernel/debug/vgsp/sema_setup_demand ready\n");
 	return 0;
+#endif
 }
 
 static void svc_setup_demand_debugfs_fini(void)
@@ -2381,13 +2387,15 @@ static int svc_read(struct nv_vgpu_device *vgpu, u64 gpa, void *buf, size_t len)
 	 * contention). Falls back to vfio_dma_rw otherwise. */
 	if (WARN_ON_ONCE(in_atomic()))
 		return -EINVAL;
-	if (!vgpu || atomic_read(&vgpu->vfio_dev_open_count) <= 0)
+	if (!vgpu || atomic_read(&vgpu->vfio_closing) ||
+	    atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 		return -ENODEV;
 	if (gsp_phys_guest_ram_active_vgpu(vgpu) &&
 	    !gsp_phys_gpa_read_vgpu_direct(vgpu, gpa, buf, len))
 		return 0;
 	down_read(&vgpu->vfio_io_rwsem);
-	if (atomic_read(&vgpu->vfio_dev_open_count) <= 0) {
+	if (atomic_read(&vgpu->vfio_closing) ||
+	    atomic_read(&vgpu->vfio_dev_open_count) <= 0) {
 		up_read(&vgpu->vfio_io_rwsem);
 		return -ENODEV;
 	}
@@ -2402,13 +2410,15 @@ static int svc_write(struct nv_vgpu_device *vgpu, u64 gpa, void *buf, size_t len
 
 	if (WARN_ON_ONCE(in_atomic()))
 		return -EINVAL;
-	if (!vgpu || atomic_read(&vgpu->vfio_dev_open_count) <= 0)
+	if (!vgpu || atomic_read(&vgpu->vfio_closing) ||
+	    atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 		return -ENODEV;
 	if (gsp_phys_guest_ram_active_vgpu(vgpu) &&
 	    !gsp_phys_gpa_write_vgpu_direct(vgpu, gpa, buf, len))
 		return 0;
 	down_read(&vgpu->vfio_io_rwsem);
-	if (atomic_read(&vgpu->vfio_dev_open_count) <= 0) {
+	if (atomic_read(&vgpu->vfio_closing) ||
+	    atomic_read(&vgpu->vfio_dev_open_count) <= 0) {
 		up_read(&vgpu->vfio_io_rwsem);
 		return -ENODEV;
 	}
@@ -4361,7 +4371,7 @@ static void svc_vaspace_demote(u32 h_vaspace)
  * sema_pdb_discover. 0 disables the age-out entirely.
  */
 static u32 svc_vas_cand_age_ms = SVC_VAS_CAND_AGE_MS;
-module_param_named(sema_vas_cand_ms, svc_vas_cand_age_ms, uint, 0644);
+vgsp_dbg_param_named(sema_vas_cand_ms, svc_vas_cand_age_ms, uint, 0644);
 
 /*
  * SESSION 127 C5C0 translator gate. When 1, the sweep additionally
@@ -4385,8 +4395,8 @@ module_param_named(sema_vas_cand_ms, svc_vas_cand_age_ms, uint, 0644);
  * (default 0) until its channel reads prefer the direct walk over pins.
  */
 static bool gsp_sema_gr_xlate;
-module_param_named(sema_gr_xlate, gsp_sema_gr_xlate, bool, 0644);
-MODULE_PARM_DESC(sema_gr_xlate,
+vgsp_dbg_param_named(sema_gr_xlate, gsp_sema_gr_xlate, bool, 0644);
+vgsp_dbg_param_desc(sema_gr_xlate,
 	"C5C0 translator: sweep continuation entries into launch work (default 0 = releases-only sweep)");
 /*
  * SESSION 128 utility-channel inline-download materialization
@@ -4406,8 +4416,8 @@ MODULE_PARM_DESC(sema_gr_xlate,
  * svc_grce_inline_write the GR sweep uses. Requires sema_gr_xlate.
  */
 static u32 gsp_sema_gr_util_scan;
-module_param_named(sema_gr_util_scan, gsp_sema_gr_util_scan, uint, 0644);
-MODULE_PARM_DESC(sema_gr_util_scan,
+vgsp_dbg_param_named(sema_gr_util_scan, gsp_sema_gr_util_scan, uint, 0644);
+vgsp_dbg_param_desc(sema_gr_util_scan,
 	"Utility-channel i2m sweep: entries scanned per pass (default 0 = off; requires sema_gr_xlate)");
 /*
  * Software-CE completion publication. When the async-CE hardware lane is
@@ -4421,10 +4431,10 @@ MODULE_PARM_DESC(sema_gr_util_scan,
  * restores the old sweep-only behaviour for A/B runs.
  */
 static bool gsp_phys_swce_publish = true;
-module_param_named(gsp_phys_swce_publish, gsp_phys_swce_publish, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_swce_publish,
+vgsp_dbg_param_named(gsp_phys_swce_publish, gsp_phys_swce_publish, bool, 0644);
+vgsp_dbg_param_desc(gsp_phys_swce_publish,
 	"Software-CE sweep: publish GP_GET + channel event after a completed copy (default 1; 0 = old behaviour)");
-MODULE_PARM_DESC(sema_vas_cand_ms, "Parked-VAS-candidate age-out (ms, default 15000; 0 = never)");
+vgsp_dbg_param_desc(sema_vas_cand_ms, "Parked-VAS-candidate age-out (ms, default 15000; 0 = never)");
 
 static void svc_vas_candidates_age_out(struct nv_vgpu_device *vgpu)
 {
@@ -6385,8 +6395,8 @@ static bool svc_vas_has_content(u64 va)
  * shadow any VA because their target is device memory by construction.
  */
 bool gsp_sema_no_shadow;	/* r626 A/B: disable the shadow lane */
-module_param_named(sema_no_shadow, gsp_sema_no_shadow, bool, 0644);
-MODULE_PARM_DESC(sema_no_shadow,
+vgsp_dbg_param_named(sema_no_shadow, gsp_sema_no_shadow, bool, 0644);
+vgsp_dbg_param_desc(sema_no_shadow,
 	"Disable the VA shadow lane (copy-dst and fill fallbacks) for an A/B boot; unresolved device VAs hold instead (default 0)");
 
 static bool svc_vas_can_shadow(u64 va)
@@ -7591,8 +7601,8 @@ static inline bool svc_pool_sem_va(u64 va)
 }
 
 static u32 gsp_sema_pool_hold_ms = 500;
-module_param_named(sema_pool_hold_ms, gsp_sema_pool_hold_ms, uint, 0644);
-MODULE_PARM_DESC(sema_pool_hold_ms,
+vgsp_dbg_param_named(sema_pool_hold_ms, gsp_sema_pool_hold_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_pool_hold_ms,
 	"Post-registration hold (ms) on UVM pool semaphore releases (default 500 ms; only armed by UVM CE channels, never user CUDA/GL/Vulkan channels; 5000 = legacy)");
 
 static inline bool svc_pool_hold_active(void)
@@ -8215,15 +8225,15 @@ static void svc_pool_write_all_vas(struct nv_vgpu_device *vgpu, u32 h, u64 va,
  * harmless. Gated by sema_gl_shsurf_allvas for A/B.
  */
 static bool gsp_sema_gl_shsurf_allvas = true;
-module_param_named(sema_gl_shsurf_allvas, gsp_sema_gl_shsurf_allvas,
+vgsp_dbg_param_named(sema_gl_shsurf_allvas, gsp_sema_gl_shsurf_allvas,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_shsurf_allvas,
+vgsp_dbg_param_desc(sema_gl_shsurf_allvas,
 	"Sync the GLX shared-surface gpuRefCount through every published VAS translation (and to the client's lastKickoffRefCount when present); default 1");
 
 static bool gsp_sema_gl_shsurf_dbg;
-module_param_named(sema_gl_shsurf_dbg, gsp_sema_gl_shsurf_dbg,
+vgsp_dbg_param_named(sema_gl_shsurf_dbg, gsp_sema_gl_shsurf_dbg,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_shsurf_dbg,
+vgsp_dbg_param_desc(sema_gl_shsurf_dbg,
 	"Log every candidate VAS translation for the GLX shared-surface refCount sync (bounded)");
 
 /*
@@ -8239,15 +8249,15 @@ MODULE_PARM_DESC(sema_gl_shsurf_dbg,
  * something else or the client is not at the surface.
  */
 static bool gsp_sema_gl_shsurf_watch = true;
-module_param_named(sema_gl_shsurf_watch, gsp_sema_gl_shsurf_watch,
+vgsp_dbg_param_named(sema_gl_shsurf_watch, gsp_sema_gl_shsurf_watch,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_shsurf_watch,
+vgsp_dbg_param_desc(sema_gl_shsurf_watch,
 	"Periodically sync the known GLX shared-surface VA to the client's lastKickoffRefCount; default 1");
 
 static bool gsp_sema_gl_shsurf_kick;
-module_param_named(sema_gl_shsurf_kick, gsp_sema_gl_shsurf_kick,
+vgsp_dbg_param_named(sema_gl_shsurf_kick, gsp_sema_gl_shsurf_kick,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_shsurf_kick,
+vgsp_dbg_param_desc(sema_gl_shsurf_kick,
 	"Write 1 to run the shared-surface sync immediately on the service thread");
 
 /*
@@ -8260,9 +8270,9 @@ MODULE_PARM_DESC(sema_gl_shsurf_kick,
  * VAS). The VAS-walk author remains on.
  */
 static bool gsp_sema_gl_shsurf_pin;
-module_param_named(sema_gl_shsurf_pin, gsp_sema_gl_shsurf_pin,
+vgsp_dbg_param_named(sema_gl_shsurf_pin, gsp_sema_gl_shsurf_pin,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_shsurf_pin,
+vgsp_dbg_param_desc(sema_gl_shsurf_pin,
 	"DANGER: author the injected shared-surface pin page (signature scans can hit page tables); default 0");
 
 #define SVC_GLSHSURF_VA 0x420a00800ULL
@@ -8415,12 +8425,12 @@ static void svc_pending_add(u64 va, u32 payload, u32 op);
 static bool svc_gl_hold_load(u32 h, u64 *prog, u64 *param, u32 *psize,
 			     u64 *rel, u32 *rpay);
 static bool gsp_sema_gl_bringup = true;
-module_param_named(sema_gl_bringup, gsp_sema_gl_bringup, bool, 0644);
-MODULE_PARM_DESC(sema_gl_bringup,
+vgsp_dbg_param_named(sema_gl_bringup, gsp_sema_gl_bringup, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_bringup,
 	"On a beef/bfef channel registration, re-apply the held GL release and re-arm the event hint (default 1)");
 static unsigned int gsp_sema_gl_bringup_hint_ms = 30000;
-module_param_named(sema_gl_bringup_hint_ms, gsp_sema_gl_bringup_hint_ms, uint, 0644);
-MODULE_PARM_DESC(sema_gl_bringup_hint_ms,
+vgsp_dbg_param_named(sema_gl_bringup_hint_ms, gsp_sema_gl_bringup_hint_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_bringup_hint_ms,
 	"Completion-hint window kept open after a beef/bfef registration, ms (default 30000)");
 static u32 svc_gl_bringup_h;
 static u32 svc_gl_bringup_log;
@@ -10192,14 +10202,14 @@ static void svc_rebuild(struct nv_vgpu_device *vgpu)
  * parameter at 0 the historical linear copy is byte-for-byte unchanged.
  */
 unsigned gsp_phys_verb_detile;
-module_param_named(gsp_phys_verb_detile, gsp_phys_verb_detile, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verb_detile,
+vgsp_dbg_param_named(gsp_phys_verb_detile, gsp_phys_verb_detile, uint, 0644);
+vgsp_dbg_param_desc(gsp_phys_verb_detile,
 	"M1: de-tile guest BL->PITCH CE readback copies in the software CE path (default 0 = historical linear copy)");
 
 unsigned gsp_phys_verb_detile_witness = 1u;
-module_param_named(gsp_phys_verb_detile_witness, gsp_phys_verb_detile_witness,
+vgsp_dbg_param_named(gsp_phys_verb_detile_witness, gsp_phys_verb_detile_witness,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verb_detile_witness,
+vgsp_dbg_param_desc(gsp_phys_verb_detile_witness,
 	"M1: bounded VERB-CE-COPY source/destination page-hash witness for verbatim CE copies (default 1; per-boot budget)");
 
 /*
@@ -10210,9 +10220,9 @@ MODULE_PARM_DESC(gsp_phys_verb_detile_witness,
  * Only meaningful when gsp_phys_verb_detile=1; default 1.
  */
 unsigned gsp_phys_verb_detile_autopick = 1u;
-module_param_named(gsp_phys_verb_detile_autopick,
+vgsp_dbg_param_named(gsp_phys_verb_detile_autopick,
 		   gsp_phys_verb_detile_autopick, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verb_detile_autopick,
+vgsp_dbg_param_desc(gsp_phys_verb_detile_autopick,
 	"M1: auto-pick the de-tile source mapping by scoring the raw source (default 1; only used when gsp_phys_verb_detile=1)");
 
 /*
@@ -10225,9 +10235,9 @@ MODULE_PARM_DESC(gsp_phys_verb_detile_autopick,
  * pre-fix A/B.  Only meaningful when gsp_phys_verb_detile=1.
  */
 static bool svc_detile_content = true;
-module_param_named(gsp_phys_verb_detile_content, svc_detile_content, bool,
+vgsp_dbg_param_named(gsp_phys_verb_detile_content, svc_detile_content, bool,
 		   0644);
-MODULE_PARM_DESC(gsp_phys_verb_detile_content,
+vgsp_dbg_param_desc(gsp_phys_verb_detile_content,
 	"M1: route content BL->PITCH readbacks (DST_ORIGIN descriptors and copies seen by the CE decode) into the de-tile (default 1; only used when gsp_phys_verb_detile=1)");
 
 /*
@@ -10268,15 +10278,15 @@ static void svc_copy_desc(const char *who, const char *path, u64 src,
  * Only used on the gsp_phys_verb_detile=1 path.
  */
 static bool svc_detile_dst_hold = true;
-module_param_named(gsp_phys_verb_detile_dst_hold, svc_detile_dst_hold, bool,
+vgsp_dbg_param_named(gsp_phys_verb_detile_dst_hold, svc_detile_dst_hold, bool,
 		   0644);
-MODULE_PARM_DESC(gsp_phys_verb_detile_dst_hold,
+vgsp_dbg_param_desc(gsp_phys_verb_detile_dst_hold,
 	"M1: hold a de-tile whose re-homed low staging destination is not resolvable yet and retry it (default 1; only used when gsp_phys_verb_detile=1)");
 
 static uint svc_detile_dst_hold_ms = 2000u;
-module_param_named(gsp_phys_verb_detile_dst_hold_ms, svc_detile_dst_hold_ms,
+vgsp_dbg_param_named(gsp_phys_verb_detile_dst_hold_ms, svc_detile_dst_hold_ms,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verb_detile_dst_hold_ms,
+vgsp_dbg_param_desc(gsp_phys_verb_detile_dst_hold_ms,
 	"M1: bounded retry window for the de-tile destination re-home hold in ms (default 2000)");
 
 /* LAUNCH_DMA fields. */
@@ -12200,8 +12210,8 @@ static void svc_gr_cand_capture(struct svc_channel *ch,
  * (clc597.h: TURING_A 0xC597).
  */
 static bool gsp_sema_gl_xlate;
-module_param_named(sema_gl_xlate, gsp_sema_gl_xlate, bool, 0644);
-MODULE_PARM_DESC(sema_gl_xlate,
+vgsp_dbg_param_named(sema_gl_xlate, gsp_sema_gl_xlate, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_xlate,
 	"GL/3D (C597) direct stream -> synthesized GR candidate (default 0 = off)");
 
 /*
@@ -12219,8 +12229,8 @@ MODULE_PARM_DESC(sema_gl_xlate,
  * VS's 0x80.. region survives. 0 = off.
  */
 static unsigned long long sema_gl_cb_copy_to;
-module_param_named(sema_gl_cb_copy_to, sema_gl_cb_copy_to, ullong, 0644);
-MODULE_PARM_DESC(sema_gl_cb_copy_to,
+vgsp_dbg_param_named(sema_gl_cb_copy_to, sema_gl_cb_copy_to, ullong, 0644);
+vgsp_dbg_param_desc(sema_gl_cb_copy_to,
 	"VA of the forced MME seed page to receive the client's fixed-CB page (0 = off)");
 
 /*
@@ -12231,8 +12241,8 @@ MODULE_PARM_DESC(sema_gl_cb_copy_to,
  * captured scratch18 value.
  */
 static unsigned long long sema_gl_cb_src_va;
-module_param_named(sema_gl_cb_src_va, sema_gl_cb_src_va, ullong, 0644);
-MODULE_PARM_DESC(sema_gl_cb_src_va,
+vgsp_dbg_param_named(sema_gl_cb_src_va, sema_gl_cb_src_va, ullong, 0644);
+vgsp_dbg_param_desc(sema_gl_cb_src_va,
 	"explicit fixed-CB source VA for sema_gl_cb_copy_to (0 = captured scratch18)");
 
 /*
@@ -12260,12 +12270,12 @@ MODULE_PARM_DESC(sema_gl_cb_src_va,
  * and fully logged.
  */
 static bool gsp_sema_pub_adv = true;
-module_param_named(sema_pub_adv, gsp_sema_pub_adv, bool, 0644);
-MODULE_PARM_DESC(sema_pub_adv,
+vgsp_dbg_param_named(sema_pub_adv, gsp_sema_pub_adv, bool, 0644);
+vgsp_dbg_param_desc(sema_pub_adv,
 	"Advance the GLX publish counter (u32 3) when a kick-channel push retires (default 1)");
 static u64 gsp_sema_pub_pa;
-module_param_named(sema_pub_pa, gsp_sema_pub_pa, ullong, 0644);
-MODULE_PARM_DESC(sema_pub_pa,
+vgsp_dbg_param_named(sema_pub_pa, gsp_sema_pub_pa, ullong, 0644);
+vgsp_dbg_param_desc(sema_pub_pa,
 	"Force the publish page PA for sema_pub_adv (0 = content-discover per boot)");
 
 /*
@@ -12287,8 +12297,8 @@ MODULE_PARM_DESC(sema_pub_pa,
  * or by hand, then written to this parameter; witness is bounded.
  */
 static u64 gsp_sema_shared_hold_pa;
-module_param_named(sema_shared_hold_pa, gsp_sema_shared_hold_pa, ullong, 0644);
-MODULE_PARM_DESC(sema_shared_hold_pa,
+vgsp_dbg_param_named(sema_shared_hold_pa, gsp_sema_shared_hold_pa, ullong, 0644);
+vgsp_dbg_param_desc(sema_shared_hold_pa,
 	"Guest PA of the GL shared-state page; clear bit 0 of its +8 word every pass (0 = off)");
 static u32 svc_shared_hold_log;
 
@@ -12439,8 +12449,8 @@ static u32 svc_gl_win_keep_log;
  * historical last-window-wins acceptance for an A/B.
  */
 static bool svc_gl_win_keep_on = true;
-module_param_named(sema_gl_win_keep, svc_gl_win_keep_on, bool, 0644);
-MODULE_PARM_DESC(sema_gl_win_keep,
+vgsp_dbg_param_named(sema_gl_win_keep, svc_gl_win_keep_on, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_win_keep,
 	"Deterministic accepted-window selection: replay the r14 winning window (clear 0x19D0 or CALL(0) + trusted SURFACE alias rebuild) when a later window carries neither (default 1; 0 = legacy last-window-wins)");
 /*
  * SESSION 153-CONTINUED-11: the channel's sticky per-slot shader types
@@ -13112,8 +13122,8 @@ static u32 svc_gl_up_log;	/* R17 bounded section-upload-apply witness */
  * SASS program (EXIT;NOP;...) proves the engine executes OUR bytes.
  */
 static char *sema_gl_prog_hex;
-module_param_named(sema_gl_prog_hex, sema_gl_prog_hex, charp, 0644);
-MODULE_PARM_DESC(sema_gl_prog_hex,
+vgsp_dbg_param_named(sema_gl_prog_hex, sema_gl_prog_hex, charp, 0644);
+vgsp_dbg_param_desc(sema_gl_prog_hex,
 	"explicit program bytes (hex) for the synthesized GL launch (<=256 B)");
 /*
  * SESSION 153-CONTINUED-11: per-stage program images. A Turing graphics
@@ -13127,20 +13137,20 @@ MODULE_PARM_DESC(sema_gl_prog_hex,
  * "Shader Program Header N Error" fault oracle without a reload.
  */
 static char *sema_gl_vs_hex;
-module_param_named(sema_gl_vs_hex, sema_gl_vs_hex, charp, 0644);
-MODULE_PARM_DESC(sema_gl_vs_hex,
+vgsp_dbg_param_named(sema_gl_vs_hex, sema_gl_vs_hex, charp, 0644);
+vgsp_dbg_param_desc(sema_gl_vs_hex,
 	"explicit VTG program image (SPH+SASS hex, <=256 B) for vertex slots");
 static char *sema_gl_ps_hex;
-module_param_named(sema_gl_ps_hex, sema_gl_ps_hex, charp, 0644);
-MODULE_PARM_DESC(sema_gl_ps_hex,
+vgsp_dbg_param_named(sema_gl_ps_hex, sema_gl_ps_hex, charp, 0644);
+vgsp_dbg_param_desc(sema_gl_ps_hex,
 	"explicit PS program image (SPH+SASS hex, <=256 B) for pixel slots");
 /*
  * r1492: deliver the known-good VTG image when the captured upload is
  * header-only (page-splice corruption). Default 1; live A/B.
  */
 static bool sema_gl_vs_img = true;
-module_param_named(sema_gl_vs_img, sema_gl_vs_img, bool, 0644);
-MODULE_PARM_DESC(sema_gl_vs_img,
+vgsp_dbg_param_named(sema_gl_vs_img, sema_gl_vs_img, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_vs_img,
 	"Deliver the built-in known-good VTG image (SPH+SASS) when the captured VS upload has no SASS body (default 1)");
 /*
  * r1500: deliver the known-good pixel image. The active indexed draw
@@ -13153,8 +13163,8 @@ MODULE_PARM_DESC(sema_gl_vs_img,
  * sema_gl_ps_hex.
  */
 static bool sema_gl_ps_img = true;
-module_param_named(sema_gl_ps_img, sema_gl_ps_img, bool, 0644);
-MODULE_PARM_DESC(sema_gl_ps_img,
+vgsp_dbg_param_named(sema_gl_ps_img, sema_gl_ps_img, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_ps_img,
 	"Deliver the built-in known-good PS image (SPH+SASS) when no captured PS upload/program exists (default 1)");
 static u8 svc_gl_prog[GSP_BRIDGE_INLINE_BYTES];
 static u32 svc_gl_prog_len;
@@ -13621,8 +13631,8 @@ static u32 svc_gl_draw_args_log;	/* r1500 bounded draw-args witness */
  * "sema-kick: exec ..." is bounded (first 48 + every 512th).
  */
 static bool gsp_sema_kick_notify = true;
-module_param_named(sema_kick_notify, gsp_sema_kick_notify, bool, 0644);
-MODULE_PARM_DESC(sema_kick_notify,
+vgsp_dbg_param_named(sema_kick_notify, gsp_sema_kick_notify, bool, 0644);
+vgsp_dbg_param_desc(sema_kick_notify,
 	"Execute the GL client's per-frame kick NOTIFY (author the NvNotification at the SET_NOTIFY target VA; default 1, session 153 CONT.18)");
 static u32 svc_kick_log;	/* bounded kick-notify witness */
 static u64 svc_kick_count;	/* executor invocations */
@@ -13640,8 +13650,8 @@ static u64 svc_kick_count;	/* executor invocations */
  * pre-r1772 condition for A/B.
  */
 static bool gsp_sema_kick_latch_keep = true;
-module_param_named(sema_kick_latch_keep, gsp_sema_kick_latch_keep, bool, 0644);
-MODULE_PARM_DESC(sema_kick_latch_keep,
+vgsp_dbg_param_named(sema_kick_latch_keep, gsp_sema_kick_latch_keep, bool, 0644);
+vgsp_dbg_param_desc(sema_kick_latch_keep,
 	"Keep an adopted-but-unconfirmed kick-family USERD latch across a transient put=0 (CONT.407 extension; default 1)");
 /*
  * r982: the notify page a pending-marker hit proved, per knowledge the
@@ -13738,8 +13748,8 @@ static u64 svc_compl_slot_va_of(u64 h)
 }
 
 static bool gsp_sema_gl_draw_synth;
-module_param_named(sema_gl_draw_synth, gsp_sema_gl_draw_synth, bool, 0644);
-MODULE_PARM_DESC(sema_gl_draw_synth,
+vgsp_dbg_param_named(sema_gl_draw_synth, gsp_sema_gl_draw_synth, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_draw_synth,
 	"Capture a draw-shaped C597 section with the dev fallback operands when the client supplied none (default 0 since r929; witness marks src=draw-synth)");
 
 /*
@@ -13754,8 +13764,8 @@ MODULE_PARM_DESC(sema_gl_draw_synth,
  * synthesis. Default 1; 0 restores the historical flush-skip for A/B.
  */
 static bool gsp_sema_gl_clear_admit = true;
-module_param_named(sema_gl_clear_admit, gsp_sema_gl_clear_admit, bool, 0644);
-MODULE_PARM_DESC(sema_gl_clear_admit,
+vgsp_dbg_param_named(sema_gl_clear_admit, gsp_sema_gl_clear_admit, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_clear_admit,
 	"Admit a pure client clear window (0x19d0 CLEAR_SURFACE + release, prog=param=0) for verbatim replay of the client's own clear methods (default 1; 0 = historical flush-skip)");
 static u32 svc_gl_clear_admit_log;	/* bounded CLEAR-ADMIT decode witness */
 /*
@@ -13767,8 +13777,8 @@ static u32 svc_gl_clear_admit_log;	/* bounded CLEAR-ADMIT decode witness */
  * cycle 1 enables it once the census names the form. Pure-clear only.
  */
 static bool gsp_sema_gl_clear_admit2;
-module_param_named(sema_gl_clear_admit2, gsp_sema_gl_clear_admit2, bool, 0644);
-MODULE_PARM_DESC(sema_gl_clear_admit2,
+vgsp_dbg_param_named(sema_gl_clear_admit2, gsp_sema_gl_clear_admit2, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_clear_admit2,
 	"Extend clear admission to prefix clears (window-start extension) and zero-head release pushes (open a section past the zero lead) (default 0; pure-clear only)");
 
 /*
@@ -13779,8 +13789,8 @@ MODULE_PARM_DESC(sema_gl_clear_admit2,
  * only on the module sentinel. 0 restores the module-semaphore-only edge.
  */
 static bool gsp_sema_gl_rel_page = true;
-module_param_named(sema_gl_rel_page, gsp_sema_gl_rel_page, bool, 0644);
-MODULE_PARM_DESC(sema_gl_rel_page,
+vgsp_dbg_param_named(sema_gl_rel_page, gsp_sema_gl_rel_page, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_rel_page,
 	"Point the 3D stream replay's channel release at the resolved guest release page (default 1; 0 = module semaphore only)");
 /*
  * r79d GL-WIN-PENDING: a replayed 3D window (a re-offered candidate after a
@@ -13799,8 +13809,8 @@ MODULE_PARM_DESC(sema_gl_rel_page,
  * redirect.
  */
 static bool gsp_sema_gl_win_pending = true;
-module_param_named(sema_gl_win_pending, gsp_sema_gl_win_pending, bool, 0644);
-MODULE_PARM_DESC(sema_gl_win_pending,
+vgsp_dbg_param_named(sema_gl_win_pending, gsp_sema_gl_win_pending, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_win_pending,
 	"Keep the client semaphore target on a replayed 3D window whose release word is already at/past the payload (suppress the module-semaphore release tail while a client 3D window is pending; default 1; 0 = historical forward-only module redirect)");
 
 /*
@@ -13815,8 +13825,8 @@ MODULE_PARM_DESC(sema_gl_win_pending,
  * make a duplicate/stale apply harmless.
  */
 static bool gsp_sema_gl_hold_apply = true;
-module_param_named(sema_gl_hold_apply, gsp_sema_gl_hold_apply, bool, 0644);
-MODULE_PARM_DESC(sema_gl_hold_apply,
+vgsp_dbg_param_named(sema_gl_hold_apply, gsp_sema_gl_hold_apply, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_hold_apply,
 	"Apply a decoded GL release forward-only when the draw section is not captured (default 1 since r75c: the DDX/GLX fence otherwise has no host edge on a skipped section)");
 #define SVC_GL_SYNTH_PROG_VA	0x121201b00ULL
 #define SVC_GL_SYNTH_PARAM_VA	0x1214fa220ULL
@@ -14810,8 +14820,8 @@ MODULE_PARM_DESC(sema_screen_blit,
  * length (or starting method) that schedules and retires.
  */
 static unsigned svc_gl_chunk_words_param;
-module_param_named(sema_gl_chunk_words, svc_gl_chunk_words_param, uint, 0644);
-MODULE_PARM_DESC(sema_gl_chunk_words,
+vgsp_dbg_param_named(sema_gl_chunk_words, svc_gl_chunk_words_param, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_chunk_words,
 	"3D stream chunk size in words for the chunked verbatim replay (0 = built-in 384)");
 #define SVC_GL_STREAM_CHUNK_WORDS	384u
 /*
@@ -14826,8 +14836,8 @@ MODULE_PARM_DESC(sema_gl_chunk_words,
  * settable for the A/B; 448 keeps the historical chunked path.
  */
 static unsigned svc_gl_win_max_words = 448u;
-module_param_named(sema_gl_win_max_words, svc_gl_win_max_words, uint, 0644);
-MODULE_PARM_DESC(sema_gl_win_max_words,
+vgsp_dbg_param_named(sema_gl_win_max_words, svc_gl_win_max_words, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_win_max_words,
 	"Largest 3D window replayed as one verbatim block (words; 448 = historical cap, clamped 8..2048)");
 
 static inline u32 svc_gl_win_max(void)
@@ -14855,8 +14865,8 @@ static inline u32 svc_gl_win_max(void)
  * so the old ordering remains available for A/B sessions.
  */
 static unsigned svc_gl_stream_inorder;
-module_param_named(sema_gl_stream_inorder, svc_gl_stream_inorder, uint, 0644);
-MODULE_PARM_DESC(sema_gl_stream_inorder,
+vgsp_dbg_param_named(sema_gl_stream_inorder, svc_gl_stream_inorder, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_stream_inorder,
 	"Replay a chunked 3D window strictly in window order (1) instead of draw-slice-first (0, default)");
 
 /*
@@ -14872,13 +14882,13 @@ MODULE_PARM_DESC(sema_gl_stream_inorder,
  * survives and the next (draw) push is captured on a clean ring.
  */
 static unsigned svc_gl_chunk_pending_max = 32u;
-module_param_named(sema_gl_chunk_pending_max, svc_gl_chunk_pending_max,
+vgsp_dbg_param_named(sema_gl_chunk_pending_max, svc_gl_chunk_pending_max,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_chunk_pending_max,
+vgsp_dbg_param_desc(sema_gl_chunk_pending_max,
 	"Drop a new chunked window when this channel already has this many unoffered candidates (0 = legacy 128-slot bound)");
 static unsigned svc_gl_chunk_atomic = 1u;
-module_param_named(sema_gl_chunk_atomic, svc_gl_chunk_atomic, uint, 0644);
-MODULE_PARM_DESC(sema_gl_chunk_atomic,
+vgsp_dbg_param_named(sema_gl_chunk_atomic, svc_gl_chunk_atomic, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_chunk_atomic,
 	"Refuse a chunked window unless all its slices fit the candidate ring (default 1; 0 = legacy truncation)");
 static u32 svc_gl_chunk_drop_n;
 /* r1799: bounded RING-RECLAIM receipts (see the WINDOW-ATOMIC block). */
@@ -15810,8 +15820,8 @@ static bool svc_gl_window_state_push(const u8 *buf, u32 len, u32 start_off)
  * bind is the blob class (eng25 c344 garbage) stay refused.
  */
 static bool svc_gl_rt0_class_admit = true;
-module_param_named(sema_gl_win_rt0_admit, svc_gl_rt0_class_admit, bool, 0644);
-MODULE_PARM_DESC(sema_gl_win_rt0_admit,
+vgsp_dbg_param_named(sema_gl_win_rt0_admit, svc_gl_rt0_class_admit, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_win_rt0_admit,
 	"Admit a beef draw-synth window to the verbatim replay lane when its FIRST colour-target write is a usable surface-class bind even if the last-write heuristic refuses it (default 1)");
 
 /*
@@ -15959,8 +15969,8 @@ static u32 svc_gl_rtp_mask;
 static u64 svc_gl_rtp_push;
 static u64 svc_gl_rtp_chan;
 static bool svc_gl_rtp = true;
-module_param_named(sema_gl_win_rt_persist, svc_gl_rtp, bool, 0644);
-MODULE_PARM_DESC(sema_gl_win_rt_persist,
+vgsp_dbg_param_named(sema_gl_win_rt_persist, svc_gl_rtp, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_win_rt_persist,
 	"Remember the last valid colour-target bind from any trusted push and admit beef draw windows on that persisted state (default 1)");
 
 /*
@@ -15989,8 +15999,8 @@ MODULE_PARM_DESC(sema_gl_win_rt_persist,
  * Default 0 = byte-identical legacy.
  */
 static uint svc_gl_rt_fix;
-module_param_named(sema_gl_rt0_fix, svc_gl_rt_fix, uint, 0644);
-MODULE_PARM_DESC(sema_gl_rt0_fix,
+vgsp_dbg_param_named(sema_gl_rt0_fix, svc_gl_rt_fix, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_rt0_fix,
 	"RT0 capture/admission fix bits: 1 = scan the first data word of incrementing runs, 2 = merge the split 0x800/0x808 bind and accept fmt 0xd5, 4 = admit a draw marker without a bind (booter supplies RT0); default 0 = legacy");
 
 bool gsp_sema_gl_rt0_fix(unsigned int bit)
@@ -16719,8 +16729,8 @@ static void svc_gl_rt_note(const u8 *buf, u32 len, u64 h, u64 push)
 }
 
 static bool svc_gl_rt0_admit = true;
-module_param_named(sema_gl_rt0_admit, svc_gl_rt0_admit, bool, 0644);
-MODULE_PARM_DESC(sema_gl_rt0_admit,
+vgsp_dbg_param_named(sema_gl_rt0_admit, svc_gl_rt0_admit, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_rt0_admit,
 	"Admit a beef draw-synth window on the booter's RT0 supply (sema_gl_rt0_synth armed with a usable target) when the window has no local bind but a validated colour-target bind is persisted, or carries a real draw marker; makes the admitted push independent of bind-shaped data words in the push (default 1)");
 
 static bool svc_gl_window_drawwin_ok(const u8 *buf, u32 len, u32 start_off,
@@ -16898,16 +16908,16 @@ static bool svc_gl_window_drawwin_ok(const u8 *buf, u32 len, u32 start_off,
  * (sema_gl_rb_order). All waits are bounded by sema_gl_rel_order_ms.
  */
 static unsigned int svc_ro_mode = 1;
-module_param_named(sema_gl_rel_order, svc_ro_mode, uint, 0644);
-MODULE_PARM_DESC(sema_gl_rel_order,
+vgsp_dbg_param_named(sema_gl_rel_order, svc_ro_mode, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_rel_order,
 	"r169: engine-ordered completion for direct-GL windows: the client release of a captured clear/draw window is left to the window's engine release tail (bounded, logged software fallback), later releases of the channel and its completion slot wait for it (default 1; 0 = decode-time release as before)");
 static unsigned int svc_ro_ms = 6000;
-module_param_named(sema_gl_rel_order_ms, svc_ro_ms, uint, 0644);
-MODULE_PARM_DESC(sema_gl_rel_order_ms,
+vgsp_dbg_param_named(sema_gl_rel_order_ms, svc_ro_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_rel_order_ms,
 	"r169: bound in ms on every sema_gl_rel_order / sema_gl_rb_order wait before the software fallback (default 6000, clamped to 500..9000; the client's own wait gives up after ~11 s)");
 static bool svc_rb_order = true;
-module_param_named(sema_gl_rb_order, svc_rb_order, bool, 0644);
-MODULE_PARM_DESC(sema_gl_rb_order,
+vgsp_dbg_param_named(sema_gl_rb_order, svc_rb_order, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_rb_order,
 	"r169: a swept device-to-staging readback copy (and its fence) waits until its channel's earlier entries are decoded, their engine-owned windows retired and its push's host acquire is satisfied (default 1)");
 
 #define SVC_RO_ITEMS	64u
@@ -19523,11 +19533,11 @@ static unsigned long svc_surf_hold_at;
 static u32 svc_surf_hold_log;
 static bool svc_surf_store_hold;   /* r21: opt-in experimental ordering hold (see receipt note) */
 static unsigned svc_surf_store_hold_ms = 20000;
-module_param_named(sema_gl_readback_hold, svc_surf_store_hold, bool, 0644);
-MODULE_PARM_DESC(sema_gl_readback_hold,
+vgsp_dbg_param_named(sema_gl_readback_hold, svc_surf_store_hold, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_readback_hold,
 	"r21: opt-in experimental hold of a captured-surface CE readback (and its release) until a launch targeting the surface has retired with a changed page, bounded by sema_gl_readback_hold_ms (default 0; enabled for the ordering A/B)");
-module_param_named(sema_gl_readback_hold_ms, svc_surf_store_hold_ms, uint, 0644);
-MODULE_PARM_DESC(sema_gl_readback_hold_ms,
+vgsp_dbg_param_named(sema_gl_readback_hold_ms, svc_surf_store_hold_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_readback_hold_ms,
 	"r21: bound on the captured-surface readback hold in ms (default 20000; the client's own timeouts are >= 60 s)");
 
 /*
@@ -19622,11 +19632,11 @@ static u32 svc_rb_log;
 static u32 svc_rb_replay_log;
 static unsigned svc_rb_win_ms = 12000;
 static bool svc_rb_on;
-module_param_named(sema_gl_readback_pin, svc_rb_on, bool, 0644);
-MODULE_PARM_DESC(sema_gl_readback_pin,
+vgsp_dbg_param_named(sema_gl_readback_pin, svc_rb_on, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_readback_pin,
 	"r22: pin a captured-surface CE readback to the surface generation the copy wrote (snapshot for the copy's reads; re-write the armed copies to the live destination pages when the copy's low-aperture release is delivered; default 0 = legacy readback for the A/B)");
-module_param_named(sema_gl_readback_pin_ms, svc_rb_win_ms, uint, 0644);
-MODULE_PARM_DESC(sema_gl_readback_pin_ms,
+vgsp_dbg_param_named(sema_gl_readback_pin_ms, svc_rb_win_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_readback_pin_ms,
 	"r22: lifetime of an armed readback snapshot in ms (default 12000; refreshed while the copy is in flight)");
 
 /*
@@ -19643,8 +19653,8 @@ MODULE_PARM_DESC(sema_gl_readback_pin_ms,
  * the golden overlay covers its macro program. Default 0 for the A/B.
  */
 static bool svc_gl_keep_replay_now;
-module_param_named(sema_gl_keep_replay_now, svc_gl_keep_replay_now, bool, 0644);
-MODULE_PARM_DESC(sema_gl_keep_replay_now,
+vgsp_dbg_param_named(sema_gl_keep_replay_now, svc_gl_keep_replay_now, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_keep_replay_now,
 	"r62b: replay a kept clear-bearing window past the prelude/attr-settle gate when a captured-surface D2H copy is waiting for its store (default 0)");
 static u32 svc_gl_keep_replay_now_log;
 
@@ -19658,8 +19668,8 @@ static u32 svc_gl_keep_replay_now_log;
  * disable it without rebuilding.
  */
 static bool svc_gl_rb_replay_exec = true;
-module_param_named(sema_gl_readback_replay, svc_gl_rb_replay_exec, bool, 0644);
-MODULE_PARM_DESC(sema_gl_readback_replay,
+vgsp_dbg_param_named(sema_gl_readback_replay, svc_gl_rb_replay_exec, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_readback_replay,
 	"r76: replay an executed readback copy to the live staging page when the surface store arms after the copy (default 1; only active when sema_gl_readback_pin=1)");
 
 /* Is a captured-surface readback copy waiting for its surface store? */
@@ -20377,8 +20387,8 @@ static u32 svc_rd_from_optr(u32 t)
  * by (source page, destination page). Read-only.
  */
 static u32 svc_rb_src_budget = 24u;
-module_param_named(sema_gl_rb_src_wit, svc_rb_src_budget, uint, 0644);
-MODULE_PARM_DESC(sema_gl_rb_src_wit,
+vgsp_dbg_param_named(sema_gl_rb_src_wit, svc_rb_src_budget, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_rb_src_wit,
 	"r168: bounded RB-SRC receipts per boot naming the page a client readback copy reads vs the engine alias page of its tracked source surface (default 24; 0 = off)");
 static u32 svc_rb_src_n;
 static u64 svc_rb_src_seen[16];
@@ -22933,8 +22943,8 @@ static bool svc_ce_inline_push(const u8 *buf, u32 len)
  * in the shadow would execute the wrong methods.
  */
 static bool gsp_sema_gr_fb_push;
-module_param_named(sema_gr_fb_push, gsp_sema_gr_fb_push, bool, 0644);
-MODULE_PARM_DESC(sema_gr_fb_push,
+vgsp_dbg_param_named(sema_gr_fb_push, gsp_sema_gr_fb_push, bool, 0644);
+vgsp_dbg_param_desc(sema_gr_fb_push,
 	"Scan the FB shadow for an unreadable GR push of the same length and pin the VA to the found window (default 0)");
 
 /*
@@ -22948,8 +22958,8 @@ MODULE_PARM_DESC(sema_gr_fb_push,
  * all-zero. 0 = historical zero-read behaviour (A/B).
  */
 static bool gsp_sema_pb_serve = 1;
-module_param_named(sema_pb_serve, gsp_sema_pb_serve, bool, 0644);
-MODULE_PARM_DESC(sema_pb_serve,
+vgsp_dbg_param_named(sema_pb_serve, gsp_sema_pb_serve, bool, 0644);
+vgsp_dbg_param_desc(sema_pb_serve,
 	"Serve an all-zero beef GR push from the content-gated FB shadow window (default 1)");
 
 struct svc_fb_push_hit {
@@ -25491,15 +25501,15 @@ unsigned gsp_sema_push_raw_small;
  * readback copy's release group and operand methods live in exactly those
  * small pushes. Opt-in, bounded by the same small-push budget. */
 static bool gsp_sema_push_raw_ce;
-module_param_named(sema_push_raw_ce, gsp_sema_push_raw_ce, bool, 0644);
-MODULE_PARM_DESC(sema_push_raw_ce,
+vgsp_dbg_param_named(sema_push_raw_ce, gsp_sema_push_raw_ce, bool, 0644);
+vgsp_dbg_param_desc(sema_push_raw_ce,
 		 "r21: dump the CE/engine channels' small pushes (readback copy + release groups) with the sema_push_raw_small budget");
 static u32 svc_mme_census_flag;
-module_param_named(sema_push_raw_small, gsp_sema_push_raw_small, uint, 0644);
-MODULE_PARM_DESC(sema_push_raw_small,
+vgsp_dbg_param_named(sema_push_raw_small, gsp_sema_push_raw_small, uint, 0644);
+vgsp_dbg_param_desc(sema_push_raw_small,
 	"Verbatim decode dump for small GR pushes (16..511 B), bounded count (default 0)");
-module_param_named(sema_mme_census, svc_mme_census_flag, uint, 0644);
-MODULE_PARM_DESC(sema_mme_census,
+vgsp_dbg_param_named(sema_mme_census, svc_mme_census_flag, uint, 0644);
+vgsp_dbg_param_desc(sema_mme_census,
 	"Census MME-family method ids (0x114..0x124, 0x234, 0x550..0x568, 0x3400..0x34fc, 0x3800..0x39fc) in beef pushes, bounded (default 0)");
 static u64 svc_pushraw_last_va;
 static u32 svc_pushraw_last_len;
@@ -25649,8 +25659,8 @@ static void svc_mme_census(const u8 *buf, u32 len, u64 push_va, u32 h_object)
 #define SVC_DRAWCENSUS_DEDUP	64u
 
 static u32 svc_drawcensus_flag;
-module_param_named(sema_draw_census, svc_drawcensus_flag, uint, 0644);
-MODULE_PARM_DESC(sema_draw_census,
+vgsp_dbg_param_named(sema_draw_census, svc_drawcensus_flag, uint, 0644);
+vgsp_dbg_param_desc(sema_draw_census,
 	"Draw-marker census (BEGIN 0x1618 / END 0x1614 / 0xd74 / 0xd78 / 0x17c8,0x17d8,0x17e0 / 0x1b0 / 0x1c00,0x1c10) over client pushes, bounded (default 0)");
 
 static u32 svc_drawcensus_hit_n;
@@ -27715,8 +27725,8 @@ static u32 svc_mme_prelude_flag = 1;
  * path gate the first beef launch on the program actually being present.
  */
 static u32 svc_mme_prelude_code_words;
-module_param_named(sema_mme_prelude_cap, svc_mme_prelude_flag, uint, 0644);
-MODULE_PARM_DESC(sema_mme_prelude_cap,
+vgsp_dbg_param_named(sema_mme_prelude_cap, svc_mme_prelude_flag, uint, 0644);
+vgsp_dbg_param_desc(sema_mme_prelude_cap,
 	"Capture the client's MME context-setup method runs (0x114..0x124, 0x234, 0x550..0x568, 0x3400..0x34fc) from trusted beef pushes for the GR launch builder's one-time preplay (default 1)");
 /*
  * SESSION 158: the capture below rejects every non-beef channel, so the X
@@ -27728,8 +27738,8 @@ MODULE_PARM_DESC(sema_mme_prelude_cap,
  * prelude feed; default 0 keeps the legacy beef-only behaviour bit-for-bit.
  */
 static bool svc_mme_prelude_cap_any;
-module_param_named(sema_mme_prelude_cap_any, svc_mme_prelude_cap_any, bool, 0644);
-MODULE_PARM_DESC(sema_mme_prelude_cap_any,
+vgsp_dbg_param_named(sema_mme_prelude_cap_any, svc_mme_prelude_cap_any, bool, 0644);
+vgsp_dbg_param_desc(sema_mme_prelude_cap_any,
 	"Capture MME context-setup method runs from ANY channel, not only trusted beef pushes (default 0 = legacy beef-only)");
 
 /*
@@ -27761,9 +27771,9 @@ MODULE_PARM_DESC(sema_mme_prelude_cap_any,
  * restores the legacy bit-for-bit feed for A/B.
  */
 static bool svc_mme_prelude_from_sweep = true;
-module_param_named(sema_mme_prelude_from_sweep, svc_mme_prelude_from_sweep,
+vgsp_dbg_param_named(sema_mme_prelude_from_sweep, svc_mme_prelude_from_sweep,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_mme_prelude_from_sweep,
+vgsp_dbg_param_desc(sema_mme_prelude_from_sweep,
 	"Feed the util/CE sweep's parsed client method stream to the MME prelude capture (0x114/0x11c/0x120), capturing the GL client's macro program the main decode cannot read (default 1; 0 = legacy feed)");
 
 /*
@@ -28267,8 +28277,8 @@ static u32 svc_attr_prelude_dump_n;
 static u32 svc_attr_prelude_flag = 1;
 static u64 svc_attr_prelude_ptr[SVC_ATTR_PRELUDE_PTRS];
 static u32 svc_attr_prelude_ptr_n;
-module_param_named(sema_attr_prelude_cap, svc_attr_prelude_flag, uint, 0644);
-MODULE_PARM_DESC(sema_attr_prelude_cap,
+vgsp_dbg_param_named(sema_attr_prelude_cap, svc_attr_prelude_flag, uint, 0644);
+vgsp_dbg_param_desc(sema_attr_prelude_cap,
 	"Capture the client's attr/pipeline method runs (0x1100..0x11fc, 0x2000..0x21fc) from trusted beef pushes for the GR launch builder's preplay ahead of the first 3D window (default 1)");
 
 static bool svc_attr_setup_run_addr(u32 addr)
@@ -28470,11 +28480,11 @@ static u32 svc_surf_pre_npages;
  */
 /* svc_surf_pre_hvas declared earlier (shared with cross-VAS readback guards). */
 static u32 svc_surf_vas_first = 1;
-module_param_named(sema_surf_prelude_cap, svc_surf_pre_flag, uint, 0644);
-MODULE_PARM_DESC(sema_surf_prelude_cap,
+vgsp_dbg_param_named(sema_surf_prelude_cap, svc_surf_pre_flag, uint, 0644);
+vgsp_dbg_param_desc(sema_surf_prelude_cap,
 	"Capture the last C597 colour-target bind (INC 0x800+j*0x40, fmt 0xe6) from trusted pushes so the GR launch builder can replay it ahead of 3D windows that carry no render target (default 1)");
-module_param_named(sema_gl_surf_vas, svc_surf_vas_first, uint, 0644);
-MODULE_PARM_DESC(sema_gl_surf_vas,
+vgsp_dbg_param_named(sema_gl_surf_vas, svc_surf_vas_first, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_surf_vas,
 	"Resolve the captured colour-target (render-target) pages through the page tables of the VAS that emitted the bind, before the global VA-keyed pin chain (default 1; 0 = legacy pin-first A/B)");
 
 const u32 *gsp_sema_surf_prelude_get(u32 *n, u32 *gen)
@@ -29071,7 +29081,7 @@ static u32 svc_notify2d_log;
  * dropped-NOTIFY behaviour (the Xorg mode-set WAIT) without a rebuild.
  */
 static bool gsp_sema_2d_notify_immd = true;
-module_param_named(sema_2d_notify_immd, gsp_sema_2d_notify_immd, bool, 0644);
+vgsp_dbg_param_named(sema_2d_notify_immd, gsp_sema_2d_notify_immd, bool, 0644);
 
 /*
  * CONT.406: the direct-GL kick channel submits a short
@@ -29217,8 +29227,8 @@ struct svc_twod_state {
 static struct svc_twod_state svc_twod_tab[SVC_TWOD_STATES];
 
 unsigned gsp_sema_twod = 1;
-module_param_named(sema_twod, gsp_sema_twod, uint, 0644);
-MODULE_PARM_DESC(sema_twod,
+vgsp_dbg_param_named(sema_twod, gsp_sema_twod, uint, 0644);
+vgsp_dbg_param_desc(sema_twod,
 	"Execute FERMI_TWOD (0x902d) fills on subchannel 3 (default 1)");
 
 static struct svc_twod_state *svc_twod_get(struct svc_channel *ch)
@@ -29636,8 +29646,8 @@ static void svc_notify2d_keepalive(struct nv_vgpu_device *vgpu,
 #define SVC_SERVE_MAX_BYTES	(4u << 20)
 #define SVC_SERVE_HIST		64
 static bool gsp_sema_serve_denied = true;
-module_param_named(sema_serve_denied, gsp_sema_serve_denied, bool, 0644);
-MODULE_PARM_DESC(sema_serve_denied,
+vgsp_dbg_param_named(sema_serve_denied, gsp_sema_serve_denied, bool, 0644);
+vgsp_dbg_param_desc(sema_serve_denied,
 	"Serve a denied transfer-shaped DMA copy between guest-RAM operands by executing it in the emulator (default 1; session 153 CONT.6)");
 static struct {
 	u64 push_va;
@@ -36476,8 +36486,8 @@ static int svc_read_va_push(struct nv_vgpu_device *vgpu,
  * off; the normal path is unchanged.
  */
 static bool gsp_sema_userd_swap;
-module_param_named(sema_userd_swap, gsp_sema_userd_swap, bool, 0644);
-MODULE_PARM_DESC(sema_userd_swap,
+vgsp_dbg_param_named(sema_userd_swap, gsp_sema_userd_swap, bool, 0644);
+vgsp_dbg_param_desc(sema_userd_swap,
 	"Read GP_PUT at +0x88 and GP_GET at +0x8c for the USERD probe (direct-GL layout experiment); default 0");
 
 static int svc_userd_override_set(const char *val, const struct kernel_param *kp)
@@ -37175,9 +37185,9 @@ static void svc_kick_capture_arm(struct nv_vgpu_device *vgpu,
  * unreadable (diagnostic only; never fabricates a payload).
  */
 static uint gsp_sema_ddx_tracker_auth;
-module_param_named(sema_ddx_tracker_auth, gsp_sema_ddx_tracker_auth, uint,
+vgsp_dbg_param_named(sema_ddx_tracker_auth, gsp_sema_ddx_tracker_auth, uint,
 		   0644);
-MODULE_PARM_DESC(sema_ddx_tracker_auth,
+vgsp_dbg_param_desc(sema_ddx_tracker_auth,
 	"DDX ring-head tracker decode when the USERD latch is missing: 0=off, 1=decode head entries, 2=also re-apply the last decoded release forward-only");
 
 /*
@@ -37193,9 +37203,9 @@ MODULE_PARM_DESC(sema_ddx_tracker_auth,
  * restores the pre-fix lottery for A/B).
  */
 static bool gsp_sema_ddx_declared_adopt = true;
-module_param_named(sema_ddx_declared_adopt, gsp_sema_ddx_declared_adopt,
+vgsp_dbg_param_named(sema_ddx_declared_adopt, gsp_sema_ddx_declared_adopt,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_ddx_declared_adopt,
+vgsp_dbg_param_desc(sema_ddx_declared_adopt,
 	"Adopt the DDX family's declared FBMEM USERD even when its pre-publish PUT/GET is implausible (default 1)");
 
 /*
@@ -37210,9 +37220,9 @@ MODULE_PARM_DESC(sema_ddx_declared_adopt,
  * 0 restores the first-release-only scan for A/B.
  */
 static bool gsp_sema_ddx_head_scan_all = true;
-module_param_named(sema_ddx_head_scan_all, gsp_sema_ddx_head_scan_all,
+vgsp_dbg_param_named(sema_ddx_head_scan_all, gsp_sema_ddx_head_scan_all,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_ddx_head_scan_all,
+vgsp_dbg_param_desc(sema_ddx_head_scan_all,
 	"DDX ring-head decode: scan past the first tracker release and apply the newest client-authored value forward-only (default 1)");
 
 /*
@@ -37230,9 +37240,9 @@ MODULE_PARM_DESC(sema_ddx_head_scan_all,
  * restores the HEAD behaviour.
  */
 static bool gsp_sema_ddx_tracker_follow = true;
-module_param_named(sema_ddx_tracker_follow, gsp_sema_ddx_tracker_follow,
+vgsp_dbg_param_named(sema_ddx_tracker_follow, gsp_sema_ddx_tracker_follow,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_ddx_tracker_follow,
+vgsp_dbg_param_desc(sema_ddx_tracker_follow,
 	"Follow the DDX progress-tracker segment and apply each client-authored C36F release forward-only, independent of the USERD latch (default 1)");
 
 /*
@@ -37248,8 +37258,8 @@ MODULE_PARM_DESC(sema_ddx_tracker_follow,
  * r7x resolver order for A/B.
  */
 static bool gsp_sema_ddx_pageid = true;
-module_param_named(sema_ddx_pageid, gsp_sema_ddx_pageid, bool, 0644);
-MODULE_PARM_DESC(sema_ddx_pageid,
+vgsp_dbg_param_named(sema_ddx_pageid, gsp_sema_ddx_pageid, bool, 0644);
+vgsp_dbg_param_desc(sema_ddx_pageid,
 	"Prove the DDX progress-tracker page through the channel's own VAS and prefer that translation (default 1)");
 
 /*
@@ -37263,9 +37273,9 @@ MODULE_PARM_DESC(sema_ddx_pageid,
  * that the channel's own VAS proved.  Default 1; 0 restores the r7x stall.
  */
 static bool gsp_sema_ddx_reset_clear = true;
-module_param_named(sema_ddx_reset_clear, gsp_sema_ddx_reset_clear, bool,
+vgsp_dbg_param_named(sema_ddx_reset_clear, gsp_sema_ddx_reset_clear, bool,
 		   0644);
-MODULE_PARM_DESC(sema_ddx_reset_clear,
+vgsp_dbg_param_desc(sema_ddx_reset_clear,
 	"Clear the DDX post-reset latch after the follower applies the new generation's slot-0 value (default 1)");
 
 /*
@@ -37280,9 +37290,9 @@ MODULE_PARM_DESC(sema_ddx_reset_clear,
  * Default 1; 0 restores the r83 value-only rule.
  */
 static bool gsp_sema_ddx_regen_reset = true;
-module_param_named(sema_ddx_regen_reset, gsp_sema_ddx_regen_reset, bool,
+vgsp_dbg_param_named(sema_ddx_regen_reset, gsp_sema_ddx_regen_reset, bool,
 		   0644);
-MODULE_PARM_DESC(sema_ddx_regen_reset,
+vgsp_dbg_param_desc(sema_ddx_regen_reset,
 	"Allow the re-created DDX generation's first tracker slot to reset a stale higher word on a channel-VAS-proven page, once per re-registration (default 1)");
 
 /*
@@ -37315,8 +37325,8 @@ MODULE_PARM_DESC(sema_ddx_regen_reset,
  * own words.  Default 1; 0 restores the r84f behaviour for A/B.
  */
 static bool gsp_sema_ddx_put_clamp = true;
-module_param_named(sema_ddx_put_clamp, gsp_sema_ddx_put_clamp, bool, 0644);
-MODULE_PARM_DESC(sema_ddx_put_clamp,
+vgsp_dbg_param_named(sema_ddx_put_clamp, gsp_sema_ddx_put_clamp, bool, 0644);
+vgsp_dbg_param_desc(sema_ddx_put_clamp,
 	"Bound DDX tracker applies by the client's published GP_PUT and repair a word left at/ahead of it (default 1; 0 = r84f A/B)");
 
 /*
@@ -37330,9 +37340,9 @@ MODULE_PARM_DESC(sema_ddx_put_clamp,
  * release loop cannot turn into a page scan per apply.
  */
 static bool gsp_sema_ddx_notif_scan = true;
-module_param_named(sema_ddx_notif_scan, gsp_sema_ddx_notif_scan, bool,
+vgsp_dbg_param_named(sema_ddx_notif_scan, gsp_sema_ddx_notif_scan, bool,
 		   0644);
-MODULE_PARM_DESC(sema_ddx_notif_scan,
+vgsp_dbg_param_desc(sema_ddx_notif_scan,
 	"Scan the DDX nvPush notifier block (slots 11..127, exact 0x8000) when the targeted slots are not armed after a proven tracker release (default 1)");
 
 /*
@@ -37373,9 +37383,9 @@ MODULE_PARM_DESC(sema_ddx_notif_scan,
  * CONT.457) - and never writes 0xFFFF anywhere.  Default 1; 0 = r8x.
  */
 static bool gsp_sema_ddx_notif_retire = true;
-module_param_named(sema_ddx_notif_retire, gsp_sema_ddx_notif_retire, bool,
+vgsp_dbg_param_named(sema_ddx_notif_retire, gsp_sema_ddx_notif_retire, bool,
 		   0644);
-MODULE_PARM_DESC(sema_ddx_notif_retire,
+vgsp_dbg_param_desc(sema_ddx_notif_retire,
 	"Complete the DDX channel's armed NvNotification at the moment the client's own tracker release is retired (default 1)");
 
 /*
@@ -37390,8 +37400,8 @@ MODULE_PARM_DESC(sema_ddx_notif_retire,
  * Default 1; 0 = pump-only (r8x2).
  */
 static bool gsp_sema_ddx_quick = true;
-module_param_named(sema_ddx_quick, gsp_sema_ddx_quick, bool, 0644);
-MODULE_PARM_DESC(sema_ddx_quick,
+vgsp_dbg_param_named(sema_ddx_quick, gsp_sema_ddx_quick, bool, 0644);
+vgsp_dbg_param_desc(sema_ddx_quick,
 	"Run the DDX tracker follower at the top of the service pass, before the scrub/rebuild (default 1)");
 
 /*
@@ -37406,7 +37416,7 @@ MODULE_PARM_DESC(sema_ddx_quick,
  * applied forward-only.  h=0x1000013 only; default 0 = off.
  */
 static bool gsp_sema_ddx_xring;
-module_param_named(sema_ddx_xring, gsp_sema_ddx_xring, bool, 0644);
+vgsp_dbg_param_named(sema_ddx_xring, gsp_sema_ddx_xring, bool, 0644);
 /*
  * X-DDX newest-entry release scan (2026-11-29 r76d).  The X driver's
  * nvPush channel declares a USERD whose GP_GET can equal GP_PUT while the
@@ -37421,8 +37431,8 @@ module_param_named(sema_ddx_xring, gsp_sema_ddx_xring, bool, 0644);
  * Default 1; 0 restores the pre-change behaviour for A/B.
  */
 static bool gsp_sema_ddx_tail = true;
-module_param_named(sema_ddx_tail, gsp_sema_ddx_tail, bool, 0644);
-MODULE_PARM_DESC(sema_ddx_tail,
+vgsp_dbg_param_named(sema_ddx_tail, gsp_sema_ddx_tail, bool, 0644);
+vgsp_dbg_param_desc(sema_ddx_tail,
 	"Scan the newest X-DDX ring entries for CE semaphore releases when GET==PUT (default 1)");
 /*
  * DDX per-subchannel completion page.  Measured in every 570.144 virtual
@@ -37448,8 +37458,8 @@ MODULE_PARM_DESC(sema_ddx_tail,
  * 0 restores the pre-mirror behaviour.
  */
 static bool gsp_sema_ddx_get_mirror = true;
-module_param_named(sema_ddx_get_mirror, gsp_sema_ddx_get_mirror, bool, 0644);
-MODULE_PARM_DESC(sema_ddx_xring,
+vgsp_dbg_param_named(sema_ddx_get_mirror, gsp_sema_ddx_get_mirror, bool, 0644);
+vgsp_dbg_param_desc(sema_ddx_xring,
 	"Decode the X DDX (0x1000013) ring head while its declared USERD is idle so the CE readback semaphore release is applied (default 0 = off)");
 
 /*
@@ -37467,8 +37477,8 @@ MODULE_PARM_DESC(sema_ddx_xring,
  * historical probe count.
  */
 static unsigned int gsp_sema_ddx_drain_max = 64;
-module_param_named(sema_ddx_drain_max, gsp_sema_ddx_drain_max, uint, 0644);
-MODULE_PARM_DESC(sema_ddx_drain_max,
+vgsp_dbg_param_named(sema_ddx_drain_max, gsp_sema_ddx_drain_max, uint, 0644);
+vgsp_dbg_param_desc(sema_ddx_drain_max,
 	"Max consecutive DDX tracker slots applied per follower call (default 64; 8 = historical 8-slot probe)");
 
 /*
@@ -37486,14 +37496,14 @@ MODULE_PARM_DESC(sema_ddx_drain_max,
  * apply.  0 = r8x behaviour (rebuild every 10 s unconditionally).
  */
 static unsigned int gsp_sema_ddx_rebuild_hold_ms = 60000;
-module_param_named(sema_ddx_rebuild_hold_ms, gsp_sema_ddx_rebuild_hold_ms,
+vgsp_dbg_param_named(sema_ddx_rebuild_hold_ms, gsp_sema_ddx_rebuild_hold_ms,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_ddx_rebuild_hold_ms,
+vgsp_dbg_param_desc(sema_ddx_rebuild_hold_ms,
 	"Defer the periodic discovery rebuild while a DDX follower applied within this many ms (default 60000; 0 = rebuild every 10 s)");
 static unsigned int gsp_sema_ddx_rebuild_hold_max_ms = 120000;
-module_param_named(sema_ddx_rebuild_hold_max_ms,
+vgsp_dbg_param_named(sema_ddx_rebuild_hold_max_ms,
 		   gsp_sema_ddx_rebuild_hold_max_ms, uint, 0644);
-MODULE_PARM_DESC(sema_ddx_rebuild_hold_max_ms,
+vgsp_dbg_param_desc(sema_ddx_rebuild_hold_max_ms,
 	"Absolute cap on the DDX rebuild hold since the last rebuild (default 120000 ms; 0 = no cap)");
 
 /*
@@ -37505,9 +37515,9 @@ MODULE_PARM_DESC(sema_ddx_rebuild_hold_max_ms,
  * 0 = always sweep.
  */
 static bool gsp_sema_ddx_hold_heavy = true;
-module_param_named(sema_ddx_hold_heavy, gsp_sema_ddx_hold_heavy, bool,
+vgsp_dbg_param_named(sema_ddx_hold_heavy, gsp_sema_ddx_hold_heavy, bool,
 		   0644);
-MODULE_PARM_DESC(sema_ddx_hold_heavy,
+vgsp_dbg_param_desc(sema_ddx_hold_heavy,
 	"Skip the full-RAM fast sweep for a guest while the DDX lane is active (default 1)");
 
 /*
@@ -37523,9 +37533,9 @@ MODULE_PARM_DESC(sema_ddx_hold_heavy,
  * the round-3 sticky behaviour.  Default 1; 0 = round-3 behaviour.
  */
 static bool gsp_sema_ddx_decl_reprobe = true;
-module_param_named(sema_ddx_decl_reprobe, gsp_sema_ddx_decl_reprobe,
+vgsp_dbg_param_named(sema_ddx_decl_reprobe, gsp_sema_ddx_decl_reprobe,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_ddx_decl_reprobe,
+vgsp_dbg_param_desc(sema_ddx_decl_reprobe,
 	"Let a DDX declared-USERD latch yield to a ring-validated live block while its PUT has never advanced (default 1)");
 
 /*
@@ -37538,9 +37548,9 @@ MODULE_PARM_DESC(sema_ddx_decl_reprobe,
  * cannot map the channel's VAs.  Bounded/cooldowned; default 1.
  */
 static bool gsp_sema_vas_dead_demote = true;
-module_param_named(sema_vas_dead_demote, gsp_sema_vas_dead_demote,
+vgsp_dbg_param_named(sema_vas_dead_demote, gsp_sema_vas_dead_demote,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_vas_dead_demote,
+vgsp_dbg_param_desc(sema_vas_dead_demote,
 	"Demote a registered verified VAS directory whose page reads all-zero so a rebuilt directory can be validated (default 1)");
 
 static bool svc_ddx_gp_put(struct nv_vgpu_device *vgpu,
@@ -40979,8 +40989,8 @@ static u64 svc_ce_firstsub_log;
  * the ring reads coherently. 0 = off (the pre-SESSION-134 behaviour).
  */
 static u64 svc_ce_hold_ms;
-module_param_named(sema_ce_hold_ms, svc_ce_hold_ms, ullong, 0644);
-MODULE_PARM_DESC(sema_ce_hold_ms, "Hold an unlatched CE channel's completion open for up to N ms so the ring stays live for the latch (0 = off)");
+vgsp_dbg_param_named(sema_ce_hold_ms, svc_ce_hold_ms, ullong, 0644);
+vgsp_dbg_param_desc(sema_ce_hold_ms, "Hold an unlatched CE channel's completion open for up to N ms so the ring stays live for the latch (0 = off)");
 
 /*
  * SESSION 134c rank-aware first-submission capture (see the capture below).
@@ -41629,8 +41639,8 @@ static void svc_ce_firstsub_capture(struct nv_vgpu_device *vgpu,
  * a 0xffff there means a delivered error, so it must not be wiped.
  */
 static bool gsp_sema_client_slot = true;
-module_param_named(sema_client_slot, gsp_sema_client_slot, bool, 0644);
-MODULE_PARM_DESC(sema_client_slot,
+vgsp_dbg_param_named(sema_client_slot, gsp_sema_client_slot, bool, 0644);
+vgsp_dbg_param_desc(sema_client_slot,
 	"Clear the GL client's armed 0xffff completion slots (beef-family notifier pages)");
 static u32 svc_client_slot_n;
 
@@ -41954,8 +41964,8 @@ static unsigned long svc_client_slot_at;
  * clears before reuse, so completing a stale one is harmless).
  */
 static bool gsp_sema_kick_complete = true;
-module_param_named(sema_kick_complete, gsp_sema_kick_complete, bool, 0644);
-MODULE_PARM_DESC(sema_kick_complete,
+vgsp_dbg_param_named(sema_kick_complete, gsp_sema_kick_complete, bool, 0644);
+vgsp_dbg_param_desc(sema_kick_complete,
 	"Author the GL client's kick notification payload 0xffffffff (default 1)");
 static unsigned long svc_kick_complete_at;
 static u32 svc_kick_complete_n;
@@ -43552,8 +43562,8 @@ static void svc_gr_setup_hold_clear(struct svc_channel *ch)
  */
 static bool gsp_sema_pin_pushes = true;
 static unsigned long svc_push_pin_at;
-module_param_named(sema_pin_pushes, gsp_sema_pin_pushes, bool, 0644);
-MODULE_PARM_DESC(sema_pin_pushes,
+vgsp_dbg_param_named(sema_pin_pushes, gsp_sema_pin_pushes, bool, 0644);
+vgsp_dbg_param_desc(sema_pin_pushes,
 	"Pin the ring entry's pushbuffer pages through the freshly verified VAS at the ring-latch instant (default 1)");
 
 /*
@@ -45184,9 +45194,9 @@ static unsigned long svc_ringvas_diag_at;
  * pre-fix behaviour for A/B.
  */
 static bool gsp_sema_vas_promote_backoff = true;
-module_param_named(sema_vas_promote_backoff, gsp_sema_vas_promote_backoff,
+vgsp_dbg_param_named(sema_vas_promote_backoff, gsp_sema_vas_promote_backoff,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_vas_promote_backoff,
+vgsp_dbg_param_desc(sema_vas_promote_backoff,
 	"Back off the beef-family VAS ring-promote walk after a failed sweep (default 1)");
 static unsigned long svc_vaspromote_diag_at;
 static unsigned long svc_vaspromote_backoff_at;
@@ -45210,8 +45220,8 @@ static u32 svc_vaspromote_backoff_h;
  * probe for this family.
  */
 static bool gsp_sema_vas_client_ring = true;
-module_param_named(sema_vas_client_ring, gsp_sema_vas_client_ring, bool, 0644);
-MODULE_PARM_DESC(sema_vas_client_ring,
+vgsp_dbg_param_named(sema_vas_client_ring, gsp_sema_vas_client_ring, bool, 0644);
+vgsp_dbg_param_desc(sema_vas_client_ring,
 	"Always re-probe the direct-GL client's low-arena ring VA (default 1; 0 = legacy verified-skip)");
 /*
  * r1774 (V9): per-channel rate limit for the direct-GL always-probe so the
@@ -46703,8 +46713,8 @@ skip_shadow_scan:
  * lane (see the wedge/CE RCA notes). sema_ce_ram=1 enables the probe; the
  * committed default preserves the validated pre-V12 behaviour.
  */
-module_param_named(sema_ce_ram, gsp_sema_ce_ram, bool, 0644);
-MODULE_PARM_DESC(sema_ce_ram,
+vgsp_dbg_param_named(sema_ce_ram, gsp_sema_ce_ram, bool, 0644);
+vgsp_dbg_param_desc(sema_ce_ram,
 	"Discover the direct-GL CE sibling rings by guest-RAM content scan + identity probe (default 0 = pre-V12 A/B)");
 
 /*
@@ -48387,8 +48397,8 @@ static u32 svc_pub_writes;
  * also gates the client's channel creation, see sema_pub_adv).
  */
 static unsigned int svc_pub_track = 1;
-module_param_named(sema_pub_track, svc_pub_track, uint, 0644);
-MODULE_PARM_DESC(sema_pub_track,
+vgsp_dbg_param_named(sema_pub_track, svc_pub_track, uint, 0644);
+vgsp_dbg_param_desc(sema_pub_track,
 	"r169: publish-page tracking across X kick-channel incarnations: 0 = off, 1 = witness receipts only (default), 2 = retire the cached pages when the kick channel is freed and re-discover on the next kick retire");
 static u64 svc_pub_retired[4];
 static u32 svc_pub_retired_n;
@@ -50863,8 +50873,8 @@ static void svc_gr_copy_pend_add(u32 h_object, u64 push_va, u64 hash,
  * strips only. Pace at a few per pass; 0 = unlimited (historical).
  */
 static uint gsp_sema_gr_copy_run_max;
-module_param_named(sema_gr_copy_run_max, gsp_sema_gr_copy_run_max, uint, 0644);
-MODULE_PARM_DESC(sema_gr_copy_run_max,
+vgsp_dbg_param_named(sema_gr_copy_run_max, gsp_sema_gr_copy_run_max, uint, 0644);
+vgsp_dbg_param_desc(sema_gr_copy_run_max,
 	"Max pending GRCE copy-outs executed per sweep pass (0 = unlimited)");
 
 /*
@@ -50882,9 +50892,9 @@ MODULE_PARM_DESC(sema_gr_copy_run_max,
  * of refusing. Default off keeps the historical compute refusal.
  */
 static uint gsp_sema_gr_stream3d_argfw;
-module_param_named(sema_gr_stream3d_argfw, gsp_sema_gr_stream3d_argfw,
+vgsp_dbg_param_named(sema_gr_stream3d_argfw, gsp_sema_gr_stream3d_argfw,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gr_stream3d_argfw,
+vgsp_dbg_param_desc(sema_gr_stream3d_argfw,
 	"1 = forward a stream3d replay at the defer cap despite a degenerate argument fill (GL clear pumpability)");
 
 static void svc_gr_copy_pend_run(struct nv_vgpu_device *vgpu)
@@ -51059,8 +51069,8 @@ static void svc_fwd_hold_gr_release(struct nv_vgpu_device *vgpu,
  * gsp_sema_refusal_fault=0.
  */
 bool gsp_sema_refusal_fault = true;
-module_param_named(sema_refusal_fault, gsp_sema_refusal_fault, bool, 0644);
-MODULE_PARM_DESC(sema_refusal_fault,
+vgsp_dbg_param_named(sema_refusal_fault, gsp_sema_refusal_fault, bool, 0644);
+vgsp_dbg_param_desc(sema_refusal_fault,
 	"Deliver a synthetic channel error edge on a failed/refused GR forward (default 1; 0 = legacy silent sw release)");
 
 /*
@@ -51072,8 +51082,8 @@ MODULE_PARM_DESC(sema_refusal_fault,
  * to the r636 behaviour: sema_mutual_skip=0.
  */
 bool gsp_sema_mutual_skip = true;
-module_param_named(sema_mutual_skip, gsp_sema_mutual_skip, bool, 0644);
-MODULE_PARM_DESC(sema_mutual_skip,
+vgsp_dbg_param_named(sema_mutual_skip, gsp_sema_mutual_skip, bool, 0644);
+vgsp_dbg_param_desc(sema_mutual_skip,
 	"Skip a wait-held consumer head in the CE stream-order watermark (default 1; 0 = r636 behaviour)");
 
 static void svc_gr_fault_synth(struct nv_vgpu_device *vgpu, u32 h_object)
@@ -53606,8 +53616,8 @@ static u32 svc_surf_engine_n;
 static u64 svc_surf_engine_span_va;
 static u32 svc_surf_engine_log;
 static u32 svc_surf_engine_on = 1;
-module_param_named(sema_gl_surf_readback, svc_surf_engine_on, uint, 0644);
-MODULE_PARM_DESC(sema_gl_surf_readback,
+vgsp_dbg_param_named(sema_gl_surf_readback, svc_surf_engine_on, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_surf_readback,
 	"r18: resolve captured-surface VAs in the CE copy-in/copy-out through the launch's engine mapping (alias PTE / bounce writeback HPA) before the VA-keyed pin chain (default 1; 0 = legacy readback for A/B)");
 
 void gsp_sema_gr_surf_engine_note(u64 va, u64 hpa)
@@ -53705,8 +53715,8 @@ static bool svc_surf_engine_lookup(u64 va, u64 *hpa_out)
  * exists (sema_gl_readback_pin).
  */
 static bool svc_rb_owner_res = true;
-module_param_named(sema_gl_rb_owner_res, svc_rb_owner_res, bool, 0644);
-MODULE_PARM_DESC(sema_gl_rb_owner_res,
+vgsp_dbg_param_named(sema_gl_rb_owner_res, svc_rb_owner_res, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_rb_owner_res,
 	"r168: resolve an adopted readback page (outside the captured span) through the copying channel's own VAS before the captured-surface resolver (default 1)");
 
 /*
@@ -57144,9 +57154,9 @@ static bool svc_gr_defer_expired(u64 push_va)
  * uploads a macro program cannot livelock the forward path.
  */
 static unsigned gsp_sema_gr_prelude_gate_ms = 60000u;
-module_param_named(sema_gr_prelude_gate_ms, gsp_sema_gr_prelude_gate_ms,
+vgsp_dbg_param_named(sema_gr_prelude_gate_ms, gsp_sema_gr_prelude_gate_ms,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gr_prelude_gate_ms,
+vgsp_dbg_param_desc(sema_gr_prelude_gate_ms,
 	"Withhold the first beef GR forwards while the captured MME prelude is immature (no 0x114 macro program yet); fail-open after this many ms (default 60000, 0 = off)");
 static unsigned long svc_gr_prelude_gate_j;
 static u64 svc_gr_prelude_gate_defer;
@@ -57167,9 +57177,9 @@ static u64 svc_gr_prelude_gate_exp;
  * 0 (the historical fail-open forward).
  */
 static unsigned gsp_sema_mme_immature_skip = 1u;
-module_param_named(sema_mme_immature_skip, gsp_sema_mme_immature_skip,
+vgsp_dbg_param_named(sema_mme_immature_skip, gsp_sema_mme_immature_skip,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_mme_immature_skip,
+vgsp_dbg_param_desc(sema_mme_immature_skip,
 	"Software-complete a beef 3D window instead of forwarding it while the captured MME prelude has no macro program yet (avoids the ILLEGAL_OPCODE engine poison the fail-open forward causes; default 1)");
 
 /*
@@ -57187,8 +57197,8 @@ MODULE_PARM_DESC(sema_mme_immature_skip,
  * keeps the candidate so the launch goes out once settled.
  */
 static unsigned gsp_sema_attr_settle_ms = 8000u;
-module_param_named(sema_attr_settle_ms, gsp_sema_attr_settle_ms, uint, 0644);
-MODULE_PARM_DESC(sema_attr_settle_ms,
+vgsp_dbg_param_named(sema_attr_settle_ms, gsp_sema_attr_settle_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_attr_settle_ms,
 	"Withhold beef GR forwards for this long after the attr prelude program-VA set last grew, so window pair pages resolve before the first launch (default 8000, 0 = off)");
 static unsigned long svc_attr_settle_j;
 static u32 svc_attr_settle_n;
@@ -57705,8 +57715,8 @@ static void svc_gr_dec_dump(const struct svc_channel *ch)
 #define SVC_GR_FAIR_SLOTS	64
 #define SVC_GR_FAIR_WINDOW_MS	2000u
 static bool gsp_phys_gr_fair = 1;
-module_param_named(phys_gr_fair, gsp_phys_gr_fair, bool, 0644);
-MODULE_PARM_DESC(phys_gr_fair,
+vgsp_dbg_param_named(phys_gr_fair, gsp_phys_gr_fair, bool, 0644);
+vgsp_dbg_param_desc(phys_gr_fair,
 	"Give an older unoffered GR candidate on another channel the single forwarding slot before re-serving a channel that was already served since that capture (cross-channel FIFO fairness; default 1)");
 static u64 svc_gr_fair_h[SVC_GR_FAIR_SLOTS];
 static unsigned long svc_gr_fair_j[SVC_GR_FAIR_SLOTS];
@@ -59280,9 +59290,9 @@ static void svc_userd_sweep(struct nv_vgpu_device *vgpu, struct svc_channel *ch,
  * 0 restores the arming-only recovery for an A/B.
  */
 static bool gsp_sema_gr_stale_complete = true;
-module_param_named(sema_gr_stale_complete, gsp_sema_gr_stale_complete,
+vgsp_dbg_param_named(sema_gr_stale_complete, gsp_sema_gr_stale_complete,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gr_stale_complete,
+vgsp_dbg_param_desc(sema_gr_stale_complete,
 	"Publish the completion counter and post the channel event on a stale-wedge recovery (default 1; 0 = arming-only)");
 static void svc_gr_stale_wedge_check(struct nv_vgpu_device *vgpu,
 				     struct svc_channel *ch, u32 put, u32 get)
@@ -59445,8 +59455,8 @@ static void svc_gr_stale_wedge_check(struct nv_vgpu_device *vgpu,
  * ---------------------------------------------------------------------
  */
 unsigned gsp_sema_gr_ahead_max = 64;
-module_param_named(sema_gr_ahead, gsp_sema_gr_ahead_max, uint, 0644);
-MODULE_PARM_DESC(sema_gr_ahead,
+vgsp_dbg_param_named(sema_gr_ahead, gsp_sema_gr_ahead_max, uint, 0644);
+vgsp_dbg_param_desc(sema_gr_ahead,
 	"GR-class channels: max GPFIFO entries beyond GP_PUT whose channel-anchored pushes are swept for semaphore releases (0=off)");
 
 
@@ -65146,8 +65156,8 @@ static bool svc_userd_ddx_reprobe(struct nv_vgpu_device *vgpu,
 #define SVC_CEPOOL_TAIL_BYTES	0x40u
 
 static bool gsp_sema_ce_pool_scan = true;
-module_param_named(sema_ce_pool_scan, gsp_sema_ce_pool_scan, bool, 0644);
-MODULE_PARM_DESC(sema_ce_pool_scan,
+vgsp_dbg_param_named(sema_ce_pool_scan, gsp_sema_ce_pool_scan, bool, 0644);
+vgsp_dbg_param_desc(sema_ce_pool_scan,
 	"Scan guest RAM for a channel-pool CE ring page when it is not in the emulated FB shadow (default 1)");
 
 static bool svc_ce_pool_page_maybe(struct nv_vgpu_device *vgpu,
@@ -71040,8 +71050,8 @@ int gsp_sema_service_dump_channels(void)
  * 0 = accept any length (the historical behaviour).
  */
 static u32 gsp_sema_map_add_max;
-module_param_named(sema_map_add_max, gsp_sema_map_add_max, uint, 0644);
-MODULE_PARM_DESC(sema_map_add_max,
+vgsp_dbg_param_named(sema_map_add_max, gsp_sema_map_add_max, uint, 0644);
+vgsp_dbg_param_desc(sema_map_add_max,
 	"Refuse injected mapping requests longer than this many bytes (0 = off; set 4096 to defeat stale whole-window injections)");
 
 struct svc_map_add_req {

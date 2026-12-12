@@ -14,6 +14,7 @@
 
 #include "nvidia-vgpu-vfio.h"
 #include "bar_emulation.h"
+#include "vgsp_debug.h"
 #include "gsp_comm.h"
 #include "gsp_emulation.h"
 #include "gsp_phys_verbatim.h"
@@ -318,6 +319,7 @@ static const struct file_operations nv_vgpu_vdisp_bar0_fops = {
 
 static void nv_vgpu_vdisp_debugfs_init(void)
 {
+#if VGSP_DEBUG
 	if (nv_vgpu_vdisp_dbg_dir)
 		return;
 	nv_vgpu_vdisp_dbg_dir = debugfs_create_dir("vgsp-vdisp", NULL);
@@ -329,6 +331,7 @@ static void nv_vgpu_vdisp_debugfs_init(void)
 			    &nv_vgpu_vdisp_boot1_fops);
 	debugfs_create_file("bar0", 0200, nv_vgpu_vdisp_dbg_dir, NULL,
 			    &nv_vgpu_vdisp_bar0_fops);
+#endif
 }
 
 void nv_vgpu_vdisp_debugfs_fini(void)

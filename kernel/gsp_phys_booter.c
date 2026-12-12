@@ -54,6 +54,7 @@
 #include "vgsp_compat.h"
 
 #include "gsp_phys_booter.h"
+#include "vgsp_debug.h"
 #include "gsp_phys_falcon.h"
 #include "gsp_phys_fwsec.h"
 #include "gsp_phys_gpu.h"
@@ -120,15 +121,15 @@ MODULE_PARM_DESC(gsp_phys_perf_boost,
 		 "Request P0 boost clocks (AC power + PERF_BOOST_SET_2X/3X CMD_BOOST_TO_MAX) on the physical GPU after stage-4 bringup and clear before unload (default 1; 0 = leave idle P8 clocks)");
 
 static uint gsp_phys_gb10b_clk_min_mhz = 2418u;
-module_param_named(gsp_phys_gb10b_clk_min_mhz, gsp_phys_gb10b_clk_min_mhz,
+vgsp_dbg_param_named(gsp_phys_gb10b_clk_min_mhz, gsp_phys_gb10b_clk_min_mhz,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_gb10b_clk_min_mhz,
+vgsp_dbg_param_desc(gsp_phys_gb10b_clk_min_mhz,
 		 "GB10B locked minimum GPC clock in MHz via PERF_LIMITS_SET_STATUS_V2 (default 2418; 0 = do not lock)");
 
 static uint gsp_phys_gb10b_clk_max_mhz = 3003u;
-module_param_named(gsp_phys_gb10b_clk_max_mhz, gsp_phys_gb10b_clk_max_mhz,
+vgsp_dbg_param_named(gsp_phys_gb10b_clk_max_mhz, gsp_phys_gb10b_clk_max_mhz,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_gb10b_clk_max_mhz,
+vgsp_dbg_param_desc(gsp_phys_gb10b_clk_max_mhz,
 		 "GB10B locked maximum GPC clock in MHz via PERF_LIMITS_SET_STATUS_V2 (default 3003)");
 
 static bool gsp_phys_gddr6_vram_param = true;
@@ -137,9 +138,9 @@ MODULE_PARM_DESC(gsp_phys_gddr6_vram,
 		 "Back eligible guest VIDMEM blocks (>= gsp_phys_gddr6_min_off) in real physical host GDDR6 FBMEM with L2-cacheable VIDMEM PTEs and coherent CE migration (default 1; 0 = legacy host DRAM SYSMEM)");
 
 static unsigned long long gsp_phys_gddr6_min_off_param = 0x2000000ULL;
-module_param_named(gsp_phys_gddr6_min_off, gsp_phys_gddr6_min_off_param,
+vgsp_dbg_param_named(gsp_phys_gddr6_min_off, gsp_phys_gddr6_min_off_param,
 		   ullong, 0644);
-MODULE_PARM_DESC(gsp_phys_gddr6_min_off,
+vgsp_dbg_param_desc(gsp_phys_gddr6_min_off,
 		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0x2000000 = 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM)");
 
 /*
@@ -152,8 +153,8 @@ MODULE_PARM_DESC(gsp_phys_gddr6_min_off,
  * capture bound itself). Default 0 (no logging, no behaviour change).
  */
 static bool gsp_phys_gr_dump_push_param;
-module_param_named(phys_gr_dump_push, gsp_phys_gr_dump_push_param, bool, 0644);
-MODULE_PARM_DESC(phys_gr_dump_push,
+vgsp_dbg_param_named(phys_gr_dump_push, gsp_phys_gr_dump_push_param, bool, 0644);
+vgsp_dbg_param_desc(phys_gr_dump_push,
 		 "Hexdump the captured raw GR push (up to GSP_PHYS_GR_RAW_WORDS dwords) to dmesg once per launch (default 0; diagnostic only)");
 
 /*
@@ -167,9 +168,9 @@ MODULE_PARM_DESC(phys_gr_dump_push,
  * in full (bounded). Default 0 (no logging, no behaviour change).
  */
 static bool gsp_phys_gr_dump_push_all_param;
-module_param_named(phys_gr_dump_push_all, gsp_phys_gr_dump_push_all_param,
+vgsp_dbg_param_named(phys_gr_dump_push_all, gsp_phys_gr_dump_push_all_param,
 		   bool, 0644);
-MODULE_PARM_DESC(phys_gr_dump_push_all,
+vgsp_dbg_param_desc(phys_gr_dump_push_all,
 		 "Scan EVERY beef push and every 0x1000013 X/2D push for MME IR/SA uploads (PUSH-SCAN) and full-dump the upload-bearing ones (default 0; diagnostic only)");
 
 /*
@@ -186,9 +187,9 @@ MODULE_PARM_DESC(phys_gr_dump_push_all,
  * legitimate non-pointer data words; the RELOC-GAP count measures that rate.
  */
 static bool gsp_phys_gr_strict_reloc_param;
-module_param_named(gsp_phys_gr_strict_reloc, gsp_phys_gr_strict_reloc_param,
+vgsp_dbg_param_named(gsp_phys_gr_strict_reloc, gsp_phys_gr_strict_reloc_param,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_strict_reloc,
+vgsp_dbg_param_desc(gsp_phys_gr_strict_reloc,
 		 "Hold a GR launch fail-closed when the QMD rewrite finds device-VA-shaped words that match no tracked data page (default 0: RELOC-GAP log only; 1: hold the launch)");
 
 /*
@@ -209,9 +210,9 @@ MODULE_PARM_DESC(gsp_phys_gr_strict_reloc,
  * but may sleep in the same vfio walks the fill's resolver uses.
  */
 static unsigned int gsp_phys_gr_reloc_resolve_param = 1;
-module_param_named(gsp_phys_gr_reloc_resolve, gsp_phys_gr_reloc_resolve_param,
+vgsp_dbg_param_named(gsp_phys_gr_reloc_resolve, gsp_phys_gr_reloc_resolve_param,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_reloc_resolve,
+vgsp_dbg_param_desc(gsp_phys_gr_reloc_resolve,
 		 "Resolve QMD words that match no tracked data page and author them as late data pages (default 1: RELOC-FIXED; 0: RELOC-GAP only)");
 
 /*
@@ -238,9 +239,9 @@ MODULE_PARM_DESC(gsp_phys_gr_reloc_resolve,
  */
 #define GSP_PHYS_GR_COPYWIT_CHG_MAX 16u
 static bool gsp_phys_gr_copyout_dump_param = true;
-module_param_named(gsp_phys_gr_copyout_dump, gsp_phys_gr_copyout_dump_param,
+vgsp_dbg_param_named(gsp_phys_gr_copyout_dump, gsp_phys_gr_copyout_dump_param,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_copyout_dump,
+vgsp_dbg_param_desc(gsp_phys_gr_copyout_dump,
 		 "Log per-changed-page copy-out witnesses (VA, HPA, first/last 8 bytes) and the per-launch relocation census (default 1)");
 
 static inline bool gsp_phys_gr_copywit_enabled(void)
@@ -275,15 +276,15 @@ static inline bool gsp_phys_gr_copywit_enabled(void)
  *    only the minimum stable duration shrank.
  */
 static bool gsp_phys_gr_late_probe_param;
-module_param_named(gsp_phys_gr_late_probe, gsp_phys_gr_late_probe_param,
+vgsp_dbg_param_named(gsp_phys_gr_late_probe, gsp_phys_gr_late_probe_param,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_late_probe,
+vgsp_dbg_param_desc(gsp_phys_gr_late_probe,
 		 "Diagnostic: after the GR retire wait, re-scan the tracked pages +500 ms later and log whether the engine is still writing (default 0)");
 
 static int gsp_phys_gr_settle_ms_param = 100;
-module_param_named(gsp_phys_gr_settle_ms, gsp_phys_gr_settle_ms_param,
+vgsp_dbg_param_named(gsp_phys_gr_settle_ms, gsp_phys_gr_settle_ms_param,
 		   int, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_settle_ms,
+vgsp_dbg_param_desc(gsp_phys_gr_settle_ms,
 		 "GR retire wait: content-stable window (ms) required before a partial changed-page count counts as settled (default 100; 300 was the pre-r552 value)");
 
 static inline u32 gsp_phys_gr_settle_iters(void)
@@ -309,9 +310,9 @@ static inline u32 gsp_phys_gr_settle_iters(void)
  * zero-change scan; values above 300 are clamped to the loop bound.
  */
 static u32 gsp_phys_gr_nowrite_iters = 120;
-module_param_named(gsp_phys_gr_nowrite_iters, gsp_phys_gr_nowrite_iters,
+vgsp_dbg_param_named(gsp_phys_gr_nowrite_iters, gsp_phys_gr_nowrite_iters,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_nowrite_iters,
+vgsp_dbg_param_desc(gsp_phys_gr_nowrite_iters,
 	"GR retire wait: scan floor before a zero-changed-page launch is declared (default 120; each scan ~11 ms for 1024 pages; clamped to 300)");
 
 static inline u32 gsp_phys_gr_nowrite_iters_value(void)
@@ -359,13 +360,13 @@ static inline u32 gsp_phys_gr_nowrite_iters_value(void)
  * retirement-wait election.
  */
 static bool gsp_phys_gr_ro_fast = true;
-module_param_named(gsp_phys_gr_ro_fast, gsp_phys_gr_ro_fast, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_ro_fast,
+vgsp_dbg_param_named(gsp_phys_gr_ro_fast, gsp_phys_gr_ro_fast, bool, 0644);
+vgsp_dbg_param_desc(gsp_phys_gr_ro_fast,
 	"Skip the GR retire no-write floor and the +1 s zero-write late check on an X/DDX channel after >=2 consecutive confirmed zero-write launches (default 1; saves ~2.3 s per read-only DDX launch)");
 
 static bool gsp_phys_gr_ro_beef = true;
-module_param_named(gsp_phys_gr_ro_beef, gsp_phys_gr_ro_beef, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_ro_beef,
+vgsp_dbg_param_named(gsp_phys_gr_ro_beef, gsp_phys_gr_ro_beef, bool, 0644);
+vgsp_dbg_param_desc(gsp_phys_gr_ro_beef,
 	"Extend the read-only first-scan-zero retirement-wait election to the beef GL draw ring (0xbeef*) after >=1 confirmed zero-write launch on the handle (default 1; bounds the ~2.45 s zero-write retire wait)");
 
 /*
@@ -387,15 +388,15 @@ MODULE_PARM_DESC(gsp_phys_gr_ro_beef,
  * gsp_phys_gr_beef_kick_ms=0 gsp_phys_gr_beef_rearm_ms=0.
  */
 static u32 gsp_phys_gr_beef_kick_ms = 3;
-module_param_named(gsp_phys_gr_beef_kick_ms, gsp_phys_gr_beef_kick_ms, uint,
+vgsp_dbg_param_named(gsp_phys_gr_beef_kick_ms, gsp_phys_gr_beef_kick_ms, uint,
 		   0644);
-MODULE_PARM_DESC(gsp_phys_gr_beef_kick_ms,
+vgsp_dbg_param_desc(gsp_phys_gr_beef_kick_ms,
 	"Re-ring the work-submit doorbell once this many ms after a beef GL draw launch (0xbeef*) is published if its GPFIFO entry is still unfetched and the releases are unset (default 3; 0 = off)");
 
 static u32 gsp_phys_gr_beef_rearm_ms = 15;
-module_param_named(gsp_phys_gr_beef_rearm_ms, gsp_phys_gr_beef_rearm_ms, uint,
+vgsp_dbg_param_named(gsp_phys_gr_beef_rearm_ms, gsp_phys_gr_beef_rearm_ms, uint,
 		   0644);
-MODULE_PARM_DESC(gsp_phys_gr_beef_rearm_ms,
+vgsp_dbg_param_desc(gsp_phys_gr_beef_rearm_ms,
 	"Run the proven extended re-arm (lane-enable + GPFIFO/TSG schedules + doorbell) once this many ms after a beef GL draw launch if the kick did not get its GPFIFO entry fetched (default 15; 0 = off)");
 
 /*
@@ -413,9 +414,9 @@ MODULE_PARM_DESC(gsp_phys_gr_beef_rearm_ms,
  * fetched-entry silence.
  */
 static bool gsp_phys_gr_beef_kick_fetched = true;
-module_param_named(sema_gl_beef_kick_fetched,
+vgsp_dbg_param_named(sema_gl_beef_kick_fetched,
 		   gsp_phys_gr_beef_kick_fetched, bool, 0644);
-MODULE_PARM_DESC(sema_gl_beef_kick_fetched,
+vgsp_dbg_param_desc(sema_gl_beef_kick_fetched,
 	"Re-ring the work-submit doorbell for a beef GL draw whose GPFIFO entry is already PBDMA-fetched but whose release is unset (the FECS may still need the schedule kick; default 1)");
 
 /*
@@ -429,9 +430,9 @@ MODULE_PARM_DESC(sema_gl_beef_kick_fetched,
  * diagnostic: it does not gate stage 4 and never touches the context image.
  */
 static bool gsp_phys_rmcall_gr_sem_3d;
-module_param_named(gsp_phys_rmcall_gr_sem_3d, gsp_phys_rmcall_gr_sem_3d,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_sem_3d, gsp_phys_rmcall_gr_sem_3d,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_sem_3d,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_sem_3d,
 	"After the stage-4 compute warm-sem succeeds, run one minimal TURING_A (0xc597) subchannel-0 release on the ladder channel to prove 3D-class FE decode (default 0)");
 
 /*
@@ -468,8 +469,8 @@ static bool gsp_phys_gr_raw_mode;
  * keeps every existing probe byte-identical.
  */
 static bool gsp_phys_gr_probe_arena;
-module_param_named(sema_gl_probe_arena, gsp_phys_gr_probe_arena, bool, 0644);
-MODULE_PARM_DESC(sema_gl_probe_arena,
+vgsp_dbg_param_named(sema_gl_probe_arena, gsp_phys_gr_probe_arena, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_probe_arena,
 	"Publish gsp-phys-gr-raw/sized probe blocks on the ladder PB arena (VA_PB) for the host-only PB-fetch A/B (default 0)");
 
 /*
@@ -482,8 +483,8 @@ MODULE_PARM_DESC(sema_gl_probe_arena,
  * gsp_phys_gr_shadow_vtg=0.
  */
 static bool gsp_phys_gr_shadow_vtg = true;
-module_param_named(gsp_phys_gr_shadow_vtg, gsp_phys_gr_shadow_vtg, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_shadow_vtg,
+vgsp_dbg_param_named(gsp_phys_gr_shadow_vtg, gsp_phys_gr_shadow_vtg, bool, 0644);
+vgsp_dbg_param_desc(gsp_phys_gr_shadow_vtg,
 	"Mirror the VTG image into the win0 program shadow on the GL draw ring (0xbeef0100) so the QMD entry inside +0x900 holds SASS (default 1)");
 
 /*
@@ -495,9 +496,9 @@ MODULE_PARM_DESC(gsp_phys_gr_shadow_vtg,
  * separate knob so the GL path is byte-for-byte unchanged. Default 0.
  */
 static bool gsp_phys_gr_shadow_vtg_ddx;
-module_param_named(gsp_phys_gr_shadow_vtg_ddx, gsp_phys_gr_shadow_vtg_ddx,
+vgsp_dbg_param_named(gsp_phys_gr_shadow_vtg_ddx, gsp_phys_gr_shadow_vtg_ddx,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_shadow_vtg_ddx,
+vgsp_dbg_param_desc(gsp_phys_gr_shadow_vtg_ddx,
 	"Mirror the VTG image into the win0 program shadow on the X/DDX lane (0x1000013/0xbfef00xx) too (default 0 = GL ring only)");
 
 /*
@@ -521,14 +522,14 @@ MODULE_PARM_DESC(gsp_phys_gr_shadow_vtg_ddx,
  * Both default 0 (historical behaviour).
  */
 static bool gsp_phys_gr_shadow_vtg_client;
-module_param_named(sema_gl_shadow_vtg_client, gsp_phys_gr_shadow_vtg_client,
+vgsp_dbg_param_named(sema_gl_shadow_vtg_client, gsp_phys_gr_shadow_vtg_client,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_shadow_vtg_client,
+vgsp_dbg_param_desc(sema_gl_shadow_vtg_client,
 	"Keep the client's own VTG upload at the QMD program entry in the win0 shadow instead of mirroring the built-in known-good image when the upload covers the entry (default 0)");
 static bool gsp_phys_gr_mme_draw_iab_entry;
-module_param_named(sema_gl_draw_iab_entry, gsp_phys_gr_mme_draw_iab_entry,
+vgsp_dbg_param_named(sema_gl_draw_iab_entry, gsp_phys_gr_mme_draw_iab_entry,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_draw_iab_entry,
+vgsp_dbg_param_desc(sema_gl_draw_iab_entry,
 	"Emit the synthetic DRAW_IAB only on a 3D window whose QMD program entry carries the client's own VTG upload (fixed admission rule; default 0)");
 
 /*
@@ -608,15 +609,15 @@ static inline bool gsp_phys_gr_ro_elect_family(u32 h)
  * Rollback: gsp_phys_gr_ddx_kick_ms=0 gsp_phys_gr_ddx_rearm_ms=0.
  */
 static u32 gsp_phys_gr_ddx_kick_ms = 5;
-module_param_named(gsp_phys_gr_ddx_kick_ms, gsp_phys_gr_ddx_kick_ms, uint,
+vgsp_dbg_param_named(gsp_phys_gr_ddx_kick_ms, gsp_phys_gr_ddx_kick_ms, uint,
 		   0644);
-MODULE_PARM_DESC(gsp_phys_gr_ddx_kick_ms,
+vgsp_dbg_param_desc(gsp_phys_gr_ddx_kick_ms,
 	"Re-ring the work-submit doorbell once this many ms after an X/DDX launch is published if it has not completed (default 5; 0 = off)");
 
 static u32 gsp_phys_gr_ddx_rearm_ms = 40;
-module_param_named(gsp_phys_gr_ddx_rearm_ms, gsp_phys_gr_ddx_rearm_ms, uint,
+vgsp_dbg_param_named(gsp_phys_gr_ddx_rearm_ms, gsp_phys_gr_ddx_rearm_ms, uint,
 		   0644);
-MODULE_PARM_DESC(gsp_phys_gr_ddx_rearm_ms,
+vgsp_dbg_param_desc(gsp_phys_gr_ddx_rearm_ms,
 	"Run the proven extended re-arm (lane-enable + GPFIFO/TSG schedules + doorbell) once this many ms after an X/DDX launch is published if the kick did not complete it (default 40; 0 = off)");
 
 /*
@@ -635,19 +636,19 @@ MODULE_PARM_DESC(gsp_phys_gr_ddx_rearm_ms,
  * stays healthy for the GL draw ring. Rollback: sema_gr_skip_ddx=0.
  */
 static bool gsp_phys_gr_skip_ddx = true;
-module_param_named(sema_gr_skip_ddx, gsp_phys_gr_skip_ddx, bool, 0644);
-MODULE_PARM_DESC(sema_gr_skip_ddx,
+vgsp_dbg_param_named(sema_gr_skip_ddx, gsp_phys_gr_skip_ddx, bool, 0644);
+vgsp_dbg_param_desc(sema_gr_skip_ddx,
 	"Skip engine submission of X/DDX GR kicks (prefix 0xbfef) and let the service author their release in software; keeps the engine's MME free for the GL lane (default 1; 0 = legacy submit)");
 
 static bool gsp_phys_gr_ddx_silent;
-module_param_named(sema_gr_ddx_silent, gsp_phys_gr_ddx_silent, bool, 0644);
-MODULE_PARM_DESC(sema_gr_ddx_silent,
+vgsp_dbg_param_named(sema_gr_ddx_silent, gsp_phys_gr_ddx_silent, bool, 0644);
+vgsp_dbg_param_desc(sema_gr_ddx_silent,
 	"With sema_gr_skip_ddx, do not submit AND do not complete the X/DDX kick; the client waits (no retry storm) and the service slot stays free for the GL lane (default 0)");
 
 static u32 gsp_phys_gr_skip_ddx_wait_ms;
-module_param_named(sema_gr_skip_ddx_wait_ms, gsp_phys_gr_skip_ddx_wait_ms, uint,
+vgsp_dbg_param_named(sema_gr_skip_ddx_wait_ms, gsp_phys_gr_skip_ddx_wait_ms, uint,
 		   0644);
-MODULE_PARM_DESC(sema_gr_skip_ddx_wait_ms,
+vgsp_dbg_param_desc(sema_gr_skip_ddx_wait_ms,
 	"Pace skipped X/DDX kicks by sleeping this many ms in the work item before returning (default 0; e.g. 2000 keeps the client retry rate near the old timeout cadence without parking the engine)");
 
 /*
@@ -664,9 +665,9 @@ MODULE_PARM_DESC(sema_gr_skip_ddx_wait_ms,
  * wake is only correct for a launch the engine demonstrably fetched.
  */
 static bool gsp_phys_gr_ddx_notif_auth;
-module_param_named(gsp_phys_gr_ddx_notif_auth, gsp_phys_gr_ddx_notif_auth,
+vgsp_dbg_param_named(gsp_phys_gr_ddx_notif_auth, gsp_phys_gr_ddx_notif_auth,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_ddx_notif_auth,
+vgsp_dbg_param_desc(gsp_phys_gr_ddx_notif_auth,
 	"Author the DDX client's armed NvNotification after an engine-fetched no-write DDX launch with the rel_mod QMD release value (default 0 = off)");
 
 /*
@@ -681,9 +682,9 @@ MODULE_PARM_DESC(gsp_phys_gr_ddx_notif_auth,
  * Default 0 = off.
  */
 static bool gsp_phys_gr_ddx_rel_auth;
-module_param_named(gsp_phys_gr_ddx_rel_auth, gsp_phys_gr_ddx_rel_auth,
+vgsp_dbg_param_named(gsp_phys_gr_ddx_rel_auth, gsp_phys_gr_ddx_rel_auth,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_ddx_rel_auth,
+vgsp_dbg_param_desc(gsp_phys_gr_ddx_rel_auth,
 	"Author the DDX tracker release (rel_va/rel_payload) after an engine-fetched DDX launch with the rel_mod QMD release value, independent of section trust (default 0 = off)");
 
 /*
@@ -2397,15 +2398,15 @@ static inline void gsp_phys_rmcall_wait_quantum(void)
  * 0x10100000 release word).
  */
 static bool gsp_phys_rmcall_gr_rel_flush_disable = true;
-module_param_named(sema_gl_rel_flush_disable,
+vgsp_dbg_param_named(sema_gl_rel_flush_disable,
 		   gsp_phys_rmcall_gr_rel_flush_disable, bool, 0644);
-MODULE_PARM_DESC(sema_gl_rel_flush_disable,
+vgsp_dbg_param_desc(sema_gl_rel_flush_disable,
 	"Emit the 3D window release tail with FLUSH_DISABLE set (client bit 2) so the module completion semaphore is not held by the FE world-pipeline flush (default 1; 0 = legacy 0x10100000 release word)");
 
 static bool gsp_phys_rmcall_gr_rel_report_only;
-module_param_named(sema_gl_rel_report_only,
+vgsp_dbg_param_named(sema_gl_rel_report_only,
 		   gsp_phys_rmcall_gr_rel_report_only, bool, 0644);
-MODULE_PARM_DESC(sema_gl_rel_report_only,
+vgsp_dbg_param_desc(sema_gl_rel_report_only,
 	"Emit the 3D window release tail as REPORT_ONLY so it writes the module witness without waiting for the draw pipeline (default 0; A/B only - r77 measured the FE latch unchanged)");
 
 static u32 gsp_phys_rmcall_gr_3d_release_d(void)
@@ -2434,9 +2435,9 @@ static u32 gsp_phys_rmcall_gr_3d_release_d(void)
  * always drains (pack load + window). Diagnostic A/B.
  */
 static bool gsp_phys_rmcall_gr_mme_reload_win = true;
-module_param_named(sema_gl_mme_reload_win,
+vgsp_dbg_param_named(sema_gl_mme_reload_win,
 		   gsp_phys_rmcall_gr_mme_reload_win, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_reload_win,
+vgsp_dbg_param_desc(sema_gl_mme_reload_win,
 	"Re-emit the packed MME program from word 0 on a client 3D window launch / saved-window release after pack completion so the window keeps the prelude+window block shape that drains (default 1; 0 = legacy window-only replay)");
 
 /* LAUNCH_DMA: PIPELINED 1:0=1, FLUSH_ENABLE bit2, SEMAPHORE_TYPE 4:3=
@@ -5809,9 +5810,9 @@ static u64 gsp_phys_gr_last_pb_dma;
  */
 static bool gsp_phys_gr_last_nodraw;
 static bool gsp_phys_rmcall_gr_walked_release = true;
-module_param_named(sema_gl_gr_walked_release,
+vgsp_dbg_param_named(sema_gl_gr_walked_release,
 		   gsp_phys_rmcall_gr_walked_release, bool, 0644);
-MODULE_PARM_DESC(sema_gl_gr_walked_release,
+vgsp_dbg_param_desc(sema_gl_gr_walked_release,
 	 "Author the host-owned release word of a no-draw MME pack carrier once the PBDMA fetched to block end (default 1; 0 = legacy wait)");
 
 static const char *gsp_phys_pbdma_type_name(u32 t)
@@ -5955,8 +5956,8 @@ static u32 gsp_phys_mme_fast_ms = 400u;
 /* r1497: defined with the emission knob below; used by the post-launch
  * DS ESR clear. */
 static bool gsp_phys_rmcall_gr_ds_mask_clear;
-module_param_named(sema_mme_fast_ms, gsp_phys_mme_fast_ms, uint, 0644);
-MODULE_PARM_DESC(sema_mme_fast_ms,
+vgsp_dbg_param_named(sema_mme_fast_ms, gsp_phys_mme_fast_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_mme_fast_ms,
 	"Spin-sample the MME fault registers right after each GR launch doorbell for this many ms, logging every transition before the GSP-RM clears them (0 = off; default 400; read only with sema_mme_forensic=1)");
 
 /*
@@ -5968,8 +5969,8 @@ MODULE_PARM_DESC(sema_mme_fast_ms,
  * exits of a boot, exactly where the r1363 trap sat.
  */
 static u32 gsp_phys_mme_post_ms = 2000u;
-module_param_named(sema_mme_post_ms, gsp_phys_mme_post_ms, uint, 0644);
-MODULE_PARM_DESC(sema_mme_post_ms,
+vgsp_dbg_param_named(sema_mme_post_ms, gsp_phys_mme_post_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_mme_post_ms,
 	"Post-timeout MME fault-register re-spin length in ms on the first GR launch-timeout exits (0 = off; default 2000; read only with sema_mme_forensic=1)");
 
 /*
@@ -5988,8 +5989,8 @@ MODULE_PARM_DESC(sema_mme_post_ms,
  * self-cleared witness needs the gate.
  */
 static bool gsp_phys_mme_forensic;
-module_param_named(sema_mme_forensic, gsp_phys_mme_forensic, bool, 0644);
-MODULE_PARM_DESC(sema_mme_forensic,
+vgsp_dbg_param_named(sema_mme_forensic, gsp_phys_mme_forensic, bool, 0644);
+vgsp_dbg_param_desc(sema_mme_forensic,
 	"Run the blocking MME launch/post fault-register spins (default 0 = off for live launches; 1 = forensic budgets from sema_mme_fast_ms/sema_mme_post_ms)");
 
 /*
@@ -6160,9 +6161,9 @@ static void gsp_phys_ds_image_census(const char *tag, u32 h_object,
  * still degenerate". Bounded to 4 launches per boot by the callee.
  */
 static bool gsp_phys_rmcall_gr_draw_state;
-module_param_named(sema_gl_draw_state, gsp_phys_rmcall_gr_draw_state,
+vgsp_dbg_param_named(sema_gl_draw_state, gsp_phys_rmcall_gr_draw_state,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_draw_state,
+vgsp_dbg_param_desc(sema_gl_draw_state,
 	"Read the C597 method-shadow DRAW-STATE census after verbatim 3D window replays (default 0; host-only diagnostic, 4/boot)");
 static void gsp_phys_draw_state_log_at(void __iomem *bar0, u32 h_object,
 				       u64 push_va, const char *when)
@@ -6405,9 +6406,9 @@ static void gsp_phys_fecs_fast_sample(void __iomem *bar0, const char *tag,
  * with sema_gl_fe_state_probe=0.
  */
 static bool gsp_phys_gr_fe_state_probe = true;
-module_param_named(sema_gl_fe_state_probe, gsp_phys_gr_fe_state_probe, bool,
+vgsp_dbg_param_named(sema_gl_fe_state_probe, gsp_phys_gr_fe_state_probe, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_fe_state_probe,
+vgsp_dbg_param_desc(sema_gl_fe_state_probe,
 	"Read the FE drain state (GRFIFO control, FECS ctxsw FE0/1, FE decode/method state, FE semaphore state, MME macro status) at the launch begin/end samples (default 1; read-only)");
 
 /*
@@ -6422,9 +6423,9 @@ MODULE_PARM_DESC(sema_gl_fe_state_probe,
  * restarts in a clean empty state. Off by default; diagnostic A/B.
  */
 static bool gsp_phys_rmcall_gr_fifo_resync;
-module_param_named(sema_gl_grfifo_resync, gsp_phys_rmcall_gr_fifo_resync,
+vgsp_dbg_param_named(sema_gl_grfifo_resync, gsp_phys_rmcall_gr_fifo_resync,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_grfifo_resync,
+vgsp_dbg_param_desc(sema_gl_grfifo_resync,
 	"Pulse GRFIFO_CONTROL access disabled->enabled before a 3D window launch so a FIFO left with mismatched read/write credit by a context switch restarts clean (default 0; diagnostic A/B)");
 
 /*
@@ -6450,14 +6451,14 @@ MODULE_PARM_DESC(sema_gl_grfifo_resync,
  * and bounded, so a genuinely dead FE costs one wait plus a few reads.
  */
 static u32 gsp_phys_rmcall_gr_win_drain_ms;
-module_param_named(sema_gl_win_drain_ms, gsp_phys_rmcall_gr_win_drain_ms,
+vgsp_dbg_param_named(sema_gl_win_drain_ms, gsp_phys_rmcall_gr_win_drain_ms,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_win_drain_ms,
+vgsp_dbg_param_desc(sema_gl_win_drain_ms,
 	"Before a 3D window launch, wait up to this many ms for GRFIFO_STATUS (0x400504) low byte 1 (settled class) before publishing; 0 = no wait");
 static bool gsp_phys_rmcall_gr_fifo_hard;
-module_param_named(sema_gl_grfifo_hard, gsp_phys_rmcall_gr_fifo_hard,
+vgsp_dbg_param_named(sema_gl_grfifo_hard, gsp_phys_rmcall_gr_fifo_hard,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_grfifo_hard,
+vgsp_dbg_param_desc(sema_gl_grfifo_hard,
 	"When the FE FIFO is not settled, clear both GRFIFO_CONTROL access bits and re-enable ACCESS|SEMAPHORE (0x00010001) before the launch (default 0; the r76q3 pulse only toggled bit0)");
 
 static void gsp_phys_gr_fifo_resync_locked(void __iomem *bar0, u32 h_object,
@@ -13240,9 +13241,9 @@ static int gsp_phys_rmcall_golden_replay(void __iomem *bar0)
  * boot-time only.
  */
 static int gsp_phys_rmcall_pte_coh_param;
-module_param_named(gsp_phys_rmcall_pte_coh, gsp_phys_rmcall_pte_coh_param,
+vgsp_dbg_param_named(gsp_phys_rmcall_pte_coh, gsp_phys_rmcall_pte_coh_param,
 		   int, 0444);
-MODULE_PARM_DESC(gsp_phys_rmcall_pte_coh,
+vgsp_dbg_param_desc(gsp_phys_rmcall_pte_coh,
 		 "r436: sysmem leaf-PTE aperture/VOL mode: 0=0xf (aperture3+VOL, historical), 1=0xd (aperture2+VOL, r431), 2=0x5 (aperture2, non-volatile), 3=0x7 (aperture3, non-volatile)");
 
 static u64 gsp_phys_rmcall_sysmem_base_low(void)
@@ -17996,9 +17997,9 @@ static int gsp_phys_rmcall_user_lane_lane_enable(void __iomem *bar0)
  * coverage UVM itself uses on this GPU generation.
  */
 static unsigned long long gsp_phys_rmcall_vas_size_shared_param;
-module_param_named(gsp_phys_rmcall_vas_size_shared,
+vgsp_dbg_param_named(gsp_phys_rmcall_vas_size_shared,
 		   gsp_phys_rmcall_vas_size_shared_param, ullong, 0444);
-MODULE_PARM_DESC(gsp_phys_rmcall_vas_size_shared,
+vgsp_dbg_param_desc(gsp_phys_rmcall_vas_size_shared,
 	"Ladder SHARED_MANAGEMENT FERMI_VASPACE_A vaSize (0 = historical 0x200000000000 = 32 TiB, whose vaLimitInternal makes DMA_UPDATE_PDE_2 refuse windows above 32 TiB with 0x1f; 0x800000000000 = 128 TiB root-entry coverage)");
 
 static u64 gsp_phys_rmcall_vas_size_shared(void)
@@ -18968,13 +18969,13 @@ static int gsp_phys_gr_park_recover_locked(void __iomem *bar0);
  * sema_gl_publish_wait_ms bounds the wait (0 = one immediate check).
  */
 static bool gsp_phys_gr_publish_gate = true;
-module_param_named(sema_gl_publish_gate, gsp_phys_gr_publish_gate, bool, 0644);
-MODULE_PARM_DESC(sema_gl_publish_gate,
+vgsp_dbg_param_named(sema_gl_publish_gate, gsp_phys_gr_publish_gate, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_publish_gate,
 	"Wait for the PBDMA to consume a pending GPFIFO entry before publishing (default 1; 0 = r139 publisher that overwrites it)");
 static u32 gsp_phys_gr_publish_wait_ms = 100u;
-module_param_named(sema_gl_publish_wait_ms, gsp_phys_gr_publish_wait_ms, uint,
+vgsp_dbg_param_named(sema_gl_publish_wait_ms, gsp_phys_gr_publish_wait_ms, uint,
 		   0644);
-MODULE_PARM_DESC(sema_gl_publish_wait_ms,
+vgsp_dbg_param_desc(sema_gl_publish_wait_ms,
 	"Bounded wait for GP_GET to catch GP_PUT before a publish is deferred (ms, default 100)");
 /*
  * r140b: a pending entry whose owner already timed out has no future
@@ -18988,9 +18989,9 @@ MODULE_PARM_DESC(sema_gl_publish_wait_ms,
  * Default 1; sema_gl_publish_force_pending=0 restores defer-only.
  */
 static bool gsp_phys_gr_publish_force_pending = true;
-module_param_named(sema_gl_publish_force_pending,
+vgsp_dbg_param_named(sema_gl_publish_force_pending,
 		   gsp_phys_gr_publish_force_pending, bool, 0644);
-MODULE_PARM_DESC(sema_gl_publish_force_pending,
+vgsp_dbg_param_desc(sema_gl_publish_force_pending,
 	"After a bounded wait and one park recovery, force the publish with a corrective PB-fetch reset instead of deferring forever (default 1; 0 = defer-only)");
 /* One-shot: the next PB-fetch reset may move a pending pointer. */
 static bool gsp_phys_gr_pb_fetch_force;
@@ -19210,9 +19211,9 @@ static bool gsp_phys_gr_pb_dec_ready(u32 c)
  * below off (publish, fault drain and fetch reset gate as in r168).
  */
 static u32 gsp_phys_gr_pb_quiesce_us = 2000u;
-module_param_named(sema_gl_pb_quiesce_us, gsp_phys_gr_pb_quiesce_us, uint,
+vgsp_dbg_param_named(sema_gl_pb_quiesce_us, gsp_phys_gr_pb_quiesce_us, uint,
 		   0644);
-MODULE_PARM_DESC(sema_gl_pb_quiesce_us,
+vgsp_dbg_param_desc(sema_gl_pb_quiesce_us,
 	"Bounded wait (us) for the GR PBDMA decoder to go idle before a PB copy and before the doorbell; still fetching/buffering at the bound or an open method with its segment exhausted defers the publish (PB-QUIESCE-DEFER). Also requires an idle decoder for a fault drain and for any PB_FETCH write (default 2000, max 20000; 0 = no decoder checks, r168 gates)");
 
 static u64 gsp_phys_gr_pb_dec_seen[GSP_PHYS_PB_DEC_NCLS];
@@ -19328,9 +19329,9 @@ static void gsp_phys_gr_pb_dec_dump_line(void __iomem *bar0, u32 chid)
  * legacy inertial predicate.
  */
 static bool gsp_phys_gr_pb_walked_exact = true;
-module_param_named(sema_gl_pb_walked_exact, gsp_phys_gr_pb_walked_exact, bool,
+vgsp_dbg_param_named(sema_gl_pb_walked_exact, gsp_phys_gr_pb_walked_exact, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_pb_walked_exact,
+vgsp_dbg_param_desc(sema_gl_pb_walked_exact,
 	"A pending GR block counts as walked only at PB_FETCH == block end with PB_COUNT idle, HDR_SHADOW == END_PB_SEGMENT and GP_GET past the slot (default 1; 0 = legacy inertial range)");
 
 /* Has the PBDMA walked the block recorded for this GPFIFO slot? */
@@ -19444,9 +19445,9 @@ static bool gsp_phys_gr_pub_blk_for_fault(u64 fetch, u32 gpf, u64 *va,
  * Default on; sema_gl_publish_get_advance=0 restores defer-only.
  */
 static bool gsp_phys_gr_publish_get_advance = true;
-module_param_named(sema_gl_publish_get_advance,
+vgsp_dbg_param_named(sema_gl_publish_get_advance,
 		   gsp_phys_gr_publish_get_advance, bool, 0644);
-MODULE_PARM_DESC(sema_gl_publish_get_advance,
+vgsp_dbg_param_desc(sema_gl_publish_get_advance,
 	"Advance the USERD GP_GET to GP_PUT when the pending entry's block was already walked by the PBDMA (never rewrites the block; default 1)");
 
 /*
@@ -19462,9 +19463,9 @@ MODULE_PARM_DESC(sema_gl_publish_get_advance,
  * Default 1; sema_gl_publish_fault_drain=0 restores defer-only.
  */
 static bool gsp_phys_gr_publish_fault_drain = true;
-module_param_named(sema_gl_publish_fault_drain,
+vgsp_dbg_param_named(sema_gl_publish_fault_drain,
 		   gsp_phys_gr_publish_fault_drain, bool, 0644);
-MODULE_PARM_DESC(sema_gl_publish_fault_drain,
+vgsp_dbg_param_desc(sema_gl_publish_fault_drain,
 	"After a GR fault lands on the forwarded channel, advance USERD GP_GET past the now-dead pending entry and continue publishing (default 1; 0 = defer-only)");
 
 /*
@@ -19492,14 +19493,14 @@ MODULE_PARM_DESC(sema_gl_publish_fault_drain,
  * behaviour for an A/B.
  */
 static bool gsp_phys_gr_publish_mme_gate = true;
-module_param_named(sema_gl_publish_mme_gate,
+vgsp_dbg_param_named(sema_gl_publish_mme_gate,
 		   gsp_phys_gr_publish_mme_gate, bool, 0644);
-MODULE_PARM_DESC(sema_gl_publish_mme_gate,
+vgsp_dbg_param_desc(sema_gl_publish_mme_gate,
 	"Require the MME macro engine to be idle before a build rewrites the ladder PB page (default 1; 0 = r151 copy-while-busy)");
 static u32 gsp_phys_gr_publish_mme_wait_ms = 1200u;
-module_param_named(sema_gl_publish_mme_wait_ms,
+vgsp_dbg_param_named(sema_gl_publish_mme_wait_ms,
 		   gsp_phys_gr_publish_mme_wait_ms, uint, 0644);
-MODULE_PARM_DESC(sema_gl_publish_mme_wait_ms,
+vgsp_dbg_param_desc(sema_gl_publish_mme_wait_ms,
 	"Bounded wait for the MME macro engine to idle before a PB-page copy (ms, default 1200)");
 
 /* Plain read: MME_STATUS_MACRO.RUNNING (0x4044b4 bit 20). */
@@ -19520,9 +19521,9 @@ static bool gsp_phys_gr_mme_macro_running(void __iomem *bar0)
  * Default 1; 0 = recover on every deferral (r168).
  */
 static bool gsp_phys_gr_publish_park_once = true;
-module_param_named(sema_gl_publish_park_once, gsp_phys_gr_publish_park_once,
+vgsp_dbg_param_named(sema_gl_publish_park_once, gsp_phys_gr_publish_park_once,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_publish_park_once,
+vgsp_dbg_param_desc(sema_gl_publish_park_once,
 	"The publish gates run the park recovery at most once per stuck pending entry (default 1; 0 = on every deferral)");
 static u32 gsp_phys_gr_park_id_slot = ~0u;
 static u32 gsp_phys_gr_park_id_seq, gsp_phys_gr_park_id_put;
@@ -19908,8 +19909,8 @@ static void gsp_phys_gr_publish_rollback_cursors(u32 pack_off, bool pack_sa,
  * on; sema_gl_pb_verify=0 disables both.
  */
 static bool gsp_phys_gr_pb_verify = true;
-module_param_named(sema_gl_pb_verify, gsp_phys_gr_pb_verify, bool, 0644);
-MODULE_PARM_DESC(sema_gl_pb_verify,
+vgsp_dbg_param_named(sema_gl_pb_verify, gsp_phys_gr_pb_verify, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_pb_verify,
 	"Read back the PB shadow at the publish offset and compare against the emitted words, logging the first mismatch; sample PBDMA decode state at the doorbell (default 1)");
 
 static int gsp_phys_rmcall_publish_lane_locked(void __iomem *bar0,
@@ -20563,9 +20564,9 @@ static bool gsp_phys_gr_last_launch_3d;
 static bool gsp_phys_gr_3d_seen;	/* sticky: a 3D class was ever bound */
 static bool gsp_phys_gr_forward_seen;	/* sticky: a guest launch was built */
 static bool gsp_phys_rmcall_gr_probe_3d = true;
-module_param_named(sema_gr_probe_3d, gsp_phys_rmcall_gr_probe_3d, bool,
+vgsp_dbg_param_named(sema_gr_probe_3d, gsp_phys_rmcall_gr_probe_3d, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gr_probe_3d,
+vgsp_dbg_param_desc(sema_gr_probe_3d,
 	"Bind the class of the last forwarded launch for the warm-sem liveness probe (TURING_A 0xc597/subchannel 0 after a 3D window, TURING_COMPUTE_A 0xc5c0/subchannel 1 otherwise; default 1; 0 = legacy compute probe)");
 
 /*
@@ -20581,20 +20582,20 @@ MODULE_PARM_DESC(sema_gr_probe_3d,
  * run before any forwarded launch).
  */
 static bool gsp_phys_rmcall_gr_probe_skip_pre3d = true;
-module_param_named(sema_gr_probe_skip_pre3d,
+vgsp_dbg_param_named(sema_gr_probe_skip_pre3d,
 		   gsp_phys_rmcall_gr_probe_skip_pre3d, bool, 0644);
-MODULE_PARM_DESC(sema_gr_probe_skip_pre3d,
+vgsp_dbg_param_desc(sema_gr_probe_skip_pre3d,
 	"Skip the warm-sem liveness probe in the launch ladder until a forwarded 3D window has bound TURING_A (default 1; 0 = probe with TURING_COMPUTE_A as before)");
 
 static bool gsp_phys_gr_fecs_restore_en = true;
-module_param_named(sema_gr_fecs_restore, gsp_phys_gr_fecs_restore_en, bool,
+vgsp_dbg_param_named(sema_gr_fecs_restore, gsp_phys_gr_fecs_restore_en, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gr_fecs_restore,
+vgsp_dbg_param_desc(sema_gr_fecs_restore,
 	"After a bWait TSG preempt, issue the FECS WFI_RESTORE + BIND_POINTER for the parked context when FE_0 reads CONTEXT_PREEMPTED (default 1; see the r1808 measurement: both complete but FE_0 stays 0x42 while the FE FIFO is stuck)");
 
 static bool gsp_phys_gr_park_soft = true;
-module_param_named(sema_gr_park_soft, gsp_phys_gr_park_soft, bool, 0644);
-MODULE_PARM_DESC(sema_gr_park_soft,
+vgsp_dbg_param_named(sema_gr_park_soft, gsp_phys_gr_park_soft, bool, 0644);
+vgsp_dbg_param_desc(sema_gr_park_soft,
 	"Park recovery restores an already-preempted context (FE_0 CONTEXT_PREEMPTED) without preempting it again (default 1; 0 = always preempt as before)");
 
 static inline u32 gsp_phys_gr_fecs_fe0(void __iomem *bar0)
@@ -20818,9 +20819,9 @@ static int gsp_phys_gr_park_recover_locked(void __iomem *bar0)
  * preserves the pending launch. Default 1; 0 = legacy overwrite.
  */
 static bool gsp_phys_rmcall_gr_probe_skip_pending = true;
-module_param_named(gsp_phys_gr_probe_skip_pending,
+vgsp_dbg_param_named(gsp_phys_gr_probe_skip_pending,
 		   gsp_phys_rmcall_gr_probe_skip_pending, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_probe_skip_pending,
+vgsp_dbg_param_desc(gsp_phys_gr_probe_skip_pending,
 	"Skip the GR alive probe when a forwarded entry is pending (GP_PUT != GP_GET) so the probe cannot overwrite it (default 1)");
 
 static int gsp_phys_rmcall_gr_sem_push_locked(void __iomem *bar0)
@@ -22210,9 +22211,9 @@ EXPORT_SYMBOL_GPL(gsp_phys_gr_quiet_hold_active);
  * historical per-launch emission (default; runtime-writable A/B).
  */
 static bool gsp_phys_rmcall_gr_init_once_param;
-module_param_named(gsp_phys_rmcall_gr_init_once, gsp_phys_rmcall_gr_init_once_param,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_init_once, gsp_phys_rmcall_gr_init_once_param,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_init_once,
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_init_once,
 		 "r425: emit the GR compute init preamble only on the first forwarded launch (0 = every launch, default)");
 static bool gsp_phys_rmcall_gr_init_emitted;
 
@@ -22453,8 +22454,8 @@ static u32 gsp_phys_rmcall_gr_emit_acquires(u32 *p,
  * launches). Default on; A/B with gsp_phys_rmcall_gr_3d=0.
  */
 static bool gsp_phys_rmcall_gr_3d = true;
-module_param_named(gsp_phys_rmcall_gr_3d, gsp_phys_rmcall_gr_3d, bool, 0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_gr_3d,
+vgsp_dbg_param_named(gsp_phys_rmcall_gr_3d, gsp_phys_rmcall_gr_3d, bool, 0644);
+vgsp_dbg_param_desc(gsp_phys_rmcall_gr_3d,
 	"Replay a captured raw C597 method window verbatim instead of the compute prelude (default 1)");
 
 /*
@@ -22477,9 +22478,9 @@ MODULE_PARM_DESC(gsp_phys_rmcall_gr_3d,
  * Default 1; A/B with 0.
  */
 static bool gsp_phys_rmcall_gr_sdm_drop = true;
-module_param_named(sema_gl_sdm_drop, gsp_phys_rmcall_gr_sdm_drop, bool,
+vgsp_dbg_param_named(sema_gl_sdm_drop, gsp_phys_rmcall_gr_sdm_drop, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_sdm_drop,
+vgsp_dbg_param_desc(sema_gl_sdm_drop,
 	"Drop single-word SDM-type entries (SEC_OP 0/2/6) from 3D window replays, the MME prelude and the attr prelude (default 1)");
 
 /*
@@ -22491,9 +22492,9 @@ MODULE_PARM_DESC(sema_gl_sdm_drop,
  * Default 0: no allocation, no hashing and no change to the submit path.
  */
 static bool gsp_phys_gr_vidmem_bracket;
-module_param_named(sema_gl_vidmem_bracket, gsp_phys_gr_vidmem_bracket, bool,
+vgsp_dbg_param_named(sema_gl_vidmem_bracket, gsp_phys_gr_vidmem_bracket, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_vidmem_bracket,
+vgsp_dbg_param_desc(sema_gl_vidmem_bracket,
 	"Hash every vidmem page before and after a forwarded GR launch to report writes outside the sampled output pages (default 0)");
 
 /*
@@ -22511,9 +22512,9 @@ MODULE_PARM_DESC(sema_gl_vidmem_bracket,
  * Default 1; A/B with 0.
  */
 static bool gsp_phys_rmcall_gr_mme_prelude = true;
-module_param_named(sema_gl_mme_prelude, gsp_phys_rmcall_gr_mme_prelude, bool,
+vgsp_dbg_param_named(sema_gl_mme_prelude, gsp_phys_rmcall_gr_mme_prelude, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_mme_prelude,
+vgsp_dbg_param_desc(sema_gl_mme_prelude,
 	"Preplay the captured client MME context-setup runs once per capture generation ahead of the first 3D window replay (default 1)");
 
 /*
@@ -22547,9 +22548,9 @@ static const u32 gsp_phys_gr_mme_stub_code[6] = {
 	0x00000000u, 0x318c0000u, 0x318c0300u,	/* NOP tail (executed) */
 };
 static bool gsp_phys_rmcall_gr_sa_stub = true;
-module_param_named(sema_gl_mme_sa_stub, gsp_phys_rmcall_gr_sa_stub, bool,
+vgsp_dbg_param_named(sema_gl_mme_sa_stub, gsp_phys_rmcall_gr_sa_stub, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_mme_sa_stub,
+vgsp_dbg_param_desc(sema_gl_mme_sa_stub,
 	"Load a harmless end-noop stub into every MME macro slot the window calls but the captured START-ADDRESS RAM table does not cover (default 1; the r1116 0x238c lane poison class)");
 
 /*
@@ -22559,9 +22560,9 @@ MODULE_PARM_DESC(sema_gl_mme_sa_stub,
  * macro execution). Default 0; A/B knob.
  */
 static bool gsp_phys_rmcall_gr_sa_stub_all;
-module_param_named(sema_gl_mme_sa_stub_all, gsp_phys_rmcall_gr_sa_stub_all,
+vgsp_dbg_param_named(sema_gl_mme_sa_stub_all, gsp_phys_rmcall_gr_sa_stub_all,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_sa_stub_all,
+vgsp_dbg_param_desc(sema_gl_mme_sa_stub_all,
 	"Stub every macro slot the window calls, including slots the captured SA table covers (attribution knob; default 0)");
 
 static inline bool gsp_sema_gr_sa_stub_value(void)
@@ -22576,9 +22577,9 @@ static inline bool gsp_sema_gr_sa_stub_value(void)
  * the IR-boundary/ONEINC pointer-unit question.
  */
 static u32 gsp_phys_rmcall_gr_mme_stub_pc;
-module_param_named(sema_gl_mme_stub_pc, gsp_phys_rmcall_gr_mme_stub_pc, uint,
+vgsp_dbg_param_named(sema_gl_mme_stub_pc, gsp_phys_rmcall_gr_mme_stub_pc, uint,
 		   0644);
-MODULE_PARM_DESC(sema_gl_mme_stub_pc,
+vgsp_dbg_param_desc(sema_gl_mme_stub_pc,
 	"Explicit MME stub IR instruction address (0 = derive from capture ir_end; try 0xf0/0x100 for the IR-boundary A/B)");
 
 /*
@@ -22604,9 +22605,9 @@ MODULE_PARM_DESC(sema_gl_mme_stub_pc,
  * survive; the setup body cannot issue its unbound fetch.
  */
 static bool gsp_phys_rmcall_gr_mme_stub_body_only;
-module_param_named(sema_gl_mme_stub_body_only,
+vgsp_dbg_param_named(sema_gl_mme_stub_body_only,
 		   gsp_phys_rmcall_gr_mme_stub_body_only, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_stub_body_only,
+vgsp_dbg_param_desc(sema_gl_mme_stub_body_only,
 	"Point SA[0] at the packed end-noop stub while keeping the CALL(0) IMMD run (the E4 DRAW_IAB anchor) in the window (default 0; requires sema_gl_mme_prelude_pack=1)");
 
 /*
@@ -22623,9 +22624,9 @@ MODULE_PARM_DESC(sema_gl_mme_stub_body_only,
  * a store.
  */
 static u32 gsp_phys_rmcall_gr_mme_park_pc = 0xffffffffu;
-module_param_named(sema_gl_mme_park_pc, gsp_phys_rmcall_gr_mme_park_pc,
+vgsp_dbg_param_named(sema_gl_mme_park_pc, gsp_phys_rmcall_gr_mme_park_pc,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_park_pc,
+vgsp_dbg_param_desc(sema_gl_mme_park_pc,
 	"Replace the 3-word MME instruction at this IR PC (and the next one) with the packed end-noop terminator (default 0xffffffff = off)");
 
 /*
@@ -22669,9 +22670,9 @@ MODULE_PARM_DESC(sema_gl_mme_park_pc,
  * a boot where the pending-entry class is already closed.
  */
 static unsigned int gsp_phys_rmcall_gr_mme_park_body;
-module_param_named(sema_gl_mme_park_body, gsp_phys_rmcall_gr_mme_park_body,
+vgsp_dbg_param_named(sema_gl_mme_park_body, gsp_phys_rmcall_gr_mme_park_body,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_park_body,
+vgsp_dbg_param_desc(sema_gl_mme_park_body,
 	"State-complete replacement for sema_gl_mme_park_pc: 0 = end-noop stub (default), 1 = constant 0x238c write (one instruction), 2 = register-loaded slot-58 body (three instructions)");
 
 static void gsp_phys_gr_mme_park_wset(u32 w[3], unsigned int hi,
@@ -22759,9 +22760,9 @@ static u32 gsp_phys_gr_mme_park_body_build(u32 *out, u32 off, u32 mode)
  * consumes the parameters). Default 1; A/B with 0.
  */
 static bool gsp_phys_rmcall_gr_call_drop = true;
-module_param_named(sema_gl_mme_call_drop, gsp_phys_rmcall_gr_call_drop, bool,
+vgsp_dbg_param_named(sema_gl_mme_call_drop, gsp_phys_rmcall_gr_call_drop, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_mme_call_drop,
+vgsp_dbg_param_desc(sema_gl_mme_call_drop,
 	"Drop CALL_MME_MACRO/DATA runs of stubbed slots from emitted 3D windows (prevents the noop-stub parameter-port stall; default 1)");
 
 /*
@@ -22779,9 +22780,9 @@ MODULE_PARM_DESC(sema_gl_mme_call_drop,
  * shown the slot's macro emits sane methods for its caller args.
  */
 static u64 gsp_phys_rmcall_gr_keep_mask;
-module_param_named(sema_gl_mme_keep_mask, gsp_phys_rmcall_gr_keep_mask,
+vgsp_dbg_param_named(sema_gl_mme_keep_mask, gsp_phys_rmcall_gr_keep_mask,
 		   ullong, 0644);
-MODULE_PARM_DESC(sema_gl_mme_keep_mask,
+vgsp_dbg_param_desc(sema_gl_mme_keep_mask,
 	"Slots whose CALL_MME_MACRO/DATA runs are never dropped/stubbed (u64 bitmask; one slot at a time for macro re-enable)");
 
 /*
@@ -22802,9 +22803,9 @@ MODULE_PARM_DESC(sema_gl_mme_keep_mask,
  * (keep_clamp); 0 = the r1405 all-real behavior (A/B).
  */
 static bool gsp_phys_rmcall_gr_keep_clamp = true;
-module_param_named(sema_gl_mme_keep_clamp, gsp_phys_rmcall_gr_keep_clamp,
+vgsp_dbg_param_named(sema_gl_mme_keep_clamp, gsp_phys_rmcall_gr_keep_clamp,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_keep_clamp,
+vgsp_dbg_param_desc(sema_gl_mme_keep_clamp,
 	"Clamp kept slots to capture-covered slots: a keep_mask slot with no captured SA entry (or uncovered IR) is stubbed + its CALL runs dropped instead of fetching non-resident code (default 1)");
 
 static u32 gsp_phys_gr_keep_clamp_log;
@@ -22824,14 +22825,14 @@ static u32 gsp_phys_gr_keep_clamp_log;
  * gsp_phys_gr_golden_active: the knob as a bool, for the cheap sites.
  */
 static unsigned int gsp_phys_rmcall_gr_mme_golden;
-module_param_named(sema_gl_mme_golden, gsp_phys_rmcall_gr_mme_golden,
+vgsp_dbg_param_named(sema_gl_mme_golden, gsp_phys_rmcall_gr_mme_golden,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_golden,
+vgsp_dbg_param_desc(sema_gl_mme_golden,
 	"Golden MME slot overlay: serve called-but-uncaptured SA slots from the driver's own generated macro code (untracked kernel/golden-mme-tu104.h) instead of stubbing them, so CALL_MME_MACRO(DRAW_IAB etc.) runs deterministically (default 0; 1 = fill uncovered slots; 2 = force/overwrite all)");
 static unsigned int gsp_phys_rmcall_gr_mme_golden_force;
-module_param_named(sema_gl_mme_golden_force, gsp_phys_rmcall_gr_mme_golden_force,
+vgsp_dbg_param_named(sema_gl_mme_golden_force, gsp_phys_rmcall_gr_mme_golden_force,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_golden_force,
+vgsp_dbg_param_desc(sema_gl_mme_golden_force,
 	"Force the golden overlay over captured slots too (A/B for a stale capture; default 0 = fill uncovered only)");
 
 /*
@@ -22844,9 +22845,9 @@ MODULE_PARM_DESC(sema_gl_mme_golden_force,
  * execute).
  */
 static bool gsp_phys_rmcall_gr_mme_golden_only = true;
-module_param_named(sema_gl_mme_golden_only, gsp_phys_rmcall_gr_mme_golden_only,
+vgsp_dbg_param_named(sema_gl_mme_golden_only, gsp_phys_rmcall_gr_mme_golden_only,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_golden_only,
+vgsp_dbg_param_desc(sema_gl_mme_golden_only,
 	"Golden-only completion: with golden_force on, blank the packed body and stub/drop CALL runs of every slot the golden library cannot serve (default 1; 0 = current behavior)");
 
 /*
@@ -22878,9 +22879,9 @@ MODULE_PARM_DESC(sema_gl_mme_golden_only,
  * the client's. Mode 1 clamps (previous behaviour), 0 is legacy.
  */
 static unsigned int gsp_phys_rmcall_gr_mme_golden_slot_bound = 2u;
-module_param_named(sema_gl_mme_golden_slot_bound,
+vgsp_dbg_param_named(sema_gl_mme_golden_slot_bound,
 		   gsp_phys_rmcall_gr_mme_golden_slot_bound, uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_golden_slot_bound,
+vgsp_dbg_param_desc(sema_gl_mme_golden_slot_bound,
 	"Golden body preservation: 0 = legacy full-length overlay; 1 = clamp the body at the nearest captured client SA entry; 2 = skip the golden overlay for a slot whose body would cross a captured client SA entry (default 2)");
 static u32 gsp_phys_gr_golden_bound_log;
 
@@ -22936,9 +22937,9 @@ static int gsp_phys_gr_golden_slot(u32 j, u32 *entry, const u32 **words,
  * Default 0 = byte-identical legacy behaviour (A/B).
  */
 static bool gsp_phys_rmcall_gr_mme_sa_golden_fill;
-module_param_named(sema_gl_mme_sa_golden_fill,
+vgsp_dbg_param_named(sema_gl_mme_sa_golden_fill,
 		   gsp_phys_rmcall_gr_mme_sa_golden_fill, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_sa_golden_fill,
+vgsp_dbg_param_desc(sema_gl_mme_sa_golden_fill,
 	"Golden SA completion: publish a golden IR entry into the host START-ADDRESS RAM table for every golden-served slot the client capture left missing/zero, so the SA re-arm resolves CALL_MME_MACRO(j) to the golden body (default 0; A/B)");
 static u32 gsp_phys_gr_golden_fill_log;
 static u64 gsp_phys_gr_golden_fill_seen;
@@ -23053,9 +23054,9 @@ bool gsp_phys_gr_golden_ready(void)
  * legacy behaviour). Diagnostic only.
  */
 static u32 gsp_phys_rmcall_gr_mme_slot0_entry = 0xffffffffu;
-module_param_named(sema_gl_mme_slot0_entry, gsp_phys_rmcall_gr_mme_slot0_entry,
+vgsp_dbg_param_named(sema_gl_mme_slot0_entry, gsp_phys_rmcall_gr_mme_slot0_entry,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_slot0_entry,
+vgsp_dbg_param_desc(sema_gl_mme_slot0_entry,
 	"Force the MME START-ADDRESS RAM slot 0 entry to this IR instruction address (0xffffffff = off; 0x265 = golden DRAW_IAB) for the CALL(0) A/B");
 
 /*
@@ -23076,9 +23077,9 @@ MODULE_PARM_DESC(sema_gl_mme_slot0_entry,
  * WEDGE-RECOVER latch clear. Default 2048; 0 = legacy 4096 module buffer.
  */
 static u32 gsp_phys_rmcall_gr_block_cap = 2048u;
-module_param_named(sema_gl_mme_block_cap, gsp_phys_rmcall_gr_block_cap, uint,
+vgsp_dbg_param_named(sema_gl_mme_block_cap, gsp_phys_rmcall_gr_block_cap, uint,
 		   0644);
-MODULE_PARM_DESC(sema_gl_mme_block_cap,
+vgsp_dbg_param_desc(sema_gl_mme_block_cap,
 	"Max words emitted per GR launch method block (0 = 4096 module buffer; the >2048-word blocks never start on the physical engine)");
 
 /* Generation-keyed drain cursor for the split MME prelude emission. */
@@ -23147,9 +23148,9 @@ static u32 gsp_phys_gr_mme_pack_done_ch;
  * publishes the latch/completion. Anything else keeps the rewind.
  */
 static bool gsp_phys_rmcall_gr_mme_pack_regen_client = true;
-module_param_named(sema_gl_mme_pack_regen_client,
+vgsp_dbg_param_named(sema_gl_mme_pack_regen_client,
 		   gsp_phys_rmcall_gr_mme_pack_regen_client, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_pack_regen_client,
+vgsp_dbg_param_desc(sema_gl_mme_pack_regen_client,
 	"Keep a completed client-captured MME pack resident across later append-only capture generations with an unchanged client SA table (default 1; 0 = rewind/re-emit on every generation bump)");
 static u32 gsp_phys_gr_mme_pack_cap_n;
 static u64 gsp_phys_gr_mme_pack_cap_hash;
@@ -23173,9 +23174,9 @@ static u32 gsp_phys_gr_mme_client_live_gen;
  * restores the engine-global shortcut.
  */
 static bool gsp_phys_rmcall_gr_mme_rearm_any_ch;
-module_param_named(sema_gl_mme_rearm_any_ch,
+vgsp_dbg_param_named(sema_gl_mme_rearm_any_ch,
 		   gsp_phys_rmcall_gr_mme_rearm_any_ch, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_rearm_any_ch,
+vgsp_dbg_param_desc(sema_gl_mme_rearm_any_ch,
 	"Release the held CALL runs on ANY channel when the packed MME program completes (eng42 engine-global shortcut, default 0 = only the channel whose context holds the contiguous load)");
 
 /*
@@ -23234,14 +23235,14 @@ struct gsp_phys_gr_mme_carry_state {
 static struct gsp_phys_gr_mme_carry_state gsp_phys_gr_mme_carry;
 static DEFINE_SPINLOCK(gsp_phys_gr_mme_carry_lock);
 static bool gsp_phys_rmcall_gr_mme_pack_carry;
-module_param_named(sema_gl_mme_pack_carry, gsp_phys_rmcall_gr_mme_pack_carry,
+vgsp_dbg_param_named(sema_gl_mme_pack_carry, gsp_phys_rmcall_gr_mme_pack_carry,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_pack_carry,
+vgsp_dbg_param_desc(sema_gl_mme_pack_carry,
 	"Host-initiated MME pack-continuation carrier: after a partial packed-prelude part, emit the remaining (forced-golden) pack on a windowless LOAD-ONLY launch of the same beef channel when no client window arrives (default 0 = off)");
 static u32 gsp_phys_rmcall_gr_mme_pack_carry_ms = 100u;
-module_param_named(sema_gl_mme_pack_carry_ms,
+vgsp_dbg_param_named(sema_gl_mme_pack_carry_ms,
 		   gsp_phys_rmcall_gr_mme_pack_carry_ms, uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_pack_carry_ms,
+vgsp_dbg_param_desc(sema_gl_mme_pack_carry_ms,
 	"Settle delay before the host-initiated pack-continuation carrier fires (clamped 20..5000 ms; default 100)");
 /*
  * CONT 539: owner-channel pack continuation. The split pack lands on the
@@ -23253,9 +23254,9 @@ MODULE_PARM_DESC(sema_gl_mme_pack_carry_ms,
  * beef-only gate (default 0 for the A/B).
  */
 static bool gsp_phys_rmcall_gr_mme_pack_carry_client;
-module_param_named(sema_gl_mme_pack_carry_client,
+vgsp_dbg_param_named(sema_gl_mme_pack_carry_client,
 		   gsp_phys_rmcall_gr_mme_pack_carry_client, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_pack_carry_client,
+vgsp_dbg_param_desc(sema_gl_mme_pack_carry_client,
 	"Allow the pack-continuation carrier to arm/fire on the split owner channel (not only 0xbeefXXXX), still windowless LOAD-ONLY via that channel's forwarding candidate (default 0 = off)");
 
 static void gsp_phys_gr_mme_iram_gate_fail(void);
@@ -23592,14 +23593,14 @@ struct gsp_phys_gr_mme_release_state {
 static struct gsp_phys_gr_mme_release_state gsp_phys_gr_mme_release;
 static DEFINE_SPINLOCK(gsp_phys_gr_mme_release_lock);
 static bool gsp_phys_rmcall_gr_mme_pack_release;
-module_param_named(sema_gl_mme_pack_release,
+vgsp_dbg_param_named(sema_gl_mme_pack_release,
 		   gsp_phys_rmcall_gr_mme_pack_release, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_pack_release,
+vgsp_dbg_param_desc(sema_gl_mme_pack_release,
 	"Saved-window release carrier: after the packed MME program completes, re-submit the last held-call window with its CALL runs released so DRAW_IAB mac=0x22 executes (default 0 = off)");
 static u32 gsp_phys_rmcall_gr_mme_pack_release_ms = 100u;
-module_param_named(sema_gl_mme_pack_release_ms,
+vgsp_dbg_param_named(sema_gl_mme_pack_release_ms,
 		   gsp_phys_rmcall_gr_mme_pack_release_ms, uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_pack_release_ms,
+vgsp_dbg_param_desc(sema_gl_mme_pack_release_ms,
 	"Settle delay before the saved-window release carrier fires (clamped 20..5000 ms; default 100)");
 
 /*
@@ -23617,9 +23618,9 @@ MODULE_PARM_DESC(sema_gl_mme_pack_release_ms,
  * is off, and the E4 emitter runs on that replay. Default 0 (A/B).
  */
 static bool gsp_phys_rmcall_gr_mme_draw_retry;
-module_param_named(sema_gl_mme_draw_retry,
+vgsp_dbg_param_named(sema_gl_mme_draw_retry,
 		   gsp_phys_rmcall_gr_mme_draw_retry, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_retry,
+vgsp_dbg_param_desc(sema_gl_mme_draw_retry,
 	"Arm the saved-window release for a held DRAW_IAB-bearing window even when sema_gl_mme_pack_release is 0 (default 0; needs sema_gl_mme_draw_iab and a completed pack)");
 
 /*
@@ -23635,9 +23636,9 @@ MODULE_PARM_DESC(sema_gl_mme_draw_retry,
  * Default 0 (A/B).
  */
 static bool gsp_phys_rmcall_gr_mme_draw_cb;
-module_param_named(sema_gl_mme_draw_cb,
+vgsp_dbg_param_named(sema_gl_mme_draw_cb,
 		   gsp_phys_rmcall_gr_mme_draw_cb, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_cb,
+vgsp_dbg_param_desc(sema_gl_mme_draw_cb,
 	"Re-emit the engine-visible CB selector group (0x2380..0x238c) inside the synthetic DRAW_IAB block; fail closed when no translated CB state exists (default 0)");
 
 /*
@@ -23662,9 +23663,9 @@ static bool gsp_phys_gr_mme_draw_owed;
  * 0 = A/B; the release carrier itself is default off.
  */
 static bool gsp_phys_rmcall_gr_mme_release_sa_arm;
-module_param_named(sema_gl_mme_release_sa_arm,
+vgsp_dbg_param_named(sema_gl_mme_release_sa_arm,
 		   gsp_phys_rmcall_gr_mme_release_sa_arm, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_release_sa_arm,
+vgsp_dbg_param_desc(sema_gl_mme_release_sa_arm,
 	"Re-emit the START-ADDRESS RAM pairs (incl. golden slot 34 -> IR 0x265) before a saved-window release launch so CALL_MME_MACRO(34) resolves to DRAW_IAB (default 0; needs sema_gl_mme_pack_release=1)");
 
 /*
@@ -23679,9 +23680,9 @@ MODULE_PARM_DESC(sema_gl_mme_release_sa_arm,
  * the release carrier itself is default off.
  */
 static bool gsp_phys_rmcall_gr_mme_release_chain = true;
-module_param_named(sema_gl_mme_release_chain,
+vgsp_dbg_param_named(sema_gl_mme_release_chain,
 		   gsp_phys_rmcall_gr_mme_release_chain, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_release_chain,
+vgsp_dbg_param_desc(sema_gl_mme_release_chain,
 	"Run the armed saved-window release in the same forwarding slot right after a successful host pack-continuation carrier (default 1; needs sema_gl_mme_pack_release=1)");
 
 /*
@@ -23808,9 +23809,9 @@ static u32 gsp_phys_gr_mme_window_vs_fmt(const u32 *win, u32 n, u32 j,
  * large size. 0=off, 1=scan+log, 2=scan+bind.
  */
 static u32 gsp_phys_rmcall_gr_vs_autobind;
-module_param_named(sema_gl_vs_autobind, gsp_phys_rmcall_gr_vs_autobind,
+vgsp_dbg_param_named(sema_gl_vs_autobind, gsp_phys_rmcall_gr_vs_autobind,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_vs_autobind,
+vgsp_dbg_param_desc(sema_gl_vs_autobind,
 	"Scan the release launch's tracked data pages for the 24x20 B float2 vertex payload and bind VS0 to it (0=off, 1=scan+log, 2=bind; default 0)");
 
 /*
@@ -23824,9 +23825,9 @@ MODULE_PARM_DESC(sema_gl_vs_autobind,
  * was captured) to a beef window that carries none.  Default 0.
  */
 static bool gsp_phys_rmcall_gr_vs_prelude;
-module_param_named(sema_gl_vs_prelude, gsp_phys_rmcall_gr_vs_prelude,
+vgsp_dbg_param_named(sema_gl_vs_prelude, gsp_phys_rmcall_gr_vs_prelude,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_vs_prelude,
+vgsp_dbg_param_desc(sema_gl_vs_prelude,
 	"Prepend the VTG stream bind (0x1c00 pair + 0x600 size + 0x3810 CALL(2) when captured) to a replayed beef 3D window that carries none (default 0; A/B for the forced-DRAW_IAB pixel experiment)");
 
 #define GSP_PHYS_VS_STRIDE 20u
@@ -23860,9 +23861,9 @@ MODULE_PARM_DESC(sema_gl_vs_prelude,
  * fails closed and leaves the window byte-identical.
  */
 static u32 gsp_phys_rmcall_gr_mme_draw_iab;
-module_param_named(sema_gl_mme_draw_iab, gsp_phys_rmcall_gr_mme_draw_iab,
+vgsp_dbg_param_named(sema_gl_mme_draw_iab, gsp_phys_rmcall_gr_mme_draw_iab,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_iab,
+vgsp_dbg_param_desc(sema_gl_mme_draw_iab,
 	"Emit the c788 DRAW_IAB CALL(34) (ONE_INCR 0x3910, args 4/8/3/6/9/12/15/18/21/24) at an admitted beef 3D window's CALL(0) site after prepending the stream-0 bind; value = max synthetic draws per boot (0 = off; needs sema_gl_mme_golden_force/sa_golden_fill for slot 34)");
 /*
  * r78n NOCALL-SITE: the in-game GZDoom program/context push is a data-led
@@ -23888,9 +23889,9 @@ MODULE_PARM_DESC(sema_gl_mme_draw_iab,
  * Default 0: the CALL(0) site and every closed knob are untouched.
  */
 static bool gsp_phys_rmcall_gr_mme_draw_iab_nocall;
-module_param_named(sema_gl_mme_draw_iab_nocall,
+vgsp_dbg_param_named(sema_gl_mme_draw_iab_nocall,
 		   gsp_phys_rmcall_gr_mme_draw_iab_nocall, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_iab_nocall,
+vgsp_dbg_param_desc(sema_gl_mme_draw_iab_nocall,
 	"Allow the E4 synthetic DRAW_IAB on a 3D window with no CALL(0) IMMD run, appended after the client's whole window (before the host release tail) with the same VS source; default 0 = fail closed (MME-DRAW-IAB-NOCALL)");
 
 /*
@@ -23905,9 +23906,9 @@ MODULE_PARM_DESC(sema_gl_mme_draw_iab_nocall,
  * Default 1; 0 restores the pre-r79 hold-only behaviour.
  */
 static bool gsp_phys_rmcall_gr_mme_draw_exec = true;
-module_param_named(sema_gl_mme_draw_exec, gsp_phys_rmcall_gr_mme_draw_exec,
+vgsp_dbg_param_named(sema_gl_mme_draw_exec, gsp_phys_rmcall_gr_mme_draw_exec,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_exec,
+vgsp_dbg_param_desc(sema_gl_mme_draw_exec,
 	"Keep the synthetic DRAW_IAB slot-34 call in the emitted window and select it in the EXEC-CALL pass once the pack is complete (default 1; 0 = legacy hold-only)");
 
 /*
@@ -23921,9 +23922,9 @@ MODULE_PARM_DESC(sema_gl_mme_draw_exec,
  * prelude guard is unchanged.  Default 1; 0 = strict equality.
  */
 static bool gsp_phys_rmcall_gr_mme_rearm_later = true;
-module_param_named(sema_gl_mme_rearm_later, gsp_phys_rmcall_gr_mme_rearm_later,
+vgsp_dbg_param_named(sema_gl_mme_rearm_later, gsp_phys_rmcall_gr_mme_rearm_later,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_rearm_later,
+vgsp_dbg_param_desc(sema_gl_mme_rearm_later,
 	"MME-PACK-REARM accepts an earlier completed pack generation for a later client generation (default 1; 0 = strict gen match)");
 
 /*
@@ -23933,9 +23934,9 @@ MODULE_PARM_DESC(sema_gl_mme_rearm_later,
  * mac=0x22 can be attributed without a live MME probe.
  */
 static bool gsp_phys_rmcall_gr_mme_draw_res = true;
-module_param_named(sema_gl_mme_draw_res, gsp_phys_rmcall_gr_mme_draw_res,
+vgsp_dbg_param_named(sema_gl_mme_draw_res, gsp_phys_rmcall_gr_mme_draw_res,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_res,
+vgsp_dbg_param_desc(sema_gl_mme_draw_res,
 	"Log the slot-34 DRAW_IAB resolution decision (selected/resident and why) with a PASS/FAIL line (default 1)");
 
 /*
@@ -23978,9 +23979,9 @@ MODULE_PARM_DESC(sema_gl_mme_draw_res,
  * the one-shot diagnostic key for the v6 trace.
  */
 static unsigned int gsp_phys_rmcall_gr_mme_call_sel = 1;
-module_param_named(sema_gl_mme_call_sel, gsp_phys_rmcall_gr_mme_call_sel,
+vgsp_dbg_param_named(sema_gl_mme_call_sel, gsp_phys_rmcall_gr_mme_call_sel,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_call_sel,
+vgsp_dbg_param_desc(sema_gl_mme_call_sel,
 	"Released CALL body selection: 0 = legacy, 1 = execute only a captured client body and never the packed end-noop stub, 2 = also allow the packed golden slot-0 body (diagnostic), 3 = hold every CALL(0) body (default), 4 = state-gated execute (DS/CB + VS prelude + resident pack + covered client body)");
 #define GSP_PHYS_GR_MME_GZDOOM_CALL0	0x8d480e00u
 #define GSP_PHYS_GR_MME_GZDOOM_CALL0_IMM	0xd48u
@@ -23989,9 +23990,9 @@ static u32 gsp_phys_gr_mme_call_sel_log;
 static u64 gsp_phys_gr_mme_pack_hash;
 
 static bool gsp_phys_rmcall_gr_mme_draw_iab_vb;
-module_param_named(sema_gl_mme_draw_iab_vb, gsp_phys_rmcall_gr_mme_draw_iab_vb,
+vgsp_dbg_param_named(sema_gl_mme_draw_iab_vb, gsp_phys_rmcall_gr_mme_draw_iab_vb,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_iab_vb,
+vgsp_dbg_param_desc(sema_gl_mme_draw_iab_vb,
 	"Author a deterministic 24x28 B clip-space triangle list at family+0x400 and bind stream 0 to it for the synthetic DRAW_IAB (fails closed if the family page is absent, unmapped or overlapped; default 0)");
 /*
  * gl-pe: make the synthetic DRAW_IAB's vertex state self-contained.
@@ -24024,9 +24025,9 @@ MODULE_PARM_DESC(sema_gl_mme_draw_iab_vb,
  * Default 0 = the r8e block unchanged.
  */
 static bool gsp_phys_rmcall_gr_mme_draw_iab_vb_full;
-module_param_named(sema_gl_mme_draw_iab_vb_full,
+vgsp_dbg_param_named(sema_gl_mme_draw_iab_vb_full,
 		   gsp_phys_rmcall_gr_mme_draw_iab_vb_full, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_iab_vb_full,
+vgsp_dbg_param_desc(sema_gl_mme_draw_iab_vb_full,
 	"Make the synthetic DRAW_IAB vertex state self-contained: full A0..A15 bank (unused attributes INACTIVE), 64 B zero pad after the authored block and SET_VERTEX_STREAM_SUBSTITUTE (0xf84) pointed at it so out-of-bounds vertex fetches cannot fault at VA 0 (needs sema_gl_mme_draw_iab_vb=1; default 0)");
 /*
  * gl-e4trap: pin SA[34] ahead of the synthetic CALL(34).
@@ -24051,9 +24052,9 @@ MODULE_PARM_DESC(sema_gl_mme_draw_iab_vb_full,
  * retired.  Default 0 = auto (pin only on the golden-fallback path).
  */
 static bool gsp_phys_rmcall_gr_mme_draw_iab_pin;
-module_param_named(sema_gl_mme_draw_iab_pin,
+vgsp_dbg_param_named(sema_gl_mme_draw_iab_pin,
 		   gsp_phys_rmcall_gr_mme_draw_iab_pin, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_iab_pin,
+vgsp_dbg_param_desc(sema_gl_mme_draw_iab_pin,
 	"Force the SA[34] pin ahead of the synthetic DRAW_IAB as an INC 0x11c pair inside the validated block (default 0 = auto: pin only when slot 34 came from the golden library, not the client SA mask/fill)");
 /*
  * gl-contract: order the synthesized DRAW_IAB after the window's own
@@ -24073,9 +24074,9 @@ MODULE_PARM_DESC(sema_gl_mme_draw_iab_pin,
  * insertion byte-identical.
  */
 static bool gsp_phys_rmcall_gr_mme_draw_order;
-module_param_named(sema_gl_mme_draw_order, gsp_phys_rmcall_gr_mme_draw_order,
+vgsp_dbg_param_named(sema_gl_mme_draw_order, gsp_phys_rmcall_gr_mme_draw_order,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_order,
+vgsp_dbg_param_desc(sema_gl_mme_draw_order,
 	"Insert the synthetic DRAW_IAB after the window's last CALL_MME_MACRO run instead of immediately after CALL(0), so the client's CALL(57) constant load precedes the draw (default 0)");
 /*
  * gl-contract: bind the colour target inside the synthetic block.
@@ -24090,9 +24091,9 @@ MODULE_PARM_DESC(sema_gl_mme_draw_order,
  * the pair; an unencodable identity fails closed.
  */
 static bool gsp_phys_rmcall_gr_mme_draw_rt0;
-module_param_named(sema_gl_mme_draw_rt0, gsp_phys_rmcall_gr_mme_draw_rt0,
+vgsp_dbg_param_named(sema_gl_mme_draw_rt0, gsp_phys_rmcall_gr_mme_draw_rt0,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_rt0,
+vgsp_dbg_param_desc(sema_gl_mme_draw_rt0,
 	"Bind the sema_gl_rt0_target colour target (0x800 group, alias-scanned and relocated) inside the synthetic DRAW_IAB block immediately before the draw, so it cannot inherit a stale/corrupt window bind (default 0)");
 /*
  * gl-contract: replay the window's constant-buffer bind-group entry.
@@ -24106,14 +24107,14 @@ MODULE_PARM_DESC(sema_gl_mme_draw_rt0,
  * emitter fails closed rather than issue a draw with an unknown CB.
  */
 static bool gsp_phys_rmcall_gr_mme_draw_bindg;
-module_param_named(sema_gl_mme_draw_bindg, gsp_phys_rmcall_gr_mme_draw_bindg,
+vgsp_dbg_param_named(sema_gl_mme_draw_bindg, gsp_phys_rmcall_gr_mme_draw_bindg,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_bindg,
+vgsp_dbg_param_desc(sema_gl_mme_draw_bindg,
 	"Replay the window's captured BIND_GROUP_CONSTANT_BUFFER (0x2410) run inside the synthetic DRAW_IAB block before CALL(34); fail closed when the window carries none (default 0)");
 static u32 gsp_phys_rmcall_gr_mme_draw_bindg_val;
-module_param_named(sema_gl_mme_draw_bindg_val,
+vgsp_dbg_param_named(sema_gl_mme_draw_bindg_val,
 		   gsp_phys_rmcall_gr_mme_draw_bindg_val, uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_bindg_val,
+vgsp_dbg_param_desc(sema_gl_mme_draw_bindg_val,
 	"Literal BIND_GROUP_CONSTANT_BUFFER(0) value to emit when the window carries no 0x2410 run and sema_gl_mme_draw_bindg=1 (0 = fail closed; the live EGL setup window writes 0x10)");
 /*
  * gl-contract: replay the client's CALL(57) constant load inside the
@@ -24125,9 +24126,9 @@ MODULE_PARM_DESC(sema_gl_mme_draw_bindg_val,
  * before CALL(34); the load is a pure method emission (no operands).
  */
 static bool gsp_phys_rmcall_gr_mme_draw_cb_load;
-module_param_named(sema_gl_mme_draw_cb_load,
+vgsp_dbg_param_named(sema_gl_mme_draw_cb_load,
 		   gsp_phys_rmcall_gr_mme_draw_cb_load, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_draw_cb_load,
+vgsp_dbg_param_desc(sema_gl_mme_draw_cb_load,
 	"Replay the window's CALL_MME_MACRO(57) LOAD_CONSTANT_BUFFER run inside the synthetic DRAW_IAB block after the CB selector and before CALL(34), so the draw's constants are loaded even when the window call is dropped/held (default 0)");
 
 static bool gsp_phys_vs_f32_ok(u32 w)
@@ -25518,9 +25519,9 @@ static u32 gsp_phys_gr_mme_live_gen;	/* generation whose carrier executed */
  */
 static u32 gsp_phys_gr_mme_reverify_gen;
 static bool gsp_phys_rmcall_gr_mme_reverify = true;
-module_param_named(sema_gl_mme_reverify, gsp_phys_rmcall_gr_mme_reverify,
+vgsp_dbg_param_named(sema_gl_mme_reverify, gsp_phys_rmcall_gr_mme_reverify,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_reverify,
+vgsp_dbg_param_desc(sema_gl_mme_reverify,
 	"Verify (strict IRAM readback) that a completed packed MME program is still resident on the next idle 3D build and re-emit from word 0 when the context lost it (default 1; 0 = trust the completion record across recycles)");
 /*
  * r86 MME-WIPE-RECARRY: a genuine engine context wipe (WEDGE-RECOVER /
@@ -25543,9 +25544,9 @@ static u32 gsp_phys_gr_mme_pack_total_h;	/* channel that completed it */
 static u32 gsp_phys_gr_mme_pack_total_gen;	/* completion generation */
 static u64 gsp_phys_gr_mme_pack_total_push;	/* push that finalised it */
 static bool gsp_phys_rmcall_gr_mme_wipe_recarry = true;
-module_param_named(sema_gl_mme_wipe_recarry,
+vgsp_dbg_param_named(sema_gl_mme_wipe_recarry,
 		   gsp_phys_rmcall_gr_mme_wipe_recarry, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_wipe_recarry,
+vgsp_dbg_param_desc(sema_gl_mme_wipe_recarry,
 	"Re-emit the completed forced-golden packed MME program from word 0 on a windowless pack-carry launch after a context wipe (default 1; 0 = wait for a client window that carries the pack)");
 /*
  * r96 RECARRY-RECONCILE: a failed IRAM residency readback (the in-game
@@ -25562,9 +25563,9 @@ MODULE_PARM_DESC(sema_gl_mme_wipe_recarry,
  * pre-r96 cancel-only behaviour (A/B).
  */
 static bool gsp_phys_rmcall_gr_mme_gate_recarry = true;
-module_param_named(sema_gl_mme_gate_recarry,
+vgsp_dbg_param_named(sema_gl_mme_gate_recarry,
 		   gsp_phys_rmcall_gr_mme_gate_recarry, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_gate_recarry,
+vgsp_dbg_param_desc(sema_gl_mme_gate_recarry,
 	"Re-arm the golden wipe-recarry from word 0 on an IRAM-gate failure or a partial-pack owner re-register instead of cancelling the only reload mechanism (default 1; 0 = pre-r96 cancel-only)");
 /*
  * r89 CARRY-FIRST GATE (default off; r86d A/B).  The r86f change let the
@@ -25578,14 +25579,14 @@ MODULE_PARM_DESC(sema_gl_mme_gate_recarry,
  * r86f pre-emption for the A/B.
  */
 static bool gsp_phys_rmcall_gr_mme_carry_first;
-module_param_named(sema_gl_mme_carry_first,
+vgsp_dbg_param_named(sema_gl_mme_carry_first,
 		   gsp_phys_rmcall_gr_mme_carry_first, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_carry_first,
+vgsp_dbg_param_desc(sema_gl_mme_carry_first,
 	"Let the pack-continuation carrier pre-empt a queued client window while the pack is not resident (default 0 = r86d client-first rule; 1 = r86f carry-first)");
 static bool gsp_phys_rmcall_gr_mme_live_skip = true;
-module_param_named(sema_gl_mme_prelude_live_skip,
+vgsp_dbg_param_named(sema_gl_mme_prelude_live_skip,
 		   gsp_phys_rmcall_gr_mme_live_skip, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_prelude_live_skip,
+vgsp_dbg_param_desc(sema_gl_mme_prelude_live_skip,
 	"Skip the forced per-launch prelude re-emission once the generation's final part has been carried by a launch the engine executed (default 1; 0 = always re-emit, pre-CONT-103 behavior)");
 
 /*
@@ -25684,9 +25685,9 @@ bool gsp_phys_gr_mme_carry_first_enabled(void)
  * program stay. Off by default: the A/B against the trapping state.
  */
 static bool gsp_phys_rmcall_gr_mme_nop_pair;
-module_param_named(sema_gl_mme_nop_pair, gsp_phys_rmcall_gr_mme_nop_pair,
+vgsp_dbg_param_named(sema_gl_mme_nop_pair, gsp_phys_rmcall_gr_mme_nop_pair,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_nop_pair,
+vgsp_dbg_param_desc(sema_gl_mme_nop_pair,
 	"Elide program-address pair runs (0x2054/0x2094/0x2154 families) from a calls-kept 3D window (default 0; the engine traps 0x2058 on the relocated shadow operand)");
 
 /*
@@ -25713,9 +25714,9 @@ MODULE_PARM_DESC(sema_gl_mme_nop_pair,
  * 0 = legacy bytes (pass not run; held-call elision unchanged).
  */
 static bool gsp_phys_rmcall_gr_pair_chain = true;
-module_param_named(sema_gl_pair_chain, gsp_phys_rmcall_gr_pair_chain,
+vgsp_dbg_param_named(sema_gl_pair_chain, gsp_phys_rmcall_gr_pair_chain,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_pair_chain,
+vgsp_dbg_param_desc(sema_gl_pair_chain,
 	"One logical BEGIN..END chain per launch: carry the full 32-bit BEGIN data (SPLIT_MODE 30:29), insert WAIT_FOR_IDLE(0x110) drains between back-to-back normal/normal pairs, and extend pair elision to held-call windows (default 1; 0 = legacy bytes)");
 /*
  * r1465 PAIR-ORPHAN-DROP (sema_gl_pair_orphan_drop): the pair_open/split
@@ -25727,9 +25728,9 @@ MODULE_PARM_DESC(sema_gl_pair_chain,
  * the END run is elided. Default 1; 0 = legacy bytes (leak/0x1614).
  */
 static bool gsp_phys_rmcall_gr_pair_orphan_drop = true;
-module_param_named(sema_gl_pair_orphan_drop,
+vgsp_dbg_param_named(sema_gl_pair_orphan_drop,
 		   gsp_phys_rmcall_gr_pair_orphan_drop, bool, 0644);
-MODULE_PARM_DESC(sema_gl_pair_orphan_drop,
+vgsp_dbg_param_desc(sema_gl_pair_orphan_drop,
 	"Pair-state sync: roll pair_open/open_split back on dropped/held/LOAD-ONLY windows and elide orphan END runs when no pair is open (default 1; 0 = legacy bytes)");
 /*
  * SESSION 155-2: r1526's first calls-kept draw window faulted with a GR
@@ -25742,9 +25743,9 @@ MODULE_PARM_DESC(sema_gl_pair_orphan_drop,
  * (legacy bytes).
  */
 static bool gsp_phys_rmcall_gr_pair_close_entry = true;   /* PAIR-SAFE: default ON (CONT.399) */
-module_param_named(sema_gl_pair_close_entry,
+vgsp_dbg_param_named(sema_gl_pair_close_entry,
 		   gsp_phys_rmcall_gr_pair_close_entry, bool, 0644);
-MODULE_PARM_DESC(sema_gl_pair_close_entry,
+vgsp_dbg_param_desc(sema_gl_pair_close_entry,
 	"Emit an END (0x1614) for a BEGIN..END pair carried open into the window before its first run (default 0; A/B)");
 /*
  * SESSION 155 CONT 9: the synthesized SPH-BIND prelude (j0/j2/j4/j5) is
@@ -25760,9 +25761,9 @@ MODULE_PARM_DESC(sema_gl_pair_close_entry,
  * address pair (the client's own stage-1 order). Default 0 = legacy bytes.
  */
 static bool gsp_phys_rmcall_gr_sph_bind_pair_safe = true;   /* PAIR-SAFE: default ON (CONT.399) */
-module_param_named(sema_gl_sph_bind_pair_safe,
+vgsp_dbg_param_named(sema_gl_sph_bind_pair_safe,
 		   gsp_phys_rmcall_gr_sph_bind_pair_safe, bool, 0644);
-MODULE_PARM_DESC(sema_gl_sph_bind_pair_safe,
+vgsp_dbg_param_desc(sema_gl_sph_bind_pair_safe,
 	"Make the synthesized SPH-BIND prelude BEGIN/END-safe: close a carried-open pair with END(0x1614) before the prelude and emit TYPE/REGISTER_COUNT before each stage address pair (default 0; legacy bytes)");
 /*
  * SESSION 155 CONT 9 (TASK B): the window replayed for a non-tessellated,
@@ -25787,9 +25788,9 @@ MODULE_PARM_DESC(sema_gl_sph_bind_pair_safe,
  * synthesized bind (j0/j2/j4/j5; j1 is the window's own VTG record).
  */
 static u32 gsp_phys_rmcall_gr_sph_stage_disable;
-module_param_named(sema_gl_sph_stage_disable,
+vgsp_dbg_param_named(sema_gl_sph_stage_disable,
 		   gsp_phys_rmcall_gr_sph_stage_disable, uint, 0644);
-MODULE_PARM_DESC(sema_gl_sph_stage_disable,
+vgsp_dbg_param_desc(sema_gl_sph_stage_disable,
 	"Per-stage synth-bind disable mask (bit j = synth slot j: 0=VSA,1=VSB,2=TCS,3=TES,4=GS,5=PS): emit the client's SET_PIPELINE_SHADER disable record for that stage and skip its synthesized bind (default 0; legacy bytes)");
 
 /*
@@ -25806,9 +25807,9 @@ MODULE_PARM_DESC(sema_gl_sph_stage_disable,
  * relocated by the same window pass. Default 0 = legacy bytes.
  */
 static bool gsp_phys_rmcall_gr_sph_gs_img;
-module_param_named(sema_gl_sph_gs_img, gsp_phys_rmcall_gr_sph_gs_img,
+vgsp_dbg_param_named(sema_gl_sph_gs_img, gsp_phys_rmcall_gr_sph_gs_img,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_sph_gs_img,
+vgsp_dbg_param_desc(sema_gl_sph_gs_img,
 	"Bind a synthesized header-only GEOMETRY SPH to stage 4 with ENABLE=0 (family+0x780; satisfies the SPH18 GS attribute-map check; default 0)");
 
 bool gsp_phys_rmcall_gr_sph_gs_img_value(void)
@@ -25829,9 +25830,9 @@ bool gsp_phys_rmcall_gr_sph_gs_img_value(void)
  * A/B live: the sema service reads this per capture.
  */
 static u32 gsp_phys_rmcall_gr_sph_gs_maps;
-module_param_named(sema_gl_sph_gs_maps, gsp_phys_rmcall_gr_sph_gs_maps,
+vgsp_dbg_param_named(sema_gl_sph_gs_maps, gsp_phys_rmcall_gr_sph_gs_maps,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_sph_gs_maps,
+vgsp_dbg_param_desc(sema_gl_sph_gs_maps,
 	"Synth GS SPH attribute-map variant: 0=pass-through(POS+COLOR both), 1=zero maps, 2=PS-exact(POS.W/POS.XYZW), 3=IMAP POS+COLOR / OMAP POS.XYZW, 4=IMAP=prior OMAP/OMAP=PS exact, 5=mesh-dummy, 6=live-derived from the bound VTG+PS images (default 0)");
 
 u32 gsp_phys_rmcall_gr_sph_gs_maps_value(void)
@@ -25852,9 +25853,9 @@ u32 gsp_phys_rmcall_gr_sph_gs_maps_value(void)
  * Default 0 = the CONT 11 disabled/no-fastgs form.
  */
 static u32 gsp_phys_rmcall_gr_sph_gs_mode;
-module_param_named(sema_gl_sph_gs_mode, gsp_phys_rmcall_gr_sph_gs_mode,
+vgsp_dbg_param_named(sema_gl_sph_gs_mode, gsp_phys_rmcall_gr_sph_gs_mode,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_sph_gs_mode,
+vgsp_dbg_param_desc(sema_gl_sph_gs_mode,
 	"Synth GS SPH mode bits: 1=FASTGS header + SET_GS_MODE(FAST_GS)+skip-mask, 2=enable stage (0x41); 0=disabled/no-fastgs (default)");
 
 u32 gsp_phys_rmcall_gr_sph_gs_mode_value(void)
@@ -25878,9 +25879,9 @@ u32 gsp_phys_rmcall_gr_sph_gs_mode_value(void)
  * Default 0 = legacy bytes (A/B).
  */
 static bool gsp_phys_rmcall_gr_raster_pre;
-module_param_named(sema_gl_raster_prelude, gsp_phys_rmcall_gr_raster_pre,
+vgsp_dbg_param_named(sema_gl_raster_prelude, gsp_phys_rmcall_gr_raster_pre,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_raster_prelude,
+vgsp_dbg_param_desc(sema_gl_raster_prelude,
 	"Emit CT_WRITE(0..7)=0x1111 + depth/stencil/scissor disable ahead of replayed 3D windows (default 0; A/B)");
 
 /*
@@ -25896,9 +25897,9 @@ MODULE_PARM_DESC(sema_gl_raster_prelude,
  * Harmless when the state is already enabled.  Default 1; A/B with 0.
  */
 static bool gsp_phys_rmcall_gr_raster_en = 1;
-module_param_named(sema_gl_raster_enable, gsp_phys_rmcall_gr_raster_en,
+vgsp_dbg_param_named(sema_gl_raster_enable, gsp_phys_rmcall_gr_raster_en,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_raster_enable,
+vgsp_dbg_param_desc(sema_gl_raster_enable,
 	"Emit SET_RASTER_ENABLE=1 and SET_GLOBAL_RENDER_ENABLE MODE_TRUE ahead of replayed 3D windows (default 1)");
 
 /*
@@ -25916,8 +25917,8 @@ MODULE_PARM_DESC(sema_gl_raster_enable,
  * Beef-family launches only (the direct-GL replay lane). Default 0 = off.
  */
 static u32 gsp_phys_rmcall_gr_viewport;
-module_param_named(sema_gl_viewport, gsp_phys_rmcall_gr_viewport, uint, 0644);
-MODULE_PARM_DESC(sema_gl_viewport,
+vgsp_dbg_param_named(sema_gl_viewport, gsp_phys_rmcall_gr_viewport, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_viewport,
 	"Emit a full-RT viewport (0xa00..0xa14, W/H from the RT0 shadow, fallback 1920x1080) before replayed beef 3D windows; 0=off, 1=on (default 0; A/B)");
 
 /*
@@ -25937,9 +25938,9 @@ MODULE_PARM_DESC(sema_gl_viewport,
  *   bit3 0xc00 (x0=0,w=W,y0=0,h=H) + min_z=0.0/max_z=1.0 clip rect
  */
 static u32 gsp_phys_rmcall_gr_viewport_ctl;
-module_param_named(sema_gl_viewport_ctl, gsp_phys_rmcall_gr_viewport_ctl,
+vgsp_dbg_param_named(sema_gl_viewport_ctl, gsp_phys_rmcall_gr_viewport_ctl,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_viewport_ctl,
+vgsp_dbg_param_desc(sema_gl_viewport_ctl,
 	"Extra viewport controls for replayed 3D windows: bit0 0x192c SCALE_OFFSET ENABLE=1, bit1 0x1924 pixel centre, bit2 0x193c clip control, bit3 0xc00 clip rect from RT W/H (default 0 = no-op)");
 
 /*
@@ -25953,9 +25954,9 @@ MODULE_PARM_DESC(sema_gl_viewport_ctl,
  * red); the acceptance lane replays the client's captured values.
  */
 static bool gsp_phys_rmcall_gr_clear_synth;
-module_param_named(sema_gl_clear_synth, gsp_phys_rmcall_gr_clear_synth,
+vgsp_dbg_param_named(sema_gl_clear_synth, gsp_phys_rmcall_gr_clear_synth,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_clear_synth,
+vgsp_dbg_param_desc(sema_gl_clear_synth,
 	"Emit a diagnostic colour clear (0xd80..0xd8c red + 0x19d0 <- 0x3c) inside the synthetic DRAW_IAB block after the RT0 bind (default 0)");
 
 /*
@@ -25969,9 +25970,9 @@ MODULE_PARM_DESC(sema_gl_clear_synth,
  * the readback stayed black). Off = legacy windowless carrier.
  */
 static bool gsp_phys_rmcall_gr_clear_pin = true;
-module_param_named(sema_gl_clear_pin, gsp_phys_rmcall_gr_clear_pin,
+vgsp_dbg_param_named(sema_gl_clear_pin, gsp_phys_rmcall_gr_clear_pin,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_clear_pin,
+vgsp_dbg_param_desc(sema_gl_clear_pin,
 	"Pin the client's colour-clear runs (0xd80..0xd8c + 0x19d0) into a window-dropped release/LOAD-ONLY carrier so the RT stores still happen (default 1; 0 = legacy windowless carrier)");
 
 /*
@@ -25983,9 +25984,9 @@ MODULE_PARM_DESC(sema_gl_clear_pin,
  * 0 (legacy clear pin); A/B knob.
  */
 static bool gsp_phys_rmcall_gr_carrier_bare;
-module_param_named(sema_gl_mme_carrier_bare,
+vgsp_dbg_param_named(sema_gl_mme_carrier_bare,
 		   gsp_phys_rmcall_gr_carrier_bare, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_carrier_bare,
+vgsp_dbg_param_desc(sema_gl_mme_carrier_bare,
 	"Suppress window-derived CLEAR-PIN runs on load-only MME carriers (default 0; A/B for the mid-fetch poison class)");
 
 
@@ -26001,9 +26002,9 @@ MODULE_PARM_DESC(sema_gl_mme_carrier_bare,
  * legacy window (A/B probe for the engine's clear path).
  */
 static bool gsp_phys_rmcall_gr_clear_first;
-module_param_named(sema_gl_clear_first, gsp_phys_rmcall_gr_clear_first,
+vgsp_dbg_param_named(sema_gl_clear_first, gsp_phys_rmcall_gr_clear_first,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_clear_first,
+vgsp_dbg_param_desc(sema_gl_clear_first,
 	"Re-emit the client's clear runs (0xd80..0xd8c + 0x19d0) immediately after the first 0x800 target run in replayed beef 3D windows (default 0; A/B)");
 
 static u32 gsp_phys_gr_clear_first_emit(u32 *dst, const u32 *win, u32 n,
@@ -26118,9 +26119,9 @@ static u32 gsp_phys_gr_clear_runs_copy(u32 *dst, u32 cap,
  */
 static bool gsp_phys_gr_stale_write;
 static u32 gsp_phys_gr_stale_log;	/* CONT 18 */
-module_param_named(sema_gl_stale_write, gsp_phys_gr_stale_write, bool,
+vgsp_dbg_param_named(sema_gl_stale_write, gsp_phys_gr_stale_write, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_stale_write,
+vgsp_dbg_param_desc(sema_gl_stale_write,
 	"Write a copy-out page to the screen VA's current mapping when the write guard reports a migration (default 0; safe skip)");
 
 bool gsp_phys_rmcall_gr_stale_write_value(void)
@@ -26145,9 +26146,9 @@ bool gsp_phys_rmcall_gr_stale_write_value(void)
  * Default 0 = legacy bytes.
  */
 static bool gsp_phys_rmcall_gr_raster_extra;
-module_param_named(sema_gl_raster_extra, gsp_phys_rmcall_gr_raster_extra,
+vgsp_dbg_param_named(sema_gl_raster_extra, gsp_phys_rmcall_gr_raster_extra,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_raster_extra,
+vgsp_dbg_param_desc(sema_gl_raster_extra,
 	"Emit blend/alpha/cull/point/ZCULL neutral-disabled state ahead of replayed 3D windows (default 0; A/B)");
 
 bool gsp_phys_rmcall_gr_raster_extra_value(void)
@@ -26163,9 +26164,9 @@ bool gsp_phys_rmcall_gr_raster_extra_value(void)
  * 0x780). Default 0 = legacy.
  */
 static u32 gsp_phys_rmcall_gr_sph_gs_addr;
-module_param_named(sema_gl_sph_gs_addr, gsp_phys_rmcall_gr_sph_gs_addr,
+vgsp_dbg_param_named(sema_gl_sph_gs_addr, gsp_phys_rmcall_gr_sph_gs_addr,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_sph_gs_addr,
+vgsp_dbg_param_desc(sema_gl_sph_gs_addr,
 	"Synth GS SPH offset in the family page: 0=+0x780 (legacy), 1=+0xe80 (above the VTG bind)");
 
 u32 gsp_phys_rmcall_gr_sph_gs_addr_value(void)
@@ -26181,9 +26182,9 @@ u32 gsp_phys_rmcall_gr_sph_gs_addr_value(void)
  * set, the GS macro/mesh path may treat the stage specially. Default 0.
  */
 static u32 gsp_phys_rmcall_gr_sph_gs_ctx;
-module_param_named(sema_gl_sph_gs_ctx, gsp_phys_rmcall_gr_sph_gs_ctx,
+vgsp_dbg_param_named(sema_gl_sph_gs_ctx, gsp_phys_rmcall_gr_sph_gs_ctx,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_sph_gs_ctx,
+vgsp_dbg_param_desc(sema_gl_sph_gs_ctx,
 	"Extra GS context with the synth bind: bit0=SET_MESH_CONTROL(0x114c)<-0, bit1=SET_GS_MODE(0x0208)<-0 (default 0)");
 
 u32 gsp_phys_rmcall_gr_sph_gs_ctx_value(void)
@@ -26533,9 +26534,9 @@ static u32 gsp_phys_gr_pair_chain_fix(u32 *w, u32 *np, u32 cap)
  * in sema_gl_mme_keep_mask (kept = retained in the window). Default 0.
  */
 static u64 gsp_phys_rmcall_gr_nop_param_mask;
-module_param_named(sema_gl_mme_nop_param_mask, gsp_phys_rmcall_gr_nop_param_mask,
+vgsp_dbg_param_named(sema_gl_mme_nop_param_mask, gsp_phys_rmcall_gr_nop_param_mask,
 		   ullong, 0644);
-MODULE_PARM_DESC(sema_gl_mme_nop_param_mask,
+vgsp_dbg_param_desc(sema_gl_mme_nop_param_mask,
 	"Kept slots whose CALL_MME_MACRO trigger is rewritten to a plain CALL_MME_DATA port write (params conserved, macro not executed; u64 bitmask)");
 
 /*
@@ -26553,9 +26554,9 @@ MODULE_PARM_DESC(sema_gl_mme_nop_param_mask,
  * retarget behavior so the r1179 transform evidence stays reproducible.
  */
 static u64 gsp_phys_rmcall_gr_nop_drop;
-module_param_named(sema_gl_mme_nop_drop, gsp_phys_rmcall_gr_nop_drop, ullong,
+vgsp_dbg_param_named(sema_gl_mme_nop_drop, gsp_phys_rmcall_gr_nop_drop, ullong,
 		   0644);
-MODULE_PARM_DESC(sema_gl_mme_nop_drop,
+vgsp_dbg_param_desc(sema_gl_mme_nop_drop,
 	"Slots whose call runs are dropped entirely (proven-safe retire, SA[slot] stubbed) instead of retargeted to the CALL_MME_DATA port (u64 bitmask; default 0)");
 
 /*
@@ -26581,9 +26582,9 @@ MODULE_PARM_DESC(sema_gl_mme_nop_drop,
  * fix); A/B with 0 to reproduce the r1209/r1220/r1222 wedge.
  */
 static bool gsp_phys_rmcall_gr_mme_hold_calls = true;
-module_param_named(sema_gl_mme_hold_calls, gsp_phys_rmcall_gr_mme_hold_calls,
+vgsp_dbg_param_named(sema_gl_mme_hold_calls, gsp_phys_rmcall_gr_mme_hold_calls,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_hold_calls,
+vgsp_dbg_param_desc(sema_gl_mme_hold_calls,
 	"Hold (elide) window CALL_MME_MACRO/DATA runs until the MME prelude latches for the current generation+channel (default 1; 0 = legacy, real calls run against a partial prelude)");
 
 /*
@@ -26605,9 +26606,9 @@ MODULE_PARM_DESC(sema_gl_mme_hold_calls,
  * cost on the X lane can be measured without changing the proven shape.
  */
 static bool gsp_phys_rmcall_gr_mme_hold_calls_global;
-module_param_named(sema_gl_mme_hold_calls_global,
+vgsp_dbg_param_named(sema_gl_mme_hold_calls_global,
 		   gsp_phys_rmcall_gr_mme_hold_calls_global, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_hold_calls_global,
+vgsp_dbg_param_desc(sema_gl_mme_hold_calls_global,
 	"Hold every channel's CALL_MME_MACRO/DATA runs while the packed MME program is partial or has never completed (engine-global gate; default 0 = per-channel legacy)");
 
 /*
@@ -26626,9 +26627,9 @@ MODULE_PARM_DESC(sema_gl_mme_hold_calls_global,
  * Default 0 = legacy; the campaign enables it.
  */
 static bool gsp_phys_rmcall_gr_mme_hold_calls_foreign;
-module_param_named(sema_gl_mme_hold_calls_foreign,
+vgsp_dbg_param_named(sema_gl_mme_hold_calls_foreign,
 		   gsp_phys_rmcall_gr_mme_hold_calls_foreign, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_hold_calls_foreign,
+vgsp_dbg_param_desc(sema_gl_mme_hold_calls_foreign,
 	"Hold a non-owner channel's CALL_MME_MACRO/DATA runs after the pack completes (the image lives in the owner's context; default 0 = legacy)");
 
 /*
@@ -26640,9 +26641,9 @@ MODULE_PARM_DESC(sema_gl_mme_hold_calls_foreign,
  * latch + IRAM gate allow.
  */
 static bool gsp_phys_rmcall_gr_mme_hold_fe_idle = true;
-module_param_named(sema_gl_mme_hold_fe_idle,
+vgsp_dbg_param_named(sema_gl_mme_hold_fe_idle,
 		   gsp_phys_rmcall_gr_mme_hold_fe_idle, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_hold_fe_idle,
+vgsp_dbg_param_desc(sema_gl_mme_hold_fe_idle,
 	"Also hold the real CALL runs while the front-end is not settled (0x400504 != 1; default 1)");
 
 /*
@@ -26661,9 +26662,9 @@ MODULE_PARM_DESC(sema_gl_mme_hold_fe_idle,
  * Default 1; A/B with 0 reproduces the c1025 trap.
  */
 static bool gsp_phys_rmcall_gr_call0_unmapped_drop = true;
-module_param_named(sema_gl_call0_unmapped_drop,
+vgsp_dbg_param_named(sema_gl_call0_unmapped_drop,
 		   gsp_phys_rmcall_gr_call0_unmapped_drop, bool, 0644);
-MODULE_PARM_DESC(sema_gl_call0_unmapped_drop,
+vgsp_dbg_param_desc(sema_gl_call0_unmapped_drop,
 	"Elide an op-4 CALL_MME_MACRO(0) whose resolved macro body is not resident in this launch and log MME-CALL-UNMAPPED (default 1; 0 = legacy, the FE may trap)");
 
 /*
@@ -26675,9 +26676,9 @@ MODULE_PARM_DESC(sema_gl_call0_unmapped_drop,
  * with all MME registers idle). Default 1; A/B with 0.
  */
 static bool gsp_phys_rmcall_gr_mme_version = true;
-module_param_named(sema_gl_mme_version, gsp_phys_rmcall_gr_mme_version,
+vgsp_dbg_param_named(sema_gl_mme_version, gsp_phys_rmcall_gr_mme_version,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_version,
+vgsp_dbg_param_desc(sema_gl_mme_version,
 	"Emit SET_MME_VERSION=1 ahead of the replayed MME prelude (default 1; the Turing channel-init method the guest pushes once and the capture never carries)");
 
 /*
@@ -26700,9 +26701,9 @@ MODULE_PARM_DESC(sema_gl_mme_version,
  * the same launch uploaded. Default 0 (A/B; the r1337 drain behavior).
  */
 static bool gsp_phys_rmcall_gr_mme_prelude_ir_only;
-module_param_named(sema_gl_mme_prelude_ir_only,
+vgsp_dbg_param_named(sema_gl_mme_prelude_ir_only,
 		   gsp_phys_rmcall_gr_mme_prelude_ir_only, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_prelude_ir_only,
+vgsp_dbg_param_desc(sema_gl_mme_prelude_ir_only,
 	"Emit only the MME SA/IR port runs (0x114/0x118/0x11c/0x120) from the prelude drain so SA+IR fit one working-size block (default 0)");
 
 /*
@@ -26727,9 +26728,9 @@ MODULE_PARM_DESC(sema_gl_mme_prelude_ir_only,
  * the program the same launch uploaded. Default 0 (capture-order drain).
  */
 static bool gsp_phys_rmcall_gr_mme_prelude_pack;
-module_param_named(sema_gl_mme_prelude_pack,
+vgsp_dbg_param_named(sema_gl_mme_prelude_pack,
 		   gsp_phys_rmcall_gr_mme_prelude_pack, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_prelude_pack,
+vgsp_dbg_param_desc(sema_gl_mme_prelude_pack,
 	"Rebuild the MME IR as the partitioned program (each SA region from its own run) and emit it compactly with the SA table (default 0)");
 
 /* Packed IR image; indexed by IR word address (<= 0x420 in captures). */
@@ -26760,9 +26761,9 @@ static u32 gsp_phys_gr_mme_ir_pack[4096];
  * Default 0 = legacy all-pairs-then-runs.
  */
 static bool gsp_phys_rmcall_gr_mme_pack_perslot;
-module_param_named(sema_gl_mme_pack_perslot,
+vgsp_dbg_param_named(sema_gl_mme_pack_perslot,
 		   gsp_phys_rmcall_gr_mme_pack_perslot, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_pack_perslot,
+vgsp_dbg_param_desc(sema_gl_mme_pack_perslot,
 	"Emit the packed MME program in the client's per-macro shape (SA pair then its 0x114 body run, ascending entry) instead of all SA pairs then a contiguous IR stream (default 0)");
 
 /*
@@ -26772,9 +26773,9 @@ MODULE_PARM_DESC(sema_gl_mme_pack_perslot,
  * compared with the live IRAM readback.  Bounded to one dump per boot.
  */
 static bool gsp_phys_gr_mme_pack_dump;
-module_param_named(sema_gl_mme_pack_dump, gsp_phys_gr_mme_pack_dump,
+vgsp_dbg_param_named(sema_gl_mme_pack_dump, gsp_phys_gr_mme_pack_dump,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_pack_dump,
+vgsp_dbg_param_desc(sema_gl_mme_pack_dump,
 	"Dump the emitted MME pack block: SA entry groups and every 0x114 run header/pointer (default 0; one dump per boot)");
 static unsigned gsp_phys_gr_mme_pack_dump_n;
 
@@ -26787,9 +26788,9 @@ static unsigned gsp_phys_gr_mme_pack_dump_n;
  * at most 4096 words per dump.
  */
 static u32 gsp_phys_rmcall_gr_mme_blk_dump;
-module_param_named(sema_gl_mme_blk_dump, gsp_phys_rmcall_gr_mme_blk_dump,
+vgsp_dbg_param_named(sema_gl_mme_blk_dump, gsp_phys_rmcall_gr_mme_blk_dump,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_blk_dump,
+vgsp_dbg_param_desc(sema_gl_mme_blk_dump,
 	"Dump the exact emitted GR method block for the first N launches (0 = off; 4 words per line, max 4096 words)");
 
 
@@ -26805,9 +26806,9 @@ MODULE_PARM_DESC(sema_gl_mme_blk_dump,
  * golden SA entries, so the executed bodies are unchanged.
  */
 static bool gsp_phys_rmcall_gr_mme_golden_synth;
-module_param_named(sema_gl_mme_golden_synth,
+vgsp_dbg_param_named(sema_gl_mme_golden_synth,
 		   gsp_phys_rmcall_gr_mme_golden_synth, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_golden_synth,
+vgsp_dbg_param_desc(sema_gl_mme_golden_synth,
 	"Build the packed MME image from the golden library alone (2799 words, no client-capture tail) instead of the captured prelude (default 0)");
 
 /*
@@ -26817,9 +26818,9 @@ MODULE_PARM_DESC(sema_gl_mme_golden_synth,
  * sema_gl_mme_golden_synth=1 and sema_gl_mme_pack_perslot=0.
  */
 static unsigned gsp_phys_rmcall_gr_mme_ir_run_max = GSP_PHYS_GR_MME_IR_RUN_MAX;
-module_param_named(sema_gl_mme_ir_run_max,
+vgsp_dbg_param_named(sema_gl_mme_ir_run_max,
 		   gsp_phys_rmcall_gr_mme_ir_run_max, uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_ir_run_max,
+vgsp_dbg_param_desc(sema_gl_mme_ir_run_max,
 	"Maximum words per emitted 0x114 ONEINC IR run (default 192 = the stock-client per-macro shape; 3072 = one contiguous run)");
 
 /*
@@ -26833,9 +26834,9 @@ MODULE_PARM_DESC(sema_gl_mme_ir_run_max,
  * emitting launch when the pack gate does not classify it as partial).
  */
 static bool gsp_phys_rmcall_gr_mme_load_only_emit;
-module_param_named(sema_gl_mme_load_only_emit,
+vgsp_dbg_param_named(sema_gl_mme_load_only_emit,
 		   gsp_phys_rmcall_gr_mme_load_only_emit, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_load_only_emit,
+vgsp_dbg_param_desc(sema_gl_mme_load_only_emit,
 	"Drop the 3D window on every launch that emits prelude words (raw drain or pack), so the IRAM load never races the draw window (default 0)");
 
 /*
@@ -26845,9 +26846,9 @@ MODULE_PARM_DESC(sema_gl_mme_load_only_emit,
  * so a port-unit/limit artefact is distinguishable from a missing write.
  */
 static bool gsp_phys_rmcall_gr_mme_iram_scan;
-module_param_named(sema_gl_mme_iram_scan,
+vgsp_dbg_param_named(sema_gl_mme_iram_scan,
 		   gsp_phys_rmcall_gr_mme_iram_scan, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_iram_scan,
+vgsp_dbg_param_desc(sema_gl_mme_iram_scan,
 	"Read live MME IRAM at 0x232/0x240/0x250/0x260/0x265/0x270/0x364/0x3a3 with both instruction and word port bases and log the pack words (default 0)");
 
 /*
@@ -26864,9 +26865,9 @@ MODULE_PARM_DESC(sema_gl_mme_iram_scan,
  * = fail-closed (the historical behaviour).
  */
 static bool gsp_phys_rmcall_gr_mme_iram_gate_advisory;
-module_param_named(sema_gl_mme_iram_gate_advisory,
+vgsp_dbg_param_named(sema_gl_mme_iram_gate_advisory,
 		   gsp_phys_rmcall_gr_mme_iram_gate_advisory, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_iram_gate_advisory,
+vgsp_dbg_param_desc(sema_gl_mme_iram_gate_advisory,
 	"Log the IRAM-gate mismatch but treat it as a port readback artefact (return pass so live_gen promotes and the draw window runs); default 0 = fail-closed");
 
 /*
@@ -26977,14 +26978,14 @@ static bool gsp_phys_gr_mme_slot_covered(u32 m)
  * default (~0u); both params runtime-settable.
  */
 static unsigned int gsp_phys_gr_mme_irpatch_off = ~0u;
-module_param_named(sema_gl_mme_irpatch_off, gsp_phys_gr_mme_irpatch_off,
+vgsp_dbg_param_named(sema_gl_mme_irpatch_off, gsp_phys_gr_mme_irpatch_off,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_irpatch_off,
+vgsp_dbg_param_desc(sema_gl_mme_irpatch_off,
 	"IR word index in the packed MME program to override for A/B (default 4294967295 = off)");
 static unsigned int gsp_phys_gr_mme_irpatch_val;
-module_param_named(sema_gl_mme_irpatch_val, gsp_phys_gr_mme_irpatch_val,
+vgsp_dbg_param_named(sema_gl_mme_irpatch_val, gsp_phys_gr_mme_irpatch_val,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_irpatch_val,
+vgsp_dbg_param_desc(sema_gl_mme_irpatch_val,
 	"Value written at sema_gl_mme_irpatch_off in the packed MME program (default 0)");
 
 /*
@@ -27047,9 +27048,9 @@ static void gsp_phys_mme_iram_probe(void __iomem *bar0, const char *tag,
  * the calls only ever execute against a verified-resident program.
  */
 static bool gsp_phys_rmcall_gr_mme_iram_gate;
-module_param_named(sema_gl_mme_iram_gate, gsp_phys_rmcall_gr_mme_iram_gate,
+vgsp_dbg_param_named(sema_gl_mme_iram_gate, gsp_phys_rmcall_gr_mme_iram_gate,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_iram_gate,
+vgsp_dbg_param_desc(sema_gl_mme_iram_gate,
 	"Read the MME IRAM back (0x4044d0 port) and hold/re-emit the packed prelude until it reads back the packed image at the SA entries (default 0; the CONT-106 all-zero fetch)");
 
 /*
@@ -27074,15 +27075,15 @@ MODULE_PARM_DESC(sema_gl_mme_iram_gate,
  *     calls-bearing launch. Kept on; flip to 0 at runtime to isolate it.
  */
 static bool gsp_phys_rmcall_gr_mme_iram_gate_break;
-module_param_named(sema_gl_mme_iram_gate_break,
+vgsp_dbg_param_named(sema_gl_mme_iram_gate_break,
 		   gsp_phys_rmcall_gr_mme_iram_gate_break, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_iram_gate_break,
+vgsp_dbg_param_desc(sema_gl_mme_iram_gate_break,
 	"Do the IRAM-gate readback at the launch poll break (writes the debug port while the carrier is finishing; default 0 - the r1374 FIFO-fill suspect)");
 
 static bool gsp_phys_rmcall_gr_mme_iram_gate_build = true;
-module_param_named(sema_gl_mme_iram_gate_build,
+vgsp_dbg_param_named(sema_gl_mme_iram_gate_build,
 		   gsp_phys_rmcall_gr_mme_iram_gate_build, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_iram_gate_build,
+vgsp_dbg_param_desc(sema_gl_mme_iram_gate_build,
 	"Do the IRAM-gate readback in the launch builder before the doorbell (default 1; the calls-authorizing check)");
 
 /*
@@ -27105,9 +27106,9 @@ MODULE_PARM_DESC(sema_gl_mme_iram_gate_build,
  * completion carrier promotes the generation. Default 0 = legacy drop.
  */
 static bool gsp_phys_rmcall_gr_mme_partial_keep_window;
-module_param_named(sema_gl_mme_partial_keep_window,
+vgsp_dbg_param_named(sema_gl_mme_partial_keep_window,
 		   gsp_phys_rmcall_gr_mme_partial_keep_window, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_partial_keep_window,
+vgsp_dbg_param_desc(sema_gl_mme_partial_keep_window,
 	"Keep the window (calls-held) on a launch that emits only a PART of the packed MME program; only the final-part launch stays a windowless load carrier (default 0 = legacy drop-everything)");
 
 /*
@@ -27126,9 +27127,9 @@ MODULE_PARM_DESC(sema_gl_mme_partial_keep_window,
  * (A/B; enable in params for the beef lane).
  */
 static bool gsp_phys_rmcall_gr_mme_pack_keep_gen;
-module_param_named(sema_gl_mme_pack_keep_gen,
+vgsp_dbg_param_named(sema_gl_mme_pack_keep_gen,
 		   gsp_phys_rmcall_gr_mme_pack_keep_gen, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_pack_keep_gen,
+vgsp_dbg_param_desc(sema_gl_mme_pack_keep_gen,
 	"Keep the packed-part cursor across prelude-generation changes when the golden overlay is forced (deterministic image; lets a multi-part beef program complete across interleaved state captures; default 0)");
 
 /*
@@ -27150,9 +27151,9 @@ MODULE_PARM_DESC(sema_gl_mme_pack_keep_gen,
  * legacy (the re-register invalidates). A/B knob.
  */
 static bool gsp_phys_rmcall_gr_mme_keep_done_across_recycle;
-module_param_named(sema_gl_mme_keep_done_across_recycle,
+vgsp_dbg_param_named(sema_gl_mme_keep_done_across_recycle,
 		   gsp_phys_rmcall_gr_mme_keep_done_across_recycle, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_keep_done_across_recycle,
+vgsp_dbg_param_desc(sema_gl_mme_keep_done_across_recycle,
 	"Keep the MME pack completion record (pack_done_h/gen/ch) and the packed cursor across an owner channel re-register (the client recycles beef channels per fire without wiping the GR context); genuine wipes still clear. Default 0 = legacy invalidate");
 
 /*
@@ -27179,9 +27180,9 @@ MODULE_PARM_DESC(sema_gl_mme_keep_done_across_recycle,
  * Default 0 = legacy r1797 rewind; A/B knob.
  */
 static bool gsp_phys_rmcall_gr_mme_keep_partial_across_recycle;
-module_param_named(sema_gl_mme_keep_partial_across_recycle,
+vgsp_dbg_param_named(sema_gl_mme_keep_partial_across_recycle,
 		   gsp_phys_rmcall_gr_mme_keep_partial_across_recycle, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_keep_partial_across_recycle,
+vgsp_dbg_param_desc(sema_gl_mme_keep_partial_across_recycle,
 	"Keep the packed MME cursor and contiguous-load accounting for a PARTIAL pack across an owner channel re-register; the IRAM readback gate still rewinds on a hole (default 0 = r1797 rewind on every re-register)");
 
 /*
@@ -27193,9 +27194,9 @@ MODULE_PARM_DESC(sema_gl_mme_keep_partial_across_recycle,
  * restores the completion-time publication.
  */
 static bool gsp_phys_rmcall_gr_mme_live_at_complete;
-module_param_named(sema_gl_mme_live_at_complete,
+vgsp_dbg_param_named(sema_gl_mme_live_at_complete,
 		   gsp_phys_rmcall_gr_mme_live_at_complete, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_live_at_complete,
+vgsp_dbg_param_desc(sema_gl_mme_live_at_complete,
 	"Publish live_gen at the packed-program completion (contiguous-load proof) instead of waiting for the GP_GET poll/IRAM gate (default 0; r1811 A/B)");
 
 /*
@@ -27206,11 +27207,11 @@ MODULE_PARM_DESC(sema_gl_mme_live_at_complete,
  * the full lane; until the port's side effects are cleared, keep the probe
  * off by default and enable it only on a known-good boot (A/B).
  */
-module_param_named(sema_gl_mme_iram_probe, gsp_phys_rmcall_gr_mme_iram_probe,
+vgsp_dbg_param_named(sema_gl_mme_iram_probe, gsp_phys_rmcall_gr_mme_iram_probe,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_iram_probe,
+vgsp_dbg_param_desc(sema_gl_mme_iram_probe,
 	"Per-launch MME-IRAM chronology probe lines in the post-doorbell spin (writes the debug port during a live launch; default 0)");
-MODULE_PARM_DESC(sema_gl_mme_iram_probe,
+vgsp_dbg_param_desc(sema_gl_mme_iram_probe,
 	"Per-launch MME-IRAM chronology probe lines in the post-doorbell spin (writes the debug port during a live launch; default 0)");
 
 /*
@@ -27417,9 +27418,9 @@ static bool gsp_phys_gr_mme_iram_gate(void __iomem *bar0, u32 h_object,
  * window. Default 1; A/B with 0 reproduces the SPH fault.
  */
 static bool gsp_phys_rmcall_gr_sph_version = true;
-module_param_named(sema_gl_sph_version, gsp_phys_rmcall_gr_sph_version,
+vgsp_dbg_param_named(sema_gl_sph_version, gsp_phys_rmcall_gr_sph_version,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_sph_version,
+vgsp_dbg_param_desc(sema_gl_sph_version,
 	"Emit the Turing channel-init SET_SPH_VERSION/CHECK_SPH_VERSION pair (0x16a4/0x16a8 <- 0x00040004) ahead of each replayed 3D window (default 1; A/B with 0 reproduces the Shader Program Header 9/11/18 fault)");
 
 /*
@@ -27430,9 +27431,9 @@ MODULE_PARM_DESC(sema_gl_sph_version,
  * wider/older window (e.g. 0x00040003) accepts them.
  */
 static u64 gsp_phys_rmcall_gr_sph_version_val;
-module_param_named(sema_sph_version_val, gsp_phys_rmcall_gr_sph_version_val,
+vgsp_dbg_param_named(sema_sph_version_val, gsp_phys_rmcall_gr_sph_version_val,
 		   ullong, 0644);
-MODULE_PARM_DESC(sema_sph_version_val,
+vgsp_dbg_param_desc(sema_sph_version_val,
 	"Forced SET_SPH_VERSION/CHECK_SPH_VERSION value (0 = auto from the loaded blobs)");
 
 /*
@@ -27454,9 +27455,9 @@ MODULE_PARM_DESC(sema_sph_version_val,
  * Default 1; A/B with 0 restores the old behavior.
  */
 static bool gsp_phys_rmcall_gr_shader_exc = true;
-module_param_named(sema_gl_shader_exc, gsp_phys_rmcall_gr_shader_exc,
+vgsp_dbg_param_named(sema_gl_shader_exc, gsp_phys_rmcall_gr_shader_exc,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_shader_exc,
+vgsp_dbg_param_desc(sema_gl_shader_exc,
 	"Emit SET_SHADER_EXCEPTIONS (0x1528) <- 0 after SET_OBJECT like _nv3dInitChannelTuring (default 1)");
 
 /*
@@ -27475,9 +27476,9 @@ MODULE_PARM_DESC(sema_gl_shader_exc,
  * A/B with 0 restores the legacy INC pair.
  */
 static bool gsp_phys_rmcall_gr_shader_exc_immd = true;
-module_param_named(sema_gl_shader_exc_immd,
+vgsp_dbg_param_named(sema_gl_shader_exc_immd,
 		   gsp_phys_rmcall_gr_shader_exc_immd, bool, 0644);
-MODULE_PARM_DESC(sema_gl_shader_exc_immd,
+vgsp_dbg_param_desc(sema_gl_shader_exc_immd,
 	"Emit SET_SHADER_EXCEPTIONS (0x1528) in the client's immd13 form (0x8000054a, one word) instead of the legacy INC pair (default 1)");
 
 /*
@@ -27490,9 +27491,9 @@ MODULE_PARM_DESC(sema_gl_shader_exc_immd,
  * the unconditional emission.
  */
 static bool gsp_phys_rmcall_gr_shader_exc_skip = true;
-module_param_named(sema_gl_shader_exc_skip,
+vgsp_dbg_param_named(sema_gl_shader_exc_skip,
 		   gsp_phys_rmcall_gr_shader_exc_skip, bool, 0644);
-MODULE_PARM_DESC(sema_gl_shader_exc_skip,
+vgsp_dbg_param_desc(sema_gl_shader_exc_skip,
 	"Skip the emitted SET_SHADER_EXCEPTIONS when the captured window already carries a 0x1528 write (default 1)");
 
 /*
@@ -27507,9 +27508,9 @@ MODULE_PARM_DESC(sema_gl_shader_exc_skip,
  * the skip rule above. A/B with sema_gl_shader_exc_once=0.
  */
 static bool gsp_phys_rmcall_gr_shader_exc_once = true;
-module_param_named(sema_gl_shader_exc_once,
+vgsp_dbg_param_named(sema_gl_shader_exc_once,
 		   gsp_phys_rmcall_gr_shader_exc_once, bool, 0644);
-MODULE_PARM_DESC(sema_gl_shader_exc_once,
+vgsp_dbg_param_desc(sema_gl_shader_exc_once,
 	"Emit SET_SHADER_EXCEPTIONS (0x1528) only once per channel+pack generation instead of on every replayed window (default 1; 0 = legacy every-launch emission)");
 
 /*
@@ -27521,9 +27522,9 @@ MODULE_PARM_DESC(sema_gl_shader_exc_once,
  * (every SPH miss = priv-error poison + channel wedge).
  */
 static bool gsp_phys_rmcall_gr_ds_mask_clear = true;
-module_param_named(sema_ds_mask_clear, gsp_phys_rmcall_gr_ds_mask_clear,
+vgsp_dbg_param_named(sema_ds_mask_clear, gsp_phys_rmcall_gr_ds_mask_clear,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_ds_mask_clear,
+vgsp_dbg_param_desc(sema_ds_mask_clear,
 	"Clear DS_HWW_REPORT_MASK/_2 ahead of replayed 3D windows (default 1; 0 = leave the all-report mask)");
 
 /*
@@ -27534,9 +27535,9 @@ MODULE_PARM_DESC(sema_ds_mask_clear,
  * emission-site comment. Default 1; A/B with 0.
  */
 static bool gsp_phys_rmcall_gr_sph_region = true;
-module_param_named(sema_gl_sph_region, gsp_phys_rmcall_gr_sph_region,
+vgsp_dbg_param_named(sema_gl_sph_region, gsp_phys_rmcall_gr_sph_region,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_sph_region,
+vgsp_dbg_param_desc(sema_gl_sph_region,
 	"Emit the Volta+ program-region pair (SET_MME_SHADOW_SCRATCH 0x78/0x79 <- program family page) ahead of replayed 3D windows (default 1)");
 
 /*
@@ -27548,9 +27549,9 @@ MODULE_PARM_DESC(sema_gl_sph_region,
  * mismatch). Writable at runtime for a live A/B.
  */
 static u64 gsp_phys_rmcall_gr_sph_region_base;
-module_param_named(sema_sph_region_base, gsp_phys_rmcall_gr_sph_region_base,
+vgsp_dbg_param_named(sema_sph_region_base, gsp_phys_rmcall_gr_sph_region_base,
 		   ullong, 0644);
-MODULE_PARM_DESC(sema_sph_region_base,
+vgsp_dbg_param_desc(sema_sph_region_base,
 	"Program-region base override (0 = launch program family page; nonzero = explicit engine-side base)");
 
 /*
@@ -27570,9 +27571,9 @@ MODULE_PARM_DESC(sema_sph_region_base,
  * forced/auto base.
  */
 static bool gsp_phys_rmcall_gr_sph_region_bind = true;
-module_param_named(sema_gl_sph_region_bind,
+vgsp_dbg_param_named(sema_gl_sph_region_bind,
 		   gsp_phys_rmcall_gr_sph_region_bind, bool, 0644);
-MODULE_PARM_DESC(sema_gl_sph_region_bind,
+vgsp_dbg_param_desc(sema_gl_sph_region_bind,
 	"Use the first bound program's relocated shadow page as the program-region base (default 1; 0 = forced/auto base)");
 
 /*
@@ -27596,18 +27597,18 @@ MODULE_PARM_DESC(sema_gl_sph_region_bind,
  * control). Default off; live-tunable.
  */
 static bool gsp_phys_rmcall_gr_mme_seed;
-module_param_named(sema_gl_mme_seed, gsp_phys_rmcall_gr_mme_seed, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_seed,
+vgsp_dbg_param_named(sema_gl_mme_seed, gsp_phys_rmcall_gr_mme_seed, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_mme_seed,
 	"Seed MME shadow scratch 0x18 (method 0x3460) with the fixed-CB base>>8 ahead of replayed 3D windows (default 0)");
 static u32 gsp_phys_rmcall_gr_mme_seed_val;
-module_param_named(sema_gl_mme_seed_val, gsp_phys_rmcall_gr_mme_seed_val,
+vgsp_dbg_param_named(sema_gl_mme_seed_val, gsp_phys_rmcall_gr_mme_seed_val,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_seed_val,
+vgsp_dbg_param_desc(sema_gl_mme_seed_val,
 	"Explicit scratch 0x18 value (fixed CB VA>>8); 0 = use the client's captured 0x3460 write");
 static bool gsp_phys_rmcall_gr_mme_seed_xlat = true;
-module_param_named(sema_gl_mme_seed_xlat, gsp_phys_rmcall_gr_mme_seed_xlat,
+vgsp_dbg_param_named(sema_gl_mme_seed_xlat, gsp_phys_rmcall_gr_mme_seed_xlat,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_seed_xlat,
+vgsp_dbg_param_desc(sema_gl_mme_seed_xlat,
 	"Translate the seed value's page to the engine-side shadow/identity VA before emitting (default 1; 0 = raw)");
 
 /*
@@ -27621,9 +27622,9 @@ MODULE_PARM_DESC(sema_gl_mme_seed_xlat,
  * alias base, so the fetch never faults. Default 0 = legacy single page.
  */
 static bool gsp_phys_rmcall_gr_mme_cb_alias;
-module_param_named(sema_gl_mme_cb_alias, gsp_phys_rmcall_gr_mme_cb_alias,
+vgsp_dbg_param_named(sema_gl_mme_cb_alias, gsp_phys_rmcall_gr_mme_cb_alias,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_cb_alias,
+vgsp_dbg_param_desc(sema_gl_mme_cb_alias,
 	"Alias the full 7-page fixed-CB region for the seed so macro57's base+0x5000 read cannot FAULT_PTE (default 0 = single seed page)");
 
 /*
@@ -27650,42 +27651,42 @@ MODULE_PARM_DESC(sema_gl_mme_cb_alias,
  * Default off; live-tunable A/B.
  */
 static bool gsp_phys_rmcall_gr_mme_state_seed;
-module_param_named(sema_gl_mme_state_seed, gsp_phys_rmcall_gr_mme_state_seed,
+vgsp_dbg_param_named(sema_gl_mme_state_seed, gsp_phys_rmcall_gr_mme_state_seed,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_state_seed,
+vgsp_dbg_param_desc(sema_gl_mme_state_seed,
 	"Seed MME runtime state 0xD26..0xD2A (methods 0x3498..0x34a8) ahead of replayed 3D windows (default 0)");
 static u32 gsp_phys_rmcall_gr_mme_state_d26;
-module_param_named(sema_mme_state_d26, gsp_phys_rmcall_gr_mme_state_d26,
+vgsp_dbg_param_named(sema_mme_state_d26, gsp_phys_rmcall_gr_mme_state_d26,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_mme_state_d26, "Seed value for STATE 0xD26 PAGE_ALLOCATION_COUNT (method 0x3498)");
+vgsp_dbg_param_desc(sema_mme_state_d26, "Seed value for STATE 0xD26 PAGE_ALLOCATION_COUNT (method 0x3498)");
 static u32 gsp_phys_rmcall_gr_mme_state_d27;
-module_param_named(sema_mme_state_d27, gsp_phys_rmcall_gr_mme_state_d27,
+vgsp_dbg_param_named(sema_mme_state_d27, gsp_phys_rmcall_gr_mme_state_d27,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_mme_state_d27, "Seed value for STATE 0xD27 ZERO_VIEW_OFFSET (method 0x349c)");
+vgsp_dbg_param_desc(sema_mme_state_d27, "Seed value for STATE 0xD27 ZERO_VIEW_OFFSET (method 0x349c)");
 static u32 gsp_phys_rmcall_gr_mme_state_d28;
-module_param_named(sema_mme_state_d28, gsp_phys_rmcall_gr_mme_state_d28,
+vgsp_dbg_param_named(sema_mme_state_d28, gsp_phys_rmcall_gr_mme_state_d28,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_mme_state_d28, "Seed value for STATE 0xD28 LAST_UPDATED_CB_SELECTOR_B_C (method 0x34a0)");
+vgsp_dbg_param_desc(sema_mme_state_d28, "Seed value for STATE 0xD28 LAST_UPDATED_CB_SELECTOR_B_C (method 0x34a0)");
 static u32 gsp_phys_rmcall_gr_mme_state_d29;
-module_param_named(sema_mme_state_d29, gsp_phys_rmcall_gr_mme_state_d29,
+vgsp_dbg_param_named(sema_mme_state_d29, gsp_phys_rmcall_gr_mme_state_d29,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_mme_state_d29, "Seed value for STATE 0xD29 LOAD_CONSTANT_BUFFER_OFFSET (method 0x34a4)");
+vgsp_dbg_param_desc(sema_mme_state_d29, "Seed value for STATE 0xD29 LOAD_CONSTANT_BUFFER_OFFSET (method 0x34a4)");
 static u32 gsp_phys_rmcall_gr_mme_state_d2a;
-module_param_named(sema_mme_state_d2a, gsp_phys_rmcall_gr_mme_state_d2a,
+vgsp_dbg_param_named(sema_mme_state_d2a, gsp_phys_rmcall_gr_mme_state_d2a,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_mme_state_d2a, "Seed value for STATE 0xD2A LAST_UPDATED_LOAD_CONSTANT_BUFFER_OFFSET (method 0x34a8)");
+vgsp_dbg_param_desc(sema_mme_state_d2a, "Seed value for STATE 0xD2A LAST_UPDATED_LOAD_CONSTANT_BUFFER_OFFSET (method 0x34a8)");
 static u32 gsp_phys_rmcall_gr_mme_state_d19;
-module_param_named(sema_mme_state_d19, gsp_phys_rmcall_gr_mme_state_d19,
+vgsp_dbg_param_named(sema_mme_state_d19, gsp_phys_rmcall_gr_mme_state_d19,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_mme_state_d19, "Seed value for STATE 0xD19 CONSTANT_BUFFER_SELECTOR_B_C (method 0x3464, CB VA>>8); 0 = use the client's captured 0x3464 write");
+vgsp_dbg_param_desc(sema_mme_state_d19, "Seed value for STATE 0xD19 CONSTANT_BUFFER_SELECTOR_B_C (method 0x3464, CB VA>>8); 0 = use the client's captured 0x3464 write");
 static u32 gsp_phys_rmcall_gr_mme_state_d24;
-module_param_named(sema_mme_state_d24, gsp_phys_rmcall_gr_mme_state_d24,
+vgsp_dbg_param_named(sema_mme_state_d24, gsp_phys_rmcall_gr_mme_state_d24,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_mme_state_d24, "Seed value for STATE 0xD24 slow-path input (method 0x3490); 0 = use the client's captured 0x3490 write");
+vgsp_dbg_param_desc(sema_mme_state_d24, "Seed value for STATE 0xD24 slow-path input (method 0x3490); 0 = use the client's captured 0x3490 write");
 static u32 gsp_phys_rmcall_gr_mme_state_d25;
-module_param_named(sema_mme_state_d25, gsp_phys_rmcall_gr_mme_state_d25,
+vgsp_dbg_param_named(sema_mme_state_d25, gsp_phys_rmcall_gr_mme_state_d25,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_mme_state_d25, "Seed value for STATE 0xD25 BUG2548370_CONSTANT_BUFFER_SELECTOR_A / CB size (method 0x3494); 0 = use the client's captured 0x3494 write");
+vgsp_dbg_param_desc(sema_mme_state_d25, "Seed value for STATE 0xD25 BUG2548370_CONSTANT_BUFFER_SELECTOR_A / CB size (method 0x3494); 0 = use the client's captured 0x3494 write");
 
 /*
  * SESSION 155-CONT-5: engine-visible constant-buffer selector seed.
@@ -27710,9 +27711,9 @@ MODULE_PARM_DESC(sema_mme_state_d25, "Seed value for STATE 0xD25 BUG2548370_CONS
  * sema_gl_mme_state_seed; legacy bytes unchanged when off.
  */
 static bool gsp_phys_rmcall_gr_mme_selector_seed;
-module_param_named(sema_gl_mme_selector_seed,
+vgsp_dbg_param_named(sema_gl_mme_selector_seed,
 		   gsp_phys_rmcall_gr_mme_selector_seed, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_selector_seed,
+vgsp_dbg_param_desc(sema_gl_mme_selector_seed,
 	"Emit SET_CONSTANT_BUFFER_SELECTOR_A/B/C + LOAD_CONSTANT_BUFFER_OFFSET (0x2380..0x238c) from the fixed-CB scratch ahead of replayed 3D windows (default 0; requires sema_gl_mme_state_seed)");
 
 /*
@@ -27741,13 +27742,13 @@ MODULE_PARM_DESC(sema_gl_mme_selector_seed,
  * order is selector -> offset -> (window) load.  Default 0 = strict no-op.
  */
 static bool gsp_phys_rmcall_gr_mme_cb_state;
-module_param_named(sema_gl_mme_cb_state,
+vgsp_dbg_param_named(sema_gl_mme_cb_state,
 		   gsp_phys_rmcall_gr_mme_cb_state, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_cb_state,
+vgsp_dbg_param_desc(sema_gl_mme_cb_state,
 	"Emit the complete engine-visible constant-buffer state (d19/d25/d26/d27/d28/d29/d2a + methods 0x2380..0x238c) ahead of a window whose CALL(57) has no preceding macro 0 (default 0)");
 static uint gsp_phys_gr_mme_cb_off;
-module_param_named(sema_gl_mme_cb_off, gsp_phys_gr_mme_cb_off, uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_cb_off,
+vgsp_dbg_param_named(sema_gl_mme_cb_off, gsp_phys_gr_mme_cb_off, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_mme_cb_off,
 	"CALL(0) fixed-constant byte offset for sema_gl_mme_cb_state: imm << 2 (gl7/gl8 imm=0xd48 -> 0x3520)");
 
 /*
@@ -27766,9 +27767,9 @@ MODULE_PARM_DESC(sema_gl_mme_cb_off,
  * run, and the poison never happens.  Default 0 = legacy behaviour.
  */
 static bool gsp_phys_rmcall_gr_mme_call57_guard;
-module_param_named(sema_gl_mme_call57_guard,
+vgsp_dbg_param_named(sema_gl_mme_call57_guard,
 		   gsp_phys_rmcall_gr_mme_call57_guard, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_call57_guard,
+vgsp_dbg_param_desc(sema_gl_mme_call57_guard,
 	"Hold the window's CALL_MME_MACRO(57) run when no constant-buffer state was emitted this launch (fail-closed against the 0x2390 -> badf1201 poison; default 0)");
 
 /*
@@ -27786,9 +27787,9 @@ MODULE_PARM_DESC(sema_gl_mme_call57_guard,
  * held across the chunks (hold_calls + the FE-idle witness). Default 0.
  */
 static bool gsp_phys_rmcall_gr_mme_pack_split = true;
-module_param_named(sema_gl_mme_pack_split, gsp_phys_rmcall_gr_mme_pack_split,
+vgsp_dbg_param_named(sema_gl_mme_pack_split, gsp_phys_rmcall_gr_mme_pack_split,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_pack_split,
+vgsp_dbg_param_desc(sema_gl_mme_pack_split,
 	"Split the packed MME prelude (SA table + IR chunks) across launches when it exceeds the block cap (default 1; 0 = all-or-nothing CONT-99b pack)");
 
 /*
@@ -27797,9 +27798,9 @@ MODULE_PARM_DESC(sema_gl_mme_pack_split,
  * Default 0 (A/B; the DS snapshot registers share the legacy pair's names).
  */
 static bool gsp_phys_rmcall_gr_sph_region_legacy;
-module_param_named(sema_sph_region_legacy, gsp_phys_rmcall_gr_sph_region_legacy,
+vgsp_dbg_param_named(sema_sph_region_legacy, gsp_phys_rmcall_gr_sph_region_legacy,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_sph_region_legacy,
+vgsp_dbg_param_desc(sema_sph_region_legacy,
 	"Also emit the legacy SET_PROGRAM_REGION_A/B (0x1608/0x160c) pair with the same base (default 0)");
 
 /*
@@ -27820,14 +27821,14 @@ MODULE_PARM_DESC(sema_sph_region_legacy,
  * (the family layout is the client's). Default 1; A/B with 0.
  */
 static bool gsp_phys_rmcall_gr_sph_bind = true;
-module_param_named(sema_gl_sph_bind, gsp_phys_rmcall_gr_sph_bind, bool, 0644);
-MODULE_PARM_DESC(sema_gl_sph_bind,
+vgsp_dbg_param_named(sema_gl_sph_bind, gsp_phys_rmcall_gr_sph_bind, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_sph_bind,
 	"Emit the client's missing TESS_CONTROL (j=2) and PIXEL (j=5) pipeline program binds ahead of replayed 3D windows (program-family page of the window's prog VA; default 1)");
 
 static u32 gsp_phys_rmcall_gr_sph_bind_mask;	/* bit j = synth slot j */
-module_param_named(sema_sph_bind_mask, gsp_phys_rmcall_gr_sph_bind_mask,
+vgsp_dbg_param_named(sema_sph_bind_mask, gsp_phys_rmcall_gr_sph_bind_mask,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_sph_bind_mask,
+vgsp_dbg_param_desc(sema_sph_bind_mask,
 	"Synth SPH-BIND slot mask (bit j = slot j; 0x20 = PS only, 0x01/0x10 = VSA/GS VTG image, 0x25 = VSA+PS) used when sema_gl_sph_bind=0");
 
 /*
@@ -27841,9 +27842,9 @@ MODULE_PARM_DESC(sema_sph_bind_mask,
  * until a real VTG SPH is authored at an engine-visible VA; A/B with 1.
  */
 static bool gsp_phys_rmcall_gr_sph_vtg600;
-module_param_named(sema_gl_sph_vtg600, gsp_phys_rmcall_gr_sph_vtg600,
+vgsp_dbg_param_named(sema_gl_sph_vtg600, gsp_phys_rmcall_gr_sph_vtg600,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_sph_vtg600,
+vgsp_dbg_param_desc(sema_gl_sph_vtg600,
 	"Bind the synthesized VSA/GS (j0/j4) stages to family+0x600 instead of the historical family+0x900 page (default 0: the live +0x600 alias shadow is SASS and poisons the DS)");
 
 /*
@@ -27854,9 +27855,9 @@ MODULE_PARM_DESC(sema_gl_sph_vtg600,
  * same-boot A/B says otherwise.
  */
 static bool gsp_phys_rmcall_gr_sph_vtg_j1;
-module_param_named(sema_gl_sph_vtg_j1, gsp_phys_rmcall_gr_sph_vtg_j1,
+vgsp_dbg_param_named(sema_gl_sph_vtg_j1, gsp_phys_rmcall_gr_sph_vtg_j1,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_sph_vtg_j1,
+vgsp_dbg_param_desc(sema_gl_sph_vtg_j1,
 	"Also point the window's own slot-1 (VTG) bind at family+0x600 instead of the client's captured bind (default 0; c718 poison A/B)");
 
 /*
@@ -27876,9 +27877,9 @@ MODULE_PARM_DESC(sema_gl_sph_vtg_j1,
  * destination. A/B with 0 (legacy +0x900 zero page / +0x600 selection).
  */
 static bool gsp_phys_rmcall_gr_sph_vtg_auth = true;
-module_param_named(sema_gl_sph_vtg_auth, gsp_phys_rmcall_gr_sph_vtg_auth,
+vgsp_dbg_param_named(sema_gl_sph_vtg_auth, gsp_phys_rmcall_gr_sph_vtg_auth,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_sph_vtg_auth,
+vgsp_dbg_param_desc(sema_gl_sph_vtg_auth,
 	"Author the client's live VTG SPH image at family+0x900 and bind the synthesized VSA (j0) and window VSB (j1) there (default 1)");
 
 /*
@@ -27893,9 +27894,9 @@ MODULE_PARM_DESC(sema_gl_sph_vtg_auth,
  * is never overwritten. Default 0 = A/B (the campaign enables it).
  */
 static bool gsp_phys_rmcall_gr_sph_ps_auth;
-module_param_named(sema_gl_sph_ps_auth, gsp_phys_rmcall_gr_sph_ps_auth,
+vgsp_dbg_param_named(sema_gl_sph_ps_auth, gsp_phys_rmcall_gr_sph_ps_auth,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_sph_ps_auth,
+vgsp_dbg_param_desc(sema_gl_sph_ps_auth,
 	"Author the client's published PIXEL SPH image at family+0x0 (the j=5 bind VA) when the page holds no PS header; default 0");
 
 bool gsp_phys_rmcall_gr_sph_bind_value(void)
@@ -28176,9 +28177,9 @@ static const u32 gsp_phys_gr_rt0_bind_ext[GSP_PHYS_GR_RT0_BIND_EXT_WORDS] = {
 };
 
 static bool gsp_phys_rmcall_gr_rt0_third_dim;
-module_param_named(sema_gl_rt0_third_dim,
+vgsp_dbg_param_named(sema_gl_rt0_third_dim,
 		   gsp_phys_rmcall_gr_rt0_third_dim, bool, 0644);
-MODULE_PARM_DESC(sema_gl_rt0_third_dim,
+vgsp_dbg_param_desc(sema_gl_rt0_third_dim,
 	"Extend the synthesized RT0 bind with SET_COLOR_TARGET_THIRD_DIMENSION(0)=1 and ARRAY_PITCH(0)=0 (0x818/0x81c) so DRAW_INDEX_BUFFER does not raise class error 0xd2 (default 0)");
 
 /*
@@ -28196,31 +28197,31 @@ MODULE_PARM_DESC(sema_gl_rt0_third_dim,
  * Default 0 is a strict no-op.
  */
 static int gsp_phys_rmcall_gr_rt0_synth;
-module_param_named(sema_gl_rt0_synth, gsp_phys_rmcall_gr_rt0_synth, int,
+vgsp_dbg_param_named(sema_gl_rt0_synth, gsp_phys_rmcall_gr_rt0_synth, int,
 		   0644);
-MODULE_PARM_DESC(sema_gl_rt0_synth,
+vgsp_dbg_param_desc(sema_gl_rt0_synth,
 	"Emit a synthesized RT0 bind (0x800..0x81c + SET_CT_SELECT 0x121c) ahead of the first CALL run when neither the window nor the SURF prelude provides a colour target (default 0; requires sema_gl_rt0_target/w/h)");
 static u64 gsp_phys_gr_rt0_target;
-module_param_named(sema_gl_rt0_target, gsp_phys_gr_rt0_target, ullong, 0644);
-MODULE_PARM_DESC(sema_gl_rt0_target,
+vgsp_dbg_param_named(sema_gl_rt0_target, gsp_phys_gr_rt0_target, ullong, 0644);
+vgsp_dbg_param_desc(sema_gl_rt0_target,
 	"Guest GPU VA of the synthesized RT0 surface (the shim FBO colour renderbuffer is 0x120217000 in the st1 evidence); relocated to the engine alias before emission");
 static uint gsp_phys_gr_rt0_w = 640;
-module_param_named(sema_gl_rt0_w, gsp_phys_gr_rt0_w, uint, 0644);
-MODULE_PARM_DESC(sema_gl_rt0_w, "Synthesized RT0 surface width (default 640)");
+vgsp_dbg_param_named(sema_gl_rt0_w, gsp_phys_gr_rt0_w, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_rt0_w, "Synthesized RT0 surface width (default 640)");
 static uint gsp_phys_gr_rt0_h = 480;
-module_param_named(sema_gl_rt0_h, gsp_phys_gr_rt0_h, uint, 0644);
-MODULE_PARM_DESC(sema_gl_rt0_h, "Synthesized RT0 surface height (default 480)");
+vgsp_dbg_param_named(sema_gl_rt0_h, gsp_phys_gr_rt0_h, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_rt0_h, "Synthesized RT0 surface height (default 480)");
 static uint gsp_phys_gr_rt0_fmt = 0xd5;
-module_param_named(sema_gl_rt0_fmt, gsp_phys_gr_rt0_fmt, uint, 0644);
-MODULE_PARM_DESC(sema_gl_rt0_fmt,
+vgsp_dbg_param_named(sema_gl_rt0_fmt, gsp_phys_gr_rt0_fmt, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_rt0_fmt,
 	"C597 format of the synthesized RT0 surface (default 0xd5 A8B8G8R8; use 0xe6 for X8R8G8B8)");
 static uint gsp_phys_gr_rt0_mem = 0x40;
-module_param_named(sema_gl_rt0_mem, gsp_phys_gr_rt0_mem, uint, 0644);
-MODULE_PARM_DESC(sema_gl_rt0_mem,
+vgsp_dbg_param_named(sema_gl_rt0_mem, gsp_phys_gr_rt0_mem, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_rt0_mem,
 	"C597 SET_COLOR_TARGET_MEMORY value (default 0x40: blocklinear, 4-GOB block height)");
 static bool gsp_phys_gr_rt0_td = true;
-module_param_named(sema_gl_rt0_td, gsp_phys_gr_rt0_td, bool, 0644);
-MODULE_PARM_DESC(sema_gl_rt0_td,
+vgsp_dbg_param_named(sema_gl_rt0_td, gsp_phys_gr_rt0_td, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_rt0_td,
 	"Emit the 8-method RT0 group (0x818 THIRD_DIMENSION=1, 0x81c ARRAY_PITCH=0) instead of the 6-method form (default 1)");
 
 /*
@@ -28244,21 +28245,21 @@ bool gsp_phys_gr_rt0_synth_ready(void)
 
 
 static int gsp_phys_rmcall_gr_rt0_bind;
-module_param_named(sema_gl_rt0_bind, gsp_phys_rmcall_gr_rt0_bind, int,
+vgsp_dbg_param_named(sema_gl_rt0_bind, gsp_phys_rmcall_gr_rt0_bind, int,
 		   0644);
-MODULE_PARM_DESC(sema_gl_rt0_bind,
+vgsp_dbg_param_desc(sema_gl_rt0_bind,
 	"Insert the missing RT0 colour-target bind and count-2 SET_CT_SELECT ahead of a replayed window's first 0x840 (RT1) run when the window does not bind 0x800 and carries a CALL run (non-draw windows are left unchanged; default 0 = off)");
 
 static int gsp_phys_rmcall_gr_vp_prelude;
-module_param_named(sema_gl_vp_prelude, gsp_phys_rmcall_gr_vp_prelude,
+vgsp_dbg_param_named(sema_gl_vp_prelude, gsp_phys_rmcall_gr_vp_prelude,
 		   int, 0644);
-MODULE_PARM_DESC(sema_gl_vp_prelude,
+vgsp_dbg_param_desc(sema_gl_vp_prelude,
 	"Synthesize the missing viewport state ahead of replayed 3D windows (0 = off (default); 1 = scale/offset; 2 = + pixel centre and clip control; 3 = + clip rect; 4 = same clip rect with the verified pixel-unit encoding; 5 = driver viewport macro CALL(33) 0x3908 + appended state; 6 = raw mode-5 state without the CALL; 7 = mode-6 encoding for the client window viewport 800x600 at 0,0)");
 
 static int gsp_phys_rmcall_gr_vp_prelude_pos = 1;
-module_param_named(sema_gl_vp_prelude_pos, gsp_phys_rmcall_gr_vp_prelude_pos,
+vgsp_dbg_param_named(sema_gl_vp_prelude_pos, gsp_phys_rmcall_gr_vp_prelude_pos,
 		   int, 0644);
-MODULE_PARM_DESC(sema_gl_vp_prelude_pos,
+vgsp_dbg_param_desc(sema_gl_vp_prelude_pos,
 	"Insertion point of the synthesized viewport prelude in a replayed 3D window (0 = window head (legacy); 1 = before the first CALL run 0x3800..0x39fc, after the state binds (default); 2 = before the first 0x3910 run); pos 1/2 leave a window without the requested run unchanged (non-draw window), only 0 inserts without a CALL run)");
 
 /*
@@ -28294,9 +28295,9 @@ void gsp_phys_gr_vp_state_get(int *mode, u32 *words, u32 *n)
  * bytes for a same-boot A/B.
  */
 static bool gsp_phys_rmcall_gr_sph_bind_binding;
-module_param_named(sema_gl_mme_sph_bind_binding,
+vgsp_dbg_param_named(sema_gl_mme_sph_bind_binding,
 		   gsp_phys_rmcall_gr_sph_bind_binding, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_sph_bind_binding,
+vgsp_dbg_param_desc(sema_gl_mme_sph_bind_binding,
 	"1 = legacy emit BINDING(2)/(5)=0 which the FE rejects EC4 @0x2090 when walking the window; 0 = drop the BINDING writes, keep the REG_COUNT runs (default 0)");
 
 /*
@@ -28332,9 +28333,9 @@ MODULE_PARM_DESC(sema_gl_mme_sph_bind_binding,
  * Default 0 (baseline shadow rewrite); 1 reproduces the FAULT_PTE experiment.
  */
 static bool gsp_phys_rmcall_gr_prog_guest_va;
-module_param_named(sema_gl_prog_guest_va, gsp_phys_rmcall_gr_prog_guest_va,
+vgsp_dbg_param_named(sema_gl_prog_guest_va, gsp_phys_rmcall_gr_prog_guest_va,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_prog_guest_va,
+vgsp_dbg_param_desc(sema_gl_prog_guest_va,
 	"Leave program-family (0x2014-family) operands at their original guest VAs when identity-mappable (default 0; 1 = the r1307 FAULT_PTE experiment - guest VAs are not engine-fetchable, do not keep)");
 
 /*
@@ -28355,9 +28356,9 @@ MODULE_PARM_DESC(sema_gl_prog_guest_va,
  * do not emit).
  */
 static int gsp_phys_rmcall_gr_mme_track;
-module_param_named(sema_gl_mme_track, gsp_phys_rmcall_gr_mme_track,
+vgsp_dbg_param_named(sema_gl_mme_track, gsp_phys_rmcall_gr_mme_track,
 		   int, 0644);
-MODULE_PARM_DESC(sema_gl_mme_track,
+vgsp_dbg_param_desc(sema_gl_mme_track,
 	"SET_MME_SHADOW_RAM_CONTROL mode emitted before each replayed window (0=TRACK filtering off (default); 1=TRACK_WITH_FILTER; 2=PASSTHROUGH; 3=REPLAY; -1=off)");
 
 /*
@@ -28403,9 +28404,9 @@ static int gsp_phys_gr_mme_track_mode(void)
  * identical to the legacy path.
  */
 static bool gsp_phys_rmcall_gr_mme_track_first;
-module_param_named(sema_gl_mme_track_first,
+vgsp_dbg_param_named(sema_gl_mme_track_first,
 		   gsp_phys_rmcall_gr_mme_track_first, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_track_first,
+vgsp_dbg_param_desc(sema_gl_mme_track_first,
 	"Emit SET_MME_SHADOW_RAM_CONTROL (0x124) before the MME shadow-scratch/selector seeds so a fresh context tracks them (default 0; needs sema_gl_mme_track >= 0)");
 
 /*
@@ -28420,9 +28421,9 @@ MODULE_PARM_DESC(sema_gl_mme_track_first,
  * without a rebuild (0 = do not re-point; default 1 = re-arm).
  */
 static bool gsp_phys_rmcall_gr_mme_sa_rearm = true;
-module_param_named(sema_gl_mme_sa_rearm, gsp_phys_rmcall_gr_mme_sa_rearm,
+vgsp_dbg_param_named(sema_gl_mme_sa_rearm, gsp_phys_rmcall_gr_mme_sa_rearm,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_sa_rearm,
+vgsp_dbg_param_desc(sema_gl_mme_sa_rearm,
 	"Re-emit LOAD_MME_START_ADDRESS_RAM pairs before each replayed window so CALL_MME_MACRO resolves to the captured SA entries (default 1; 0 = pre-arm resolution, A/B)");
 
 /*
@@ -28440,9 +28441,9 @@ MODULE_PARM_DESC(sema_gl_mme_sa_rearm,
  * Bounded to 64 pairs (192 words).
  */
 static bool gsp_phys_rmcall_gr_mme_sa_arm_all;
-module_param_named(sema_gl_mme_sa_arm_all,
+vgsp_dbg_param_named(sema_gl_mme_sa_arm_all,
 		   gsp_phys_rmcall_gr_mme_sa_arm_all, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_sa_arm_all,
+vgsp_dbg_param_desc(sema_gl_mme_sa_arm_all,
 	"Re-emit every present START-ADDRESS RAM pair (entry 0 included) before each replayed window, so the engine SA table matches the host capture table (default 0; A/B against the stale-pre-arm park)");
 
 /*
@@ -28457,9 +28458,9 @@ MODULE_PARM_DESC(sema_gl_mme_sa_arm_all,
  * window call.
  */
 static bool gsp_phys_rmcall_gr_mme_call_census;
-module_param_named(sema_gl_mme_call_census,
+vgsp_dbg_param_named(sema_gl_mme_call_census,
 		   gsp_phys_rmcall_gr_mme_call_census, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_call_census,
+vgsp_dbg_param_desc(sema_gl_mme_call_census,
 	"Log every CALL run header of the post-drop emitted 3D window with its host SA entry (default 0; bounded per boot)");
 
 /*
@@ -28471,9 +28472,9 @@ MODULE_PARM_DESC(sema_gl_mme_call_census,
  * before emission; the slot's SA entry stays the client's own.
  */
 static u64 gsp_phys_rmcall_gr_mme_blank_mask;
-module_param_named(sema_gl_mme_blank_mask,
+vgsp_dbg_param_named(sema_gl_mme_blank_mask,
 		   gsp_phys_rmcall_gr_mme_blank_mask, ullong, 0644);
-MODULE_PARM_DESC(sema_gl_mme_blank_mask,
+vgsp_dbg_param_desc(sema_gl_mme_blank_mask,
 	"Slots whose packed macro body is overwritten in place with the end-noop stub at the slot's own IR entry (u64 bitmask; default 0)");
 static u32 gsp_phys_gr_mme_blank_log;
 
@@ -28717,9 +28718,9 @@ static u32 gsp_phys_gr_mme_pack_emit_log;
 static u32 gsp_phys_gr_mme_release_gen;
 static u32 gsp_phys_gr_mme_release_h;
 static bool gsp_phys_rmcall_gr_mme_hold_settle = true;
-module_param_named(sema_gl_mme_hold_settle,
+vgsp_dbg_param_named(sema_gl_mme_hold_settle,
 		   gsp_phys_rmcall_gr_mme_hold_settle, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_hold_settle,
+vgsp_dbg_param_desc(sema_gl_mme_hold_settle,
 	"CONT-118: hold real CALL runs for one extra launch after a generation's split prelude latches (default 1; 0 = release on the first post-latch launch)");
 
 /*
@@ -28731,9 +28732,9 @@ MODULE_PARM_DESC(sema_gl_mme_hold_settle,
  * rg/rh gen-h match machinery is unchanged; default 1, A/B with 0.
  */
 static bool gsp_phys_rmcall_gr_mme_hold_strict = true;
-module_param_named(sema_gl_mme_hold_strict,
+vgsp_dbg_param_named(sema_gl_mme_hold_strict,
 		   gsp_phys_rmcall_gr_mme_hold_strict, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_hold_strict,
+vgsp_dbg_param_desc(sema_gl_mme_hold_strict,
 	"CONT-118 strict: release the held CALL runs only on a no-emission launch with the front-end idle and the carrier's generation proven live (default 1; 0 = the plain settled release)");
 
 /*
@@ -28755,9 +28756,9 @@ MODULE_PARM_DESC(sema_gl_mme_hold_strict,
 static u32 gsp_phys_gr_mme_window_hold_gen;
 static u32 gsp_phys_gr_mme_window_hold_h;
 static bool gsp_phys_rmcall_gr_mme_hold_window = true;
-module_param_named(sema_gl_mme_hold_window,
+vgsp_dbg_param_named(sema_gl_mme_hold_window,
 		   gsp_phys_rmcall_gr_mme_hold_window, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_hold_window,
+vgsp_dbg_param_desc(sema_gl_mme_hold_window,
 	"r1447: drop the 3D window on the one arming launch per generation until the held CALL runs release (default 1; 0 = legacy arming launch carries the calls-held window)");
 
 /*
@@ -28772,9 +28773,9 @@ MODULE_PARM_DESC(sema_gl_mme_hold_window,
  */
 static u32 gsp_phys_gr_mme_strict_holds;
 static u32 gsp_phys_rmcall_gr_mme_strict_grace = 8u;
-module_param_named(sema_gl_mme_strict_grace,
+vgsp_dbg_param_named(sema_gl_mme_strict_grace,
 		   gsp_phys_rmcall_gr_mme_strict_grace, uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_strict_grace,
+vgsp_dbg_param_desc(sema_gl_mme_strict_grace,
 	"r1447: fail the strict release's FE-idle term open after this many strict-held launches per generation (default 8; 0 = legacy never-fail-open)");
 
 /*
@@ -28813,9 +28814,9 @@ static u32 gsp_phys_rmcall_gr_mme_iram_gate_max = 24u;
  */
 #define GSP_PHYS_GR_MME_LOSTPACK_MS 30000u
 static bool gsp_phys_rmcall_gr_mme_lostpack = true;
-module_param_named(sema_gl_mme_lostpack, gsp_phys_rmcall_gr_mme_lostpack,
+vgsp_dbg_param_named(sema_gl_mme_lostpack, gsp_phys_rmcall_gr_mme_lostpack,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_lostpack,
+vgsp_dbg_param_desc(sema_gl_mme_lostpack,
 	"While a kept MME pack is lost after the strict reverify, retire deferred client windows through software completion and let the golden pack-carry re-emission own the lane (default 1; 0 = legacy retry-forever)");
 static bool gsp_phys_gr_mme_lostpack_on;
 static u32 gsp_phys_gr_mme_lostpack_gen;
@@ -28961,9 +28962,9 @@ static void gsp_phys_gr_mme_iram_gate_fail(void)
 		gsp_phys_gr_mme_lostpack_begin(had_done, "kept-pack-lost");
 }
 
-module_param_named(sema_gl_mme_iram_gate_max,
+vgsp_dbg_param_named(sema_gl_mme_iram_gate_max,
 		   gsp_phys_rmcall_gr_mme_iram_gate_max, uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_iram_gate_max,
+vgsp_dbg_param_desc(sema_gl_mme_iram_gate_max,
 	"Give up the IRAM-gate load-only starvation after this many readback failures (0 = never; default 24)");
 
 static bool gsp_phys_gr_mme_iram_gate_giveup(void)
@@ -28993,9 +28994,9 @@ static bool gsp_phys_gr_mme_iram_gate_giveup(void)
  * Default 1; A/B with 0.
  */
 static bool gsp_phys_rmcall_gr_attr_prelude = true;
-module_param_named(sema_gl_attr_prelude, gsp_phys_rmcall_gr_attr_prelude,
+vgsp_dbg_param_named(sema_gl_attr_prelude, gsp_phys_rmcall_gr_attr_prelude,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_attr_prelude,
+vgsp_dbg_param_desc(sema_gl_attr_prelude,
 	"Preplay the captured client attr/pipeline runs (0x1100..0x11fc, 0x2000..0x205c, relocation applied) ahead of the first 3D window replays of a capture generation (default 1)");
 
 /*
@@ -29007,9 +29008,9 @@ MODULE_PARM_DESC(sema_gl_attr_prelude,
  * Host-only, default off, at most 128 words / 4 generations per boot.
  */
 static bool gsp_phys_rmcall_gr_attr_dump;
-module_param_named(sema_gl_attr_dump, gsp_phys_rmcall_gr_attr_dump,
+vgsp_dbg_param_named(sema_gl_attr_dump, gsp_phys_rmcall_gr_attr_dump,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_attr_dump,
+vgsp_dbg_param_desc(sema_gl_attr_dump,
 	"Dump the patched attr/pipeline prelude words after relocation (default 0; host-only diagnostic)");
 static u32 gsp_phys_gr_attr_dump_gens;
 
@@ -29021,9 +29022,9 @@ static u32 gsp_phys_gr_attr_dump_gens;
  * float, A1..A15 INACTIVE). See the emit site in build_gr_launch.
  */
 static u32 gsp_phys_rmcall_gr_attr_bank;
-module_param_named(sema_gl_attr_bank, gsp_phys_rmcall_gr_attr_bank,
+vgsp_dbg_param_named(sema_gl_attr_bank, gsp_phys_rmcall_gr_attr_bank,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_attr_bank,
+vgsp_dbg_param_desc(sema_gl_attr_bank,
 	"Re-assert the client SET_VERTEX_ATTRIBUTE_A bank before draw-bearing 3D windows (0=off, 1=sticky client bank, 2=minimal A0 position bank; default 0)");
 
 /*
@@ -29041,9 +29042,9 @@ MODULE_PARM_DESC(sema_gl_attr_bank,
  * A/B with 0 = legacy byte-for-byte.
  */
 static bool gsp_phys_rmcall_gr_attr_sph_drop = true;
-module_param_named(sema_gl_attr_sph_drop, gsp_phys_rmcall_gr_attr_sph_drop,
+vgsp_dbg_param_named(sema_gl_attr_sph_drop, gsp_phys_rmcall_gr_attr_sph_drop,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_attr_sph_drop,
+vgsp_dbg_param_desc(sema_gl_attr_sph_drop,
 	"Drop the attr-prelude SET_PIPELINE_SHADER(2) runs (method 0x2080, the guest's cold 0x20 disable word) the FE refuses with EC4 on a windowless LOAD-ONLY carrier (default 1; 0 = legacy)");
 static u32 gsp_phys_gr_attr_sph_drop_count;	/* runs dropped (all gens) */
 static u32 gsp_phys_gr_attr_sph_drop_gen;	/* gen of the last drop log */
@@ -29129,14 +29130,14 @@ static u32 gsp_phys_gr_surf_pre_pair_off(const u32 *w, u32 n)
  * pages land in the CB/screen-range pages. A/B: prefer the alias.
  */
 static u32 gsp_phys_gr_surf_alias_pref;
-module_param_named(sema_gl_surf_alias_pref, gsp_phys_gr_surf_alias_pref,
+vgsp_dbg_param_named(sema_gl_surf_alias_pref, gsp_phys_gr_surf_alias_pref,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_surf_alias_pref,
+vgsp_dbg_param_desc(sema_gl_surf_alias_pref,
 	"Point the SURF prelude/RT0 target at the contiguous big-surface alias instead of the data-rec bounce base (default 0; A/B)");
 static bool gsp_phys_rmcall_gr_surf_prelude = true;
-module_param_named(sema_gl_surf_prelude, gsp_phys_rmcall_gr_surf_prelude,
+vgsp_dbg_param_named(sema_gl_surf_prelude, gsp_phys_rmcall_gr_surf_prelude,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_surf_prelude,
+vgsp_dbg_param_desc(sema_gl_surf_prelude,
 	"Replay the captured C597 colour-target bind ahead of 3D windows that carry no render target of their own (default 1)");
 
 /*
@@ -29524,8 +29525,8 @@ static u32 gsp_phys_gr_cwd_clears;
  * the log line only. knob sema_gl_cwd_clear (default 1) = A/B switch.
  */
 static bool gsp_phys_gr_cwd_clear_en = true;
-module_param_named(sema_gl_cwd_clear, gsp_phys_gr_cwd_clear_en, bool, 0644);
-MODULE_PARM_DESC(sema_gl_cwd_clear,
+vgsp_dbg_param_named(sema_gl_cwd_clear, gsp_phys_gr_cwd_clear_en, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_cwd_clear,
 	"Pre-replay FE priv-error clear on the stream3d lane. Predicate = real poison sources only (esr 0x404490 / grfifo 0x400504; cwd3 0x40706c excluded - hardware read sentinel). 0 = fully off (A/B knob)");
 
 static void gsp_phys_gr_cwd_clear_locked(void __iomem *bar0, u32 h_object,
@@ -29566,9 +29567,9 @@ static void gsp_phys_gr_cwd_clear_locked(void __iomem *bar0, u32 h_object,
  */
 #define GSP_PHYS_GR_MME_FE_DEFER_MAX	4u
 static bool gsp_phys_rmcall_gr_mme_fe_defer = true;
-module_param_named(sema_gl_mme_fe_defer,
+vgsp_dbg_param_named(sema_gl_mme_fe_defer,
 		   gsp_phys_rmcall_gr_mme_fe_defer, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_fe_defer,
+vgsp_dbg_param_desc(sema_gl_mme_fe_defer,
 	"Busy-defer a 3D launch that would be a load-only MME carrier while the GR front-end is not idle, so the packed program is not loaded mid-fetch (default 1; 0 = submit the carrier as before)");
 /*
  * r1797 FE-LOAD WINDOW: the r1445 deferral gave up after 4 tries and
@@ -29586,9 +29587,9 @@ MODULE_PARM_DESC(sema_gl_mme_fe_defer,
  * pack load on the next launch.
  */
 static u32 gsp_phys_rmcall_gr_mme_fe_wait_ms = 5000u;
-module_param_named(sema_gl_mme_fe_wait_ms,
+vgsp_dbg_param_named(sema_gl_mme_fe_wait_ms,
 		   gsp_phys_rmcall_gr_mme_fe_wait_ms, uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_fe_wait_ms,
+vgsp_dbg_param_desc(sema_gl_mme_fe_wait_ms,
 	"How long a load-only MME carrier may be busy-deferred waiting for the FE idle witness (0x400504 == 1) before the pack load is suppressed for that generation (clamped 0..30000 ms; default 5000)");
 static u32 gsp_phys_gr_mme_fe_defer_gen;
 static u32 gsp_phys_gr_mme_fe_defer_n;
@@ -29775,9 +29776,9 @@ static bool gsp_phys_gr_mme_pack_partial(void)
  * Default 0 = legacy r1786 gate (A/B); the campaign enables it.
  */
 static bool gsp_phys_rmcall_gr_mme_load_only_any;
-module_param_named(sema_gl_mme_load_only_any,
+vgsp_dbg_param_named(sema_gl_mme_load_only_any,
 		   gsp_phys_rmcall_gr_mme_load_only_any, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_load_only_any,
+vgsp_dbg_param_desc(sema_gl_mme_load_only_any,
 	"Drop every 3D window while the split MME pack is partial (not only windows with a detected CALL run), so no window executes against a truncated macro image (default 0 = r1786 gate)");
 
 /*
@@ -29798,9 +29799,9 @@ MODULE_PARM_DESC(sema_gl_mme_load_only_any,
  * campaign enables it.
  */
 static bool gsp_phys_rmcall_gr_win_skip_nocall;
-module_param_named(sema_gl_win_skip_nocall,
+vgsp_dbg_param_named(sema_gl_win_skip_nocall,
 		   gsp_phys_rmcall_gr_win_skip_nocall, bool, 0644);
-MODULE_PARM_DESC(sema_gl_win_skip_nocall,
+vgsp_dbg_param_desc(sema_gl_win_skip_nocall,
 	"Skip (windowless carrier + CLEAR-PIN) a beef 3D window with no CALL_MME_MACRO/DATA run, so a small clear/state window cannot park the FE ahead of the draw (default 0 = legacy)");
 
 /*
@@ -29964,15 +29965,15 @@ static void gsp_phys_gr_stream_damage_clear(u64 push_va)
  * Never applies to the no-call skip, host carriers or release carriers.
  */
 static u32 gsp_phys_rmcall_gr_mme_load_carry = 1u;
-module_param_named(sema_gl_mme_load_carry,
+vgsp_dbg_param_named(sema_gl_mme_load_carry,
 		   gsp_phys_rmcall_gr_mme_load_carry, uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_load_carry,
+vgsp_dbg_param_desc(sema_gl_mme_load_carry,
 	"Carry a client 3D window a load-only MME carrier would drop for a pack reason: 0 = legacy drop, 1 = same block after the final pack part when it is a clear-only last slice that fits (calls held), else the next entry with the carrier released on the module semaphore, 2 = next entry only (default 1)");
 
 static u32 gsp_phys_rmcall_gr_mme_load_carry_ms = 3000u;
-module_param_named(sema_gl_mme_load_carry_ms,
+vgsp_dbg_param_named(sema_gl_mme_load_carry_ms,
 		   gsp_phys_rmcall_gr_mme_load_carry_ms, uint, 0644);
-MODULE_PARM_DESC(sema_gl_mme_load_carry_ms,
+vgsp_dbg_param_desc(sema_gl_mme_load_carry_ms,
 	"How long a window carried to the next entry keeps first offer on its channel, keeps its push's client release unauthored by the GL decode hold-apply and is exempt from the lost-pack retire (ms, clamped to 10000; 0 = none of these; default 3000)");
 
 /* Why a launch became a load-only carrier (r169 LOAD-CARRY eligibility). */
@@ -30199,9 +30200,9 @@ static void gsp_phys_gr_carry_poll_target(u64 *hpa, u32 *off, u32 *want,
  * sema_gl_report_sem_scratch (default 1; A/B with 0 keeps verbatim).
  */
 static bool gsp_phys_rmcall_gr_report_sem_scratch = true;
-module_param_named(sema_gl_report_sem_scratch,
+vgsp_dbg_param_named(sema_gl_report_sem_scratch,
 		   gsp_phys_rmcall_gr_report_sem_scratch, bool, 0644);
-MODULE_PARM_DESC(sema_gl_report_sem_scratch,
+vgsp_dbg_param_desc(sema_gl_report_sem_scratch,
 	"Redirect client SET_REPORT_SEMAPHORE/SET_NOTIFY targets in replayed 3D windows to the mapped module scratch slot (prevents the FE MMU FAULT_PTE poison; default 1)");
 
 /*
@@ -30235,9 +30236,9 @@ MODULE_PARM_DESC(sema_gl_report_sem_scratch,
  * must never be patched.
  */
 static bool gsp_phys_rmcall_gr_win_rel_flush_disable = true;
-module_param_named(sema_gl_win_rel_flush_disable,
+vgsp_dbg_param_named(sema_gl_win_rel_flush_disable,
 		   gsp_phys_rmcall_gr_win_rel_flush_disable, bool, 0644);
-MODULE_PARM_DESC(sema_gl_win_rel_flush_disable,
+vgsp_dbg_param_desc(sema_gl_win_rel_flush_disable,
 	"Add FLUSH_DISABLE (bit 2) to the CLIENT report-semaphore operation word in a replayed 3D window so the FE cannot hold the method FIFO in a world-pipeline flush (default 1; 0 = verbatim)");
 
 static u32 gsp_phys_gr_win_rel_flush_off;
@@ -30342,9 +30343,9 @@ static u32 gsp_phys_gr_reportsem_scratch(u32 *w, u32 n, u32 h_object,
  * (macro 57) can complete.  A/B: sema_gl_win_cb_xlat=0 keeps verbatim.
  */
 static bool gsp_phys_rmcall_gr_win_cb_xlat = true;
-module_param_named(sema_gl_win_cb_xlat, gsp_phys_rmcall_gr_win_cb_xlat,
+vgsp_dbg_param_named(sema_gl_win_cb_xlat, gsp_phys_rmcall_gr_win_cb_xlat,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_win_cb_xlat,
+vgsp_dbg_param_desc(sema_gl_win_cb_xlat,
 	"Translate the replayed window's SET_CONSTANT_BUFFER_SELECTOR VA through the 7-page CB alias (default 1; 0 = verbatim)");
 
 static u32 gsp_phys_gr_win_cb_xlat_pass(u32 *w, u32 n,
@@ -30495,9 +30496,9 @@ static bool gsp_phys_gr_win_anchor(const u32 *w, u32 n)
  * Default 1; 0 restores the historical bytes.
  */
 static bool gsp_phys_gr_pb_seg_clean = true;
-module_param_named(sema_gl_pb_seg_clean, gsp_phys_gr_pb_seg_clean, bool,
+vgsp_dbg_param_named(sema_gl_pb_seg_clean, gsp_phys_gr_pb_seg_clean, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_pb_seg_clean,
+vgsp_dbg_param_desc(sema_gl_pb_seg_clean,
 	"End every published GR pushbuffer segment on a method boundary: trim truncated runs, close/re-issue runs split across window slices, drop stray END_PB_SEGMENT headers (default 1; 0 = historical bytes)");
 
 /* Result of one exact method-stream walk (hardware grammar, 13-bit counts). */
@@ -30731,9 +30732,9 @@ static bool gsp_phys_gr_surf_alias_for_target(u64 t, u64 *alias_out,
  * Default 1; A/B with 0 = legacy bytes.
  */
 static bool gsp_phys_gr_win_tail_trim = true;
-module_param_named(sema_gl_win_tail_trim, gsp_phys_gr_win_tail_trim, bool,
+vgsp_dbg_param_named(sema_gl_win_tail_trim, gsp_phys_gr_win_tail_trim, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_win_tail_trim,
+vgsp_dbg_param_desc(sema_gl_win_tail_trim,
 	"Trim the emitted 3D window at the last complete FIFO run boundary (default 1; 0 = legacy bytes)");
 
 /*
@@ -30753,8 +30754,8 @@ MODULE_PARM_DESC(sema_gl_win_tail_trim,
  * the default keeps the historical truncation.
  */
 static bool gsp_phys_gr_win_resync;
-module_param_named(sema_gl_win_resync, gsp_phys_gr_win_resync, bool, 0644);
-MODULE_PARM_DESC(sema_gl_win_resync,
+vgsp_dbg_param_named(sema_gl_win_resync, gsp_phys_gr_win_resync, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_win_resync,
 	"Resync the emitted 3D window past client data blocks to the next plausible method header instead of truncating at the first unparseable word (default 0 = historical truncation)");
 /*
  * r79d GL-WIN-TAIL: the E4 synthetic DRAW_IAB appended after a non-CALL(0)
@@ -30777,13 +30778,13 @@ static u32 gsp_phys_gr_win_ia_tail_n;
  *    (full dwords with the window offset), the exact bytes the PBDMA walks.
  */
 static unsigned gsp_phys_gr_blockval_max = 48u;
-module_param_named(sema_gl_blockval_max, gsp_phys_gr_blockval_max, uint, 0644);
-MODULE_PARM_DESC(sema_gl_blockval_max,
+vgsp_dbg_param_named(sema_gl_blockval_max, gsp_phys_gr_blockval_max, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_blockval_max,
 	"Number of emitted method blocks validated by BLOCKVAL (default 48)");
 
 static unsigned gsp_phys_gr_block_dump = 0u;
-module_param_named(sema_gl_block_dump, gsp_phys_gr_block_dump, uint, 0644);
-MODULE_PARM_DESC(sema_gl_block_dump,
+vgsp_dbg_param_named(sema_gl_block_dump, gsp_phys_gr_block_dump, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_block_dump,
 	"Dump the next N emitted 3D STREAM replay blocks in full (default 0)");
 static unsigned gsp_phys_gr_block_dump_n;
 
@@ -30830,9 +30831,9 @@ static bool gsp_phys_gr_window_has_mme_call(const u32 *win, u32 n)
  * synthesis, no retarget). Default 1; 0 restores the legacy no-call skip.
  */
 static bool gsp_phys_rmcall_gr_clear_nocall_exempt = true;
-module_param_named(sema_gl_clear_nocall_exempt,
+vgsp_dbg_param_named(sema_gl_clear_nocall_exempt,
 		   gsp_phys_rmcall_gr_clear_nocall_exempt, bool, 0644);
-MODULE_PARM_DESC(sema_gl_clear_nocall_exempt,
+vgsp_dbg_param_desc(sema_gl_clear_nocall_exempt,
 	"Replay a clear-bearing (0x19d0) no-CALL window verbatim instead of the windowless carrier + CLEAR-PIN (default 1; 0 = legacy no-call skip)");
 
 static bool gsp_phys_gr_window_has_clear(const u32 *win, u32 n)
@@ -30904,9 +30905,9 @@ static bool gsp_phys_gr_last_window_deferred;
  * the BLOCK-DUMP bytes.
  */
 static u32 gsp_phys_gr_win_drop_fams;
-module_param_named(sema_gl_win_drop_fams, gsp_phys_gr_win_drop_fams,
+vgsp_dbg_param_named(sema_gl_win_drop_fams, gsp_phys_gr_win_drop_fams,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_win_drop_fams,
+vgsp_dbg_param_desc(sema_gl_win_drop_fams,
 	"First-3D-window emission bisect: drop method families from the FINAL emitted window (bitmask; 0 = unchanged)");
 
 static bool gsp_phys_gr_win_fam_drop(u32 h, u32 span, u32 mask)
@@ -31044,8 +31045,8 @@ static u32 gsp_phys_gr_win_filter_final(u32 *pb, u32 n, u32 off)
  * Unknown macro runs are copied verbatim (fail open; the knob is the A/B).
  */
 static bool gsp_phys_rmcall_gr_mme_xlat;
-module_param_named(sema_gl_mme_xlat, gsp_phys_rmcall_gr_mme_xlat, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_xlat,
+vgsp_dbg_param_named(sema_gl_mme_xlat, gsp_phys_rmcall_gr_mme_xlat, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_mme_xlat,
 	"Translate the replayed window's CALL(57)/CALL(58)/CALL(34) MME macros into the exact class methods the driver macro bodies emit, instead of executing them on the MME (default 0; A/B)");
 /*
  * r164: the SET_PER_PASS macro (CALL_MME_MACRO 0x3980) carries
@@ -31057,9 +31058,9 @@ MODULE_PARM_DESC(sema_gl_mme_xlat,
  * still be observed with sema_gl_mme_xlat=1 (A/B).
  */
 static bool gsp_phys_rmcall_gr_mme_xlat_perpass = true;
-module_param_named(sema_gl_mme_xlat_perpass,
+vgsp_dbg_param_named(sema_gl_mme_xlat_perpass,
 		   gsp_phys_rmcall_gr_mme_xlat_perpass, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_xlat_perpass,
+vgsp_dbg_param_desc(sema_gl_mme_xlat_perpass,
 	"Translate pass-0 SET_PER_PASS (0x3980) macro runs into their real class method write in the xlat pass (default 1; 0 = leave the macro on the MME)");
 
 static u32 gsp_phys_gr_mme_xlat_out[GSP_PHYS_RMCALL_GR_METHOD_WORDS];
@@ -38101,8 +38102,8 @@ static u32 gsp_phys_gr_data_bi(u64 reloc_va)
  */
 #define GSP_PHYS_GR_MIN_DATA_RECS 16u
 static unsigned int gsp_phys_gr_min_data_param = GSP_PHYS_GR_MIN_DATA_RECS;
-module_param_named(gsp_phys_gr_min_data, gsp_phys_gr_min_data_param, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_min_data,
+vgsp_dbg_param_named(gsp_phys_gr_min_data, gsp_phys_gr_min_data_param, uint, 0644);
+vgsp_dbg_param_desc(gsp_phys_gr_min_data,
 	"GR submit minimum data records (degenerate-set refusal threshold, 0..4096; 0 = explicit bypass for the no-external-data launch class; default 16)");
 
 /*
@@ -40068,8 +40069,8 @@ static bool gsp_phys_gr_surf_alias_for_target(u64 t, u64 *alias_out,
  * Diagnostic-only, bounded per boot.
  */
 static int gsp_phys_gr_rt_wit;
-module_param_named(sema_gl_rt_wit, gsp_phys_gr_rt_wit, int, 0644);
-MODULE_PARM_DESC(sema_gl_rt_wit,
+vgsp_dbg_param_named(sema_gl_rt_wit, gsp_phys_gr_rt_wit, int, 0644);
+vgsp_dbg_param_desc(sema_gl_rt_wit,
 	"Fingerprint the A080 display alias BAR1 range before/after each draw-bearing replayed window (default 0; diagnostic, 16 launches/boot)");
 static u64 gsp_phys_gr_rt_wit_fb;
 static u32 gsp_phys_gr_rt_wit_len;
@@ -40515,8 +40516,8 @@ static bool gsp_phys_gr_alias_pte_hpa(u64 ava, u64 *hpa_out, bool *dummy_out);
  * Assumes sema_gl_clear_probe=0 (a host magenta clear would itself be a store).
  */
 static int gsp_phys_gr_rt_sentinel;
-module_param_named(sema_gl_rt_sentinel, gsp_phys_gr_rt_sentinel, int, 0644);
-MODULE_PARM_DESC(sema_gl_rt_sentinel,
+vgsp_dbg_param_named(sema_gl_rt_sentinel, gsp_phys_gr_rt_sentinel, int, 0644);
+vgsp_dbg_param_desc(sema_gl_rt_sentinel,
 	"Sentinel-fill the bound RT0 display target and tracked 0xca scene FBO before a draw/clear-bearing launch and count bytes differing from the pattern at retire (default 0; any-change witness)");
 
 /*
@@ -40536,9 +40537,9 @@ MODULE_PARM_DESC(sema_gl_rt_sentinel,
  * kind1 (the BAR1 display alias) keeps the draw/clear predicate unchanged.
  */
 static bool gsp_phys_gr_rt_sentinel_k2any = true;
-module_param_named(sema_gl_rt_sentinel_k2any, gsp_phys_gr_rt_sentinel_k2any,
+vgsp_dbg_param_named(sema_gl_rt_sentinel_k2any, gsp_phys_gr_rt_sentinel_k2any,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_rt_sentinel_k2any,
+vgsp_dbg_param_desc(sema_gl_rt_sentinel_k2any,
 	"Arm the kind2 (tracked guest-RAM colour target) sentinel on any emitted window that binds the target, not only draw/clear-bearing windows (default 1; only active with sema_gl_rt_sentinel)");
 
 /*
@@ -40550,9 +40551,9 @@ MODULE_PARM_DESC(sema_gl_rt_sentinel_k2any,
  * witness cannot manufacture frame content. Default 1.
  */
 static bool gsp_phys_gr_rt_sentinel_restore = true;
-module_param_named(sema_gl_rt_sentinel_restore,
+vgsp_dbg_param_named(sema_gl_rt_sentinel_restore,
 		   gsp_phys_gr_rt_sentinel_restore, bool, 0644);
-MODULE_PARM_DESC(sema_gl_rt_sentinel_restore,
+vgsp_dbg_param_desc(sema_gl_rt_sentinel_restore,
 	"After the kind2 sentinel verdict restore every byte the engine left holding the pattern to its pre-fill value (default 1)");
 
 #define GSP_PHYS_GR_SENT_MAX		2u
@@ -41117,9 +41118,9 @@ static void gsp_phys_gr_sentinel_capture(const u32 *w, u32 n,
  * counts the windows binding each tracked target (CE reader witness).
  */
 static u32 gsp_phys_gr_rt_identity_budget = 24u;
-module_param_named(sema_gl_rt_identity, gsp_phys_gr_rt_identity_budget, uint,
+vgsp_dbg_param_named(sema_gl_rt_identity, gsp_phys_gr_rt_identity_budget, uint,
 		   0644);
-MODULE_PARM_DESC(sema_gl_rt_identity,
+vgsp_dbg_param_desc(sema_gl_rt_identity,
 	"Bounded RT-IDENTITY records per boot comparing the engine alias PTE page, the owner-VAS page, the captured-surface resolver page and the CE reader pages of each tracked colour target an emitted window binds (default 24; 0 = off)");
 static u32 gsp_phys_gr_rt_identity_n;
 
@@ -41334,14 +41335,14 @@ gsp_phys_gr_surf_slot_locked(u64 va)
 }
 
 static bool gsp_phys_rmcall_gr_surf_write_audit = true;
-module_param_named(sema_gl_surf_write_audit,
+vgsp_dbg_param_named(sema_gl_surf_write_audit,
 		   gsp_phys_rmcall_gr_surf_write_audit, bool, 0644);
-MODULE_PARM_DESC(sema_gl_surf_write_audit,
+vgsp_dbg_param_desc(sema_gl_surf_write_audit,
 	"Audit every resolved surface-alias page against the captured A080 FB window (0x200000..0xa0e000) and reject out-of-range engine write targets (default 1)");
 static bool gsp_phys_rmcall_gr_surf_write_reject = true;
-module_param_named(sema_gl_surf_write_reject,
+vgsp_dbg_param_named(sema_gl_surf_write_reject,
 		   gsp_phys_rmcall_gr_surf_write_reject, bool, 0644);
-MODULE_PARM_DESC(sema_gl_surf_write_reject,
+vgsp_dbg_param_desc(sema_gl_surf_write_reject,
 	"Replace an out-of-window surface-alias page with the module zero page instead of mapping it (default 1; 0 = audit only)");
 /*
  * r136: live owner-VAS proof for the direct surface-alias store path.
@@ -41357,9 +41358,9 @@ MODULE_PARM_DESC(sema_gl_surf_write_reject,
  * sema_gl_surf_owner_gate=0 restores the pre-r136 chain for an A/B.
  */
 static bool gsp_phys_rmcall_gr_surf_owner_gate = true;
-module_param_named(sema_gl_surf_owner_gate,
+vgsp_dbg_param_named(sema_gl_surf_owner_gate,
 		   gsp_phys_rmcall_gr_surf_owner_gate, bool, 0644);
-MODULE_PARM_DESC(sema_gl_surf_owner_gate,
+vgsp_dbg_param_desc(sema_gl_surf_owner_gate,
 	"Prove every non-display surface-alias page through the submitting channel's own VAS before the engine may store through it; map the zero page on a miss (default 1)");
 
 /*
@@ -41379,9 +41380,9 @@ MODULE_PARM_DESC(sema_gl_surf_owner_gate,
  * display alias keeps its geometry-derived BAR1 pages. Default 1.
  */
 static bool gsp_phys_rmcall_gr_surf_owner_tail = true;
-module_param_named(sema_gl_surf_owner_tail,
+vgsp_dbg_param_named(sema_gl_surf_owner_tail,
 		   gsp_phys_rmcall_gr_surf_owner_tail, bool, 0644);
-MODULE_PARM_DESC(sema_gl_surf_owner_tail,
+vgsp_dbg_param_desc(sema_gl_surf_owner_tail,
 	"Owner-VAS prove the surface-alias tail (block-linear rows past w*h*bpp and the slack pages) like the declared pages; zero page on a miss (default 1; needs sema_gl_surf_owner_gate)");
 
 /*
@@ -41399,9 +41400,9 @@ MODULE_PARM_DESC(sema_gl_surf_owner_tail,
  * Non-display surfaces only. Default 1.
  */
 static bool gsp_phys_rmcall_gr_surf_bl_span = true;
-module_param_named(sema_gl_surf_bl_span, gsp_phys_rmcall_gr_surf_bl_span,
+vgsp_dbg_param_named(sema_gl_surf_bl_span, gsp_phys_rmcall_gr_surf_bl_span,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_surf_bl_span,
+vgsp_dbg_param_desc(sema_gl_surf_bl_span,
 	"Size a non-display surface-alias PTE run from the bind's block-linear footprint instead of w*h*bpp so the last block row never reaches the next alias (default 1)");
 /* r168: PTE run length of the last successful alias build (callers record it). */
 static u64 gsp_phys_gr_surf_last_mapped;
@@ -41425,9 +41426,9 @@ static struct gsp_phys_gr_surf_audit gsp_phys_gr_surf_au;
  * and log bounded. Default on for the campaign; A/B with 0.
  */
 static bool gsp_phys_gr_store_bracket = true;
-module_param_named(sema_gr_store_bracket, gsp_phys_gr_store_bracket, bool,
+vgsp_dbg_param_named(sema_gr_store_bracket, gsp_phys_gr_store_bracket, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gr_store_bracket,
+vgsp_dbg_param_desc(sema_gr_store_bracket,
 	"Bound 3D-lane copy-out targets to the tracked surface span and the launch's program page; refuse engine stores outside (default 1)");
 
 static bool gsp_phys_gr_store_target_bounded(const struct gsp_phys_gr_submit *req,
@@ -41778,13 +41779,13 @@ static void gsp_phys_gr_miss_va_note(u64 page)
  * submitted windows for an A/B.
  */
 static bool gsp_phys_rmcall_gr_geom_gate = true;
-module_param_named(sema_gl_geom_gate, gsp_phys_rmcall_gr_geom_gate, bool,
+vgsp_dbg_param_named(sema_gl_geom_gate, gsp_phys_rmcall_gr_geom_gate, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_geom_gate,
+vgsp_dbg_param_desc(sema_gl_geom_gate,
 	"Defer a calls-bearing 3D window whose colour-target bind has no decodable geometry or whose footprint overflows the tracked surface span (default 1)");
 static u32 gsp_phys_rmcall_gr_geom_log = 16u;
-module_param_named(sema_gl_geom_log, gsp_phys_rmcall_gr_geom_log, uint, 0644);
-MODULE_PARM_DESC(sema_gl_geom_log,
+vgsp_dbg_param_named(sema_gl_geom_log, gsp_phys_rmcall_gr_geom_log, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_geom_log,
 	"Bounded RT-GEOM receipts per boot (default 16; 0 = summary only)");
 
 static u64 gsp_phys_gr_geom_gate_n;
@@ -42293,18 +42294,18 @@ static u32 gsp_phys_gr_rt_geom_validate(const u32 *win, u32 n,
 }
 
 static u32 gsp_phys_rmcall_gr_rt_audit_words = 2048u;
-module_param_named(sema_gl_rt_audit_words, gsp_phys_rmcall_gr_rt_audit_words,
+vgsp_dbg_param_named(sema_gl_rt_audit_words, gsp_phys_rmcall_gr_rt_audit_words,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_rt_audit_words,
+vgsp_dbg_param_desc(sema_gl_rt_audit_words,
 	"Words of the emitted 3D window scanned by the colour-target audit (default 2048; 128 restores the legacy head-only scan)");
 static u32 gsp_phys_rmcall_gr_rt_bind_log = 32u;
-module_param_named(sema_gl_rt_bind_log, gsp_phys_rmcall_gr_rt_bind_log,
+vgsp_dbg_param_named(sema_gl_rt_bind_log, gsp_phys_rmcall_gr_rt_bind_log,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_rt_bind_log,
+vgsp_dbg_param_desc(sema_gl_rt_bind_log,
 	"Per-launch bounded RT-BIND receipts for every colour-target bind the audit decodes (default 32; 0 = off)");
 static u32 gsp_phys_rmcall_gr_win_dump = 2u;
-module_param_named(sema_gl_win_dump, gsp_phys_rmcall_gr_win_dump, uint, 0644);
-MODULE_PARM_DESC(sema_gl_win_dump,
+vgsp_dbg_param_named(sema_gl_win_dump, gsp_phys_rmcall_gr_win_dump, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_win_dump,
 	"3D emitted-window dump policy: 0=off, 1=every window, 2=draw-class windows only (default 2; the setup/constant windows are skipped so the 256-window budget reaches the draw)");
 
 static void gsp_phys_gr_rt_audit(u32 *w, u32 n,
@@ -42527,9 +42528,9 @@ static void gsp_phys_gr_rt_audit(u32 *w, u32 n,
 static u64 gsp_phys_rmcall_gr_3d_junk_n;
 static bool gsp_phys_rmcall_gr_miss_abort = true;
 static u64 gsp_phys_gr_miss_abort_n;
-module_param_named(sema_gl_miss_abort, gsp_phys_rmcall_gr_miss_abort, bool,
+vgsp_dbg_param_named(sema_gl_miss_abort, gsp_phys_rmcall_gr_miss_abort, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_miss_abort,
+vgsp_dbg_param_desc(sema_gl_miss_abort,
 	"Abort a 3D-window launch before the doorbell while a window/attr operand relocation MISSes (page demanded via the pin path; retried on the next forward; fail-open after 3000 aborts). Default 1");
 
 /*
@@ -42572,8 +42573,8 @@ static u32 gsp_phys_gr_wit_rep_log;
  * summary line only.
  */
 static u32 gsp_phys_gr_wit_shown = 4;
-module_param_named(sema_gl_wit_shown, gsp_phys_gr_wit_shown, uint, 0644);
-MODULE_PARM_DESC(sema_gl_wit_shown,
+vgsp_dbg_param_named(sema_gl_wit_shown, gsp_phys_gr_wit_shown, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_wit_shown,
 	"Max GUEST-WIT changed va/pa lines per report (default 4; CONT-111 RT hunt)");
 
 static void gsp_phys_gr_wit_reset(void)
@@ -42838,8 +42839,8 @@ static void gsp_phys_gr_sph_alias_receipt(u64 page, u64 va, u64 sh, u64 hpa,
  * stage start, e.g. the QMD program pointer path). Live-flippable.
  */
 static bool gsp_phys_gr_sph_canary;
-module_param_named(sema_gl_sph_canary, gsp_phys_gr_sph_canary, bool, 0644);
-MODULE_PARM_DESC(sema_gl_sph_canary,
+vgsp_dbg_param_named(sema_gl_sph_canary, gsp_phys_gr_sph_canary, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_sph_canary,
 	"Map program-family shadow VAs to a canary page (SPH fetch-path A/B)");
 static struct gsp_phys_boot_chunk sph_canary_chunk;
 static bool sph_canary_ready;
@@ -42880,8 +42881,8 @@ static u64 gsp_phys_gr_sph_canary_hpa(void)
  * with gsp_phys_rm_lock held.
  */
 static bool gsp_phys_rmcall_gr_sph_8k;
-module_param_named(sema_gl_sph_8k, gsp_phys_rmcall_gr_sph_8k, bool, 0644);
-MODULE_PARM_DESC(sema_gl_sph_8k,
+vgsp_dbg_param_named(sema_gl_sph_8k, gsp_phys_rmcall_gr_sph_8k, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_sph_8k,
 	"Map the program family page and family+0x1000 in one contiguous 8K shadow line (fresh fetch line; default 0)");
 #define GSP_PHYS_RMCALL_GR_PAIR_CACHE	64u
 static u64 gsp_phys_gr_pair_hpa[GSP_PHYS_RMCALL_GR_PAIR_CACHE];
@@ -43118,15 +43119,15 @@ static struct gsp_phys_gr_vstream_cache
 static u32 gsp_phys_gr_vstream_cache_next;
 
 static bool gsp_phys_rmcall_gr_vstream_clamp = true;
-module_param_named(sema_gl_vstream_clamp, gsp_phys_rmcall_gr_vstream_clamp,
+vgsp_dbg_param_named(sema_gl_vstream_clamp, gsp_phys_rmcall_gr_vstream_clamp,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_vstream_clamp,
+vgsp_dbg_param_desc(sema_gl_vstream_clamp,
 	"Clamp a VERTEX_STREAM_TURING pair larger than sema_gl_vstream_pages pages to a contiguous mapped prefix instead of the per-word negative-length fallback (default 1)");
 
 static u32 gsp_phys_rmcall_gr_vstream_pages = 64u;
-module_param_named(sema_gl_vstream_pages, gsp_phys_rmcall_gr_vstream_pages,
+vgsp_dbg_param_named(sema_gl_vstream_pages, gsp_phys_rmcall_gr_vstream_pages,
 		   uint, 0644);
-MODULE_PARM_DESC(sema_gl_vstream_pages,
+vgsp_dbg_param_desc(sema_gl_vstream_pages,
 	"Pages of the client vertex stream mapped into one contiguous scratch window (default 64 = 256 KB; one 64 KB PT line covers 16 pages)");
 
 static u64 gsp_phys_rmcall_gr_stream_line_locked(
@@ -43765,8 +43766,8 @@ alias_path:
  * the effect instead of comparing across boots.
  */
 static bool gsp_phys_rmcall_gr_idx_reloc;
-module_param_named(sema_gl_idx_reloc, gsp_phys_rmcall_gr_idx_reloc, bool, 0644);
-MODULE_PARM_DESC(sema_gl_idx_reloc,
+vgsp_dbg_param_named(sema_gl_idx_reloc, gsp_phys_rmcall_gr_idx_reloc, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_idx_reloc,
 	"Relocate SET_INDEX_BUFFER (0x17c8) and vertex-stream banks 0x1c20..0x1cf0 operands to shadow VAs in 3D replays (default 0 = baseline set only)");
 
 /*
@@ -43789,8 +43790,8 @@ MODULE_PARM_DESC(sema_gl_idx_reloc,
  * byte-identical); live-tunable so one boot can A/B.
  */
 static bool gsp_phys_rmcall_gr_mme_reloc;
-module_param_named(sema_gl_mme_reloc, gsp_phys_rmcall_gr_mme_reloc, bool, 0644);
-MODULE_PARM_DESC(sema_gl_mme_reloc,
+vgsp_dbg_param_named(sema_gl_mme_reloc, gsp_phys_rmcall_gr_mme_reloc, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_mme_reloc,
 	"Relocate CALL_MME_MACRO/DATA(j) run payload words whose page resolves in the launch page set to shadow VAs in 3D replays (default 0 = off)");
 
 /*
@@ -43813,8 +43814,8 @@ MODULE_PARM_DESC(sema_gl_mme_reloc,
  * ATTR-PRELUDE or the previous frame wrote). Default 1; live-tunable.
  */
 static u32 gsp_phys_rmcall_gr_attr_zero_fix = 1;
-module_param_named(sema_gl_attr_zero_fix, gsp_phys_rmcall_gr_attr_zero_fix, uint, 0644);
-MODULE_PARM_DESC(sema_gl_attr_zero_fix,
+vgsp_dbg_param_named(sema_gl_attr_zero_fix, gsp_phys_rmcall_gr_attr_zero_fix, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_attr_zero_fix,
 	"Drop torn-read zero data words in the SET_VERTEX_ATTRIBUTE_A/B runs (0x1160..0x11dc) of 3D replays, splitting the run (default 1)");
 
 /* (SESSION 153-CONTINUED-53 MME prelude knob is declared before
@@ -43839,9 +43840,9 @@ MODULE_PARM_DESC(sema_gl_attr_zero_fix,
  * that later launches in the same boot still execute).
  */
 static bool gsp_phys_gr_wedge_recover = true;
-module_param_named(sema_gr_wedge_recover, gsp_phys_gr_wedge_recover, bool,
+vgsp_dbg_param_named(sema_gr_wedge_recover, gsp_phys_gr_wedge_recover, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gr_wedge_recover,
+vgsp_dbg_param_desc(sema_gr_wedge_recover,
 	"On the 0xbadf priv-error poison in the GR FIFO status, run one bounded TSG-preempt+resched hard re-arm per launch (default 1)");
 
 /*
@@ -43858,9 +43859,9 @@ MODULE_PARM_DESC(sema_gr_wedge_recover,
  * A/B with 0. Bounded per boot by GSP_PHYS_GR_MME_PARK_FORCE_MAX.
  */
 static bool gsp_phys_gr_mme_park_recover = true;
-module_param_named(sema_gr_mme_park_recover, gsp_phys_gr_mme_park_recover,
+vgsp_dbg_param_named(sema_gr_mme_park_recover, gsp_phys_gr_mme_park_recover,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gr_mme_park_recover,
+vgsp_dbg_param_desc(sema_gr_mme_park_recover,
 	"On a beef-lane launch timeout with the MME parked (esr=0x80000000, pc_valid=1, no fault bits), run one bounded hard re-arm + prelude latch wipe so the guest swap/readback can return (default 1; host emulation workaround)");
 #define GSP_PHYS_GR_MME_PARK_FORCE_MAX 64u
 static u32 gsp_phys_gr_mme_park_force_n;
@@ -43880,14 +43881,14 @@ static u32 gsp_phys_gr_any_park_force_n;
  * Default 1; A/B with 0 restores the fail-fast ladder.
  */
 static bool gsp_phys_gr_park_recover = true;
-module_param_named(sema_gr_park_recover, gsp_phys_gr_park_recover, bool,
+vgsp_dbg_param_named(sema_gr_park_recover, gsp_phys_gr_park_recover, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gr_park_recover,
+vgsp_dbg_param_desc(sema_gr_park_recover,
 	"On a wedged warm-sem probe in the launch timeout ladder, run one bounded TSG-preempt+resched hard re-arm per launch and retry (default 1)");
 
 static char *gsp_phys_rmcall_gr_win_drop;
-module_param_named(sema_gl_win_drop, gsp_phys_rmcall_gr_win_drop, charp, 0644);
-MODULE_PARM_DESC(sema_gl_win_drop,
+vgsp_dbg_param_named(sema_gl_win_drop, gsp_phys_rmcall_gr_win_drop, charp, 0644);
+vgsp_dbg_param_desc(sema_gl_win_drop,
 	"Hex method byte-addresses (comma-separated) to strip from a captured 3D window before replay (draw isolation; default empty)");
 
 static bool gsp_phys_rmcall_gr_win_drop_match(u32 addr)
@@ -44010,9 +44011,9 @@ static bool gsp_phys_rmcall_gr_win_drop_match(u32 addr)
  * on; set 0 to replay the raw window unmodified.
  */
 static bool gsp_phys_gr_win_drop_auto = 1;
-module_param_named(sema_gl_win_drop_auto, gsp_phys_gr_win_drop_auto, bool,
+vgsp_dbg_param_named(sema_gl_win_drop_auto, gsp_phys_gr_win_drop_auto, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_win_drop_auto,
+vgsp_dbg_param_desc(sema_gl_win_drop_auto,
 	"Drop the software-emulated trigger methods (0x10c NOTIFY, 0x1b0 LAUNCH_DMA, 0x5e0 TWOD fill, 0x22c SET_GO_IDLE_TIMEOUT trap) from verbatim 3D replays (default 1)");
 
 static bool gsp_phys_rmcall_gr_win_drop_auto_match(u32 addr)
@@ -44066,9 +44067,9 @@ static bool gsp_phys_rmcall_gr_win_drop_auto_match(u32 addr)
  * variants (BEGIN OP=7 QUADS -> TRIANGLES etc.) against the draw-stall.
  */
 static char *gsp_phys_rmcall_gr_win_patch;
-module_param_named(sema_gl_win_patch, gsp_phys_rmcall_gr_win_patch, charp,
+vgsp_dbg_param_named(sema_gl_win_patch, gsp_phys_rmcall_gr_win_patch, charp,
 		   0644);
-MODULE_PARM_DESC(sema_gl_win_patch,
+vgsp_dbg_param_desc(sema_gl_win_patch,
 	"Hex addr:data pairs (comma-separated) patched into a captured 3D window method before replay (default empty)");
 
 static bool gsp_phys_rmcall_gr_win_patch_find(u32 addr, u32 *out_data)
@@ -45934,9 +45935,9 @@ static u64 gsp_phys_gr_pb_dma_for(u64 va)
  * limited to our channel resident and idle on END_PB_SEGMENT.
  */
 static bool gsp_phys_gr_pb_fetch_reset;
-module_param_named(sema_gl_pb_fetch_reset, gsp_phys_gr_pb_fetch_reset, bool,
+vgsp_dbg_param_named(sema_gl_pb_fetch_reset, gsp_phys_gr_pb_fetch_reset, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_pb_fetch_reset,
+vgsp_dbg_param_desc(sema_gl_pb_fetch_reset,
 	"Host-write the PBDMA PB fetch pointer to a new block's e0 before the doorbell (default 0 = the GPFIFO entry restarts the fetch; 1 = r139 write, limited to an idle resident decoder when sema_gl_pb_quiesce_us != 0)");
 
 /*
@@ -45954,9 +45955,9 @@ MODULE_PARM_DESC(sema_gl_pb_fetch_reset,
  * Default on; sema_gl_pb_tail_fill=0 restores the r143 bytes.
  */
 static bool gsp_phys_gr_pb_tail_fill = true;
-module_param_named(sema_gl_pb_tail_fill, gsp_phys_gr_pb_tail_fill, bool,
+vgsp_dbg_param_named(sema_gl_pb_tail_fill, gsp_phys_gr_pb_tail_fill, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_pb_tail_fill,
+vgsp_dbg_param_desc(sema_gl_pb_tail_fill,
 	"Fill the unused PB arena words after each emitted block with END_SEG so a speculative PBDMA prefetch cannot latch the previous block's stale method run (default 1)");
 
 /*
@@ -45970,9 +45971,9 @@ MODULE_PARM_DESC(sema_gl_pb_tail_fill,
  * recovery. Default on; sema_gl_pb_fetch_reassert=0 disables it.
  */
 static bool gsp_phys_gr_pb_fetch_reassert = true;
-module_param_named(sema_gl_pb_fetch_reassert, gsp_phys_gr_pb_fetch_reassert,
+vgsp_dbg_param_named(sema_gl_pb_fetch_reassert, gsp_phys_gr_pb_fetch_reassert,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_pb_fetch_reassert,
+vgsp_dbg_param_desc(sema_gl_pb_fetch_reassert,
 	"Re-apply the PB fetch pointer once when the engine-fetch edge shows it outside the published block or with a negative length (default 1)");
 
 /*
@@ -45993,8 +45994,8 @@ MODULE_PARM_DESC(sema_gl_pb_fetch_reassert,
  * restores the r139 same-VA behaviour for an A/B.
  */
 static bool gsp_phys_gr_pb_fresh_va = true;
-module_param_named(sema_gl_pb_fresh_va, gsp_phys_gr_pb_fresh_va, bool, 0644);
-MODULE_PARM_DESC(sema_gl_pb_fresh_va,
+vgsp_dbg_param_named(sema_gl_pb_fresh_va, gsp_phys_gr_pb_fresh_va, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_pb_fresh_va,
 	"Rotate a short replay block to the PB start page opposite the previous block so the PBDMA cannot re-walk the previous generation at the same VA (default 1)");
 
 /*
@@ -46011,9 +46012,9 @@ MODULE_PARM_DESC(sema_gl_pb_fresh_va,
  * Default on; sema_gl_pb_len_pad16=0 restores the r144 lengths.
  */
 static bool gsp_phys_gr_pb_len_pad16 = true;
-module_param_named(sema_gl_pb_len_pad16, gsp_phys_gr_pb_len_pad16, bool,
+vgsp_dbg_param_named(sema_gl_pb_len_pad16, gsp_phys_gr_pb_len_pad16, bool,
 		   0644);
-MODULE_PARM_DESC(sema_gl_pb_len_pad16,
+vgsp_dbg_param_desc(sema_gl_pb_len_pad16,
 	"Pad each emitted GR block length to a 16-dword PBDMA fetch line with END_SEG so the line accounting cannot underflow (default 1)");
 
 static u32 gsp_phys_gr_pb_pad16(u32 *methods, u32 words)
@@ -46041,8 +46042,8 @@ static u32 gsp_phys_gr_pb_pad16(u32 *methods, u32 words)
  * Default 0; enable per boot with sema_gl_block_head=1.
  */
 static bool gsp_phys_gr_block_head;
-module_param_named(sema_gl_block_head, gsp_phys_gr_block_head, bool, 0644);
-MODULE_PARM_DESC(sema_gl_block_head,
+vgsp_dbg_param_named(sema_gl_block_head, gsp_phys_gr_block_head, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_block_head,
 	"Dump the first 64 words of the final emitted GR block for the first window launches (default 0; diagnostic)");
 
 /* PB_FETCH_HI: ADDR 7:0, LEVEL 9, SYNC 10, LENGTH 31:11 (dwords). */
@@ -46382,8 +46383,8 @@ static u32 gsp_phys_gr_pb_shadow_diff(const u32 *methods, u32 words, u64 va)
  * (re-copy on any difference). Default 1; 0 = historical VA_PB publish.
  */
 static bool gsp_phys_gr_pb_retry_va = true;
-module_param_named(sema_gl_pb_retry_va, gsp_phys_gr_pb_retry_va, bool, 0644);
-MODULE_PARM_DESC(sema_gl_pb_retry_va,
+vgsp_dbg_param_named(sema_gl_pb_retry_va, gsp_phys_gr_pb_retry_va, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_pb_retry_va,
 	"Timeout retries republish the retried generation's own PB start VA after verifying/re-copying its bytes (default 1; 0 = always VA_PB)");
 
 static u64 gsp_phys_gr_pb_retry_select(const u32 *methods, u32 words,
@@ -46869,9 +46870,9 @@ static void gsp_phys_ctx_readback_try(void)
  * gsp_phys_gr_rel_pair_author=0.
  */
 static bool gsp_phys_gr_rel_pair_author = true;
-module_param_named(gr_rel_pair_author, gsp_phys_gr_rel_pair_author, bool,
+vgsp_dbg_param_named(gr_rel_pair_author, gsp_phys_gr_rel_pair_author, bool,
 		   0644);
-MODULE_PARM_DESC(gr_rel_pair_author,
+vgsp_dbg_param_desc(gr_rel_pair_author,
 	"Author the missing module-semaphore release word when the engine retired only one of the two GR completion edges (default 1)");
 static u32 gsp_phys_gr_rel_pair_log;
 
@@ -46888,8 +46889,8 @@ static u32 gsp_phys_gr_rel_pair_log;
  * Default 1; 0 restores the unconditional legacy submit.
  */
 static bool gsp_phys_gr_launch_gate = true;
-module_param_named(sema_gl_launch_gate, gsp_phys_gr_launch_gate, bool, 0644);
-MODULE_PARM_DESC(sema_gl_launch_gate,
+vgsp_dbg_param_named(sema_gl_launch_gate, gsp_phys_gr_launch_gate, bool, 0644);
+vgsp_dbg_param_desc(sema_gl_launch_gate,
 	"Refuse a beef launch with no 3D window and no resident MME prelude (default 1; 0 = legacy unconditional submit)");
 
 /*
@@ -46905,9 +46906,9 @@ MODULE_PARM_DESC(sema_gl_launch_gate,
  * Default 1; A/B with 0 restores the prelude-gated behaviour.
  */
 static bool gsp_phys_gr_launch_gate_strict = true;
-module_param_named(sema_gl_launch_gate_strict, gsp_phys_gr_launch_gate_strict,
+vgsp_dbg_param_named(sema_gl_launch_gate_strict, gsp_phys_gr_launch_gate_strict,
 		   bool, 0644);
-MODULE_PARM_DESC(sema_gl_launch_gate_strict,
+vgsp_dbg_param_desc(sema_gl_launch_gate_strict,
 	"Skip every beef push without a 3D window or host carrier, even when an MME prelude is resident (default 1; 0 = r80 prelude-gated gate)");
 
 /*
@@ -47017,8 +47018,8 @@ static void gsp_phys_gr_draw_census(const u32 *win, u32 n, u32 h_object,
  * values are host-authored. Default off = byte-identical windows.
  */
 static unsigned int gsp_phys_gr_clear_probe;
-module_param_named(sema_gl_clear_probe, gsp_phys_gr_clear_probe, uint, 0644);
-MODULE_PARM_DESC(sema_gl_clear_probe,
+vgsp_dbg_param_named(sema_gl_clear_probe, gsp_phys_gr_clear_probe, uint, 0644);
+vgsp_dbg_param_desc(sema_gl_clear_probe,
 	"Insert a host-authored magenta clear (0xd80..0xd8c + 0x19d0 <- 0x3c) after a colour-target bind and before the first CALL: 0 = off; 1 = the configured sema_gl_rt0_target; 2 = the window's own tracked fmt=0xca scene FBO (default 0; tracked-FBO store control)");
 
 static u32 gsp_phys_gr_clear_probe_insert(u32 *win, u32 *np,
@@ -56335,9 +56336,9 @@ static void gsp_phys_rmcall_ctx_diag_decode(const char *tag)
  * disables the readback, the GR ladder is unchanged); 0 skips it entirely.
  */
 static bool gsp_phys_rmcall_ce_lane = 1;
-module_param_named(gsp_phys_rmcall_ce_lane, gsp_phys_rmcall_ce_lane, bool,
+vgsp_dbg_param_named(gsp_phys_rmcall_ce_lane, gsp_phys_rmcall_ce_lane, bool,
 		   0644);
-MODULE_PARM_DESC(gsp_phys_rmcall_ce_lane,
+vgsp_dbg_param_desc(gsp_phys_rmcall_ce_lane,
 	"Session 153-CONTINUED-96: build and schedule the secondary COPY0 lane (COPY0 TSG + channel on the ladder VAS, engineType 9) on a GR0 ladder so the ladder's own CE copy blocks (engine FBMEM readback) have a legal engine (default 1; 0 disables the lane, the GR ladder is unchanged)");
 
 static bool gsp_phys_rmcall_ce_lane_value(void)
@@ -57289,30 +57290,30 @@ static int gsp_phys_rmcall_run(void __iomem *bar0, u32 target)
  * the ladder's own; the host pages are freed by gsp_phys_rmcall_fini().
  */
 static bool gsp_phys_s0_lane_en;
-module_param_named(gsp_phys_s0_lane, gsp_phys_s0_lane_en, bool, 0444);
-MODULE_PARM_DESC(gsp_phys_s0_lane,
+vgsp_dbg_param_named(gsp_phys_s0_lane, gsp_phys_s0_lane_en, bool, 0444);
+vgsp_dbg_param_desc(gsp_phys_s0_lane,
 	"S0: enable the debugfs gsp-phys-s0-lane driver of a second host GR lane (own SHARED_MANAGEMENT VAS/TSG/channel/context/objects) next to the ladder (default 0 = not created, ladder byte-identical)");
 
 static unsigned long long gsp_phys_s0_lane_va_size = 0x800000000000ULL;
-module_param_named(gsp_phys_s0_lane_va_size, gsp_phys_s0_lane_va_size,
+vgsp_dbg_param_named(gsp_phys_s0_lane_va_size, gsp_phys_s0_lane_va_size,
 		   ullong, 0444);
-MODULE_PARM_DESC(gsp_phys_s0_lane_va_size,
+vgsp_dbg_param_desc(gsp_phys_s0_lane_va_size,
 	"S0: FERMI_VASPACE_A vaSize of the second lane's VAS (default 0x800000000000 = 128 TiB, the root-entry coverage; the limit DMA_UPDATE_PDE_2 checks windows against)");
 
 static uint gsp_phys_s0_lane_userd_idx = 0xffu;
-module_param_named(gsp_phys_s0_lane_userd_idx, gsp_phys_s0_lane_userd_idx,
+vgsp_dbg_param_named(gsp_phys_s0_lane_userd_idx, gsp_phys_s0_lane_userd_idx,
 		   uint, 0444);
-MODULE_PARM_DESC(gsp_phys_s0_lane_userd_idx,
+vgsp_dbg_param_desc(gsp_phys_s0_lane_userd_idx,
 	"S0: second-lane channel USERD index (0..7 = USERD_INDEX_VALUE on fixed page 0, the V7 shape; default 0xff = no fixed index, the server picks a free ChID). A ChID already in use is refused with 0x51");
 
 static uint gsp_phys_s0_lane_priv = 1;
-module_param_named(gsp_phys_s0_lane_priv, gsp_phys_s0_lane_priv, uint, 0444);
-MODULE_PARM_DESC(gsp_phys_s0_lane_priv,
+vgsp_dbg_param_named(gsp_phys_s0_lane_priv, gsp_phys_s0_lane_priv, uint, 0444);
+vgsp_dbg_param_desc(gsp_phys_s0_lane_priv,
 	"S0: second-lane channel privilege request (1 = V7 shape: PRIVILEGED_CHANNEL flag + internalFlags 0x1d ADMIN; 0 = USER: no PRIVILEGED flag, internalFlags 0x1c)");
 
 static uint gsp_phys_s0_lane_mask;
-module_param_named(gsp_phys_s0_lane_mask, gsp_phys_s0_lane_mask, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_s0_lane_mask,
+vgsp_dbg_param_named(gsp_phys_s0_lane_mask, gsp_phys_s0_lane_mask, uint, 0644);
+vgsp_dbg_param_desc(gsp_phys_s0_lane_mask,
 	"S0: second-lane deviations (bit0 send the device-level scheduling control, bit1 skip TURING_A, bit2 skip TURING_COMPUTE_A, bit3 skip the post-construct window re-install; default 0 = V7 recipe)");
 
 #define GSP_PHYS_S0_MASK_DEVICE_SCHED	BIT(0)
@@ -62721,8 +62722,8 @@ static const struct file_operations gsp_phys_reg_probe_fops = {
  * Duration via sema_ds_spy_ms (default 20 s).
  */
 static u32 gsp_phys_ds_spy_ms = 20000;
-module_param_named(sema_ds_spy_ms, gsp_phys_ds_spy_ms, uint, 0644);
-MODULE_PARM_DESC(sema_ds_spy_ms,
+vgsp_dbg_param_named(sema_ds_spy_ms, gsp_phys_ds_spy_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_ds_spy_ms,
 	"gsp-phys-ds-spy sampling duration in milliseconds (default 20000)");
 
 #define GSP_PHYS_DS_ESR			0x00405840u
@@ -63258,6 +63259,22 @@ int gsp_phys_boot_debugfs_init(void)
 			err);
 		return (int)err;
 	}
+	file = debugfs_create_file("gsp-phys-state", 0444,
+				   gsp_phys_debugfs_root, NULL,
+				   &gsp_phys_state_fops);
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-state creation failed\n");
+	file = debugfs_create_file("gsp-phys-rm-call", 0200,
+				   gsp_phys_debugfs_root, NULL,
+				   &gsp_phys_rm_call_fops);
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-rm-call creation failed\n");
+	file = debugfs_create_file("gsp-phys-guest-ram", 0200,
+				   gsp_phys_debugfs_root, NULL,
+				   &gsp_phys_guest_ram_fops);
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-guest-ram creation failed\n");
+#if VGSP_DEBUG
 	file = debugfs_create_file_unsafe("gsp-phys-bar1", 0444,
 					  gsp_phys_debugfs_root, NULL,
 					  &gsp_phys_bar1_dbg_fops);
@@ -63266,293 +63283,117 @@ int gsp_phys_boot_debugfs_init(void)
 	debugfs_create_file("gsp-phys-unload-rpc", 0200,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_unload_rpc_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		debugfs_remove_recursive(gsp_phys_debugfs_root);
-		gsp_phys_debugfs_root = NULL;
-		pr_warn("vgsp-boot: debugfs file gsp-phys-unload-rpc creation failed: %ld\n",
-			err);
-		return (int)err;
-	}
-	file = debugfs_create_file("gsp-phys-state", 0444,
-				   gsp_phys_debugfs_root, NULL,
-				   &gsp_phys_state_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		/*
-		 * Keep the existing trigger registered: only the snapshot is
-		 * missing. The caller's warning covers both files.
-		 */
-		pr_warn("vgsp-boot: debugfs file gsp-phys-state creation failed: %ld (gsp-phys-unload-rpc stays available)\n",
-			err);
-		return (int)err;
-	}
 	file = debugfs_create_file("gsp-phys-rm-probe", 0200,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_rm_probe_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		/*
-		 * The probe trigger is optional: the unload trigger and the
-		 * state snapshot stay registered.
-		 */
-		pr_warn("vgsp-boot: debugfs file gsp-phys-rm-probe creation failed: %ld (unload trigger and state snapshot stay available)\n",
-			err);
-		return (int)err;
-	}
-	file = debugfs_create_file("gsp-phys-rm-call", 0200,
-				   gsp_phys_debugfs_root, NULL,
-				   &gsp_phys_rm_call_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		/*
-		 * The RM-client ladder is optional: the other triggers and
-		 * the state snapshot stay registered.
-		 */
-		pr_warn("vgsp-boot: debugfs file gsp-phys-rm-call creation failed: %ld (other triggers and state snapshot stay available)\n",
-			err);
-		return (int)err;
-	}
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-rm-probe creation failed\n");
 	file = debugfs_create_file("gsp-phys-ctx-image", 0200,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_ctx_image_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		pr_warn("vgsp-boot: debugfs file gsp-phys-ctx-image creation failed: %ld (other triggers stay available)\n",
-			err);
-		return (int)err;
-	}
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-ctx-image creation failed\n");
 	file = debugfs_create_file("gsp-phys-gr-sized", 0200,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_gr_sized_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		pr_warn("vgsp-boot: debugfs file gsp-phys-gr-sized creation failed: %ld (other triggers stay available)\n",
-			err);
-		return (int)err;
-	}
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-gr-sized creation failed\n");
 	file = debugfs_create_file("gsp-phys-gr-raw", 0200,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_gr_raw_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		pr_warn("vgsp-boot: debugfs file gsp-phys-gr-raw creation failed: %ld (other triggers stay available)\n",
-			err);
-		return (int)err;
-	}
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-gr-raw creation failed\n");
 	file = debugfs_create_file("gsp-phys-gr-rt-test", 0600,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_gr_rt_test_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		pr_warn("vgsp-boot: debugfs file gsp-phys-gr-rt-test creation failed: %ld (other triggers stay available)\n",
-			err);
-		return (int)err;
-	}
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-gr-rt-test creation failed\n");
 	file = debugfs_create_file("gsp-phys-va-read", 0600,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_va_read_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		pr_warn("vgsp-boot: debugfs file gsp-phys-va-read creation failed: %ld (other triggers stay available)\n",
-			err);
-		return (int)err;
-	}
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-va-read creation failed\n");
 	file = debugfs_create_file("gsp-phys-gr-override", 0200,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_gr_override_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		pr_warn("vgsp-boot: debugfs file gsp-phys-gr-override creation failed: %ld (other triggers and state snapshot stay available)\n",
-			err);
-		return (int)err;
-	}
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-gr-override creation failed\n");
 	file = debugfs_create_file("gsp-phys-guest-gpa", 0200,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_guest_gpa_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		/*
-		 * The guest-GPA pin is optional: the other triggers and the
-		 * state snapshot stay registered.
-		 */
-		pr_warn("vgsp-boot: debugfs file gsp-phys-guest-gpa creation failed: %ld (other triggers and state snapshot stay available)\n",
-			err);
-		return (int)err;
-	}
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-guest-gpa creation failed\n");
 	file = debugfs_create_file("gsp-phys-shared-bit0", 0200,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_shared_bit0_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		/*
-		 * The shared-slot bit0 assist is optional; the other
-		 * triggers and the state snapshot stay registered.
-		 */
-		pr_warn("vgsp-boot: debugfs file gsp-phys-shared-bit0 creation failed: %ld (other triggers and state snapshot stay available)\n",
-			err);
-		return (int)err;
-	}
-	file = debugfs_create_file("gsp-phys-guest-ram", 0200,
-				   gsp_phys_debugfs_root, NULL,
-				   &gsp_phys_guest_ram_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		/*
-		 * The guest-RAM backing file is optional: the other triggers
-		 * and the state snapshot stay registered.
-		 */
-		pr_warn("vgsp-boot: debugfs file gsp-phys-guest-ram creation failed: %ld (other triggers and state snapshot stay available)\n",
-			err);
-		return (int)err;
-	}
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-shared-bit0 creation failed\n");
 	file = debugfs_create_file("gsp-phys-log-dump", 0444,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_log_dump_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		/*
-		 * The log dump is diagnostic; the triggers and the state
-		 * snapshot stay registered.
-		 */
-		pr_warn("vgsp-boot: debugfs file gsp-phys-log-dump creation failed: %ld (triggers and state snapshot stay available)\n",
-			err);
-		return (int)err;
-	}
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-log-dump creation failed\n");
 	file = debugfs_create_file("gsp-phys-status-drain", 0444,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_status_drain_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		/*
-		 * The status-queue drain is diagnostic; the triggers, the
-		 * log dump and the state snapshot stay registered.
-		 */
-		pr_warn("vgsp-boot: debugfs file gsp-phys-status-drain creation failed: %ld (triggers, log dump and state snapshot stay available)\n",
-			err);
-		return (int)err;
-	}
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-status-drain creation failed\n");
 	file = debugfs_create_file("gsp-phys-reg-probe", 0444,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_reg_probe_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		long err = IS_ERR(file) ? PTR_ERR(file) : -ENODEV;
-
-		/*
-		 * The register-liveness probe is diagnostic; the triggers,
-		 * log dump, status drain and state snapshot stay registered.
-		 */
-		pr_warn("vgsp-boot: debugfs file gsp-phys-reg-probe creation failed: %ld (triggers, log dump, status drain and state snapshot stay available)\n",
-			err);
-		return (int)err;
-	}
-	/*
-	 * SESSION 153-CONTINUED-91: the DS SPH fault spy (see the show fn).
-	 * Diagnostic only; failure to create it must not fail the init.
-	 */
+	if (IS_ERR_OR_NULL(file))
+		pr_warn("vgsp-boot: debugfs file gsp-phys-reg-probe creation failed\n");
 	file = debugfs_create_file("gsp-phys-ds-spy", 0444,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_ds_spy_fops);
 	if (IS_ERR_OR_NULL(file))
-		pr_warn("vgsp-boot: debugfs file gsp-phys-ds-spy creation failed (DS SPH fault spy unavailable)\n");
-	/*
-	 * SESSION 153-CONTINUED-93: live PGRAPH register lab (read snapshot +
-	 * bounded writes inside the PGRAPH PRI window). Diagnostic only.
-	 */
+		pr_warn("vgsp-boot: debugfs file gsp-phys-ds-spy creation failed\n");
 	file = debugfs_create_file("gsp-phys-pgraph-rw", 0644,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_pgraph_fops);
 	if (IS_ERR_OR_NULL(file))
-		pr_warn("vgsp-boot: debugfs file gsp-phys-pgraph-rw creation failed (PGRAPH register lab unavailable)\n");
-	/*
-	 * r139: live PBDMA progress/PB fetch registers (read) and a bounded
-	 * manual PB_FETCH write for the host-only fetch-reset A/B.
-	 */
+		pr_warn("vgsp-boot: debugfs file gsp-phys-pgraph-rw creation failed\n");
 	file = debugfs_create_file("gsp-phys-pbdma", 0644,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_pbdma_fops);
 	if (IS_ERR_OR_NULL(file))
-		pr_warn("vgsp-boot: debugfs file gsp-phys-pbdma creation failed (PBDMA probe unavailable)\n");
-	/*
-	 * r140: stage a pending USERD GP_PUT/GP_GET pair for the host-only
-	 * publish-gate A/B (see gsp_phys_userd_set_write).
-	 */
+		pr_warn("vgsp-boot: debugfs file gsp-phys-pbdma creation failed\n");
 	file = debugfs_create_file("gsp-phys-userd-set", 0200,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_userd_set_fops);
 	if (IS_ERR_OR_NULL(file))
-		pr_warn("vgsp-boot: debugfs file gsp-phys-userd-set creation failed (publish-gate A/B unavailable)\n");
-	/*
-	 * SESSION 153-CONTINUED-94: the captured first large beef push (the
-	 * GL client's channel-init stream) verbatim, so the local-memory
-	 * census and any other method in it can be verified offline after
-	 * the guest's transient pushbuffer is gone. Diagnostic only.
-	 */
+		pr_warn("vgsp-boot: debugfs file gsp-phys-userd-set creation failed\n");
 	file = debugfs_create_file("gsp-phys-init-push", 0444,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_init_push_fops);
 	if (IS_ERR_OR_NULL(file))
-		pr_warn("vgsp-boot: debugfs file gsp-phys-init-push creation failed (init-push capture unavailable)\n");
-	/* eng51 (CONT.512): the most recent large beef push (direct-GL draw). */
+		pr_warn("vgsp-boot: debugfs file gsp-phys-init-push creation failed\n");
 	file = debugfs_create_file("gsp-phys-last-push", 0444,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_last_push_fops);
 	if (IS_ERR_OR_NULL(file))
-		pr_warn("vgsp-boot: debugfs file gsp-phys-last-push creation failed (last-push capture unavailable)\n");
-	/*
-	 * SESSION 153-CONTINUED-95: raw binary dump of the engine context
-	 * buffer readback (64 KB from GSP_PHYS_RMCALL_VA_GR_CTX, taken once
-	 * per boot at the first launch). 0444; empty until the first launch
-	 * happens. Read with `dd if=...gsp-phys-ctx-dump of=/tmp/ctx.bin`.
-	 */
+		pr_warn("vgsp-boot: debugfs file gsp-phys-last-push creation failed\n");
 	file = debugfs_create_file("gsp-phys-ctx-dump", 0444,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_ctx_dump_fops);
 	if (IS_ERR_OR_NULL(file))
-		pr_warn("vgsp-boot: debugfs file gsp-phys-ctx-dump creation failed (engine ctx readback unavailable)\n");
-	/*
-	 * SESSION 153-CONTINUED-96: write-only re-arm for the readback (see
-	 * gsp_phys_ctx_read_write). `echo 1 >` it to re-copy MAIN+PATCH at
-	 * the next forwarded launch without a module reload.
-	 */
+		pr_warn("vgsp-boot: debugfs file gsp-phys-ctx-dump creation failed\n");
 	file = debugfs_create_file("gsp-phys-ctx-read", 0200,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_ctx_read_fops);
 	if (IS_ERR_OR_NULL(file))
-		pr_warn("vgsp-boot: debugfs file gsp-phys-ctx-read creation failed (readback re-arm unavailable)\n");
-	/*
-	 * CONT.568: host MME state dump (SA table, golden slot map, packed IR,
-	 * pack cursors). Diagnostic only; failure must not fail the init.
-	 */
+		pr_warn("vgsp-boot: debugfs file gsp-phys-ctx-read creation failed\n");
 	file = debugfs_create_file("gsp-phys-mme-dump", 0444,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_mme_dump_fops);
 	if (IS_ERR_OR_NULL(file))
-		pr_warn("vgsp-boot: debugfs file gsp-phys-mme-dump creation failed (MME state dump unavailable)\n");
-	/*
-	 * r1791: mode-35 KGR snapshot table (raw + decoded ctxbuf rows).
-	 * Diagnostic only; failure must not fail the init.
-	 */
+		pr_warn("vgsp-boot: debugfs file gsp-phys-mme-dump creation failed\n");
 	file = debugfs_create_file("gsp-phys-kgr-dump", 0444,
 				   gsp_phys_debugfs_root, NULL,
 				   &gsp_phys_kgr_dump_fops);
 	if (IS_ERR_OR_NULL(file))
-		pr_warn("vgsp-boot: debugfs file gsp-phys-kgr-dump creation failed (KGR snapshot dump unavailable)\n");
+		pr_warn("vgsp-boot: debugfs file gsp-phys-kgr-dump creation failed\n");
+#endif /* VGSP_DEBUG */
 	/*
 	 * S0 second-lane driver: created only with gsp_phys_s0_lane=1, so the
 	 * default debugfs tree (and every path behind it) is unchanged.
@@ -65787,9 +65628,9 @@ static_assert(offsetof(struct gsp_phys_packed_registry_table, num_entries) == 4,
 #define GSP_PHYS_HW_CTRL_DMA_INVALIDATE_TLB	0x0080180cu
 
 static uint gsp_phys_verbatim_ce_engine = 9u;
-module_param_named(gsp_phys_verbatim_ce_engine, gsp_phys_verbatim_ce_engine,
+vgsp_dbg_param_named(gsp_phys_verbatim_ce_engine, gsp_phys_verbatim_ce_engine,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verbatim_ce_engine,
+vgsp_dbg_param_desc(gsp_phys_verbatim_ce_engine,
 	"M0.1: CE engineType for 0xc5b5 child on verbatim USER GR lanes (default 9 = COPY0/GRCE0; 10 = COPY1; 0 = skip 0xc5b5)");
 
 /*
@@ -65804,8 +65645,8 @@ MODULE_PARM_DESC(gsp_phys_verbatim_ce_engine,
  * refuses is logged and skipped, leaving the lane usable for 0xc5b5 work.
  */
 static uint gsp_phys_verb_ce_objs = 1u;
-module_param_named(gsp_phys_verb_ce_objs, gsp_phys_verb_ce_objs, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verb_ce_objs,
+vgsp_dbg_param_named(gsp_phys_verb_ce_objs, gsp_phys_verb_ce_objs, uint, 0644);
+vgsp_dbg_param_desc(gsp_phys_verb_ce_objs,
 	"Mirror the guest's CE-channel child class set (0x902d/0xa140/0xc597/0xc5c0) on verbatim async-CE lanes (default 1; 0 = legacy CE-only 0xc5b5)");
 
 struct gsp_phys_hw_free_req {
@@ -67603,15 +67444,15 @@ int gsp_phys_hw_tlb_invalidate(u32 h_vas)
  * is ordered against to be complete, which the WFI guarantees.
  */
 static unsigned gsp_phys_verb_ce_l2flush = 0u;
-module_param_named(gsp_phys_verb_ce_l2flush, gsp_phys_verb_ce_l2flush,
+vgsp_dbg_param_named(gsp_phys_verb_ce_l2flush, gsp_phys_verb_ce_l2flush,
 		   uint, 0644);
-MODULE_PARM_DESC(gsp_phys_verb_ce_l2flush,
+vgsp_dbg_param_desc(gsp_phys_verb_ce_l2flush,
 	"Emit MEM_OP_D L2_FLUSH_DIRTY in a CE verbatim lane's flush tail (default 0; an L2 invalidate from a second TSG can discard the GR lane's in-flight writes)");
 
 static bool gsp_phys_verb_gb10b_l2flush;
-module_param_named(gsp_phys_verb_gb10b_l2flush, gsp_phys_verb_gb10b_l2flush,
+vgsp_dbg_param_named(gsp_phys_verb_gb10b_l2flush, gsp_phys_verb_gb10b_l2flush,
 		   bool, 0644);
-MODULE_PARM_DESC(gsp_phys_verb_gb10b_l2flush,
+vgsp_dbg_param_desc(gsp_phys_verb_gb10b_l2flush,
 	"Emit full L2_FLUSH_DIRTY in GB10B verbatim GR tail pushbuffers (default 0: GB10B SYSMEM_COH is hardware coherent and guest pushbuffers emit their own barriers)");
 
 u32 gsp_phys_hw_gb10b_tail_slots(void)

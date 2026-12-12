@@ -20,6 +20,7 @@
 #include <linux/completion.h>
 
 #include "nvidia-vgpu-vfio.h"
+#include "vgsp_debug.h"
 #include "include/mdev_compat.h"
 #include "bar_emulation.h"
 #include "gsp_comm.h"
@@ -2673,6 +2674,7 @@ void nvidia_vgpu_vfio_remove(struct pci_dev *pdev, NvBool remove_device)
 }
 EXPORT_SYMBOL(nvidia_vgpu_vfio_remove);
 
+#if VGSP_DEBUG
 /*
  * Debug: scan the guest's RAM for a 64-bit value to locate guest structures
  * without knowing the guest's GPU page tables (see handoff PART 6).
@@ -3211,6 +3213,7 @@ static const struct kernel_param_ops nv_vgpu_chan_dump_ops = {
 
 module_param_cb(chan_dump, &nv_vgpu_chan_dump_ops, NULL, 0200);
 MODULE_PARM_DESC(chan_dump, "Dump the sema service channel table (any value)");
+#endif /* VGSP_DEBUG */
 
 /*
  * Physical GPU ownership for the real-GSP execution backend (bring-up rung
@@ -3250,8 +3253,8 @@ bool gsp_phys_gr_forward_enabled(void)
  * CE rings in the channel video-memory allocation. Default on; set 0 to leave
  * GR channels untranslated when debugging push-execution side effects.
  */
-module_param_named(sema_gr_rings, gsp_sema_gr_rings, bool, 0644);
-MODULE_PARM_DESC(sema_gr_rings, "Auto-discover+pin GR channel rings (default 1)");
+vgsp_dbg_param_named(sema_gr_rings, gsp_sema_gr_rings, bool, 0644);
+vgsp_dbg_param_desc(sema_gr_rings, "Auto-discover+pin GR channel rings (default 1)");
 
 /*
  * In-kernel GR completion-counter slot derivation from the structural
@@ -3260,8 +3263,8 @@ MODULE_PARM_DESC(sema_gr_rings, "Auto-discover+pin GR channel rings (default 1)"
  * pin yet. Default on; set 0 to restore the injected-pin-only behaviour for
  * an A/B without a rebuild.
  */
-module_param_named(sema_counter_derive, gsp_sema_counter_derive, bool, 0644);
-MODULE_PARM_DESC(sema_counter_derive, "Derive GR completion-counter slots in-kernel from structural translations (default 1)");
+vgsp_dbg_param_named(sema_counter_derive, gsp_sema_counter_derive, bool, 0644);
+vgsp_dbg_param_desc(sema_counter_derive, "Derive GR completion-counter slots in-kernel from structural translations (default 1)");
 
 /*
  * Acknowledge releases from unreadable CE pushes directly (tracking-semaphore
@@ -3269,10 +3272,10 @@ MODULE_PARM_DESC(sema_counter_derive, "Derive GR completion-counter slots in-ker
  * rescue cannot find the page; writing the expected payload keeps the
  * driver's progress waits from timing out on the rescue latency.
  */
-module_param_named(sema_fake_rel, gsp_sema_fake_rel, bool, 0644);
-MODULE_PARM_DESC(sema_fake_rel, "Acknowledge unreadable CE releases directly (default 0)");
-module_param_named(sema_rel_recover, gsp_sema_rel_recover, bool, 0644);
-MODULE_PARM_DESC(sema_rel_recover, "Recover unreadable CE releases after grace + rescue (default 0)");
+vgsp_dbg_param_named(sema_fake_rel, gsp_sema_fake_rel, bool, 0644);
+vgsp_dbg_param_desc(sema_fake_rel, "Acknowledge unreadable CE releases directly (default 0)");
+vgsp_dbg_param_named(sema_rel_recover, gsp_sema_rel_recover, bool, 0644);
+vgsp_dbg_param_desc(sema_rel_recover, "Recover unreadable CE releases after grace + rescue (default 0)");
 
 /*
  * UVM CE channel-pool slot model. UVM's GPU semaphore pool allocates the
@@ -3281,23 +3284,23 @@ MODULE_PARM_DESC(sema_rel_recover, "Recover unreadable CE releases after grace +
  * once any channel has been freed. Default 1 (pool bitmap rule); 0 restores
  * the historical count for A/B.
  */
-module_param_named(sema_pool_slot_model, gsp_sema_pool_slot_model, bool, 0644);
-MODULE_PARM_DESC(sema_pool_slot_model, "Derive a UVM CE channel's pool slot as the lowest free slot (default 1)");
+vgsp_dbg_param_named(sema_pool_slot_model, gsp_sema_pool_slot_model, bool, 0644);
+vgsp_dbg_param_desc(sema_pool_slot_model, "Derive a UVM CE channel's pool slot as the lowest free slot (default 1)");
 
 /*
  * Author a UVM pool channel's tracking release on its pool slot when no push
  * has decoded a release VA yet (first-submission latch miss). Forward-only,
  * read-back-verified, queued when the pool page is not translatable.
  */
-module_param_named(sema_pool_rank_rel, gsp_sema_pool_rank_rel, bool, 0644);
-MODULE_PARM_DESC(sema_pool_rank_rel, "Author a UVM pool channel's tracking release without a decoded VA (default 1)");
+vgsp_dbg_param_named(sema_pool_rank_rel, gsp_sema_pool_rank_rel, bool, 0644);
+vgsp_dbg_param_desc(sema_pool_rank_rel, "Author a UVM pool channel's tracking release without a decoded VA (default 1)");
 
 /*
  * Hold window (ms) for that no-decoded-release pool class. 0 keeps the
  * historical 25 s sema_ce_grace_ms for it as well.
  */
-module_param_named(sema_pool_grace_ms, gsp_sema_pool_grace_ms, uint, 0644);
-MODULE_PARM_DESC(sema_pool_grace_ms, "CE hold for a UVM pool channel with no decoded release in ms (default 2000)");
+vgsp_dbg_param_named(sema_pool_grace_ms, gsp_sema_pool_grace_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_pool_grace_ms, "CE hold for a UVM pool channel with no decoded release in ms (default 2000)");
 
 /*
  * r27 (CUDA open problem 2): a fresh CE channel's pool word must still be 0.
@@ -3306,10 +3309,10 @@ MODULE_PARM_DESC(sema_pool_grace_ms, "CE hold for a UVM pool channel with no dec
  * for the client's own page tables (bounded) instead of being written
  * backwards into a page the guest never polls. 0 = historical behaviour.
  */
-module_param_named(sema_pool_firstrel_walk, gsp_sema_pool_firstrel_walk, bool, 0644);
-MODULE_PARM_DESC(sema_pool_firstrel_walk, "Defer a fresh CE channel's pool release while the boot-cached page holds residue (default 0; opt-in, see r27 handoff)");
-module_param_named(sema_pool_firstrel_ms, gsp_sema_pool_firstrel_ms, uint, 0644);
-MODULE_PARM_DESC(sema_pool_firstrel_ms, "Bound (ms) for that fresh-CE pool-page deferral (default 8000)");
+vgsp_dbg_param_named(sema_pool_firstrel_walk, gsp_sema_pool_firstrel_walk, bool, 0644);
+vgsp_dbg_param_desc(sema_pool_firstrel_walk, "Defer a fresh CE channel's pool release while the boot-cached page holds residue (default 0; opt-in, see r27 handoff)");
+vgsp_dbg_param_named(sema_pool_firstrel_ms, gsp_sema_pool_firstrel_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_pool_firstrel_ms, "Bound (ms) for that fresh-CE pool-page deferral (default 8000)");
 
 /*
  * r5 (2026-11-17): forward a UVM CE copy whose source is the push's own
@@ -3318,8 +3321,8 @@ MODULE_PARM_DESC(sema_pool_firstrel_ms, "Bound (ms) for that fresh-CE pool-page 
  * immutable for the decode pass and the write is idempotent, so the PTE
  * pages are authored even when the source page has no translation yet.
  */
-module_param_named(sema_ce_inline_forward, gsp_sema_ce_inline_forward, bool, 0644);
-MODULE_PARM_DESC(sema_ce_inline_forward, "Forward a UVM CE inline-data copy from the decoded push buffer (default 1)");
+vgsp_dbg_param_named(sema_ce_inline_forward, gsp_sema_ce_inline_forward, bool, 0644);
+vgsp_dbg_param_desc(sema_ce_inline_forward, "Forward a UVM CE inline-data copy from the decoded push buffer (default 1)");
 
 /*
  * r5 (2026-11-17): for a CUDA/UVM CE-pool push, consult the content-
@@ -3328,8 +3331,8 @@ MODULE_PARM_DESC(sema_ce_inline_forward, "Forward a UVM CE inline-data copy from
  * at its base page; these pushes are multi-page PTE batches. 0 restores
  * pins/window-first.
  */
-module_param_named(sema_cuda_pool_multipage_trust, gsp_sema_cuda_pool_multipage_trust, bool, 0644);
-MODULE_PARM_DESC(sema_cuda_pool_multipage_trust, "Prefer the discovered directory for every page of a multi-page UVM CE push (default 1)");
+vgsp_dbg_param_named(sema_cuda_pool_multipage_trust, gsp_sema_cuda_pool_multipage_trust, bool, 0644);
+vgsp_dbg_param_desc(sema_cuda_pool_multipage_trust, "Prefer the discovered directory for every page of a multi-page UVM CE push (default 1)");
 
 /*
  * r27: apply the same discovered-directory authority to a SHORT
@@ -3337,8 +3340,8 @@ MODULE_PARM_DESC(sema_cuda_pool_multipage_trust, "Prefer the discovered director
  * The pin/learned/window chain answered such a push VA with a ring page or
  * zeros, so no release was decoded and the guest tracker starved.
  */
-module_param_named(sema_pool_short_trust, gsp_sema_pool_short_trust, bool, 0644);
-MODULE_PARM_DESC(sema_pool_short_trust, "Prefer the discovered directory for a short (non-crossing) UVM CE push, content-proven (default 1)");
+vgsp_dbg_param_named(sema_pool_short_trust, gsp_sema_pool_short_trust, bool, 0644);
+vgsp_dbg_param_desc(sema_pool_short_trust, "Prefer the discovered directory for a short (non-crossing) UVM CE push, content-proven (default 1)");
 
 /*
  * Skip executing the pushed work (CE memsets/copies) while still applying the
@@ -3346,8 +3349,8 @@ MODULE_PARM_DESC(sema_pool_short_trust, "Prefer the discovered directory for a s
  * writes removes the per-push execution cost that dominates the context-init
  * latency budget.
  */
-module_param_named(sema_skip_ops, gsp_sema_skip_ops, bool, 0644);
-MODULE_PARM_DESC(sema_skip_ops, "Apply releases without executing pushed memsets (default 0)");
+vgsp_dbg_param_named(sema_skip_ops, gsp_sema_skip_ops, bool, 0644);
+vgsp_dbg_param_desc(sema_skip_ops, "Apply releases without executing pushed memsets (default 0)");
 
 /*
  * Master diagnostic switch for the per-push/per-doorbell/per-op tracing
@@ -3365,16 +3368,16 @@ MODULE_PARM_DESC(sema_dbg, "Verbose per-push/per-RPC emulation tracing (default 
  * operands. Raise it (e.g. 4096) to audit a data path; the default keeps a
  * run quiet.
  */
-module_param_named(sema_ops_log, gsp_sema_ops_log, uint, 0644);
-MODULE_PARM_DESC(sema_ops_log, "Max executed CE ops logged with operands (default 8)");
+vgsp_dbg_param_named(sema_ops_log, gsp_sema_ops_log, uint, 0644);
+vgsp_dbg_param_desc(sema_ops_log, "Max executed CE ops logged with operands (default 8)");
 
 /*
  * Data-path watch: log the first source/destination bytes of every CE copy
  * of exactly this size (0 = off), to audit the push-data chain:
  *   echo 256 > .../parameters/sema_copy_watch
  */
-module_param_named(sema_copy_watch, gsp_sema_copy_watch, uint, 0644);
-MODULE_PARM_DESC(sema_copy_watch, "Copy size whose first bytes are logged (default 0)");
+vgsp_dbg_param_named(sema_copy_watch, gsp_sema_copy_watch, uint, 0644);
+vgsp_dbg_param_desc(sema_copy_watch, "Copy size whose first bytes are logged (default 0)");
 
 /*
  * Data-path watch: 8-byte value matched against every CE copy's first source
@@ -3383,24 +3386,24 @@ MODULE_PARM_DESC(sema_copy_watch, "Copy size whose first bytes are logged (defau
  * unknown:
  *   echo 0x0000000400000001 > .../parameters/sema_copy_pat
  */
-module_param_named(sema_copy_pat, gsp_sema_copy_pat, ullong, 0644);
-MODULE_PARM_DESC(sema_copy_pat, "8-byte pattern matched in copy src/dst and pushes (default 0)");
+vgsp_dbg_param_named(sema_copy_pat, gsp_sema_copy_pat, ullong, 0644);
+vgsp_dbg_param_desc(sema_copy_pat, "8-byte pattern matched in copy src/dst and pushes (default 0)");
 
 /*
  * Data-path watch: dump the source bytes of copies whose destination falls
  * in this address's page (up to 32 samples):
  *   echo 0x200000 > .../parameters/sema_copy_dst
  */
-module_param_named(sema_copy_dst, gsp_sema_copy_dst, ullong, 0644);
-MODULE_PARM_DESC(sema_copy_dst, "Dump source bytes of copies landing in this page (default 0)");
+vgsp_dbg_param_named(sema_copy_dst, gsp_sema_copy_dst, ullong, 0644);
+vgsp_dbg_param_desc(sema_copy_dst, "Dump source bytes of copies landing in this page (default 0)");
 
 /*
  * Same watch, second 16 KB-aligned window (0 = off). Two windows let one
  * run cover both the page-directory table and the page-table page it points
  * into, e.g. 0x208000 and 0x230000.
  */
-module_param_named(sema_copy_dst2, gsp_sema_copy_dst2, ullong, 0644);
-MODULE_PARM_DESC(sema_copy_dst2, "Second destination window for sema_copy_dst (default 0)");
+vgsp_dbg_param_named(sema_copy_dst2, gsp_sema_copy_dst2, ullong, 0644);
+vgsp_dbg_param_desc(sema_copy_dst2, "Second destination window for sema_copy_dst (default 0)");
 
 /*
  * Grace window (ms) an untranslatable CE entry stays pending before the
@@ -3408,20 +3411,20 @@ MODULE_PARM_DESC(sema_copy_dst2, "Second destination window for sema_copy_dst (d
  * the release the client synchronizes on; the translation usually lands within
  * a service pass.
  */
-module_param_named(gsp_phys_gr_peek, gsp_phys_gr_peek, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_peek,
+vgsp_dbg_param_named(gsp_phys_gr_peek, gsp_phys_gr_peek, uint, 0644);
+vgsp_dbg_param_desc(gsp_phys_gr_peek,
 		 "Peek the ring slots past GP_PUT at each GR launch decision (diagnostic, default 0)");
 
-module_param_named(sema_ce_grace_ms, gsp_sema_ce_grace_ms, uint, 0644);
-MODULE_PARM_DESC(sema_ce_grace_ms, "CE pending-entry grace window in ms (default 25000)");
+vgsp_dbg_param_named(sema_ce_grace_ms, gsp_sema_ce_grace_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_ce_grace_ms, "CE pending-entry grace window in ms (default 25000)");
 
 /*
  * Bounded work-before-release hold (ms) for an unreadable CE entry; the
  * deferred retry probe shows translations/pins land 0.5-2 s late. Absolute
  * per-entry deadline, never reset; 0 disables.
  */
-module_param_named(sema_push_hold_ms, gsp_sema_push_hold_ms, uint, 0644);
-MODULE_PARM_DESC(sema_push_hold_ms, "CE unreadable-entry work-before-release hold in ms (default 2500, 0 disables)");
+vgsp_dbg_param_named(sema_push_hold_ms, gsp_sema_push_hold_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_push_hold_ms, "CE unreadable-entry work-before-release hold in ms (default 2500, 0 disables)");
 
 /*
  * SESSION 153-CONTINUED-54: GR setup-push (client MME-setup upload / any
@@ -3431,15 +3434,15 @@ MODULE_PARM_DESC(sema_push_hold_ms, "CE unreadable-entry work-before-release hol
  * Default 0: the demand channel cannot yet resolve the GL pushbuffer VA
  * families, so the hold only delays the ring (see gsp_sema_service.c).
  */
-module_param_named(sema_gr_setup_hold_ms, gsp_sema_gr_setup_hold_ms, uint, 0644);
-MODULE_PARM_DESC(sema_gr_setup_hold_ms, "GR setup-push hold in ms (default 0 = off; clamped <=2000): the unreadable 60216 B MME-setup entry stays pending and immature beef draw windows busy-defer instead of IMMATURE-SKIP until the pin/upload lands or the window expires");
+vgsp_dbg_param_named(sema_gr_setup_hold_ms, gsp_sema_gr_setup_hold_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_gr_setup_hold_ms, "GR setup-push hold in ms (default 0 = off; clamped <=2000): the unreadable 60216 B MME-setup entry stays pending and immature beef draw windows busy-defer instead of IMMATURE-SKIP until the pin/upload lands or the window expires");
 
 /*
  * Grace window (ms) an untranslatable GR entry stays pending before the pump
  * consumes it as stale, so a late push-buffer pin can still make it readable.
  */
-module_param_named(sema_gr_grace_ms, gsp_sema_gr_grace_ms, uint, 0644);
-MODULE_PARM_DESC(sema_gr_grace_ms, "GR pending-entry grace window in ms (default 8000)");
+vgsp_dbg_param_named(sema_gr_grace_ms, gsp_sema_gr_grace_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_gr_grace_ms, "GR pending-entry grace window in ms (default 8000)");
 
 /*
  * GRFIX FIX1b (r213): absolute per-launch bound in ms for the GR fill
@@ -3448,8 +3451,8 @@ MODULE_PARM_DESC(sema_gr_grace_ms, "GR pending-entry grace window in ms (default
  * the launch proceeds (forwarded best-effort) so a never-resolving page can
  * never block the guest. 0 keeps the 3000 ms default.
  */
-module_param_named(gsp_phys_gr_hold_max_ms, gsp_phys_gr_hold_max_ms, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_hold_max_ms, "Absolute GR fill hold bound in ms, keyed by launch push VA (default 3000; launch proceeds when it passes)");
+vgsp_dbg_param_named(gsp_phys_gr_hold_max_ms, gsp_phys_gr_hold_max_ms, uint, 0644);
+vgsp_dbg_param_desc(gsp_phys_gr_hold_max_ms, "Absolute GR fill hold bound in ms, keyed by launch push VA (default 3000; launch proceeds when it passes)");
 
 /*
  * GRFIX FIX1e (r215): master gate for the GR fill hold. At 0 (default) the
@@ -3457,8 +3460,8 @@ MODULE_PARM_DESC(gsp_phys_gr_hold_max_ms, "Absolute GR fill hold bound in ms, ke
  * immediately - it can never hold or delay a launch. At 1 the page-count
  * hold and the absolute bound apply.
  */
-module_param_named(gsp_phys_gr_fill_hold, gsp_phys_gr_fill_hold, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_fill_hold, "GR fill hold on unresolved operand pages (default 0: log-only, never hold)");
+vgsp_dbg_param_named(gsp_phys_gr_fill_hold, gsp_phys_gr_fill_hold, uint, 0644);
+vgsp_dbg_param_desc(gsp_phys_gr_fill_hold, "GR fill hold on unresolved operand pages (default 0: log-only, never hold)");
 
 /*
  * r576 DIAG: per-boot witness budget for the GR launch-decision dump (see
@@ -3469,8 +3472,8 @@ MODULE_PARM_DESC(gsp_phys_gr_fill_hold, "GR fill hold on unresolved operand page
  * deferred-write records and the pending CE opdef entries. 0 (default) =
  * off.
  */
-module_param_named(gsp_phys_gr_dec_log, gsp_phys_gr_dec_log_max, uint, 0644);
-MODULE_PARM_DESC(gsp_phys_gr_dec_log, "GR launch-decision dump budget per boot (default 0: off)");
+vgsp_dbg_param_named(gsp_phys_gr_dec_log, gsp_phys_gr_dec_log_max, uint, 0644);
+vgsp_dbg_param_desc(gsp_phys_gr_dec_log, "GR launch-decision dump budget per boot (default 0: off)");
 
 /*
  * r576 DIAG: per-boot witness budget for GSP event-post payloads (see
@@ -3480,26 +3483,26 @@ MODULE_PARM_DESC(gsp_phys_gr_dec_log, "GR launch-decision dump budget per boot (
  * when a client parks waiting for a completion wake-up that never arrives.
  * 0 (default) = off.
  */
-module_param_named(gsp_rm_ev_log, gsp_rm_ev_log_max, uint, 0644);
-MODULE_PARM_DESC(gsp_rm_ev_log, "GSP event-post payload witness budget per boot (default 0: off)");
+vgsp_dbg_param_named(gsp_rm_ev_log, gsp_rm_ev_log_max, uint, 0644);
+vgsp_dbg_param_desc(gsp_rm_ev_log, "GSP event-post payload witness budget per boot (default 0: off)");
 
 /*
  * r577 experiment knobs for the guest-RM event drop (runtime-writable so
  * one boot can A/B). See gsp_rm_emulation.c. All default 0 = legacy.
  */
-module_param_named(gsp_rm_ev_seq, gsp_rm_ev_seq, uint, 0644);
-MODULE_PARM_DESC(gsp_rm_ev_seq, "event records carry the status-queue sequence as RPC sequence (default 0: legacy 0)");
-module_param_named(gsp_rm_ev_nlist, gsp_rm_ev_nlist, uint, 0644);
-MODULE_PARM_DESC(gsp_rm_ev_nlist, "set bNotifyList on event records (default 0: specific-hEvent dispatch)");
-module_param_named(gsp_rm_ev_cl, gsp_rm_ev_cl, uint, 0644);
-MODULE_PARM_DESC(gsp_rm_ev_cl, "override event record hClient (default 0: the allocating client)");
-module_param_named(gsp_rm_ev_func, gsp_rm_ev_func, uint, 0644);
-MODULE_PARM_DESC(gsp_rm_ev_func, "reachability probe: event records carry this RPC function instead of POST_EVENT 0x1003 (default 0)");
+vgsp_dbg_param_named(gsp_rm_ev_seq, gsp_rm_ev_seq, uint, 0644);
+vgsp_dbg_param_desc(gsp_rm_ev_seq, "event records carry the status-queue sequence as RPC sequence (default 0: legacy 0)");
+vgsp_dbg_param_named(gsp_rm_ev_nlist, gsp_rm_ev_nlist, uint, 0644);
+vgsp_dbg_param_desc(gsp_rm_ev_nlist, "set bNotifyList on event records (default 0: specific-hEvent dispatch)");
+vgsp_dbg_param_named(gsp_rm_ev_cl, gsp_rm_ev_cl, uint, 0644);
+vgsp_dbg_param_desc(gsp_rm_ev_cl, "override event record hClient (default 0: the allocating client)");
+vgsp_dbg_param_named(gsp_rm_ev_func, gsp_rm_ev_func, uint, 0644);
+vgsp_dbg_param_desc(gsp_rm_ev_func, "reachability probe: event records carry this RPC function instead of POST_EVENT 0x1003 (default 0)");
 
-module_param_named(gsp_sema_walk_trace, gsp_sema_walk_trace, uint, 0644);
-MODULE_PARM_DESC(gsp_sema_walk_trace, "Trace GMMU walks for unresolved high-VA operands (default 0: off)");
-module_param_named(gsp_sema_winfill, gsp_sema_winfill, bool, 0644);
-MODULE_PARM_DESC(gsp_sema_winfill, "Execute fill-shaped CE transfers to VIDMEM-window VAs (default 0: off)");
+vgsp_dbg_param_named(gsp_sema_walk_trace, gsp_sema_walk_trace, uint, 0644);
+vgsp_dbg_param_desc(gsp_sema_walk_trace, "Trace GMMU walks for unresolved high-VA operands (default 0: off)");
+vgsp_dbg_param_named(gsp_sema_winfill, gsp_sema_winfill, bool, 0644);
+vgsp_dbg_param_desc(gsp_sema_winfill, "Execute fill-shaped CE transfers to VIDMEM-window VAs (default 0: off)");
 
 /*
  * F1-b: while a forwarded GR launch is in flight, defer (do not apply) a
@@ -3508,8 +3511,8 @@ MODULE_PARM_DESC(gsp_sema_winfill, "Execute fill-shaped CE transfers to VIDMEM-w
  * are re-seen by later sweep passes; the hold/fallback path applies them when
  * the hardware copy fails. 0 restores the unconditional sweep apply.
  */
-module_param_named(gsp_sema_gr_swrel_gate, gsp_sema_gr_swrel_gate, bool, 0644);
-MODULE_PARM_DESC(gsp_sema_gr_swrel_gate, "Defer a sweep-authored in-flight GR release word (default 1; 0 = unconditional sweep apply)");
+vgsp_dbg_param_named(gsp_sema_gr_swrel_gate, gsp_sema_gr_swrel_gate, bool, 0644);
+vgsp_dbg_param_desc(gsp_sema_gr_swrel_gate, "Defer a sweep-authored in-flight GR release word (default 1; 0 = unconditional sweep apply)");
 
 /*
  * m164 CLASS-2: hold window (ms) for a readable GR launch push whose decode
@@ -3518,16 +3521,16 @@ MODULE_PARM_DESC(gsp_sema_gr_swrel_gate, "Defer a sweep-authored in-flight GR re
  * for this window and the next pass forces a fresh capture; on expiry the
  * historical consume applies. 0 disables.
  */
-module_param_named(sema_gr_nocap_hold_ms, gsp_sema_gr_nocap_hold_ms, uint, 0644);
-MODULE_PARM_DESC(sema_gr_nocap_hold_ms, "GR no-capture entry hold in ms (default 6000, 0 disables)");
+vgsp_dbg_param_named(sema_gr_nocap_hold_ms, gsp_sema_gr_nocap_hold_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_gr_nocap_hold_ms, "GR no-capture entry hold in ms (default 6000, 0 disables)");
 
 /*
  * m165 (D-F2a): skip the post-registration pool-release hold when a
  * host-verified injected pin for the VA exists (default on). 0 restores the
  * legacy blanket 5 s hold.
  */
-module_param_named(sema_pool_hold_fresh, gsp_sema_pool_hold_fresh, bool, 0644);
-MODULE_PARM_DESC(sema_pool_hold_fresh, "apply pool releases at fresh-pin time instead of registration+5s (default 1)");
+vgsp_dbg_param_named(sema_pool_hold_fresh, gsp_sema_pool_hold_fresh, bool, 0644);
+vgsp_dbg_param_desc(sema_pool_hold_fresh, "apply pool releases at fresh-pin time instead of registration+5s (default 1)");
 
 /*
  * m169 (AGENT-F R1): hold device-destination copies translated only by a
@@ -3535,22 +3538,22 @@ MODULE_PARM_DESC(sema_pool_hold_fresh, "apply pool releases at fresh-pin time in
  * stale table entry silently writes the wrong vidmem page; the hold lets
  * the m163 retry path re-resolve with pins.
  */
-module_param_named(sema_copy_dst_pin_guard, gsp_sema_copy_dst_pin_guard, bool, 0644);
-module_param_named(sema_wait_gate, gsp_sema_wait_gate, bool, 0644);
-MODULE_PARM_DESC(sema_wait_gate, "honor C56F host-semaphore acquires before running a ring entry's work (default 1 since r408; 0 restores pass-through)");
-module_param_named(sema_wait_hold_ms, gsp_sema_wait_hold_ms, uint, 0644);
-MODULE_PARM_DESC(sema_wait_hold_ms, "bounded acquire-wait hold before fail-open, ms (r401, default 4000; must exceed the emulated launch latency)");
-module_param_named(sema_push_raw, gsp_sema_push_raw, uint, 0644);
-MODULE_PARM_DESC(sema_push_raw, "r481 diagnostic: dump the decoded method stream of the first N large GR pushes (default 0 off)");
-MODULE_PARM_DESC(sema_copy_dst_pin_guard, "hold device-dst copies without a pin-resolved translation (default 1)");
+vgsp_dbg_param_named(sema_copy_dst_pin_guard, gsp_sema_copy_dst_pin_guard, bool, 0644);
+vgsp_dbg_param_named(sema_wait_gate, gsp_sema_wait_gate, bool, 0644);
+vgsp_dbg_param_desc(sema_wait_gate, "honor C56F host-semaphore acquires before running a ring entry's work (default 1 since r408; 0 restores pass-through)");
+vgsp_dbg_param_named(sema_wait_hold_ms, gsp_sema_wait_hold_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_wait_hold_ms, "bounded acquire-wait hold before fail-open, ms (r401, default 4000; must exceed the emulated launch latency)");
+vgsp_dbg_param_named(sema_push_raw, gsp_sema_push_raw, uint, 0644);
+vgsp_dbg_param_desc(sema_push_raw, "r481 diagnostic: dump the decoded method stream of the first N large GR pushes (default 0 off)");
+vgsp_dbg_param_desc(sema_copy_dst_pin_guard, "hold device-dst copies without a pin-resolved translation (default 1)");
 /*
  * r609: after a device-dst guard window expires WITHOUT a pin, skip the
  * window for further first-write device-dst pages of the same channel for
  * this long (ms) - the r606 held-chain serialization fix. 0 restores the
  * per-page windows (pre-r609).
  */
-module_param_named(sema_copy_dst_age_ms, gsp_sema_copy_dst_age_ms, uint, 0644);
-MODULE_PARM_DESC(sema_copy_dst_age_ms, "device-dst guard burst-ageing window after an un-pinned release, ms (r609, default 3000; 0 off)");
+vgsp_dbg_param_named(sema_copy_dst_age_ms, gsp_sema_copy_dst_age_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_copy_dst_age_ms, "device-dst guard burst-ageing window after an un-pinned release, ms (r609, default 3000; 0 off)");
 
 /*
  * r384 (guest boot-corruption lottery): fill-destination guards. A large
@@ -3559,10 +3562,10 @@ MODULE_PARM_DESC(sema_copy_dst_age_ms, "device-dst guard burst-ageing window aft
  * (fail-open, mirrors sema_copy_dst_pin_guard); a zero fill targeting a
  * page-table-shaped guest page is refused loudly (FILL-PT-REFUSED).
  */
-module_param_named(sema_fill_guard, gsp_sema_fill_guard, bool, 0644);
-MODULE_PARM_DESC(sema_fill_guard, "guard virtual fill destinations (pin-demand hold + page-table-shape refusal, default 1)");
-module_param_named(sema_fill_guard_ms, gsp_sema_fill_guard_ms, uint, 0644);
-MODULE_PARM_DESC(sema_fill_guard_ms, "fill pin-demand hold window in ms (default 800)");
+vgsp_dbg_param_named(sema_fill_guard, gsp_sema_fill_guard, bool, 0644);
+vgsp_dbg_param_desc(sema_fill_guard, "guard virtual fill destinations (pin-demand hold + page-table-shape refusal, default 1)");
+vgsp_dbg_param_named(sema_fill_guard_ms, gsp_sema_fill_guard_ms, uint, 0644);
+vgsp_dbg_param_desc(sema_fill_guard_ms, "fill pin-demand hold window in ms (default 800)");
 
 /*
  * r231 READ-ORDER guard: defer a device-src copy whose source VA has a
@@ -3571,8 +3574,8 @@ MODULE_PARM_DESC(sema_fill_guard_ms, "fill pin-demand hold window in ms (default
  * Default 0: witness only (READ-ORDER-WIT). Opt-in pending an A/B proving
  * no green regression.
  */
-module_param_named(sema_read_order_guard, gsp_sema_read_order_guard, bool, 0644);
-MODULE_PARM_DESC(sema_read_order_guard, "defer device-src reads of a VA with a pending held device-dst write (default 0: witness only)");
+vgsp_dbg_param_named(sema_read_order_guard, gsp_sema_read_order_guard, bool, 0644);
+vgsp_dbg_param_desc(sema_read_order_guard, "defer device-src reads of a VA with a pending held device-dst write (default 0: witness only)");
 
 /*
  * COPYWIT fail4 (2026-10-18): per-boot budget for the sema-bigcopy resolution
@@ -3581,9 +3584,10 @@ MODULE_PARM_DESC(sema_read_order_guard, "defer device-src reads of a VA with a p
  * path; raise this for a failing-client discrimination cycle so the lines
  * survive past the boot's head. 0 disables.
  */
-module_param_named(sema_bigcopy_log, gsp_sema_bigcopy_log_max, uint, 0644);
-MODULE_PARM_DESC(sema_bigcopy_log, "sema-bigcopy resolution witness budget per boot (default 24; 0 disables)");
+vgsp_dbg_param_named(sema_bigcopy_log, gsp_sema_bigcopy_log_max, uint, 0644);
+vgsp_dbg_param_desc(sema_bigcopy_log, "sema-bigcopy resolution witness budget per boot (default 24; 0 disables)");
 
+#if VGSP_DEBUG
 /*
  * Debug: inject a verified {GPU VA -> guest PA} translation into the
  * semaphore service (used when the client's mapping cannot be discovered
@@ -4881,6 +4885,7 @@ static const struct kernel_param_ops nv_vgpu_oserrlog_ops = {
 
 module_param_cb(oserrlog, &nv_vgpu_oserrlog_ops, NULL, 0200);
 MODULE_PARM_DESC(oserrlog, "Send a synthetic OS_ERROR_LOG (0x1006) RM record to the guest (r623 experiment)");
+#endif /* VGSP_DEBUG */
 
 module_init(nv_vgpu_init);
 module_exit(nv_vgpu_exit);

@@ -64,6 +64,7 @@
 #define pr_fmt(fmt) "vgsp-disp: " fmt
 
 #include <linux/module.h>
+#include "vgsp_debug.h"
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -226,16 +227,16 @@ module_param_named(disp_engine, gsp_disp_engine, uint, 0644);
 MODULE_PARM_DESC(disp_engine, "Emulate the display engine (PUT/GET, push-buffer parser, notifier, events; default 1)");
 
 static unsigned gsp_disp_dbg;
-module_param_named(disp_dbg, gsp_disp_dbg, uint, 0644);
-MODULE_PARM_DESC(disp_dbg, "Verbose display-engine diagnostics (default 0)");
+vgsp_dbg_param_named(disp_dbg, gsp_disp_dbg, uint, 0644);
+vgsp_dbg_param_desc(disp_dbg, "Verbose display-engine diagnostics (default 0)");
 
 static unsigned gsp_disp_finish = 1;
-module_param_named(disp_finish, gsp_disp_finish, uint, 0644);
-MODULE_PARM_DESC(disp_finish, "Write FINISHED to the notifier on UPDATE (default 1)");
+vgsp_dbg_param_named(disp_finish, gsp_disp_finish, uint, 0644);
+vgsp_dbg_param_desc(disp_finish, "Write FINISHED to the notifier on UPDATE (default 1)");
 
 static unsigned gsp_disp_vblank = 1;
-module_param_named(disp_vblank, gsp_disp_vblank, uint, 0644);
-MODULE_PARM_DESC(disp_vblank, "Emulate the NVC57E_GET_LINE raster counter (default 1)");
+vgsp_dbg_param_named(disp_vblank, gsp_disp_vblank, uint, 0644);
+vgsp_dbg_param_desc(disp_vblank, "Emulate the NVC57E_GET_LINE raster counter (default 1)");
 
 static unsigned gsp_disp_events = 1;
 module_param_named(disp_events, gsp_disp_events, uint, 0644);
@@ -263,12 +264,12 @@ MODULE_PARM_DESC(disp_events_strict,
 		 "Deliver a display UPDATE completion only to events registered on that channel, no all-events fallback (default 1 = r1780; 0 = legacy)");
 
 static unsigned long long gsp_disp_notifier_pa;
-module_param_named(disp_notifier_pa, gsp_disp_notifier_pa, ullong, 0644);
-MODULE_PARM_DESC(disp_notifier_pa, "Explicit notifier surface guest PA override (0 = resolve from the display instance table)");
+vgsp_dbg_param_named(disp_notifier_pa, gsp_disp_notifier_pa, ullong, 0644);
+vgsp_dbg_param_desc(disp_notifier_pa, "Explicit notifier surface guest PA override (0 = resolve from the display instance table)");
 
 static unsigned gsp_disp_dump;
-module_param_named(disp_dump, gsp_disp_dump, uint, 0644);
-MODULE_PARM_DESC(disp_dump, "Write 1 to dump the display-engine channel table to dmesg (self-clearing)");
+vgsp_dbg_param_named(disp_dump, gsp_disp_dump, uint, 0644);
+vgsp_dbg_param_desc(disp_dump, "Write 1 to dump the display-engine channel table to dmesg (self-clearing)");
 
 /*
  * Baseline the EVO control page whenever the RM (re)programs a push buffer
@@ -282,8 +283,8 @@ MODULE_PARM_DESC(disp_dump, "Write 1 to dump the display-engine channel table to
  * A/B (the stale-kick guard below then refuses to consume the snapshot PUT).
  */
 static unsigned gsp_disp_ctl_reset = 1;
-module_param_named(disp_ctl_reset, gsp_disp_ctl_reset, uint, 0644);
-MODULE_PARM_DESC(disp_ctl_reset,
+vgsp_dbg_param_named(disp_ctl_reset, gsp_disp_ctl_reset, uint, 0644);
+vgsp_dbg_param_desc(disp_ctl_reset,
 		 "Reset the channel control page (PUT=GET=0) when the RM reprograms a push buffer (default 1; 0 = legacy A/B)");
 
 /*
@@ -297,23 +298,23 @@ MODULE_PARM_DESC(disp_ctl_reset,
  * guest allocation is kernel-local (0 = use the RM memory-object table).
  */
 static unsigned gsp_disp_vgpu = 1;
-module_param_named(disp_vgpu, gsp_disp_vgpu, uint, 0644);
-MODULE_PARM_DESC(disp_vgpu,
+vgsp_dbg_param_named(disp_vgpu, gsp_disp_vgpu, uint, 0644);
+vgsp_dbg_param_desc(disp_vgpu,
 		 "Handle the NVA080/NVA083 virtual-display controls (default 1; 0 = legacy generic-SUCCESS)");
 
 static unsigned gsp_disp_vgpu_present = 1;
-module_param_named(disp_vgpu_present, gsp_disp_vgpu_present, uint, 0644);
-MODULE_PARM_DESC(disp_vgpu_present,
+vgsp_dbg_param_named(disp_vgpu_present, gsp_disp_vgpu_present, uint, 0644);
+vgsp_dbg_param_desc(disp_vgpu_present,
 		 "Present a resolvable vGPU surface into the emulated BAR1 scanout window (default 1)");
 
 static unsigned long long gsp_disp_vgpu_surf_gpa;
-module_param_named(disp_vgpu_surf_gpa, gsp_disp_vgpu_surf_gpa, ullong, 0644);
-MODULE_PARM_DESC(disp_vgpu_surf_gpa,
+vgsp_dbg_param_named(disp_vgpu_surf_gpa, gsp_disp_vgpu_surf_gpa, ullong, 0644);
+vgsp_dbg_param_desc(disp_vgpu_surf_gpa,
 		 "Override the vGPU scanout surface guest PA (0 = resolve hMemory through the RM memory-object table)");
 
 static unsigned long long gsp_disp_vgpu_scanout_off = 0x200000;
-module_param_named(disp_vgpu_scanout_off, gsp_disp_vgpu_scanout_off, ullong, 0644);
-MODULE_PARM_DESC(disp_vgpu_scanout_off,
+vgsp_dbg_param_named(disp_vgpu_scanout_off, gsp_disp_vgpu_scanout_off, ullong, 0644);
+vgsp_dbg_param_desc(disp_vgpu_scanout_off,
 		 "BAR1 offset of the emulated scanout window used for vGPU surface presents (default 0x200000)");
 
 static int gsp_disp_read(struct nv_vgpu_device *vgpu, u64 gpa, void *buf,
