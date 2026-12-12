@@ -5751,23 +5751,45 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 			 * exonerated the association from the r1766 soft-lock
 			 * class, but not from the r1766 ISR crash class.
 			 */
-			if (gsp_rm_ev_assoc && h_src == 0 && hp != 0 && hp != hc)
-				h_src = hp;
-			rm->events[slot].h_src = h_src;
-			rm->events[slot].h_event = ho;
-			rm->events[slot].h_client = hc;
-			rm->events[slot].notify_index = notify_index;
-			rm->events[slot].data = (u32)data64;
-			rm->events[slot].valid = true;
-			if (slot == rm->events_n)
-				rm->events_n++;
-			if (gsp_sema_dbg)
-				nv_vgpu_info(ctx->vgpu,
-					     "vgsp-rm: event registered hEvent=0x%x hSrc=0x%x notifyIndex=%u (off %d, slot %u) params=%*phN",
-					     ho, h_src, notify_index, hc_off,
-					     slot,
-					     (int)min(params_size, (u32)24),
-					     params);
+			/*
+			 * For kernel callbacks (0x78/0x7e), only allow
+			 * completion/SW (index 0) and non-stall interrupt
+			 * (NV01_EVENT_NONSTALL_INTR = 0x08000000) notifiers
+			 * into the generic POST_EVENT table. All other typed
+			 * subdevice/display/HDCP/power kernel callbacks
+			 * (ReceiveDPIRQEvent, ReceiveCpEvent,
+			 * ReceiveHDMIFRLRetrainEvent, DifrPrefetchEvent,
+			 * RgVBlankCallback, etc.) dereference pEventData
+			 * unconditionally, so a generic NULL-data POST_EVENT
+			 * causes a guest kernel NULL-pointer oops in
+			 * nvidia-modeset.
+			 */
+			if ((class_id == 0x78 || class_id == 0x7e) &&
+			    !(notify_index & 0x08000000u) &&
+			    (notify_index & 0xffffu) != 0u) {
+				if (gsp_sema_dbg)
+					nv_vgpu_info(ctx->vgpu,
+						     "vgsp-rm: skipping typed kernel callback hEvent=0x%x class=0x%x notifyIndex=0x%x",
+						     ho, class_id, notify_index);
+			} else {
+				if (gsp_rm_ev_assoc && h_src == 0 && hp != 0 && hp != hc)
+					h_src = hp;
+				rm->events[slot].h_src = h_src;
+				rm->events[slot].h_event = ho;
+				rm->events[slot].h_client = hc;
+				rm->events[slot].notify_index = notify_index;
+				rm->events[slot].data = (u32)data64;
+				rm->events[slot].valid = true;
+				if (slot == rm->events_n)
+					rm->events_n++;
+				if (gsp_sema_dbg)
+					nv_vgpu_info(ctx->vgpu,
+						     "vgsp-rm: event registered hEvent=0x%x hSrc=0x%x notifyIndex=%u (off %d, slot %u) params=%*phN",
+						     ho, h_src, notify_index, hc_off,
+						     slot,
+						     (int)min(params_size, (u32)24),
+						     params);
+			}
 		}
 	}
 
