@@ -252,9 +252,9 @@ MODULE_PARM_DESC(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_CE_VA_SLOTS	32u	/* per-VAS CE  VA slices 0..31 */
 #define GSP_VERBATIM_HW_SLOT_NONE	(~0u)
 #define GSP_VERBATIM_MAX_GR_LANES	128u	/* logical GR0 lanes (lazy HW) */
-#define GSP_VERBATIM_MAX_CE_LANES	64u	/* logical CE  lanes (lazy HW) */
+#define GSP_VERBATIM_MAX_CE_LANES	128u	/* logical CE  lanes (lazy HW) */
 #define GSP_VERBATIM_MAX_LANES		(GSP_VERBATIM_MAX_GR_LANES + GSP_VERBATIM_MAX_CE_LANES)
-#define GSP_VERBATIM_MAX_CANDS		256u	/* tracked pre-promotion channels */
+#define GSP_VERBATIM_MAX_CANDS		512u	/* tracked pre-promotion channels */
 #define GSP_VERBATIM_RING_ENT		4096u	/* 8-page (32 KiB) host ring */
 #define GSP_VERBATIM_BATCH_MAX		4094u	/* leaves 1 tail + 1 full slot */
 #define GSP_VERBATIM_USERD_RELATCH_MS	3000u	/* bounded no-advance re-latch */
@@ -10161,7 +10161,8 @@ static int verbatim_kthread_fn(void *data)
 
 			if ((verbatim_lanes[i].state != VERBATIM_LANE_READY &&
 			     verbatim_lanes[i].state != VERBATIM_LANE_PROMOTED) ||
-			    !v)
+			    !v || atomic_read(&v->vfio_closing) ||
+			    atomic_read(&v->vfio_dev_open_count) <= 0)
 				continue;
 			for (g = 0; g < n_vgpus; g++) {
 				if (vgpus[g] == v) {

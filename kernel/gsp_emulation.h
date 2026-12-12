@@ -138,8 +138,10 @@
  * guest (the GSP firmware owns them), so the emulated GSP must program them. */
 #define GSP_EMU_REG_FALCON_IRQSCLR	0x110004	/* -W- : write 1 to clear */
 #define GSP_EMU_REG_FALCON_IRQSTAT	0x110008	/* R-- : pending sources */
-#define GSP_EMU_REG_RISCV_IRQMASK	0x1112b4	/* R-I : enabled sources */
-#define GSP_EMU_REG_RISCV_IRQDEST	0x1112b8	/* RW  : routed to CPU */
+#define GSP_EMU_REG_RISCV_IRQMASK	0x1112b4	/* R-I : enabled sources (TU104) */
+#define GSP_EMU_REG_RISCV_IRQDEST	0x1112b8	/* RW  : routed to CPU (TU104) */
+#define GSP_EMU_REG_RISCV_IRQMASK_GA102	0x111528	/* R-I : enabled sources (GA102/GB202/GB10B) */
+#define GSP_EMU_REG_RISCV_IRQDEST_GA102	0x11152c	/* RW  : routed to CPU (GA102/GB202/GB10B) */
 #define GSP_EMU_FALCON_IRQSTAT_SWGEN0	(1U << 6)
 #define GSP_EMU_GSP_EVENT_VECTOR	155		/* MC_ENGINE_IDX_GSP stall */
 

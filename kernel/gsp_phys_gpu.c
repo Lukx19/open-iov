@@ -3940,6 +3940,9 @@ void gsp_phys_gpu_release(void)
 		pci_unregister_driver(&gsp_phys_driver);
 		phys.drv_registered = false;
 	}
+	mutex_lock(&phys_probe_lock);
+	phys.target_pdev = NULL;
+	mutex_unlock(&phys_probe_lock);
 	phys.claimed = false;
 
 	if (pdev) {

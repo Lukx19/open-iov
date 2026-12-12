@@ -206,6 +206,7 @@ struct nv_vgpu_device {
 	enum vgsp_gpu_arch arch;
 	bool is_gb10b;
 	bool is_wddm_guest;
+	u32 stall_vec_gsp;
 	u32 nonstall_vec_gr0;
 	u32 nonstall_vec_ce[20];
 	u32 nonstall_vec_ce_any;
@@ -230,6 +231,7 @@ struct nv_vgpu_device {
 
  	/* VFIO device open/close tracking */
  	atomic_t vfio_dev_open_count;
+ 	atomic_t vfio_closing;
  	wait_queue_head_t vfio_dev_close_wait;
 	struct rw_semaphore vfio_io_rwsem;
 

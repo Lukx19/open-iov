@@ -7429,6 +7429,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 								tlen = TU104_INTR_TABLE_MAX_SIZE;
 							if (4u + tlen * sizeof(struct tu104_intr_table_entry) > ps)
 								tlen = (ps - 4u) / sizeof(struct tu104_intr_table_entry);
+							ctx->vgpu->stall_vec_gsp = U32_MAX;
 							ctx->vgpu->nonstall_vec_gr0 = U32_MAX;
 							ctx->vgpu->nonstall_vec_ce_any = U32_MAX;
 							for (ti = 0; ti < ARRAY_SIZE(ctx->vgpu->nonstall_vec_ce); ti++)
@@ -7437,6 +7438,10 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 								struct tu104_intr_table_entry ent;
 
 								memcpy(&ent, tp + 4u + ti * sizeof(ent), sizeof(ent));
+								if (ent.engineIdx == 50u && /* MC_ENGINE_IDX_GSP */
+								    ent.vectorStall != 0xffffffffu &&
+								    ent.vectorStall < 512u)
+									ctx->vgpu->stall_vec_gsp = ent.vectorStall;
 								if (ent.vectorNonStall == 0xffffffffu ||
 								    ent.vectorNonStall >= 512u)
 									continue;
@@ -7452,8 +7457,9 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 								}
 							}
 							nv_vgpu_info(ctx->vgpu,
-								     "vgsp-gb10b-rm: INTR_GET_KERNEL_TABLE len=%u nonstall GR0=%u CE0=%u CE1=%u CE2=%u CE3=%u anyCE=%u",
+								     "vgsp-gb10b-rm: INTR_GET_KERNEL_TABLE len=%u stall GSP=%u nonstall GR0=%u CE0=%u CE1=%u CE2=%u CE3=%u anyCE=%u",
 								     tlen,
+								     ctx->vgpu->stall_vec_gsp,
 								     ctx->vgpu->nonstall_vec_gr0,
 								     ctx->vgpu->nonstall_vec_ce[0],
 								     ctx->vgpu->nonstall_vec_ce[1],

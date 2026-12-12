@@ -919,6 +919,8 @@ static int nv_vgpu_vfio_dev_open(struct vfio_device *vdev)
 	 * or mmaps BAR0/BAR1/BAR3 immediately after mdev creation. */
 	flush_work(&vgpu->init_work);
 	pr_info("vgsp: VFIO device open\n");
+	vgpu->stall_vec_gsp = U32_MAX;
+	atomic_set(&vgpu->vfio_closing, 0);
 	atomic_inc(&vgpu->vfio_dev_open_count);
 	return 0;
 }
@@ -930,8 +932,13 @@ static void nv_vgpu_vfio_dev_close(struct vfio_device *vdev)
 
 	pr_info("vgsp: VFIO device close\n");
 
-	/* Drain any in-flight kthread vfio_dma_rw() BEFORE VFIO core tears down
-	 * the container/group on close return. */
+	/*
+	 * Signal polling kthreads (verbatim + sema) immediately so an abrupt
+	 * QEMU death (kill -9) stops polling this dead VM on the very next
+	 * tick instead of stalling sibling VMs, then drain any in-flight
+	 * vfio_dma_rw() BEFORE VFIO core tears down the container/group.
+	 */
+	atomic_set(&vgpu->vfio_closing, 1);
 	down_write(&vgpu->vfio_io_rwsem);
 	atomic_dec(&vgpu->vfio_dev_open_count);
 	up_write(&vgpu->vfio_io_rwsem);
@@ -940,6 +947,16 @@ static void nv_vgpu_vfio_dev_close(struct vfio_device *vdev)
 		gsp_emu_clear_boot_state(vgpu->gsp_comm_ctx, "VFIO device close");
 	vgpu->is_wddm_guest = false;
 	nv_vgpu_bar1_reset(vgpu);
+
+	/*
+	 * Immediately release per-VM physical channels, VAS mirrors, GDDR6
+	 * slice, sema channels, and guest-RAM mapping on VFIO close (safe with
+	 * vfio_io_rwsem unlocked) so a kill -9'd VM never holds physical HW
+	 * lanes or interferes with surviving sibling VMs.
+	 */
+	gsp_phys_verbatim_vgpu_cleanup(vgpu);
+	gsp_sema_service_vgpu_cleanup(vgpu);
+	gsp_phys_guest_ram_vgpu_clear(vgpu);
 
 	/* Release eventfd trigger references wired via SET_IRQS; the next
 	 * opener re-wires its own. Prevents fd/ctx leaks across VM restarts. */
@@ -950,7 +967,7 @@ static void nv_vgpu_vfio_dev_close(struct vfio_device *vdev)
 		}
 	}
 
-	wake_up(&vgpu->vfio_dev_close_wait);
+	wake_up_all(&vgpu->vfio_dev_close_wait);
 }
 
 static ssize_t nv_vgpu_vfio_dev_read(struct vfio_device *vdev, char __user *buf,

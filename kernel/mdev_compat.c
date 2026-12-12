@@ -109,6 +109,18 @@ static ssize_t remove_store(struct device *dev, struct device_attribute *attr,
 		return count;
 
 	if (vgpu && atomic_read(&vgpu->vfio_dev_open_count) > 0) {
+		/*
+		 * After an abrupt QEMU termination (kill -9), VFIO fd release
+		 * can complete asynchronously a few milliseconds after the
+		 * process exits. Wait briefly for close_device() to finish
+		 * draining instead of immediately returning -EBUSY.
+		 */
+		wait_event_interruptible_timeout(
+			vgpu->vfio_dev_close_wait,
+			atomic_read(&vgpu->vfio_dev_open_count) == 0,
+			msecs_to_jiffies(5000));
+	}
+	if (vgpu && atomic_read(&vgpu->vfio_dev_open_count) > 0) {
 		pr_warn("vgsp-mdev: refusing remove of %s while VFIO device is open (open_count=%d); stop QEMU first\n",
 			dev_name(dev), atomic_read(&vgpu->vfio_dev_open_count));
 		return -EBUSY;

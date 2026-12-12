@@ -1222,8 +1222,25 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			return 0;
 		}
 		if (offset == 0x110004ULL) {
+			u32 gsp_vec = (vgpu->stall_vec_gsp < 512u) ?
+				      vgpu->stall_vec_gsp : GSP_EMU_GSP_EVENT_VECTOR;
+			u32 leaf_idx = gsp_vec / 32u;
+			u32 leaf_bit = gsp_vec % 32u;
+			u32 subtree  = gsp_vec / 64u;
+			u32 *irqstat, *leaf, *top;
+
 			spin_lock_irqsave(&ctx->shadow_lock, flags);
-			*(u32 *)((u8 *)ctx->bar0_shadow + 0x110008ULL) &= ~w;
+			irqstat = (u32 *)((u8 *)ctx->bar0_shadow + 0x110008ULL);
+			*irqstat &= ~w;
+			if (!(*irqstat)) {
+				leaf = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81000ULL);
+				top  = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81600ULL);
+				leaf[leaf_idx] &= ~(1U << leaf_bit);
+				if (leaf[subtree * 2u] | leaf[subtree * 2u + 1u])
+					top[subtree >> 5] |= (1U << (subtree & 31u));
+				else
+					top[subtree >> 5] &= ~(1U << (subtree & 31u));
+			}
 			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
 			return 0;
 		}
@@ -1363,8 +1380,25 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			return 0;
 		}
 		if (offset == 0x110004ULL) {
+			u32 gsp_vec = (vgpu->stall_vec_gsp < 512u) ?
+				      vgpu->stall_vec_gsp : GSP_EMU_GSP_EVENT_VECTOR;
+			u32 leaf_idx = gsp_vec / 32u;
+			u32 leaf_bit = gsp_vec % 32u;
+			u32 subtree  = gsp_vec / 64u;
+			u32 *irqstat, *leaf, *top;
+
 			spin_lock_irqsave(&ctx->shadow_lock, flags);
-			*(u32 *)((u8 *)ctx->bar0_shadow + 0x110008ULL) &= ~w;
+			irqstat = (u32 *)((u8 *)ctx->bar0_shadow + 0x110008ULL);
+			*irqstat &= ~w;
+			if (!(*irqstat)) {
+				leaf = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81000ULL);
+				top  = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81600ULL);
+				leaf[leaf_idx] &= ~(1U << leaf_bit);
+				if (leaf[subtree * 2u] | leaf[subtree * 2u + 1u])
+					top[subtree >> 5] |= (1U << (subtree & 31u));
+				else
+					top[subtree >> 5] &= ~(1U << (subtree & 31u));
+			}
 			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
 			return 0;
 		}

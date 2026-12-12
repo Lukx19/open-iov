@@ -779,29 +779,45 @@ void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id
  */
 void gsp_emu_raise_gsp_event_irq(struct gsp_emu_context *ctx)
 {
+	struct nv_vgpu_device *vgpu;
 	struct nv_vgpu_bar_emul_ctx *bctx;
 	unsigned long flags;
-	u32 reg, val;
-	u32 leaf_idx = GSP_EMU_GSP_EVENT_VECTOR / 32;
-	u32 leaf_bit = GSP_EMU_GSP_EVENT_VECTOR % 32;
-	u32 subtree  = GSP_EMU_GSP_EVENT_VECTOR / 64;
-	u32 top_idx  = subtree / 32;
-	u32 top_bit  = subtree % 32;
+	u32 reg, val, gsp_vec;
+	u32 leaf_idx, leaf_bit, subtree, top_idx, top_bit;
+	bool is_ga102_plus;
 
 	if (!ctx || !ctx->bar0_vaddr)
 		return;
 
-	bctx = ctx->vgpu ? ctx->vgpu->bar_emul_ctx : NULL;
+	vgpu = ctx->vgpu;
+	gsp_vec = (vgpu && vgpu->stall_vec_gsp < 512u) ?
+		  vgpu->stall_vec_gsp : GSP_EMU_GSP_EVENT_VECTOR;
+	leaf_idx = gsp_vec / 32u;
+	leaf_bit = gsp_vec % 32u;
+	subtree  = gsp_vec / 64u;
+	top_idx  = subtree / 32u;
+	top_bit  = subtree % 32u;
+	is_ga102_plus = vgpu && vgpu->arch != VGSP_ARCH_TU104;
+
+	bctx = vgpu ? vgpu->bar_emul_ctx : NULL;
 	if (bctx)
 		spin_lock_irqsave(&bctx->shadow_lock, flags);
 
-	/* IRQMASK / IRQDEST: route SWGEN0 to the CPU (idempotent). */
-	reg = GSP_EMU_REG_RISCV_IRQMASK;
+	/*
+	 * IRQMASK / IRQDEST: route SWGEN0 to the CPU (idempotent).
+	 * TU104 uses 0x1112b4/0x1112b8; GA102/GB202/GB10B moved them to
+	 * 0x111528/0x11152c (kflcnRiscvReadIntrStatus_GA102). Without the
+	 * GA102+ registers, guest kgspService_TU102 reads 0 and spams
+	 * "KGSP service called when no KGSP interrupt pending".
+	 */
+	reg = is_ga102_plus ? GSP_EMU_REG_RISCV_IRQMASK_GA102 :
+			      GSP_EMU_REG_RISCV_IRQMASK;
 	val = gsp_emu_shadow_read32(ctx, reg);
 	if (!(val & GSP_EMU_FALCON_IRQSTAT_SWGEN0))
 		gsp_emu_shadow_write32(ctx, reg,
 				       val | GSP_EMU_FALCON_IRQSTAT_SWGEN0);
-	reg = GSP_EMU_REG_RISCV_IRQDEST;
+	reg = is_ga102_plus ? GSP_EMU_REG_RISCV_IRQDEST_GA102 :
+			      GSP_EMU_REG_RISCV_IRQDEST;
 	val = gsp_emu_shadow_read32(ctx, reg);
 	if (!(val & GSP_EMU_FALCON_IRQSTAT_SWGEN0))
 		gsp_emu_shadow_write32(ctx, reg,
