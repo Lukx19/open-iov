@@ -4295,7 +4295,7 @@ bool gsp_sema_service_vaspace_pdb_for_va(struct nv_vgpu_device *vgpu,
 static bool svc_vaspace_stale_candidate(u32 h_vaspace)
 {
 	unsigned long flags;
-	u64 stored = 0;
+	u64 stored = 0, fb_sys = 0;
 	bool stale = false;
 	int i;
 
@@ -4306,13 +4306,15 @@ static bool svc_vaspace_stale_candidate(u32 h_vaspace)
 		if (svc.vas[i].valid && svc.vas[i].verified &&
 		    svc.vas[i].h_vaspace == h_vaspace) {
 			stored = svc.vas[i].pdb;
+			fb_sys = svc.vas[i].fb_sys_pdb;
 			break;
 		}
 	if (stored)
 		for (i = 0; i < SVC_VAS_CAND_MAX; i++)
 			if (svc_vas_cand[i].valid &&
 			    svc_vas_cand[i].h_vaspace == h_vaspace &&
-			    svc_vas_cand[i].pdb != stored) {
+			    svc_vas_cand[i].pdb != stored &&
+			    (!fb_sys || svc_vas_cand[i].pdb != fb_sys)) {
 				stale = true;
 				break;
 			}
@@ -4788,6 +4790,24 @@ void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 		vs->entries = desc->num_entries;
 		vs->ap = desc->b_vidmem ? SVC_APERTURE_FB : SVC_APERTURE_SYS;
 		vs->stamp = jiffies;
+		/*
+		 * An authoritative verified SET_PAGE_DIRECTORY /
+		 * DMA_SET_PAGE_DIRECTORY supersedes earlier parked
+		 * COPY_SERVER_PDES bootstrap candidates for the same VAS
+		 * (their sysmem PDB has already been captured into fb_sys_pdb
+		 * above). Clearing them prevents CONT.401 from immediately
+		 * misclassifying the just-installed vidmem PDB as stale.
+		 */
+		if (desc->verified) {
+			int ci;
+
+			for (ci = 0; ci < SVC_VAS_CAND_MAX; ci++) {
+				if (svc_vas_cand[ci].valid &&
+				    svc_vgpu_match(svc_vas_cand[ci].vgpu, vgpu) &&
+				    svc_vas_cand[ci].h_vaspace == desc->h_vaspace)
+					svc_vas_cand[ci].valid = false;
+			}
+		}
 		/* A new directory invalidates what we learned from the old one (tenant-scoped). */
 		svc_lat_flush_vgpu_locked(vgpu);
 	}
@@ -35070,20 +35090,27 @@ static void svc_apply_mapped(struct nv_vgpu_device *vgpu)
 {
 	static u8 *buf;
 	static u32 cursor;
-	u32 i, scanned = 0;
+	u32 i, map_n, scanned = 0;
 
 	if (!buf) {
 		buf = kmalloc(SEMA_PAGE_SIZE, GFP_KERNEL);
 		if (!buf)
 			return;
 	}
-	if (!svc.map_n)
+	map_n = READ_ONCE(svc.map_n);
+	if (!map_n)
 		return;
 
 	/* Known push pages first: recycled pushbuffers live there. */
-	for (i = 0; i < svc.map_n && scanned < SVC_SCAN_BUDGET; i++) {
-		u32 k = (cursor + i) % svc.map_n;
-		u64 pa = svc.map[k].pa_page;
+	for (i = 0; i < map_n && scanned < SVC_SCAN_BUDGET; i++) {
+		u32 cur_n = READ_ONCE(svc.map_n);
+		u32 k;
+		u64 pa;
+
+		if (!cur_n)
+			return;
+		k = (cursor + i) % cur_n;
+		pa = svc.map[k].pa_page;
 
 		if (test_bit(pa >> SEMA_PAGE_SHIFT, svc_hot)) {
 			svc_apply_page(vgpu, buf, pa);
@@ -35095,12 +35122,21 @@ static void svc_apply_mapped(struct nv_vgpu_device *vgpu)
 
 	/* Bootstrap: walk the map in bounded windows until push pages are
 	 * learned. */
-	for (i = 0; i < svc.map_n && i < SVC_SCAN_BUDGET; i++) {
-		u32 k = (cursor + i) % svc.map_n;
+	map_n = READ_ONCE(svc.map_n);
+	if (!map_n)
+		return;
+	for (i = 0; i < map_n && i < SVC_SCAN_BUDGET; i++) {
+		u32 cur_n = READ_ONCE(svc.map_n);
+		u32 k;
+
+		if (!cur_n)
+			return;
+		k = (cursor + i) % cur_n;
 
 		svc_apply_page(vgpu, buf, svc.map[k].pa_page);
 	}
-	cursor = (cursor + i) % svc.map_n;
+	map_n = READ_ONCE(svc.map_n);
+	cursor = map_n ? (cursor + i) % map_n : 0;
 }
 
 /* ------------------------------------------------------------------ */
