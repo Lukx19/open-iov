@@ -521,7 +521,9 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 *   kflcnIsRiscvActive passes)
 	 */
 	if ((sec2_cpuctl & GSP_EMU_CPUCTL_STARTCPU) &&
-	    ctx->boot_stage == GSP_BOOT_STAGE_FWSEC_DONE) {
+	    ctx->boot_stage == GSP_BOOT_STAGE_FWSEC_DONE &&
+	    (gsp_emu_shadow_read32(ctx, GSP_EMU_REG_GSP_MAILBOX0) |
+	     gsp_emu_shadow_read32(ctx, GSP_EMU_REG_GSP_MAILBOX0 + 4)) != 0) {
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_SEC2_MAILBOX0, 0);
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_RISCV_STATUS, 0x1);
 		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
@@ -546,16 +548,17 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 * SEC2 kicks report their ucode result in SEC2_MAILBOX0 (0=success) -
 	 * e.g. Booter Unload during GPU shutdown. Without clearing it the
 	 * driver reads a stale/garbage error code (0xff) and the unload
-	 * fails, killing the subsequent re-init. A SEC2 kick after a
-	 * completed boot is a GSP shutdown/reload: drop the boot state
-	 * (GSP no longer active, queue dead). Clear boot state FIRST so
-	 * WPR2 is already down when the driver sees CPUCTL=HALTED and
-	 * checks kgspIsWpr2Up (avoids "Booter Unload: WPR2 is still up"). */
+	 * fails, killing the subsequent re-init. A SEC2 kick with zero
+	 * GSP_MAILBOX0/1 (or after a completed boot) is a Booter Unload:
+	 * drop the boot state (GSP no longer active, queue dead). Clear boot
+	 * state FIRST so WPR2 is already down when the driver sees
+	 * CPUCTL=HALTED and checks kgspIsWpr2Up (avoids "Booter Unload:
+	 * WPR2 is still up"). */
 	if (gsp_cpuctl & GSP_EMU_CPUCTL_STARTCPU)
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_CPUCTL,
 				       GSP_EMU_CPUCTL_HALTED);
 	if (sec2_cpuctl & GSP_EMU_CPUCTL_STARTCPU) {
-		if (ctx->boot_stage == GSP_BOOT_STAGE_BOOTER_DONE)
+		if (ctx->boot_stage >= GSP_BOOT_STAGE_FWSEC_DONE)
 			gsp_emu_clear_boot_state(ctx, "Booter unload/reload kick");
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_SEC2_MAILBOX0, 0);
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_SEC2_CPUCTL,

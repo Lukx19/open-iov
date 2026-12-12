@@ -188,6 +188,13 @@ struct gsp_rm_emu {
 	u32		stat_seq;	/* status record sequence numbers */
 	bool		init_done_sent;
 
+	/* Auto-detected guest OpenRM wire ABI (570..610+) */
+	u32		elem_hdr_size;		/* 0x30 (570..595) or 0x10 (610+ MCTP) */
+	bool		elem_is_mctp;		/* true on 610+ MCTP/NVDM queue framing */
+	u32		guest_ctrl_hdr_size;	/* 24 (570) or 40 (575..610+) */
+	u32		guest_sci_size;		/* sizeof(GspStaticConfigInfo): 1656/1792/1808/1592/1600 */
+	bool		cont_seq_inc;		/* true on 580+ (waitSequence++ on fn 71) */
+
 	/*
 	 * Client page-table geometry, learned from
 	 * NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES (0x90f10106):

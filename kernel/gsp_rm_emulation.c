@@ -349,34 +349,56 @@ static u32 gsp_rm_checksum32(const void *data, u32 len)
 }
 
 /*
- * 570.144 GSP_MSG_QUEUE_ELEMENT wire layout (guest driver is 570.144 stock):
+ * GSP_MSG_QUEUE_ELEMENT wire layouts across OpenRM 570..610+:
+ *
+ * Legacy (570..595, queueElementHdrSize == 0x30):
  *   0x00  authTagBuffer[16]  (zero - no CC)
  *   0x10  aadBuffer[16]      (zero - no CC)
  *   0x20  checkSum           (XOR-fold over msgLen, makes total 0)
  *   0x24  seqNum             (per-record sequence)
  *   0x28  elemCount          (elements this record spans)
  *   0x30  rpc_message_header_v (32 bytes) + payload
- * GSP_MSG_QUEUE_ELEMENT_HDR_SIZE = offsetof(rpc) = 0x30.
+ *
+ * MCTP/NVDM (610+, queueElementHdrSize == 0x10):
+ *   0x00  mctpHeader         (0xC0000001: SOM=1, EOM=1, VER=1)
+ *   0x04  nvdmHeader         (0x2510DE7E: NVDM_TYPE_RM_RPC=0x25, VID=0x10DE, TYPE=0x7E)
+ *   0x08  checkSum           (XOR-fold over msgLen, makes total 0)
+ *   0x0c  seqNum             (per-record sequence)
+ *   0x10  rpc_message_header_v (32 bytes) + payload (elemCount derived from length)
  */
-#define GSPRM_ELEM_HDR_SIZE	0x30
+#define GSPRM_ELEM_HDR_SIZE		0x30u
+#define GSPRM_ELEM_HDR_SIZE_MCTP	0x10u
+#define GSPRM_MCTP_TRANSPORT_HDR	0xC0000001u
+#define GSPRM_NVDM_RM_RPC_HDR		0x2510DE7Eu
 
 /* rpc_gsp_rm_alloc_v03_00 fixed header: hClient, hParent, hObject, hClass,
  * status, paramsSize, flags, reserved[4]. */
 #define GSPRM_ALLOC_HDR_SIZE	32
 
 /*
- * Max RPC data that fits in one queue element:
+ * Max RPC data that fits in one queue element (legacy 0x30 header default):
  * 4096 (element) - 0x30 (element hdr) - 32 (rpc hdr) = 4016 bytes.
  */
 #define GSPRM_MAX_SINGLE_ELEM_DATA	(GSPRM_QUEUE_ELEMENT_SIZE - \
 					 GSPRM_ELEM_HDR_SIZE - \
 					 sizeof(struct gsprm_rpc_header))
 
+static inline u32 gsp_rm_elem_hdr_size(const struct gsp_rm_emu *rm)
+{
+	return (rm && rm->elem_hdr_size) ? rm->elem_hdr_size : GSPRM_ELEM_HDR_SIZE;
+}
+
+static inline u32 gsp_rm_max_single_elem_data(const struct gsp_rm_emu *rm)
+{
+	return GSPRM_QUEUE_ELEMENT_SIZE - gsp_rm_elem_hdr_size(rm) -
+	       sizeof(struct gsprm_rpc_header);
+}
+
 /*
  * Build a multi-element record into a contiguous buffer.
  *
  * The record spans elem_count consecutive queue elements:
- *   [0]: element header (0x30) + rpc header (32) + data[0..4015]
+ *   [0]: element header (0x30 legacy or 0x10 MCTP) + rpc header (32) + data
  *   [1..N-1]: continuation data only (no headers)
  *
  * Returns the total record size in bytes (elem_count * 4096).
@@ -387,12 +409,14 @@ static u32 gsp_rm_build_record(struct gsp_rm_emu *rm, u8 *buf, u32 buf_size,
 				const void *data, u32 data_len,
 				u32 *out_elem_count)
 {
+	u32 ehdr = gsp_rm_elem_hdr_size(rm);
 	struct gsprm_rpc_header *hdr =
-		(struct gsprm_rpc_header *)(buf + GSPRM_ELEM_HDR_SIZE);
+		(struct gsprm_rpc_header *)(buf + ehdr);
 	u32 rpc_len = sizeof(*hdr) + data_len;
-	u32 msg_len = GSPRM_ELEM_HDR_SIZE + rpc_len;
+	u32 msg_len = ehdr + rpc_len;
 	u32 aligned_len;
 	u32 elem_count;
+	u32 max_single = GSPRM_QUEUE_ELEMENT_SIZE - ehdr - sizeof(*hdr);
 	u32 first_data;
 	u32 remaining;
 	u32 i;
@@ -411,9 +435,18 @@ static u32 gsp_rm_build_record(struct gsp_rm_emu *rm, u8 *buf, u32 buf_size,
 
 	memset(buf, 0, elem_count * GSPRM_QUEUE_ELEMENT_SIZE);
 
-	/* First element: header + rpc header + start of data */
-	memcpy(buf + 0x24, &rm->stat_seq, 4);		/* seqNum */
-	memcpy(buf + 0x28, &elem_count, 4);		/* elemCount */
+	/* First element: transport header + rpc header + start of data */
+	if (rm->elem_is_mctp) {
+		u32 mctp = GSPRM_MCTP_TRANSPORT_HDR;
+		u32 nvdm = GSPRM_NVDM_RM_RPC_HDR;
+
+		memcpy(buf + 0x00, &mctp, 4);
+		memcpy(buf + 0x04, &nvdm, 4);
+		memcpy(buf + 0x0c, &rm->stat_seq, 4);	/* seqNum */
+	} else {
+		memcpy(buf + 0x24, &rm->stat_seq, 4);	/* seqNum */
+		memcpy(buf + 0x28, &elem_count, 4);	/* elemCount */
+	}
 
 	hdr->header_version = GSPRM_RPC_HEADER_VERSION;
 	hdr->signature = GSPRM_RPC_SIGNATURE;
@@ -425,7 +458,7 @@ static u32 gsp_rm_build_record(struct gsp_rm_emu *rm, u8 *buf, u32 buf_size,
 	hdr->spare = 0;
 
 	/* Copy data across element boundaries */
-	first_data = min(data_len, (u32)GSPRM_MAX_SINGLE_ELEM_DATA);
+	first_data = min(data_len, max_single);
 	if (data && first_data)
 		memcpy((u8 *)(hdr + 1), data, first_data);
 
@@ -447,7 +480,10 @@ static u32 gsp_rm_build_record(struct gsp_rm_emu *rm, u8 *buf, u32 buf_size,
 
 	/* checksum covers msg_len zero-padded to 8 (buffer already zeroed) */
 	aligned_len = (msg_len + 7) & ~7U;
-	*(u32 *)(buf + 0x20) = gsp_rm_checksum32(buf, aligned_len);
+	if (rm->elem_is_mctp)
+		*(u32 *)(buf + 0x08) = gsp_rm_checksum32(buf, aligned_len);
+	else
+		*(u32 *)(buf + 0x20) = gsp_rm_checksum32(buf, aligned_len);
 
 	*out_elem_count = elem_count;
 	return elem_count * GSPRM_QUEUE_ELEMENT_SIZE;
@@ -496,13 +532,14 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 
 	/* Allocate buffer for worst-case multi-element record */
 	buf_size = GSPRM_QUEUE_ELEMENT_SIZE *
-		   ((data_len + GSPRM_MAX_SINGLE_ELEM_DATA +
+		   ((data_len + gsp_rm_elem_hdr_size(rm) +
+		     sizeof(struct gsprm_rpc_header) +
 		     GSPRM_QUEUE_ELEMENT_SIZE - 1) /
-		    GSPRM_QUEUE_ELEMENT_SIZE + 1);
+		    GSPRM_QUEUE_ELEMENT_SIZE);
 	if (buf_size < GSPRM_QUEUE_ELEMENT_SIZE)
 		buf_size = GSPRM_QUEUE_ELEMENT_SIZE;
 
-	buf = kzalloc(buf_size, GFP_KERNEL);
+	buf = kvzalloc(buf_size, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 
@@ -540,7 +577,7 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 					     rm->event_burst, cap,
 					     rm->events_dropped);
 			mutex_unlock(&rm->stat_lock);
-			kfree(buf);
+			kvfree(buf);
 			return -EAGAIN;
 		}
 		rm->event_burst_at = jiffies;
@@ -554,7 +591,7 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 					   sequence, result, data, data_len,
 					   &elem_count);
 	if (!record_size) {
-		kfree(buf);
+		kvfree(buf);
 		mutex_unlock(&rm->stat_lock);
 		return -EOVERFLOW;
 	}
@@ -563,7 +600,7 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 	if (elem_count > rm->stat_msgcount) {
 		nv_vgpu_err(ctx->vgpu, "vgsp-rm: record too large: %u elements > queue %u",
 			    elem_count, rm->stat_msgcount);
-		kfree(buf);
+		kvfree(buf);
 		mutex_unlock(&rm->stat_lock);
 		return -EOVERFLOW;
 	}
@@ -687,7 +724,7 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 						     peer_read, rm->stat_write,
 						     rm->stat_msgcount,
 						     rm->events_dropped);
-				kfree(buf);
+				kvfree(buf);
 				mutex_unlock(&rm->stat_lock);
 				return -EAGAIN;
 			}
@@ -717,7 +754,7 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 		if (ret) {
 			nv_vgpu_err(ctx->vgpu, "vgsp-rm: status write failed off=0x%llx ret=%d",
 				    rec_off, ret);
-			kfree(buf);
+			kvfree(buf);
 			mutex_unlock(&rm->stat_lock);
 			return ret;
 		}
@@ -729,14 +766,14 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 			if (ret) {
 				nv_vgpu_err(ctx->vgpu, "vgsp-rm: status wrap write failed ret=%d",
 					    ret);
-				kfree(buf);
+				kvfree(buf);
 				mutex_unlock(&rm->stat_lock);
 				return ret;
 			}
 		}
 	}
 
-	kfree(buf);
+	kvfree(buf);
 
 	/* Advance the write pointer with the same wrap semantics as the
 	 * driver's msgq (slot index in [0, msgCount) - the peer's free-space
@@ -1528,6 +1565,36 @@ static int gsp_rm_parse_queue_chain(struct gsp_emu_context *ctx)
 		goto out;
 	}
 
+	/* Auto-detect OpenRM queue element framing from MESSAGE_QUEUE_INIT_ARGUMENTS:
+	 *   - 570..590: bytes +0x20.. are GSP_SR_INIT_ARGUMENTS (queueElementSizeMin == 0)
+	 *     -> legacy 0x30 element header.
+	 *   - 595: explicit queueElementSizeMin == 0x1000, queueElementHdrSize == 0x30
+	 *     -> legacy 0x30 element header + 40 B control header + 580+ continuation seq.
+	 *   - 610+: explicit queueElementSizeMin == 0x1000, queueElementHdrSize == 0x10
+	 *     -> MCTP/NVDM 0x10 element header + 40 B control header + 580+ continuation seq. */
+	if (rm->mq.queueElementSizeMin == GSPRM_QUEUE_ELEMENT_SIZE &&
+	    rm->mq.queueElementHdrSize == GSPRM_ELEM_HDR_SIZE_MCTP) {
+		rm->elem_hdr_size = GSPRM_ELEM_HDR_SIZE_MCTP;
+		rm->elem_is_mctp = true;
+		rm->guest_ctrl_hdr_size = 40u;
+		rm->cont_seq_inc = true;
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-rm: detected OpenRM 610+ MCTP/NVDM queue framing (elemHdr=0x10, ctrlHdr=40)");
+	} else if (rm->mq.queueElementSizeMin == GSPRM_QUEUE_ELEMENT_SIZE &&
+		   rm->mq.queueElementHdrSize == GSPRM_ELEM_HDR_SIZE) {
+		rm->elem_hdr_size = GSPRM_ELEM_HDR_SIZE;
+		rm->elem_is_mctp = false;
+		rm->guest_ctrl_hdr_size = 40u;
+		rm->cont_seq_inc = true;
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-rm: detected OpenRM 595 explicit queue framing (elemHdr=0x30, ctrlHdr=40)");
+	} else {
+		rm->elem_hdr_size = GSPRM_ELEM_HDR_SIZE;
+		rm->elem_is_mctp = false;
+		rm->guest_ctrl_hdr_size = (ctx->vgpu && ctx->vgpu->is_gb10b) ? 40u : 0u;
+		rm->cont_seq_inc = (ctx->vgpu && ctx->vgpu->is_gb10b);
+	}
+
 	/* 4. Read the page table (RmPhysAddr per 4K page of the shared buffer) */
 	/* A retry (or a post-reset re-parse) must not leak the previous table. */
 	kfree(rm->ptes);
@@ -1652,7 +1719,7 @@ static void gsp_rm_handle_set_guest_system_info(struct gsp_emu_context *ctx,
 						u32 sequence)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
-	const u8 *req_data = elem + GSPRM_ELEM_HDR_SIZE +
+	const u8 *req_data = elem + gsp_rm_elem_hdr_size(rm) +
 			     sizeof(struct gsprm_rpc_header);
 	u8 *reply;
 	u32 major, minor;
@@ -1705,39 +1772,252 @@ static void gsp_rm_handle_set_guest_system_info(struct gsp_emu_context *ctx,
 /* ============================================================
  * GET_GSP_STATIC_INFO (function 65)
  *
- * Builds the 1656-byte GspStaticConfigInfo for TU104.
+ * Compiler-verified GspStaticConfigInfo layouts across OpenRM 570..610+:
+ *   - 570.x / 575.x: 1656 B (48 B fbRegion stride, grCaps + fb masks)
+ *   - 580.x:         1792 B (56 B fbRegion stride, grCaps + fb masks)
+ *   - 590.x:         1808 B (56 B fbRegion stride, +bPdiValid/pdi)
+ *   - 595.x:         1592 B (56 B fbRegion stride, grCaps/fb masks/unicode removed)
+ *   - 610.x:         1600 B (56 B fbRegion stride, +vbiosRevision/OemRevision)
+ * Every OpenRM client sends sizeof(GspStaticConfigInfo) in rpc_hdr->length - 32.
  * ============================================================ */
 
-static void gsp_rm_build_static_info(u8 *buf, u64 fb_size)
+struct gsp_sci_layout {
+	const char *label;
+	u32 total_size;
+	s32 off_grCapsBits;		/* -1 if removed (595+) */
+	u32 off_gidInfo;
+	u32 off_SKUInfo;
+	u32 off_fbRegionInfoParams;
+	u32 fb_region_params_size;	/* 776 (48B stride) or 904 (56B stride) */
+	u32 fb_region_stride;		/* 48 or 56 */
+	u32 off_sriovCaps;
+	u32 off_sriovMaxGfid;
+	u32 off_engineCaps;
+	u32 off_poisonFuseEnabled;
+	u32 off_fb_length;
+	s32 off_fbio_mask;		/* -1 if removed (595+) */
+	s32 off_fb_bus_width;
+	s32 off_fb_ram_type;
+	s32 off_fbp_mask;
+	s32 off_l2_cache_size;
+	u32 off_gpuNameString;
+	u32 off_gpuShortNameString;
+	u32 off_bIsMobile;
+	u32 off_bar1PdeBase;
+	u32 off_bar2PdeBase;
+	u32 off_bVbiosValid;
+	u32 off_vbiosSubVendor;
+	u32 off_vbiosSubDevice;
+	u32 off_hInternalClient;
+	u32 off_hInternalDevice;
+	u32 off_hInternalSubdevice;
+	u32 off_fwWprLayoutOffset;
+};
+
+static const struct gsp_sci_layout gsp_sci_layouts[] = {
+	{ /* OpenRM 570.x / 575.x */
+		.label = "570/575",
+		.total_size = 1656,
+		.off_grCapsBits = 0,
+		.off_gidInfo = 24,
+		.off_SKUInfo = 292,
+		.off_fbRegionInfoParams = 344,
+		.fb_region_params_size = 776,
+		.fb_region_stride = 48,
+		.off_sriovCaps = 1120,
+		.off_sriovMaxGfid = 1200,
+		.off_engineCaps = 1204,
+		.off_poisonFuseEnabled = 1216,
+		.off_fb_length = 1224,
+		.off_fbio_mask = 1232,
+		.off_fb_bus_width = 1240,
+		.off_fb_ram_type = 1244,
+		.off_fbp_mask = 1248,
+		.off_l2_cache_size = 1256,
+		.off_gpuNameString = 1260,
+		.off_gpuShortNameString = 1324,
+		.off_bIsMobile = 1524,
+		.off_bar1PdeBase = 1536,
+		.off_bar2PdeBase = 1544,
+		.off_bVbiosValid = 1552,
+		.off_vbiosSubVendor = 1556,
+		.off_vbiosSubDevice = 1560,
+		.off_hInternalClient = 1600,
+		.off_hInternalDevice = 1604,
+		.off_hInternalSubdevice = 1608,
+		.off_fwWprLayoutOffset = 1640,
+	},
+	{ /* OpenRM 580.x */
+		.label = "580",
+		.total_size = 1792,
+		.off_grCapsBits = 0,
+		.off_gidInfo = 24,
+		.off_SKUInfo = 292,
+		.off_fbRegionInfoParams = 344,
+		.fb_region_params_size = 904,
+		.fb_region_stride = 56,
+		.off_sriovCaps = 1248,
+		.off_sriovMaxGfid = 1328,
+		.off_engineCaps = 1332,
+		.off_poisonFuseEnabled = 1344,
+		.off_fb_length = 1352,
+		.off_fbio_mask = 1360,
+		.off_fb_bus_width = 1368,
+		.off_fb_ram_type = 1372,
+		.off_fbp_mask = 1376,
+		.off_l2_cache_size = 1384,
+		.off_gpuNameString = 1388,
+		.off_gpuShortNameString = 1452,
+		.off_bIsMobile = 1652,
+		.off_bar1PdeBase = 1664,
+		.off_bar2PdeBase = 1672,
+		.off_bVbiosValid = 1680,
+		.off_vbiosSubVendor = 1684,
+		.off_vbiosSubDevice = 1688,
+		.off_hInternalClient = 1728,
+		.off_hInternalDevice = 1732,
+		.off_hInternalSubdevice = 1736,
+		.off_fwWprLayoutOffset = 1768,
+	},
+	{ /* OpenRM 590.x */
+		.label = "590",
+		.total_size = 1808,
+		.off_grCapsBits = 0,
+		.off_gidInfo = 24,
+		.off_SKUInfo = 292,
+		.off_fbRegionInfoParams = 344,
+		.fb_region_params_size = 904,
+		.fb_region_stride = 56,
+		.off_sriovCaps = 1264,
+		.off_sriovMaxGfid = 1344,
+		.off_engineCaps = 1348,
+		.off_poisonFuseEnabled = 1360,
+		.off_fb_length = 1368,
+		.off_fbio_mask = 1376,
+		.off_fb_bus_width = 1384,
+		.off_fb_ram_type = 1388,
+		.off_fbp_mask = 1392,
+		.off_l2_cache_size = 1400,
+		.off_gpuNameString = 1404,
+		.off_gpuShortNameString = 1468,
+		.off_bIsMobile = 1668,
+		.off_bar1PdeBase = 1680,
+		.off_bar2PdeBase = 1688,
+		.off_bVbiosValid = 1696,
+		.off_vbiosSubVendor = 1700,
+		.off_vbiosSubDevice = 1704,
+		.off_hInternalClient = 1744,
+		.off_hInternalDevice = 1748,
+		.off_hInternalSubdevice = 1752,
+		.off_fwWprLayoutOffset = 1784,
+	},
+	{ /* OpenRM 595.x */
+		.label = "595",
+		.total_size = 1592,
+		.off_grCapsBits = -1,
+		.off_gidInfo = 0,
+		.off_SKUInfo = 268,
+		.off_fbRegionInfoParams = 320,
+		.fb_region_params_size = 904,
+		.fb_region_stride = 56,
+		.off_sriovCaps = 1240,
+		.off_sriovMaxGfid = 1320,
+		.off_engineCaps = 1324,
+		.off_poisonFuseEnabled = 1336,
+		.off_fb_length = 1344,
+		.off_fbio_mask = -1,
+		.off_fb_bus_width = -1,
+		.off_fb_ram_type = -1,
+		.off_fbp_mask = -1,
+		.off_l2_cache_size = -1,
+		.off_gpuNameString = 1352,
+		.off_gpuShortNameString = 1416,
+		.off_bIsMobile = 1488,
+		.off_bar1PdeBase = 1504,
+		.off_bar2PdeBase = 1512,
+		.off_bVbiosValid = 1520,
+		.off_vbiosSubVendor = 1524,
+		.off_vbiosSubDevice = 1528,
+		.off_hInternalClient = 1536,
+		.off_hInternalDevice = 1540,
+		.off_hInternalSubdevice = 1544,
+		.off_fwWprLayoutOffset = 1568,
+	},
+	{ /* OpenRM 610.x */
+		.label = "610",
+		.total_size = 1600,
+		.off_grCapsBits = -1,
+		.off_gidInfo = 0,
+		.off_SKUInfo = 268,
+		.off_fbRegionInfoParams = 320,
+		.fb_region_params_size = 904,
+		.fb_region_stride = 56,
+		.off_sriovCaps = 1240,
+		.off_sriovMaxGfid = 1320,
+		.off_engineCaps = 1324,
+		.off_poisonFuseEnabled = 1336,
+		.off_fb_length = 1344,
+		.off_fbio_mask = -1,
+		.off_fb_bus_width = -1,
+		.off_fb_ram_type = -1,
+		.off_fbp_mask = -1,
+		.off_l2_cache_size = -1,
+		.off_gpuNameString = 1352,
+		.off_gpuShortNameString = 1416,
+		.off_bIsMobile = 1488,
+		.off_bar1PdeBase = 1504,
+		.off_bar2PdeBase = 1512,
+		.off_bVbiosValid = 1520,
+		.off_vbiosSubVendor = 1524,
+		.off_vbiosSubDevice = 1528,
+		.off_hInternalClient = 1544,
+		.off_hInternalDevice = 1548,
+		.off_hInternalSubdevice = 1552,
+		.off_fwWprLayoutOffset = 1576,
+	},
+};
+
+static const struct gsp_sci_layout *gsp_sci_layout_for_size(u32 sz)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(gsp_sci_layouts); i++) {
+		if (gsp_sci_layouts[i].total_size == sz)
+			return &gsp_sci_layouts[i];
+	}
+	return NULL;
+}
+
+static void gsp_rm_build_static_info_layout(u8 *buf,
+					    const struct gsp_sci_layout *l,
+					    u64 fb_size)
 {
 	u64 val64;
 	u32 val32;
 	u8 *p;
 
-	memset(buf, 0, TU104_GSCI_SIZE);
+	memset(buf, 0, l->total_size);
 
-	/* grCapsBits (offset 0, 23 bytes) - basic GR caps */
-	buf[0] = 0x01;	/* GR present */
+	if (l->off_grCapsBits >= 0)
+		buf[l->off_grCapsBits] = 0x01;	/* GR present */
 
-	/* gidInfo (offset 24, 268 bytes): index(4) + flags(4) + length(4) + data(256) */
-	p = buf + TU104_GSCI_OFF_gidInfo;
+	/* gidInfo (268 bytes): index(4) + flags(4) + length(4) + data(256) */
+	p = buf + l->off_gidInfo;
 	val32 = 0;		memcpy(p + 0, &val32, 4);	/* index */
 	val32 = 0x80000000;	memcpy(p + 4, &val32, 4);	/* flags: valid */
 	val32 = 16;		memcpy(p + 8, &val32, 4);	/* length = 16 (UUID) */
-	/* GPU UUID - deterministic fake for TU104 */
 	memcpy(p + 12, "GPU-9da5e221-18", 15);
 
-	/* SKUInfo (offset 292, 48 bytes) */
-	p = buf + TU104_GSCI_OFF_SKUInfo;
+	/* SKUInfo (48 bytes) */
+	p = buf + l->off_SKUInfo;
 	memcpy(p + 4, "TU104", 5);	/* chipSKU */
 	memcpy(p + 13, "400", 3);	/* chipSKUMod */
 	memcpy(p + 20, "N18E", 4);	/* project */
 	memcpy(p + 24, "G3", 2);	/* projectSKU */
 
-	/* fbRegionInfoParams (offset 344, 776 bytes) */
-	p = buf + TU104_GSCI_OFF_fbRegionInfoParams;
+	/* fbRegionInfoParams (776 B or 904 B; region[0] layout 0..47 identical) */
+	p = buf + l->off_fbRegionInfoParams;
 	val32 = 1;		memcpy(p, &val32, 4);		/* numFBRegions = 1 */
-	/* Region 0: base=0, limit=512MB-1, reserved=0 */
 	{
 		struct tu104_fb_region *region = (void *)(p + 8); /* 8-aligned */
 		val64 = 0;		memcpy(&region->base, &val64, 8);
@@ -1746,125 +2026,161 @@ static void gsp_rm_build_static_info(u8 *buf, u64 fb_size)
 		val64 = 0;		memcpy(&region->reserved, &val64, 8);
 		val32 = 0;		memcpy(&region->performance, &val32, 4);
 		region->supportCompressed = 0;
-		/* memmgrCalcReservedFbSpace asserts that SOME region supports
-		 * ISO "even if we have no display" - without it the reserved
-		 * space split fails and kdisp can't allocate its channel
-		 * table. A single ISO-capable region satisfies fast/slow/iso
-		 * assignment. */
 		region->supportISO = 1;
 		region->bProtected = 0;
 		memset(region->blackList, 0, sizeof(region->blackList));
 	}
 
-	/* sriovCaps (offset 1120, 80 bytes) - all zeros (not SR-IOV) */
-
-	/* sriovMaxGfid (offset 1200, 4 bytes) */
 	val32 = 0;
-	memcpy(buf + TU104_GSCI_OFF_sriovMaxGfid, &val32, 4);
+	memcpy(buf + l->off_sriovMaxGfid, &val32, 4);
 
-	/* engineCaps (offset 1204, 12 bytes)
-	 *
-	 * Bit N = RM_ENGINE_TYPE_<N> present (RM_ENGINE_TYPE_* equals the bit
-	 * index, see gpu_engine_type.h). The async copy engine is
-	 * RM_ENGINE_TYPE_COPY14 (0x17); clients (libcuda) refuse to create a
-	 * context without it: the secondary/async engine record stays empty and
-	 * the engine-context RM alloc is issued with class 0 (NV01_ROOT), which
-	 * the driver must reject. */
-	val32 = 0x60803E02;	/* GR0|CE0-4|COPY14|NVDEC0|NVDEC1 */
-	memcpy(buf + TU104_GSCI_OFF_engineCaps, &val32, 4);
-	val32 = 0x00362020;	/* NVENC0|SW|SEC2|HOST|PMU|FBFLCN */
-	memcpy(buf + TU104_GSCI_OFF_engineCaps + 4, &val32, 4);
+	/* engineCaps (12 bytes): GR0|CE0-4|COPY14|NVDEC0|NVDEC1 + NVENC0|SW|SEC2|HOST|PMU|FBFLCN */
+	val32 = 0x60803E02;
+	memcpy(buf + l->off_engineCaps, &val32, 4);
+	val32 = 0x00362020;
+	memcpy(buf + l->off_engineCaps + 4, &val32, 4);
 	val32 = 0;
-	memcpy(buf + TU104_GSCI_OFF_engineCaps + 8, &val32, 4);
+	memcpy(buf + l->off_engineCaps + 8, &val32, 4);
 
-	/* poisonFuseEnabled (offset 1216, 1 byte) */
-	buf[TU104_GSCI_OFF_poisonFuseEnabled] = 0;
+	buf[l->off_poisonFuseEnabled] = 0;
 
-	/* fb_length (offset 1224, 8 bytes) - this mdev's emulated FB size.
-	 * Kept in lockstep with NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE and
-	 * wpr2_addr_lo (all derive from nv_vgpu_fb_emul_size). */
 	val64 = fb_size;
-	memcpy(buf + TU104_GSCI_OFF_fb_length, &val64, 8);
+	memcpy(buf + l->off_fb_length, &val64, 8);
 
-	/* fbio_mask (offset 1232, 8 bytes) - 8 FBIOs for 256-bit bus */
-	val64 = 0xFF;
-	memcpy(buf + TU104_GSCI_OFF_fbio_mask, &val64, 8);
+	if (l->off_fbio_mask >= 0) {
+		val64 = 0xFF;
+		memcpy(buf + l->off_fbio_mask, &val64, 8);
+	}
+	if (l->off_fb_bus_width >= 0) {
+		val32 = 256;
+		memcpy(buf + l->off_fb_bus_width, &val32, 4);
+	}
+	if (l->off_fb_ram_type >= 0) {
+		val32 = 6; /* GDDR6 */
+		memcpy(buf + l->off_fb_ram_type, &val32, 4);
+	}
+	if (l->off_fbp_mask >= 0) {
+		val64 = 0x3F;
+		memcpy(buf + l->off_fbp_mask, &val64, 8);
+	}
+	if (l->off_l2_cache_size >= 0) {
+		val32 = 0x400000;
+		memcpy(buf + l->off_l2_cache_size, &val32, 4);
+	}
 
-	/* fb_bus_width (offset 1240, 4 bytes) - 256-bit */
-	val32 = 256;
-	memcpy(buf + TU104_GSCI_OFF_fb_bus_width, &val32, 4);
-
-	/* fb_ram_type (offset 1244, 4 bytes) - GDDR6 = 6 */
-	val32 = 6;
-	memcpy(buf + TU104_GSCI_OFF_fb_ram_type, &val32, 4);
-
-	/* fbp_mask (offset 1248, 8 bytes) - 6 FBPs for 6 GPCs */
-	val64 = 0x3F;
-	memcpy(buf + TU104_GSCI_OFF_fbp_mask, &val64, 8);
-
-	/* l2_cache_size (offset 1256, 4 bytes) - 4MB */
-	val32 = 0x400000;
-	memcpy(buf + TU104_GSCI_OFF_l2_cache_size, &val32, 4);
-
-	/* gpuNameString (offset 1260, 64 bytes) */
-	strncpy((char *)(buf + TU104_GSCI_OFF_gpuNameString),
+	strscpy((char *)(buf + l->off_gpuNameString),
 		"NVIDIA GeForce RTX 2080 SUPER", 64);
+	strscpy((char *)(buf + l->off_gpuShortNameString), "TU104", 64);
 
-	/* gpuShortNameString (offset 1324, 64 bytes) */
-	strncpy((char *)(buf + TU104_GSCI_OFF_gpuShortNameString),
-		"TU104", 64);
+	buf[l->off_bIsMobile] = 1;	/* Mobile/Max-Q */
 
-	/* gpuNameString_Unicode (offset 1388, 128 bytes) - skip for now */
-
-	/* Branding booleans */
-	buf[TU104_GSCI_OFF_bIsMobile] = 1;	/* Mobile/Max-Q */
-
-	/* bar1PdeBase (offset 1536, 8 bytes) */
 	val64 = (fb_size >= 0x400000ULL) ? (fb_size - 0x200000ULL) : 0;
-	memcpy(buf + TU104_GSCI_OFF_bar1PdeBase, &val64, 8);
-
-	/* bar2PdeBase (offset 1544, 8 bytes) */
+	memcpy(buf + l->off_bar1PdeBase, &val64, 8);
 	val64 = (fb_size >= 0x400000ULL) ? (fb_size - 0x1ff000ULL) : 0;
-	memcpy(buf + TU104_GSCI_OFF_bar2PdeBase, &val64, 8);
+	memcpy(buf + l->off_bar2PdeBase, &val64, 8);
 
-	/* bVbiosValid (offset 1552, 1 byte) */
-	buf[TU104_GSCI_OFF_bVbiosValid] = 1;
-
-	/* vbiosSubVendor (offset 1556, 4 bytes) - ASUS */
+	buf[l->off_bVbiosValid] = 1;
 	val32 = 0x1043;
-	memcpy(buf + TU104_GSCI_OFF_vbiosSubVendor, &val32, 4);
-
-	/* vbiosSubDevice (offset 1560, 4 bytes) */
+	memcpy(buf + l->off_vbiosSubVendor, &val32, 4);
 	val32 = 0x1F01;
-	memcpy(buf + TU104_GSCI_OFF_vbiosSubDevice, &val32, 4);
+	memcpy(buf + l->off_vbiosSubDevice, &val32, 4);
 
-	/* hInternalClient/Device/Subdevice */
 	val32 = TU104_H_INTERNAL_CLIENT;
-	memcpy(buf + TU104_GSCI_OFF_hInternalClient, &val32, 4);
+	memcpy(buf + l->off_hInternalClient, &val32, 4);
 	val32 = TU104_H_INTERNAL_DEVICE;
-	memcpy(buf + TU104_GSCI_OFF_hInternalDevice, &val32, 4);
+	memcpy(buf + l->off_hInternalDevice, &val32, 4);
 	val32 = TU104_H_INTERNAL_SUBDEVICE;
-	memcpy(buf + TU104_GSCI_OFF_hInternalSubdevice, &val32, 4);
+	memcpy(buf + l->off_hInternalSubdevice, &val32, 4);
 
-	/* ecidInfo (offset 1616, 24 bytes) - leave zeroed */
-
-	/* fwWprLayoutOffset (offset 1640, 16 bytes): nonWprHeapOffset, frtsOffset */
 	val64 = 0;
-	memcpy(buf + TU104_GSCI_OFF_fwWprLayoutOffset, &val64, 8);
+	memcpy(buf + l->off_fwWprLayoutOffset, &val64, 8);
 	val64 = fb_size - 0x200000; /* frtsOffset = fbSize - 2MB */
-	memcpy(buf + TU104_GSCI_OFF_fwWprLayoutOffset + 8, &val64, 8);
+	memcpy(buf + l->off_fwWprLayoutOffset + 8, &val64, 8);
+}
+
+/*
+ * Translate a live host GSP-RM GspStaticConfigInfo snapshot from src_lay
+ * (e.g. 570 1656B or 580 1792B) into dst_lay (any 570..610 guest ABI).
+ */
+static bool gsp_rm_translate_static_info(const u8 *src, u32 src_len,
+					 u8 *dst,
+					 const struct gsp_sci_layout *dst_lay)
+{
+	const struct gsp_sci_layout *src_lay = gsp_sci_layout_for_size(src_len);
+	u32 num_regions = 0, i;
+
+	if (!src_lay || !dst_lay)
+		return false;
+
+	if (src_lay == dst_lay) {
+		memcpy(dst, src, dst_lay->total_size);
+		return true;
+	}
+
+	memset(dst, 0, dst_lay->total_size);
+	if (src_lay->off_grCapsBits >= 0 && dst_lay->off_grCapsBits >= 0)
+		memcpy(dst + dst_lay->off_grCapsBits,
+		       src + src_lay->off_grCapsBits, 23);
+	memcpy(dst + dst_lay->off_gidInfo, src + src_lay->off_gidInfo, 268);
+	memcpy(dst + dst_lay->off_SKUInfo, src + src_lay->off_SKUInfo, 48);
+
+	/* Translate fbRegionInfoParams with 48B <-> 56B region stride conversion */
+	memcpy(&num_regions, src + src_lay->off_fbRegionInfoParams, 4);
+	if (num_regions > 16)
+		num_regions = 16;
+	memcpy(dst + dst_lay->off_fbRegionInfoParams, &num_regions, 4);
+	for (i = 0; i < num_regions; i++) {
+		u32 copy_sz = min(src_lay->fb_region_stride,
+				  dst_lay->fb_region_stride);
+		memcpy(dst + dst_lay->off_fbRegionInfoParams + 8 +
+		       i * dst_lay->fb_region_stride,
+		       src + src_lay->off_fbRegionInfoParams + 8 +
+		       i * src_lay->fb_region_stride, copy_sz);
+	}
+
+	memcpy(dst + dst_lay->off_sriovCaps, src + src_lay->off_sriovCaps, 80);
+	memcpy(dst + dst_lay->off_sriovMaxGfid, src + src_lay->off_sriovMaxGfid, 4);
+	memcpy(dst + dst_lay->off_engineCaps, src + src_lay->off_engineCaps, 12);
+	dst[dst_lay->off_poisonFuseEnabled] = src[src_lay->off_poisonFuseEnabled];
+	memcpy(dst + dst_lay->off_fb_length, src + src_lay->off_fb_length, 8);
+
+	if (src_lay->off_fbio_mask >= 0 && dst_lay->off_fbio_mask >= 0)
+		memcpy(dst + dst_lay->off_fbio_mask, src + src_lay->off_fbio_mask, 8);
+	if (src_lay->off_fb_bus_width >= 0 && dst_lay->off_fb_bus_width >= 0)
+		memcpy(dst + dst_lay->off_fb_bus_width, src + src_lay->off_fb_bus_width, 4);
+	if (src_lay->off_fb_ram_type >= 0 && dst_lay->off_fb_ram_type >= 0)
+		memcpy(dst + dst_lay->off_fb_ram_type, src + src_lay->off_fb_ram_type, 4);
+	if (src_lay->off_fbp_mask >= 0 && dst_lay->off_fbp_mask >= 0)
+		memcpy(dst + dst_lay->off_fbp_mask, src + src_lay->off_fbp_mask, 8);
+	if (src_lay->off_l2_cache_size >= 0 && dst_lay->off_l2_cache_size >= 0)
+		memcpy(dst + dst_lay->off_l2_cache_size, src + src_lay->off_l2_cache_size, 4);
+
+	memcpy(dst + dst_lay->off_gpuNameString, src + src_lay->off_gpuNameString, 64);
+	memcpy(dst + dst_lay->off_gpuShortNameString, src + src_lay->off_gpuShortNameString, 64);
+	/* Copy branding flags block (14 bytes starting at bGpuInternalSku = bIsMobile - 8) */
+	memcpy(dst + dst_lay->off_bIsMobile - 8, src + src_lay->off_bIsMobile - 8, 14);
+	memcpy(dst + dst_lay->off_bar1PdeBase, src + src_lay->off_bar1PdeBase, 8);
+	memcpy(dst + dst_lay->off_bar2PdeBase, src + src_lay->off_bar2PdeBase, 8);
+	dst[dst_lay->off_bVbiosValid] = src[src_lay->off_bVbiosValid];
+	memcpy(dst + dst_lay->off_vbiosSubVendor, src + src_lay->off_vbiosSubVendor, 4);
+	memcpy(dst + dst_lay->off_vbiosSubDevice, src + src_lay->off_vbiosSubDevice, 4);
+	memcpy(dst + dst_lay->off_hInternalClient, src + src_lay->off_hInternalClient, 4);
+	memcpy(dst + dst_lay->off_hInternalDevice, src + src_lay->off_hInternalDevice, 4);
+	memcpy(dst + dst_lay->off_hInternalSubdevice, src + src_lay->off_hInternalSubdevice, 4);
+	memcpy(dst + dst_lay->off_fwWprLayoutOffset, src + src_lay->off_fwWprLayoutOffset, 16);
+	return true;
 }
 
 /*
  * P2 static-config identity overlay: replace the emulated identity fields
  * (GPU name, short name, VBIOS valid/subvendor/subdevice) with the live
- * decode from the backend snapshot. FB geometry, masks, engine caps, PDE
- * bases and handles stay emulated in this phase. The wait is bounded and
- * sleeps; any miss leaves the emulated reply intact (fail-open).
+ * decode from the backend snapshot.
  */
 #define GSPRM_STATIC_LIVE_WAIT_MS	2000
 
-static void gsp_rm_apply_static_overlay(struct gsp_emu_context *ctx, u8 *buf)
+static void gsp_rm_apply_static_overlay_layout(struct gsp_emu_context *ctx,
+					       u8 *buf,
+					       const struct gsp_sci_layout *l)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
 	struct gsp_phys_backend_static_config *snap;
@@ -1887,53 +2203,46 @@ static void gsp_rm_apply_static_overlay(struct gsp_emu_context *ctx, u8 *buf)
 		return;
 	}
 
-	/* Wire slots: name 64 B at 1260, short name 64 B at 1324. An empty
-	 * live string never clears the emulated one. */
 	if (snap->gpu_name[0])
-		strscpy((char *)(buf + TU104_GSCI_OFF_gpuNameString),
-			snap->gpu_name,
-			TU104_GSCI_OFF_gpuShortNameString -
-				TU104_GSCI_OFF_gpuNameString);
+		strscpy((char *)(buf + l->off_gpuNameString), snap->gpu_name, 64);
 	if (snap->gpu_short_name[0])
-		strscpy((char *)(buf + TU104_GSCI_OFF_gpuShortNameString),
-			snap->gpu_short_name,
-			TU104_GSCI_OFF_gpuNameString_Unicode -
-				TU104_GSCI_OFF_gpuShortNameString);
+		strscpy((char *)(buf + l->off_gpuShortNameString),
+			snap->gpu_short_name, 64);
 
-	/* Only overlay the VBIOS identity when the live decode carries a valid
-	 * VBIOS; never clear an emulated valid flag. */
 	if (snap->b_vbios_valid) {
-		buf[TU104_GSCI_OFF_bVbiosValid] = 1;
+		buf[l->off_bVbiosValid] = 1;
 		val16 = (u16)snap->vbios_sub_vendor;
-		memcpy(buf + TU104_GSCI_OFF_vbiosSubVendor, &val16, sizeof(val16));
+		memcpy(buf + l->off_vbiosSubVendor, &val16, sizeof(val16));
 		val16 = (u16)snap->vbios_sub_device;
-		memcpy(buf + TU104_GSCI_OFF_vbiosSubDevice, &val16, sizeof(val16));
+		memcpy(buf + l->off_vbiosSubDevice, &val16, sizeof(val16));
 	}
 
 	rm->static_live++;
 	nv_vgpu_info(ctx->vgpu,
-		     "vgsp-rm: static-info overlay applied (generation=%u): name='%s' short='%s' vbiosValid=%u subVendor=0x%04x subDevice=0x%04x",
-		     snap->generation, snap->gpu_name, snap->gpu_short_name,
-		     snap->b_vbios_valid, (u16)snap->vbios_sub_vendor,
-		     (u16)snap->vbios_sub_device);
+		     "vgsp-rm: static-info overlay applied (gen=%u abi=%s): name='%s' short='%s' vbiosValid=%u subVendor=0x%04x subDevice=0x%04x",
+		     snap->generation, l->label, snap->gpu_name,
+		     snap->gpu_short_name, snap->b_vbios_valid,
+		     (u16)snap->vbios_sub_vendor, (u16)snap->vbios_sub_device);
 	kfree(snap);
 }
 
-static void gsp_rm_patch_slice_static_info(u8 *buf, u32 len, u64 fb_size)
+static void gsp_rm_patch_slice_static_info_layout(u8 *buf,
+						  const struct gsp_sci_layout *l,
+						  u64 fb_size)
 {
 	u64 val64;
 	u32 val32;
 
-	if (len < TU104_GSCI_SIZE || fb_size < 0x02000000ULL)
+	if (!l || fb_size < 0x02000000ULL)
 		return;
 
 	/* Expose only the guest VM's isolated VRAM slice [0 .. fb_size - 1]. */
-	memset(buf + TU104_GSCI_OFF_fbRegionInfoParams, 0, 776);
+	memset(buf + l->off_fbRegionInfoParams, 0, l->fb_region_params_size);
 	val32 = 1;
-	memcpy(buf + TU104_GSCI_OFF_fbRegionInfoParams, &val32, 4);
+	memcpy(buf + l->off_fbRegionInfoParams, &val32, 4);
 	{
 		struct tu104_fb_region *region =
-			(void *)(buf + TU104_GSCI_OFF_fbRegionInfoParams + 8);
+			(void *)(buf + l->off_fbRegionInfoParams + 8);
 		val64 = 0;
 		memcpy(&region->base, &val64, 8);
 		val64 = fb_size - 1ULL;
@@ -1947,55 +2256,85 @@ static void gsp_rm_patch_slice_static_info(u8 *buf, u32 len, u64 fb_size)
 		region->bProtected = 0;
 	}
 	val32 = 0;
-	memcpy(buf + TU104_GSCI_OFF_sriovMaxGfid, &val32, 4);
+	memcpy(buf + l->off_sriovMaxGfid, &val32, 4);
 	val64 = fb_size;
-	memcpy(buf + TU104_GSCI_OFF_fb_length, &val64, 8);
+	memcpy(buf + l->off_fb_length, &val64, 8);
 	val64 = fb_size - 0x00200000ULL;
-	memcpy(buf + TU104_GSCI_OFF_bar1PdeBase, &val64, 8);
+	memcpy(buf + l->off_bar1PdeBase, &val64, 8);
 	val64 = fb_size - 0x001ff000ULL;
-	memcpy(buf + TU104_GSCI_OFF_bar2PdeBase, &val64, 8);
+	memcpy(buf + l->off_bar2PdeBase, &val64, 8);
 	val64 = fb_size - 0x01000000ULL;
-	memcpy(buf + TU104_GSCI_OFF_fwWprLayoutOffset, &val64, 8);
+	memcpy(buf + l->off_fwWprLayoutOffset, &val64, 8);
 	val64 = fb_size - 0x00100000ULL;
-	memcpy(buf + TU104_GSCI_OFF_fwWprLayoutOffset + 8, &val64, 8);
+	memcpy(buf + l->off_fwWprLayoutOffset + 8, &val64, 8);
 }
 
 static void gsp_rm_handle_get_static_info(struct gsp_emu_context *ctx,
-					   u32 sequence)
+					   const u8 *elem, u32 sequence)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
+	const struct gsprm_rpc_header *hdr =
+		(const struct gsprm_rpc_header *)(elem + gsp_rm_elem_hdr_size(rm));
+	u32 req_sci_sz = (hdr->length > sizeof(*hdr)) ?
+			 (hdr->length - sizeof(*hdr)) : 0u;
+	const struct gsp_sci_layout *dst_lay;
 	u8 *reply;
+
+	if (req_sci_sz >= 1500 && req_sci_sz <= 4096)
+		rm->guest_sci_size = req_sci_sz;
+	dst_lay = gsp_sci_layout_for_size(req_sci_sz);
+	if (!dst_lay)
+		dst_lay = gsp_sci_layout_for_size((ctx->vgpu && ctx->vgpu->is_gb10b) ?
+						  1792u : TU104_GSCI_SIZE);
+	/* OpenRM 580+ (1792/1808/1592/1600) all use 40-byte control headers and
+	 * increment waitSequence on CONTINUATION_RECORD frames. */
+	if (dst_lay->total_size != TU104_GSCI_SIZE) {
+		rm->cont_seq_inc = true;
+		if (!rm->guest_ctrl_hdr_size)
+			rm->guest_ctrl_hdr_size = 40u;
+	}
 
 	if (ctx->vgpu && ctx->vgpu->is_gb10b) {
 		struct gsp_phys_backend_static_config *snap =
-			kmalloc(sizeof(*snap), GFP_KERNEL);
+			kzalloc(sizeof(*snap), GFP_KERNEL);
 		int sret = snap ? gsp_phys_backend_static_wait(snap, 5000) : -ENOMEM;
 
-		if (!sret && snap && snap->raw_sci_len >= 1792) {
-			nv_vgpu_info(ctx->vgpu,
-				     "vgsp-gb10b-rm: GET_GSP_STATIC_INFO seq=%u -> live %u B (name='%s' short='%s' int=0x%x/0x%x/0x%x)",
-				     sequence, snap->raw_sci_len, snap->gpu_name,
-				     snap->gpu_short_name, snap->h_internal_client,
-				     snap->h_internal_device,
-				     snap->h_internal_subdevice);
-			if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_GET_GSP_STATIC_INFO,
-					sequence, 0, snap->raw_sci,
-					snap->raw_sci_len))
-				nv_vgpu_err(ctx->vgpu, "vgsp-gb10b-rm: GET_GSP_STATIC_INFO reply send failed");
-			else
-				rm->rpcs_replied++;
-			kfree(snap);
-			return;
+		if (!sret && snap && snap->raw_sci_len >= 1592) {
+			u32 out_sz = dst_lay->total_size;
+
+			reply = kzalloc(out_sz, GFP_KERNEL);
+			if (reply &&
+			    gsp_rm_translate_static_info(snap->raw_sci,
+							 snap->raw_sci_len,
+							 reply, dst_lay)) {
+				nv_vgpu_info(ctx->vgpu,
+					     "vgsp-gb10b-rm: GET_GSP_STATIC_INFO seq=%u -> live %u->%u B (abi=%s name='%s' int=0x%x/0x%x/0x%x)",
+					     sequence, snap->raw_sci_len, out_sz,
+					     dst_lay->label, snap->gpu_name,
+					     snap->h_internal_client,
+					     snap->h_internal_device,
+					     snap->h_internal_subdevice);
+				if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_GET_GSP_STATIC_INFO,
+						sequence, 0, reply, out_sz))
+					nv_vgpu_err(ctx->vgpu, "vgsp-gb10b-rm: GET_GSP_STATIC_INFO reply send failed");
+				else
+					rm->rpcs_replied++;
+				kfree(reply);
+				kfree(snap);
+				return;
+			}
+			kfree(reply);
 		}
 		nv_vgpu_warn(ctx->vgpu,
-			     "vgsp-gb10b-rm: live static-info unavailable (ret=%d len=%u); returning zeroed 1792B fallback",
-			     sret, snap ? snap->raw_sci_len : 0u);
+			     "vgsp-gb10b-rm: live static-info unavailable (ret=%d len=%u); returning zeroed %uB fallback",
+			     sret, snap ? snap->raw_sci_len : 0u,
+			     dst_lay->total_size);
 		kfree(snap);
-		reply = kzalloc(1792, GFP_KERNEL);
+		reply = kzalloc(dst_lay->total_size, GFP_KERNEL);
 		if (!reply)
 			return;
 		if (!gsp_rm_send(ctx, GSPRM_RPC_FUNC_GET_GSP_STATIC_INFO,
-				 sequence, 0, reply, 1792))
+				 sequence, 0, reply, dst_lay->total_size))
 			rm->rpcs_replied++;
 		kfree(reply);
 		return;
@@ -2005,49 +2344,58 @@ static void gsp_rm_handle_get_static_info(struct gsp_emu_context *ctx,
 	    (ctx->vgpu->arch == VGSP_ARCH_GA102 ||
 	     ctx->vgpu->arch == VGSP_ARCH_GB202)) {
 		struct gsp_phys_backend_static_config *snap =
-			kmalloc(sizeof(*snap), GFP_KERNEL);
+			kzalloc(sizeof(*snap), GFP_KERNEL);
 		int sret = snap ? gsp_phys_backend_static_wait(snap, 5000) : -ENOMEM;
 
-		if (!sret && snap && snap->raw_sci_len >= TU104_GSCI_SIZE) {
+		if (!sret && snap && snap->raw_sci_len >= 1592) {
 			u64 fb_sz = nv_vgpu_fb_emul_size(ctx->vgpu);
 
-			gsp_rm_patch_slice_static_info(snap->raw_sci,
-						       snap->raw_sci_len,
-						       fb_sz);
-			nv_vgpu_info(ctx->vgpu,
-				     "vgsp-rm: %s GET_GSP_STATIC_INFO seq=%u -> live %u B patched to fb=%lluMB (name='%s')",
-				     vgsp_arch_name(ctx->vgpu->arch), sequence,
-				     snap->raw_sci_len,
-				     (unsigned long long)(fb_sz >> 20),
-				     snap->gpu_name);
-			if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_GET_GSP_STATIC_INFO,
-					sequence, 0, snap->raw_sci,
-					snap->raw_sci_len))
-				nv_vgpu_err(ctx->vgpu, "vgsp-rm: GET_GSP_STATIC_INFO reply send failed");
-			else
-				rm->rpcs_replied++;
-			kfree(snap);
-			return;
+			reply = kzalloc(dst_lay->total_size, GFP_KERNEL);
+			if (reply &&
+			    gsp_rm_translate_static_info(snap->raw_sci,
+							 snap->raw_sci_len,
+							 reply, dst_lay)) {
+				gsp_rm_patch_slice_static_info_layout(reply,
+								      dst_lay,
+								      fb_sz);
+				nv_vgpu_info(ctx->vgpu,
+					     "vgsp-rm: %s GET_GSP_STATIC_INFO seq=%u -> live %u->%u B (abi=%s fb=%lluMB name='%s')",
+					     vgsp_arch_name(ctx->vgpu->arch),
+					     sequence, snap->raw_sci_len,
+					     dst_lay->total_size, dst_lay->label,
+					     (unsigned long long)(fb_sz >> 20),
+					     snap->gpu_name);
+				if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_GET_GSP_STATIC_INFO,
+						sequence, 0, reply,
+						dst_lay->total_size))
+					nv_vgpu_err(ctx->vgpu, "vgsp-rm: GET_GSP_STATIC_INFO reply send failed");
+				else
+					rm->rpcs_replied++;
+				kfree(reply);
+				kfree(snap);
+				return;
+			}
+			kfree(reply);
 		}
 		kfree(snap);
 	}
 
-	reply = kzalloc(TU104_GSCI_SIZE, GFP_KERNEL);
+	reply = kzalloc(dst_lay->total_size, GFP_KERNEL);
 	if (!reply) {
 		nv_vgpu_err(ctx->vgpu, "vgsp-rm: GET_GSP_STATIC_INFO reply alloc failed");
 		return;
 	}
 
-	gsp_rm_build_static_info(reply, nv_vgpu_fb_emul_size(ctx->vgpu));
-	gsp_rm_apply_static_overlay(ctx, reply);
+	gsp_rm_build_static_info_layout(reply, dst_lay,
+					nv_vgpu_fb_emul_size(ctx->vgpu));
+	gsp_rm_apply_static_overlay_layout(ctx, reply, dst_lay);
 
-	nv_vgpu_info(ctx->vgpu, "vgsp-rm: GET_GSP_STATIC_INFO seq=%u -> %u bytes (fb=%lluMB, engines=0x%x/0x%x)",
-		     sequence, TU104_GSCI_SIZE,
-		     (unsigned long long)(nv_vgpu_fb_emul_size(ctx->vgpu) >> 20),
-		     0x60003E02, 0x362020);
+	nv_vgpu_info(ctx->vgpu, "vgsp-rm: GET_GSP_STATIC_INFO seq=%u -> %u bytes (abi=%s req=%u fb=%lluMB)",
+		     sequence, dst_lay->total_size, dst_lay->label, req_sci_sz,
+		     (unsigned long long)(nv_vgpu_fb_emul_size(ctx->vgpu) >> 20));
 
 	if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_GET_GSP_STATIC_INFO, sequence, 0,
-			reply, TU104_GSCI_SIZE))
+			reply, dst_lay->total_size))
 		nv_vgpu_err(ctx->vgpu, "vgsp-rm: GET_GSP_STATIC_INFO reply send failed");
 	else
 		rm->rpcs_replied++;
@@ -2072,7 +2420,7 @@ struct gsp_rm_control_req {
 	/* params[] follows */
 };
 
-#define GSP_RM_CTRL_HDR_SIZE	24
+#define ctrl_hdr_LEGACY	24u
 static void gsp_rm_handle_fifo_device_table(struct gsp_emu_context *ctx,
 					     u32 sequence,
 					     struct gsp_rm_control_req *req,
@@ -2085,11 +2433,8 @@ static void gsp_rm_handle_fifo_device_table(struct gsp_emu_context *ctx,
 
 	fifo_params = (struct tu104_fifo_get_device_info_params *)out_params;
 	base = 0;
-	/* baseIndex is the first field of the request params, which live in
-	 * the queue element buffer (NOT after the local header struct!). Only
-	 * readable when the whole request fits in the first element. */
 	if (req->paramsSize >= 4 &&
-	    req->paramsSize + GSP_RM_CTRL_HDR_SIZE <= GSPRM_MAX_SINGLE_ELEM_DATA)
+	    req->paramsSize + 40u <= GSPRM_MAX_SINGLE_ELEM_DATA)
 		memcpy(&base, req_params, 4);
 	if (base >= TU104_FIFO_TABLE_MAX_DEVICES)
 		base = 0;
@@ -2135,6 +2480,7 @@ static void gsp_rm_handle_fifo_device_table(struct gsp_emu_context *ctx,
 
 static void gsp_rm_handle_intr_kernel_table(struct gsp_emu_context *ctx,
 					     u32 sequence,
+					     u32 req_params_size,
 					     u32 *out_status,
 					     u8 *out_params, u32 *out_params_size)
 {
@@ -2159,16 +2505,21 @@ static void gsp_rm_handle_intr_kernel_table(struct gsp_emu_context *ctx,
 		ctx->vgpu->nonstall_vec_ce_any = 1;
 	}
 
-	/* Subtree map - must match intrInitSubtreeMap_TU102 (the values
-	 * physical-path guests receive from real GSP-RM):
-	 *   ESCHED_DRIVEN_ENGINE            = {3,3} (STALL_SUBTREE)
-	 *   ESCHED_DRIVEN_ENGINE_NOTIF      = {0,0}
-	 *   UVM_OWNED                       = {1,1} (fault 64, access cntr 72)
-	 *   UVM_SHARED                      = {2,2} (doorbells/GSP/DISP)
-	 *   DEFAULT/RUNLIST/RUNLIST_NOTIF   = INVALID (unset on Turing)
-	 * intrCacheIntrFields requires accessCntrSubtree(=1) within
-	 * UVM_OWNED and UVM_SHARED to be a single subtree. */
-	{
+	/*
+	 * Subtree map layout changed in OpenRM 580+:
+	 *   - 570..575 (paramsSize == 2068): 7 x {u8 start, u8 end} at +2052 (INVALID=0xff)
+	 *   - 580..610 (paramsSize >= 2112): 7 x u64 subtreeMask (8-byte aligned at +2056, INVALID=0)
+	 */
+	if (req_params_size >= 2112u) {
+		u64 masks[7] = { 0 };
+
+		masks[TU104_INTR_CATEGORY_ESCHED_DRIVEN_ENGINE] = 1ULL << 3;
+		masks[TU104_INTR_CATEGORY_ESCHED_DRIVEN_ENGINE_NOTIFICATION] = 1ULL << 0;
+		masks[TU104_INTR_CATEGORY_UVM_OWNED] = 1ULL << 1;
+		masks[TU104_INTR_CATEGORY_UVM_SHARED] = 1ULL << 2;
+		memcpy(out_params + 2056, masks, sizeof(masks));
+		*out_params_size = req_params_size;
+	} else {
 		u32 c;
 
 		for (c = 0; c < TU104_INTR_CATEGORY_ENUM_COUNT; c++) {
@@ -2183,18 +2534,16 @@ static void gsp_rm_handle_intr_kernel_table(struct gsp_emu_context *ctx,
 		intr_params->subtreeMap[TU104_INTR_CATEGORY_UVM_OWNED].subtreeEnd   = 1;
 		intr_params->subtreeMap[TU104_INTR_CATEGORY_UVM_SHARED].subtreeStart = 2;
 		intr_params->subtreeMap[TU104_INTR_CATEGORY_UVM_SHARED].subtreeEnd   = 2;
-	}
 
-	/* The driver reads subtreeMap at offset 2052 (after the full
-	 * 128-entry array), so the reply must span the whole struct -
-	 * not just the used entries. */
-	*out_params_size = offsetof(struct tu104_intr_get_kernel_table_params,
-				     subtreeMap) +
-			   sizeof(intr_params->subtreeMap);
+		*out_params_size = offsetof(struct tu104_intr_get_kernel_table_params,
+					     subtreeMap) +
+				   sizeof(intr_params->subtreeMap);
+	}
 	*out_status = 0;
 
-	nv_vgpu_info(ctx->vgpu, "vgsp-rm: INTR_GET_KERNEL_TABLE tableLen=%u",
-		     TU104_INTR_KERNEL_TABLE_SIZE);
+	nv_vgpu_info(ctx->vgpu, "vgsp-rm: INTR_GET_KERNEL_TABLE tableLen=%u params=%u (%s)",
+		     TU104_INTR_KERNEL_TABLE_SIZE, *out_params_size,
+		     (req_params_size >= 2112u) ? "u64-mask" : "u8-range");
 }
 
 static void gsp_rm_handle_constructed_falcon_info(struct gsp_emu_context *ctx,
@@ -2378,46 +2727,39 @@ static void gsp_rm_handle_bus_get_pci_bar_info(struct gsp_emu_context *ctx,
  */
 static void gsp_rm_handle_display_get_static_info(struct gsp_emu_context *ctx,
 						  u32 sequence,
+						  u32 req_params_size,
 						  u32 *out_status,
 						  u8 *out_params,
 						  u32 *out_params_size)
 {
 	u32 val32;
+	bool v610 = (req_params_size == 32u);
+	u32 out_sz = v610 ? 32u : 36u;
 
-	memset(out_params, 0, 36);
+	memset(out_params, 0, out_sz);
 
-	/*
-	 * feHwSysCap: NV_PDISP_FE_HW_SYS_CAP_HEAD_EXISTS(i) occupies bit i
-	 * (dev_disp.h v03_00); head 0 exists on the emulated board.
-	 */
+	/* feHwSysCap (+0): head 0 exists */
 	val32 = 0x1;
 	memcpy(out_params + 0, &val32, 4);
 
-	/*
-	 * windowPresentMask: bit i = window instance i present. Mirrors the
-	 * caps notifier's SYS_CAPB=0xff and the NV0073 window assignment
-	 * (windows 0/1 flexible) - eight usable windows.
-	 */
+	/* windowPresentMask (+4): eight usable windows */
 	val32 = 0xff;
 	memcpy(out_params + 4, &val32, 4);
 
+	/* OpenRM 610 removed bFbRemapperEnabled (+8), shifting numHeads (+8)
+	 * and numDispChannels (+28) down by 4 bytes vs 570..595 (+12/+32). */
 	val32 = 1;	/* numHeads */
-	memcpy(out_params + 12, &val32, 4);
+	memcpy(out_params + (v610 ? 8 : 12), &val32, 4);
 
-	/*
-	 * numDispChannels sizes pClientChannelTable[], indexed by the packed
-	 * channel number kdispGetChannelNum returns: CORE=0, WIN(i)=1+i,
-	 * WINIM(i)=33+i, CURS(i)=73+i. Cover CURS(7)=80 -> 81 entries so any
-	 * instance the guest allocates stays in bounds.
-	 */
-	val32 = 81;
-	memcpy(out_params + 32, &val32, 4);
+	val32 = 81;	/* numDispChannels */
+	memcpy(out_params + (v610 ? 28 : 32), &val32, 4);
 
-	*out_params_size = 36;
+	*out_params_size = out_sz;
 	*out_status = 0;
 
 	nv_vgpu_info(ctx->vgpu,
-		     "vgsp-rm: DISPLAY_GET_STATIC_INFO -> heads=1 dispChannels=81 winMask=0xff feHwSysCap=0x1");
+		     "vgsp-rm: DISPLAY_GET_STATIC_INFO -> sz=%u heads=1 dispChannels=81 winMask=0xff feHwSysCap=0x1",
+		     out_sz);
 }
 
 /*
@@ -3080,71 +3422,96 @@ static void gsp_rm_handle_memsys_get_static_config(struct gsp_emu_context *ctx,
  * TU104 layout: 6 GPCs x 4 TPCs x 2 SMs = 48 SMs on GR0, engines 1-7 empty.
  * params: globalSmOrder[8] x (globalSmId[240]x12B + numSm(2) + numTpc(2)).
  */
+/*
+ * STATIC_KGR_GET_GLOBAL_SM_ORDER (0x20800a22)
+ *
+ * Adapts to every OpenRM 570..610+ globalSmOrder[8] layout from req_params_size:
+ *   - 570.x (23072 B): 8 x (240 x 12 B + numSm + numTpc)
+ *   - 575.x (26912 B): 8 x (240 x 14 B + numSm + numTpc)
+ *   - 580..595 (30752 B): 8 x (240 x 16 B + numSm + numTpc)
+ *   - 610.x (73760 B): 8 x (512 x 18 B + numSm + numTpc)
+ */
 static void gsp_rm_handle_kgr_get_global_sm_order(struct gsp_emu_context *ctx,
 						  u32 sequence,
+						  u32 req_params_size,
 						  u32 *out_status,
 						  u8 *out_params,
 						  u32 *out_params_size)
 {
-	struct tu104_gr_global_sm_order *order =
-		(struct tu104_gr_global_sm_order *)out_params; /* engine 0 */
+	u32 def_sz = TU104_GR_MAX_ENGINES * sizeof(struct tu104_gr_global_sm_order);
+	u32 out_sz = (req_params_size >= def_sz && (req_params_size % TU104_GR_MAX_ENGINES) == 0) ?
+		     req_params_size : def_sz;
+	u32 per_gr = out_sz / TU104_GR_MAX_ENGINES;
+	u32 sm_bytes = (per_gr > 4u) ? (per_gr - 4u) : 0u;
+	u32 max_sm = (sm_bytes >= 512u * 12u && (sm_bytes % 512u) == 0u) ? 512u : 240u;
+	u32 ent_sz = (max_sm && sm_bytes >= max_sm * 12u) ? (sm_bytes / max_sm) : 12u;
 	u32 idx = 0;
 	u32 gpc, tpc, sm;
+	u16 num_sm = TU104_NUM_SM;
+	u16 num_tpc = TU104_NUM_TPC;
 
-	memset(out_params, 0, TU104_GR_MAX_ENGINES *
-	       sizeof(struct tu104_gr_global_sm_order));
+	memset(out_params, 0, out_sz);
 
 	for (gpc = 0; gpc < TU104_NUM_GPC; gpc++) {
 		for (tpc = 0; tpc < TU104_TPC_PER_GPC; tpc++) {
 			for (sm = 0; sm < TU104_SM_PER_TPC; sm++) {
-				struct tu104_gr_sm_id *e = &order->globalSmId[idx++];
+				u8 *ep = out_params + idx * ent_sz;
+				u16 g_tpc = (u16)(gpc * TU104_TPC_PER_GPC + tpc);
+				u16 v;
 
-				e->gpcId = gpc;
-				e->localTpcId = tpc;
-				e->localSmId = sm;
-				e->globalTpcId = gpc * TU104_TPC_PER_GPC + tpc;
-				e->virtualGpcId = gpc;
-				e->migratableTpcId = e->globalTpcId;
+				idx++;
+				v = (u16)gpc;   memcpy(ep + 0, &v, 2);  /* gpcId */
+				v = (u16)tpc;   memcpy(ep + 2, &v, 2);  /* localTpcId */
+				v = (u16)sm;    memcpy(ep + 4, &v, 2);  /* localSmId */
+				v = g_tpc;      memcpy(ep + 6, &v, 2);  /* globalTpcId */
+				v = (u16)gpc;   memcpy(ep + 8, &v, 2);  /* virtualGpcId */
+				v = g_tpc;      memcpy(ep + 10, &v, 2); /* migratableTpcId */
+				if (ent_sz >= 18u) {
+					v = g_tpc;
+					memcpy(ep + 16, &v, 2);         /* virtualTpcId (610+) */
+				}
 			}
 		}
 	}
-	order->numSm = TU104_NUM_SM;
-	order->numTpc = TU104_NUM_TPC;
+	memcpy(out_params + per_gr - 4u, &num_sm, 2);
+	memcpy(out_params + per_gr - 2u, &num_tpc, 2);
 
-	*out_params_size = TU104_GR_MAX_ENGINES *
-			   sizeof(struct tu104_gr_global_sm_order);
+	*out_params_size = out_sz;
 	*out_status = 0;
 
-	nv_vgpu_info(ctx->vgpu, "vgsp-rm: KGR_GET_GLOBAL_SM_ORDER -> %u SMs, %u TPCs on GR0",
-		     TU104_NUM_SM, TU104_NUM_TPC);
+	nv_vgpu_info(ctx->vgpu,
+		     "vgsp-rm: KGR_GET_GLOBAL_SM_ORDER -> %u SMs, %u TPCs on GR0 (sz=%u ent=%uB maxSm=%u)",
+		     TU104_NUM_SM, TU104_NUM_TPC, out_sz, ent_sz, max_sm);
 }
 
 /*
  * STATIC_KGR_GET_INFO (0x20800a2a)
  *
- * Returns the GR infoList the driver caches as pGrInfo and reads by index -
- * critically MAX_SUBCONTEXT_COUNT (0x2c): zero makes the channel group's
- * numMax==0 and channel allocation asserts (numMax == numFree && numMax != 0
- * -> NV_ERR_INVALID_STATE -> "No devices"). Fill TU104 litter topology +
- * subcontext counts (MAX_VEID_COUNT_INIT = 64). engineInfo[8] x infoList[58]
- * of {index,data} = 3712 bytes; engine 0 = GR0.
+ * Adapts to 570..610+ NV0080_CTRL_GR_INFO_MAX_SIZE (3712 B -> 4032 B).
  */
 static void gsp_rm_handle_kgr_get_info(struct gsp_emu_context *ctx,
 				       u32 sequence,
+				       u32 req_params_size,
 				       u32 *out_status,
 				       u8 *out_params,
 				       u32 *out_params_size)
 {
+	u32 def_sz = TU104_GR_INFO_MAX_ENGINES * sizeof(struct tu104_gr_static_info);
+	u32 out_sz = (req_params_size >= def_sz && (req_params_size % TU104_GR_INFO_MAX_ENGINES) == 0) ?
+		     req_params_size : def_sz;
+	u32 per_gr = out_sz / TU104_GR_INFO_MAX_ENGINES;
+	u32 max_entries = per_gr / sizeof(struct tu104_gr_info_entry);
 	struct tu104_gr_static_info *info =
 		(struct tu104_gr_static_info *)out_params; /* engine 0 */
+	struct tu104_gr_info_entry *entries =
+		(struct tu104_gr_info_entry *)out_params;
 	u32 i;
 
-	memset(out_params, 0, TU104_GR_INFO_MAX_ENGINES *
-	       sizeof(struct tu104_gr_static_info));
+	memset(out_params, 0, out_sz);
 
 	/* positional array: index field = position for every entry */
-	for (i = 0; i < TU104_GR_INFO_MAX_SIZE; i++)
-		info->infoList[i].index = i;
+	for (i = 0; i < max_entries; i++)
+		entries[i].index = i;
 
 	/* TU104 litter topology: 6 GPC x 4 TPC x 2 SM = 48 SMs */
 	info->infoList[TU104_GR_INFO_IDX_LITTER_NUM_GPCS].data = TU104_NUM_GPC;
@@ -3219,13 +3586,12 @@ static void gsp_rm_handle_kgr_get_info(struct gsp_emu_context *ctx,
 	info->infoList[0x2b].data = 1;		/* LITTER_NUM_FBPA_PER_FBP */
 	info->infoList[0x32].data = 4;		/* LITTER_NUM_SLICES_PER_LTC */
 
-	*out_params_size = TU104_GR_INFO_MAX_ENGINES *
-			   sizeof(struct tu104_gr_static_info);
+	*out_params_size = out_sz;
 	*out_status = 0;
 
-	nv_vgpu_info(ctx->vgpu, "vgsp-rm: KGR_GET_INFO -> GR0 litter %uGPC/%uTPC/%uSM, maxSubctx=%u",
+	nv_vgpu_info(ctx->vgpu, "vgsp-rm: KGR_GET_INFO -> GR0 litter %uGPC/%uTPC/%uSM, maxSubctx=%u (sz=%u)",
 		     TU104_NUM_GPC, TU104_TPC_PER_GPC, TU104_NUM_SM,
-		     TU104_MAX_SUBCONTEXT_COUNT);
+		     TU104_MAX_SUBCONTEXT_COUNT, out_sz);
 }
 
 /*
@@ -4413,16 +4779,18 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 		}
 	}
 
-	if (params_size < GSPRM_CHAN_NOTIFIER_MEM + 8) {
-		/*
-		 * r828 diag: a channel-class alloc whose params are shorter
-		 * than the notifier field is not registered, silently. The
-		 * RC watchdog channel (hObject 0x31415900) never appeared in
-		 * the sema table; name every such skip with its size so the
-		 * shape question is answered by a log, not inference.
-		 */
+	/*
+	 * OpenRM 610+ inserted a 4-byte field at offset 32 (between hVASpace and
+	 * hUserdMemory[8]), growing NV_CHANNEL_ALLOC_PARAMS from 368 to 376 bytes:
+	 *   hUserdMemory shifts +4 (32 -> 36);
+	 *   userdOffset and all subsequent fields shift +8 (64 -> 72, ..., 296 -> 304).
+	 */
+	const u32 sh = (params_size >= 376u) ? 8u : 0u;
+	const u32 hu_sh = (params_size >= 376u) ? 4u : 0u;
+
+	if (params_size < GSPRM_CHAN_NOTIFIER_MEM + sh + 8) {
 		pr_info("vgsp-rm: channel alloc hObject=0x%x params_size=%u too short (< %u); NOT registered\n",
-			h_object, params_size, GSPRM_CHAN_NOTIFIER_MEM + 8);
+			h_object, params_size, GSPRM_CHAN_NOTIFIER_MEM + sh + 8);
 		return;
 	}
 
@@ -4435,7 +4803,7 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 	gsp_rm_note_notifier_candidates(ctx->rm_emu, h_client, &desc);
 	memcpy(&desc.gpfifo_va, params + GSPRM_CHAN_GPFIFO_OFFSET, 8);
 	memcpy(&desc.gpfifo_entries, params + GSPRM_CHAN_GPFIFO_ENTRIES, 4);
-	memcpy(&desc.engine_type, params + GSPRM_CHAN_ENGINE_TYPE, 4);
+	memcpy(&desc.engine_type, params + GSPRM_CHAN_ENGINE_TYPE + sh, 4);
 	desc.raw_engine_type = desc.engine_type;
 	if (h_parent &&
 	    (gsp_rm_tsg_vas_lookup(ctx->vgpu, h_client, h_parent) ||
@@ -4447,10 +4815,10 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 	}
 	if (params_size >= 28)
 		memcpy(&desc.h_ctxshare, params + 24, 4);
-	if (params_size >= 248)
-		memcpy(&desc.internal_flags, params + 244, 4);
-	if (params_size >= 300)
-		memcpy(&desc.process_id, params + 296, 4);
+	if (params_size >= 248 + sh)
+		memcpy(&desc.internal_flags, params + 244 + sh, 4);
+	if (params_size >= 300 + sh)
+		memcpy(&desc.process_id, params + 296 + sh, 4);
 	/*
 	 * The wire carries NV2080_ENGINE_TYPE_*: NULL = 0, GR0 (== GRAPHICS)
 	 * = 1, COPY0 = 9, NVDEC0 = 0x13, ... The progress service's
@@ -4545,29 +4913,11 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 		    (!desc.h_vaspace && h_client))
 			desc.h_vaspace = h_client ^ 0xff000850u;
 	}
-	memcpy(&desc.cid, params + GSPRM_CHAN_CID, 4);
-	memcpy(&desc.instance_pa, params + GSPRM_CHAN_INSTANCE_MEM, 8);
-	memcpy(&desc.userd_pa, params + GSPRM_CHAN_USERD_MEM, 8);
+	memcpy(&desc.cid, params + GSPRM_CHAN_CID + sh, 4);
+	memcpy(&desc.instance_pa, params + GSPRM_CHAN_INSTANCE_MEM + sh, 8);
+	memcpy(&desc.userd_pa, params + GSPRM_CHAN_USERD_MEM + sh, 8);
 	userd_wire_base = desc.userd_pa;
-	/*
-	 * SESSION 153-CONTINUED-38: the USERD control page sits at
-	 * userdMem.address + userdOffset[subDeviceId] (NV_CHANNEL_ALLOC_PARAMS
-	 * userdOffset[NV_MAX_SUBDEVICES], @64; subDeviceId @136, the
-	 * one-hot bit index is normally 0 but the X client-share channel
-	 * carries 1). The GL client's kernel channels declare userdMem fb
-	 * 0x18fe00 with userdOffset[0]=0x7fe00, so the service was
-	 * probing/monitoring 0x18fe00 while the real control page
-	 * (GPGet/GPPut) lives at 0x20fc00 - both the registered candidate
-	 * and every FB observation were at the wrong offset, which is why
-	 * the direct client's channels never resolved a USERD (CONT-37
-	 * alloc/free retry loop). Index by the subdevice.
-	 */
-	/*
-	 * CONT.404: read the aperture before the flags log so the logged
-	 * /u value is the real one (it used to print 0 because the memcpy
-	 * sat after the block).
-	 */
-	memcpy(&desc.userd_as, params + GSPRM_CHAN_USERD_MEM +
+	memcpy(&desc.userd_as, params + GSPRM_CHAN_USERD_MEM + sh +
 	       GSPRM_CHAN_MEM_APERTURE, 4);
 	{
 		u32 sd = 0;
@@ -4576,20 +4926,15 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 		u32 flags = 0;
 		bool userd_already_slotted;
 
-		if (params_size >= 140)
-			memcpy(&sd, params + 136, 4);
-		/*
-		 * CONT.402: subDeviceId is a one-hot bitmask
-		 * (alloc_channel.h), so the userdOffset[] slot is its first
-		 * set bit, not the raw value.
-		 */
+		if (params_size >= 140 + sh)
+			memcpy(&sd, params + 136 + sh, 4);
 		sd = sd ? (u32)__builtin_ctz(sd) : 0;
 		if (sd >= 8)
 			sd = 0;
-		if (params_size >= 32 + (sd + 1) * 4)
-			memcpy(&h_userd, params + 32 + (u64)sd * 4, 4);
-		if (params_size >= 64 + (sd + 1) * 8)
-			memcpy(&uo, params + 64 + (u64)sd * 8, 8);
+		if (params_size >= 32 + hu_sh + (sd + 1) * 4)
+			memcpy(&h_userd, params + 32 + hu_sh + (u64)sd * 4, 4);
+		if (params_size >= 64 + sh + (sd + 1) * 8)
+			memcpy(&uo, params + 64 + sh + (u64)sd * 8, 8);
 
 		/*
 		 * When the guest driver builds NV_CHANNEL_ALLOC_PARAMS for
@@ -4665,12 +5010,12 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 			desc.userd_pa = 0;
 			desc.userd_as = 0;
 			if (params_size >=
-				    GSPRM_CHAN_USERD_OFFSET + (sd + 1) * 8 &&
+				    GSPRM_CHAN_USERD_OFFSET + sh + (sd + 1) * 8 &&
 			    params_size >=
-				    GSPRM_CHAN_HUSERD_MEMORY +
+				    GSPRM_CHAN_HUSERD_MEMORY + hu_sh +
 				    (sd + 1) * 4) {
 				memcpy(&h_userd,
-				       params + GSPRM_CHAN_HUSERD_MEMORY +
+				       params + GSPRM_CHAN_HUSERD_MEMORY + hu_sh +
 				       (u64)sd * 4, 4);
 				if (h_userd)
 					gsp_rm_resolve_channel_userd(ctx,
@@ -4700,19 +5045,10 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 			}
 		}
 	}
-	memcpy(&desc.notifier_pa, params + GSPRM_CHAN_NOTIFIER_MEM, 8);
-	memcpy(&desc.notifier_as, params + GSPRM_CHAN_NOTIFIER_MEM +
+	memcpy(&desc.notifier_pa, params + GSPRM_CHAN_NOTIFIER_MEM + sh, 8);
+	memcpy(&desc.notifier_as, params + GSPRM_CHAN_NOTIFIER_MEM + sh +
 	       GSPRM_CHAN_MEM_APERTURE, 4);
 
-	/*
-	 * CONT.404 diag: the registered block is not always the block the
-	 * client writes - X's live GP_PUT was adopted by the shape scan at
-	 * fb 0x910000 while the wire declared 0x190000 (+0x600), and the
-	 * direct-GL channel's declared page stayed zero. Name the whole
-	 * wire memory-descriptor set and peek the registered block's
-	 * GP_GET/GP_PUT, so the next cycle separates "wire base is not the
-	 * client's block" from "client never writes FB". Bounded.
-	 */
 	{
 		static u32 md_log;
 		u64 inst_b = 0, ramfc_b = 0;
@@ -4722,13 +5058,13 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 
 		if (md_log < 32) {
 			md_log++;
-			memcpy(&inst_b, params + GSPRM_CHAN_INSTANCE_MEM, 8);
-			memcpy(&inst_sz, params + GSPRM_CHAN_INSTANCE_MEM + 8, 4);
-			memcpy(&inst_as, params + GSPRM_CHAN_INSTANCE_MEM +
+			memcpy(&inst_b, params + GSPRM_CHAN_INSTANCE_MEM + sh, 8);
+			memcpy(&inst_sz, params + GSPRM_CHAN_INSTANCE_MEM + sh + 8, 4);
+			memcpy(&inst_as, params + GSPRM_CHAN_INSTANCE_MEM + sh +
 			       GSPRM_CHAN_MEM_APERTURE, 4);
-			memcpy(&ramfc_b, params + 192, 8);
-			memcpy(&ramfc_sz, params + 200, 4);
-			memcpy(&ramfc_as, params + 192 +
+			memcpy(&ramfc_b, params + 192 + sh, 8);
+			memcpy(&ramfc_sz, params + 200 + sh, 4);
+			memcpy(&ramfc_as, params + 192 + sh +
 			       GSPRM_CHAN_MEM_APERTURE, 4);
 			if (desc.userd_as == 2 && ctx->vgpu &&
 			    ctx->vgpu->bars[1].vaddr &&
@@ -4774,13 +5110,13 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 	{
 		static u32 uo_log;
 
-		if (uo_log < 8 && params_size >= 80) {
+		if (uo_log < 8 && params_size >= 80 + sh) {
 			u64 uo0 = 0;
 			u32 sd = 0;
 
-			memcpy(&uo0, params + 64, 8);
-			if (params_size >= 140)
-				memcpy(&sd, params + 136, 4);
+			memcpy(&uo0, params + 64 + sh, 8);
+			if (params_size >= 140 + sh)
+				memcpy(&sd, params + 136 + sh, 4);
 			uo_log++;
 			pr_info("vgsp-rm: chan userdOff[0]=0x%llx subDevId=0x%x hObject=0x%x (userd memdesc=0x%llx/%u)\n",
 				uo0, sd, h_object, desc.userd_pa,
@@ -4880,7 +5216,7 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 				   const u8 *elem, u32 sequence)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
-	const u8 *p = elem + GSPRM_ELEM_HDR_SIZE +
+	const u8 *p = elem + gsp_rm_elem_hdr_size(rm) +
 		      sizeof(struct gsprm_rpc_header);
 	const u8 *params = p + GSPRM_ALLOC_HDR_SIZE;
 	u32 hc = 0, hp = 0, ho = 0, class_id = 0;
@@ -5777,12 +6113,50 @@ static void gsp_rm_ctrl_forward_note(struct gsp_emu_context *ctx)
  * in a kmalloc'd copy; the status queue is only written afterwards by
  * gsp_rm_send(), never while a backend wait is pending (doc 11 section 6.5).
  */
+/*
+ * Auto-detect guest rpc_gsp_rm_control_v03_00 header size:
+ *   - OpenRM 570.x:       24 bytes (hClient..flags)
+ *   - OpenRM 575.x..610+: 40 bytes (+rmctrlFlags, rmctrlAccessRight, reserved0[8])
+ */
+static u32 gsp_rm_detect_ctrl_hdr_size(struct gsp_rm_emu *rm,
+				       struct gsp_emu_context *ctx,
+				       const struct gsprm_rpc_header *rpc_hdr,
+				       const struct gsp_rm_control_req *req)
+{
+	u32 body = (rpc_hdr->length > sizeof(*rpc_hdr)) ?
+		   (rpc_hdr->length - sizeof(*rpc_hdr)) : 0u;
+
+	if (body >= 40u && body - 40u == req->paramsSize) {
+		if (rm->guest_ctrl_hdr_size != 40u) {
+			rm->guest_ctrl_hdr_size = 40u;
+			nv_vgpu_info(ctx->vgpu,
+				     "vgsp-rm: detected OpenRM 575+ 40-byte GSP_RM_CONTROL header (cmd=0x%x ps=%u len=%u)",
+				     req->cmd, req->paramsSize, rpc_hdr->length);
+		}
+		return 40u;
+	}
+	if (body >= 24u && body - 24u == req->paramsSize) {
+		if (rm->guest_ctrl_hdr_size != 24u) {
+			rm->guest_ctrl_hdr_size = 24u;
+			nv_vgpu_info(ctx->vgpu,
+				     "vgsp-rm: detected OpenRM 570 24-byte GSP_RM_CONTROL header (cmd=0x%x ps=%u len=%u)",
+				     req->cmd, req->paramsSize, rpc_hdr->length);
+		}
+		return 24u;
+	}
+	if (rm->guest_ctrl_hdr_size)
+		return rm->guest_ctrl_hdr_size;
+	return (ctx->vgpu && ctx->vgpu->is_gb10b) ? 40u : 24u;
+}
+
 static bool gsp_rm_ctrl_forward(struct gsp_emu_context *ctx,
 				const struct gsp_rm_control_req *req,
+				const u8 *req_raw, u32 guest_hdr,
 				const u8 *req_params, u8 *reply,
 				u32 reply_data_len, u32 sequence)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
+	const u32 host_hdr = ctrl_hdr_LEGACY; /* TU104 host GSP runs 570 (24B) */
 	struct gsp_phys_backend_static_config *snap = NULL;
 	struct gsp_rm_control_req fwd_hdr;
 	u8 *fwd_req;
@@ -5804,22 +6178,6 @@ static bool gsp_rm_ctrl_forward(struct gsp_emu_context *ctx,
 			return false;
 		break;
 	case 0x20810107:	/* NV2081_BINAPI reserved-interface method 7 */
-		/*
-		 * EXPERIMENT (r519): the guest GL core allocates a BINAPI
-		 * object (class 0x2081) and sends this 2-byte query during
-		 * 3D-surface init; our {0,0} generic reply leaves the
-		 * driver's feature flag clear and the EGL surface init tears
-		 * down (EGL_BAD_ALLOC at eglMakeCurrent). The guest-side
-		 * handles (hClient 0xc1d..., a 0xbeef object) have no backend
-		 * counterpart: allocate a real BINAPI object (class 0x2081) on
-		 * the live session once, then send the query to it. The first
-		 * attempt (subdevice translation) came back NV_ERR_NOT_SUPPORTED
-		 * (0x56) - the server dispatches the method by the OBJECT's
-		 * class, so a subdevice cannot answer a BINAPI method. The
-		 * reply is logged either way; an error falls back to the
-		 * emulated generic success until the semantics are known.
-		 * Gated by its own parameter so the P3 whitelist can stay off.
-		 */
 		if (!gsp_rm_binapi07_fwd_param)
 			return false;
 		guest_handles = true;
@@ -5828,10 +6186,7 @@ static bool gsp_rm_ctrl_forward(struct gsp_emu_context *ctx,
 		return false;
 	}
 
-	/* The capture hands us only the first queue element, so a request that
-	 * does not fit one element (paramsSize+24 <= GSPRM_MAX_SINGLE_ELEM_DATA)
-	 * cannot be reassembled and stays emulated. */
-	if (req->paramsSize > GSPRM_MAX_SINGLE_ELEM_DATA - GSP_RM_CTRL_HDR_SIZE)
+	if (req->paramsSize > gsp_rm_max_single_elem_data(rm) - guest_hdr)
 		goto fallback;
 
 	/* The experiment is scoped to the observed shape: 2-byte in/out. */
@@ -5867,7 +6222,7 @@ static bool gsp_rm_ctrl_forward(struct gsp_emu_context *ctx,
 	      req->hObject != TU104_H_INTERNAL_SUBDEVICE)))
 		goto fallback;
 
-	fwd_req = kmalloc(GSP_RM_CTRL_HDR_SIZE + req->paramsSize, GFP_KERNEL);
+	fwd_req = kmalloc(host_hdr + req->paramsSize, GFP_KERNEL);
 	if (!fwd_req)
 		goto fallback;
 	memset(&fwd_hdr, 0, sizeof(fwd_hdr));
@@ -5879,13 +6234,12 @@ static bool gsp_rm_ctrl_forward(struct gsp_emu_context *ctx,
 	fwd_hdr.cmd = req->cmd;
 	fwd_hdr.paramsSize = req->paramsSize;
 	fwd_hdr.flags = req->flags;
-	memcpy(fwd_req, &fwd_hdr, GSP_RM_CTRL_HDR_SIZE);
+	memcpy(fwd_req, &fwd_hdr, host_hdr);
 	if (req->paramsSize)
-		memcpy(fwd_req + GSP_RM_CTRL_HDR_SIZE, req_params,
-		       req->paramsSize);
+		memcpy(fwd_req + host_hdr, req_params, req->paramsSize);
 
 	ret = gsp_phys_backend_rpc(GSPRM_RPC_FUNC_GSP_RM_CONTROL, fwd_req,
-				   GSP_RM_CTRL_HDR_SIZE + req->paramsSize,
+				   host_hdr + req->paramsSize,
 				   &rsp, &rsp_len, 500);
 	kfree(fwd_req);
 	if (ret) {
@@ -5902,12 +6256,11 @@ static bool gsp_rm_ctrl_forward(struct gsp_emu_context *ctx,
 		u32 st = 0xffffffff, ps = 0xffffffff;
 		u8 b[8] = { 0 };
 
-		if (rsp && rsp_len >= GSP_RM_CTRL_HDR_SIZE) {
+		if (rsp && rsp_len >= host_hdr) {
 			memcpy(&st, (u8 *)rsp + 12, 4);
 			memcpy(&ps, (u8 *)rsp + 16, 4);
-			if (ps <= 8 && ps <= rsp_len - GSP_RM_CTRL_HDR_SIZE)
-				memcpy(b, (u8 *)rsp + GSP_RM_CTRL_HDR_SIZE,
-				       ps);
+			if (ps <= 8 && ps <= rsp_len - host_hdr)
+				memcpy(b, (u8 *)rsp + host_hdr, ps);
 		}
 		nv_vgpu_info(ctx->vgpu,
 			     "vgsp-rm: BINAPI-EXPERIMENT 0x20810107 forwarded to live GSP: rsp_len=%u status=0x%x outSize=%u bytes=%02x %02x %02x %02x %02x %02x %02x %02x",
@@ -5921,31 +6274,31 @@ static bool gsp_rm_ctrl_forward(struct gsp_emu_context *ctx,
 	 * handler builds below. The RPC-level rpc_result was already checked
 	 * by gsp_phys_backend_rpc().
 	 */
-	if (!rsp || rsp_len < GSP_RM_CTRL_HDR_SIZE)
+	if (!rsp || rsp_len < host_hdr)
 		goto fallback;
 	memcpy(&out_status, (u8 *)rsp + 12, 4);
 	memcpy(&out_params_size, (u8 *)rsp + 16, 4);
 	if (out_status != 0 ||
-	    out_params_size > rsp_len - GSP_RM_CTRL_HDR_SIZE ||
-	    out_params_size > reply_data_len - GSP_RM_CTRL_HDR_SIZE)
+	    out_params_size > rsp_len - host_hdr ||
+	    out_params_size > reply_data_len - guest_hdr)
 		goto fallback;
 
-	/* Build the guest reply exactly as the emulated handler does: the
-	 * guest's own handles/cmd and the server's status/params. */
+	/* Build the guest reply using guest_hdr (24B for 570, 40B for 575..610+). */
 	memcpy(reply + 0, &req->hClient, 4);
 	memcpy(reply + 4, &req->hObject, 4);
 	memcpy(reply + 8, &req->cmd, 4);
 	memcpy(reply + 12, &out_status, 4);
 	memcpy(reply + 16, &out_params_size, 4);
 	memcpy(reply + 20, &req->flags, 4);
+	if (guest_hdr > 24u && req_raw)
+		memcpy(reply + 24, req_raw + 24, guest_hdr - 24u);
 	if (out_params_size)
-		memcpy(reply + GSP_RM_CTRL_HDR_SIZE,
-		       (u8 *)rsp + GSP_RM_CTRL_HDR_SIZE, out_params_size);
+		memcpy(reply + guest_hdr, (u8 *)rsp + host_hdr, out_params_size);
 	kfree(rsp);
 	kfree(snap);
 
 	if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_GSP_RM_CONTROL, sequence, 0,
-			reply, GSP_RM_CTRL_HDR_SIZE + out_params_size)) {
+			reply, guest_hdr + out_params_size)) {
 		nv_vgpu_err(ctx->vgpu, "vgsp-rm: RM_CONTROL forward reply send failed cmd=0x%x",
 			    req->cmd);
 		rm->ctrl_fwd_fallback++;
@@ -6013,7 +6366,8 @@ static int gsp_rm_send_rm_control(struct gsp_emu_context *ctx, u32 sequence,
 			    sizeof(struct gsprm_rpc_header))
 			chunk = GSPRM_CRM_CONT_MAXRPC -
 				sizeof(struct gsprm_rpc_header);
-		if (ctx->vgpu && ctx->vgpu->is_gb10b)
+		if ((ctx->rm_emu && ctx->rm_emu->cont_seq_inc) ||
+		    (ctx->vgpu && ctx->vgpu->is_gb10b))
 			sequence++;
 		ret = gsp_rm_send(ctx, GSPRM_RPC_FUNC_CONTINUATION_RECORD,
 				  sequence, 0, p + off, chunk);
@@ -6106,8 +6460,9 @@ static bool gsp_rm_kgr_snap_serve(struct gsp_emu_context *ctx, u32 cmd,
 	if (ret || !n)
 		return false;
 
-	/* Never answer with more bytes than the guest asked for. */
-	if (n > req_params_size)
+	/* Require an exact struct size match so a 570 host snapshot is never
+	 * handed to a 575..610+ guest expecting a wider KGR table layout. */
+	if (n != req_params_size)
 		return false;
 
 	/* r1784: never hand the guest the physical table's NV_U32_MAX
@@ -6379,17 +6734,138 @@ static bool gsp_rm_gb10b_ctrl_should_forward(u32 cmd, bool is_gb10b)
 	return (cls == 0x2080u || cls == 0x0080u || cls == 0x0000u);
 }
 
+/*
+ * Translate version-sensitive control payloads between a host physical GSP-RM
+ * reply (src, src_sz) and a guest OpenRM expecting req_sz bytes (570..610+).
+ * Returns true if translated into dst (dst_sz = req_sz); false means copy verbatim.
+ */
+static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
+					u8 *dst, u32 req_sz)
+{
+	if (src_sz == req_sz)
+		return false;
+
+	if (cmd == TU104_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE &&
+	    src_sz >= 2068u && req_sz >= 2068u) {
+		memset(dst, 0, req_sz);
+		memcpy(dst, src, 2052u); /* tableLen + table[128] */
+		if (src_sz < 2112u && req_sz >= 2112u) {
+			/* 570/575 {u8 start, u8 end} @ +2052 -> 580..610 u64 mask @ +2056 */
+			u32 c;
+
+			for (c = 0; c < 7u; c++) {
+				u8 s = src[2052u + c * 2u];
+				u8 e = src[2052u + c * 2u + 1u];
+				u64 mask = 0;
+
+				if (s != 0xffu && e != 0xffu && s <= e && e < 64u) {
+					u32 b;
+
+					for (b = s; b <= e; b++)
+						mask |= 1ULL << b;
+				}
+				memcpy(dst + 2056u + c * 8u, &mask, 8);
+			}
+			return true;
+		}
+		if (src_sz >= 2112u && req_sz < 2112u) {
+			/* 580..610 u64 mask @ +2056 -> 570/575 {u8 start, u8 end} @ +2052 */
+			u32 c;
+
+			for (c = 0; c < 7u; c++) {
+				u64 mask = 0;
+				u8 s = 0xffu, e = 0xffu;
+
+				memcpy(&mask, src + 2056u + c * 8u, 8);
+				if (mask) {
+					s = (u8)__ffs64(mask);
+					e = (u8)__fls(mask);
+				}
+				dst[2052u + c * 2u] = s;
+				dst[2052u + c * 2u + 1u] = e;
+			}
+			return true;
+		}
+	}
+
+	if (cmd == TU104_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO &&
+	    ((src_sz == 36u && req_sz == 32u) || (src_sz == 32u && req_sz == 36u))) {
+		memset(dst, 0, req_sz);
+		memcpy(dst, src, 8);
+		if (src_sz == 36u && req_sz == 32u)
+			memcpy(dst + 8, src + 12, 24);
+		else
+			memcpy(dst + 12, src + 8, 24);
+		return true;
+	}
+
+	if (cmd == TU104_CTRL_STATIC_KGR_GET_GLOBAL_SM_ORDER &&
+	    (src_sz % 8u) == 0u && (req_sz % 8u) == 0u) {
+		u32 s_per = src_sz / 8u, d_per = req_sz / 8u;
+		u32 s_smb = (s_per > 4u) ? (s_per - 4u) : 0u;
+		u32 d_smb = (d_per > 4u) ? (d_per - 4u) : 0u;
+		u32 s_max = (s_smb >= 512u * 12u && (s_smb % 512u) == 0u) ? 512u : 240u;
+		u32 d_max = (d_smb >= 512u * 12u && (d_smb % 512u) == 0u) ? 512u : 240u;
+		u32 s_ent = s_max ? (s_smb / s_max) : 0u;
+		u32 d_ent = d_max ? (d_smb / d_max) : 0u;
+		u32 e, k;
+
+		if (s_ent >= 12u && d_ent >= 12u) {
+			memset(dst, 0, req_sz);
+			for (e = 0; e < 8u; e++) {
+				const u8 *sp = src + e * s_per;
+				u8 *dp = dst + e * d_per;
+				u16 num_sm = 0, num_tpc = 0;
+				u32 lim;
+
+				memcpy(&num_sm, sp + s_per - 4u, 2);
+				memcpy(&num_tpc, sp + s_per - 2u, 2);
+				lim = min_t(u32, num_sm, min(s_max, d_max));
+				for (k = 0; k < lim; k++) {
+					memcpy(dp + k * d_ent, sp + k * s_ent,
+					       min(s_ent, d_ent));
+					if (d_ent >= 18u && s_ent < 18u)
+						memcpy(dp + k * d_ent + 16u,
+						       sp + k * s_ent + 6u, 2);
+				}
+				memcpy(dp + d_per - 4u, &num_sm, 2);
+				memcpy(dp + d_per - 2u, &num_tpc, 2);
+			}
+			return true;
+		}
+	}
+
+	if (cmd == TU104_CTRL_STATIC_KGR_GET_INFO &&
+	    (src_sz % 8u) == 0u && (req_sz % 8u) == 0u) {
+		u32 s_per = src_sz / 8u, d_per = req_sz / 8u;
+		u32 d_cnt = d_per / 8u;
+		u32 e, i;
+
+		memset(dst, 0, req_sz);
+		for (e = 0; e < 8u; e++) {
+			u8 *dp = dst + e * d_per;
+
+			for (i = 0; i < d_cnt; i++)
+				memcpy(dp + i * 8u, &i, 4);
+			memcpy(dp, src + e * s_per, min(s_per, d_per));
+		}
+		return true;
+	}
+
+	return false;
+}
+
 static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 					   const u8 *elem, u32 sequence)
 {
-	/* 580.178.04 (GB10B) uses a 40-byte control header; 570.144 (GA102/GB202) uses 24 bytes. */
-	const u32 hdr_sz = (ctx->vgpu && ctx->vgpu->is_gb10b) ? 40u : 24u;
+	const u32 host_hdr = (ctx->vgpu && ctx->vgpu->is_gb10b) ? 40u : 24u;
 	struct gsp_rm_emu *rm = ctx->rm_emu;
 	const struct gsprm_rpc_header *rpc_hdr =
-		(const struct gsprm_rpc_header *)(elem + GSPRM_ELEM_HDR_SIZE);
-	const u8 *req_data = elem + GSPRM_ELEM_HDR_SIZE +
+		(const struct gsprm_rpc_header *)(elem + gsp_rm_elem_hdr_size(rm));
+	const u8 *req_data = elem + gsp_rm_elem_hdr_size(rm) +
 			     sizeof(struct gsprm_rpc_header);
 	struct gsp_rm_control_req req;
+	u32 hdr_sz;
 	struct gsp_phys_backend_static_config *snap = NULL;
 	u32 avail_params = 0;
 	u32 copy_in;
@@ -6400,6 +6876,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	static u32 gb10b_ctrl_log;
 
 	memcpy(&req, req_data, sizeof(req));
+	hdr_sz = gsp_rm_detect_ctrl_hdr_size(rm, ctx, rpc_hdr, &req);
 	if (rpc_hdr->length > sizeof(*rpc_hdr) + hdr_sz)
 		avail_params = rpc_hdr->length - sizeof(*rpc_hdr) - hdr_sz;
 	copy_in = min(req.paramsSize, avail_params);
@@ -6407,22 +6884,23 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	if (gb10b_ctrl_log < 128) {
 		gb10b_ctrl_log++;
 		nv_vgpu_info(ctx->vgpu,
-			     "vgsp-gb10b-rm: CTRL #%u cmd=0x%08x hc=0x%x ho=0x%x ps=%u avail=%u flags=0x%x",
+			     "vgsp-gb10b-rm: CTRL #%u cmd=0x%08x hc=0x%x ho=0x%x ps=%u avail=%u hdr=%u/%u flags=0x%x",
 			     gb10b_ctrl_log, req.cmd, req.hClient, req.hObject,
-			     req.paramsSize, avail_params, req.flags);
+			     req.paramsSize, avail_params, hdr_sz, host_hdr,
+			     req.flags);
 	}
 
 	if (gsp_rm_gb10b_ctrl_should_forward(req.cmd,
 					     ctx->vgpu && ctx->vgpu->is_gb10b) &&
-	    req.paramsSize <= 65000u)
-		snap = kmalloc(sizeof(*snap), GFP_KERNEL);
+	    req.paramsSize <= 80000u)
+		snap = kzalloc(sizeof(*snap), GFP_KERNEL);
 
 	if (snap &&
 	    !gsp_phys_backend_static_get(snap) &&
 	    snap->h_internal_client && snap->h_internal_device &&
 	    snap->h_internal_subdevice) {
-		u32 fwd_len = hdr_sz + req.paramsSize;
-		u8 *fwd_req = kvzalloc(fwd_len, GFP_KERNEL);
+		u32 try_sizes[6];
+		u32 n_tries = 0, ti;
 		void *rsp = NULL;
 		u32 rsp_len = 0;
 		u32 cls = (req.cmd >> 16) & 0xffffu;
@@ -6430,21 +6908,59 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 		u32 host_obj = (cls == 0x2080u) ? snap->h_internal_subdevice :
 			       (cls == 0x0080u) ? snap->h_internal_device :
 						  snap->h_internal_client;
-		int ret;
+		int ret = -EINVAL;
 
-		if (fwd_req) {
+		/* Try exact guest paramsSize first; on NV_ERR_INVALID_PARAM_STRUCT
+		 * (0x1f) retry known host GSP struct sizes for cross-version
+		 * translatable controls so any (host_fw, guest_drv) pair works. */
+		try_sizes[n_tries++] = req.paramsSize;
+		if (req.cmd == TU104_CTRL_STATIC_KGR_GET_GLOBAL_SM_ORDER) {
+			static const u32 kgr_sm_alts[] = {
+				34592u, 30752u, 26912u, 23072u, 73760u
+			};
+			for (ti = 0; ti < ARRAY_SIZE(kgr_sm_alts) &&
+				     n_tries < ARRAY_SIZE(try_sizes); ti++)
+				if (kgr_sm_alts[ti] != req.paramsSize)
+					try_sizes[n_tries++] = kgr_sm_alts[ti];
+		} else if (req.cmd == TU104_CTRL_STATIC_KGR_GET_INFO) {
+			try_sizes[n_tries++] = (req.paramsSize == 3712u) ? 4032u : 3712u;
+		} else if (req.cmd == TU104_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE) {
+			try_sizes[n_tries++] = (req.paramsSize >= 2112u) ? 2068u : 2112u;
+		} else if (req.cmd == TU104_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO) {
+			try_sizes[n_tries++] = (req.paramsSize == 32u) ? 36u : 32u;
+		}
+
+		for (ti = 0; ti < n_tries; ti++) {
+			u32 fwd_ps = try_sizes[ti];
+			u32 fwd_len = host_hdr + fwd_ps;
+			u8 *fwd_req = kvzalloc(fwd_len, GFP_KERNEL);
+			u32 st_try = 0;
+
+			if (!fwd_req)
+				break;
 			memcpy(fwd_req + 0, &host_client, 4);
 			memcpy(fwd_req + 4, &host_obj, 4);
 			memcpy(fwd_req + 8, &req.cmd, 4);
-			memcpy(fwd_req + 16, &req.paramsSize, 4);
+			memcpy(fwd_req + 16, &fwd_ps, 4);
 			memcpy(fwd_req + 20, &req.flags, 4);
 			if (copy_in)
-				memcpy(fwd_req + hdr_sz, req_data + hdr_sz, copy_in);
+				memcpy(fwd_req + host_hdr, req_data + hdr_sz,
+				       min(copy_in, fwd_ps));
+			kfree(rsp);
+			rsp = NULL;
+			rsp_len = 0;
 			ret = gsp_phys_backend_rpc(GSPRM_RPC_FUNC_GSP_RM_CONTROL,
 						   fwd_req, fwd_len,
 						   &rsp, &rsp_len, 2000);
 			kvfree(fwd_req);
-			if (!ret && rsp && rsp_len >= hdr_sz) {
+			if (ret || !rsp || rsp_len < host_hdr)
+				break;
+			memcpy(&st_try, (u8 *)rsp + 12, 4);
+			if (st_try != 0x1fu)
+				break;
+		}
+		if (rsp) {
+			if (!ret && rsp_len >= host_hdr) {
 				u32 rcmd = 0, st = 0, ps = 0;
 
 				memcpy(&rcmd, (u8 *)rsp + 8, 4);
@@ -6456,38 +6972,42 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 						     req.cmd, rcmd);
 					st = 0x33u; /* trigger safe local fallback */
 				}
-				if (ps > rsp_len - hdr_sz)
-					ps = rsp_len - hdr_sz;
-				/*
-				 * If a guest-client control failed with INVALID_OBJECT_HANDLE (0x33)
-				 * or INVALID_CLIENT (0x23), its payload carries a guest-private handle
-				 * unknown to host GSP-RM; fall back to local emulation (status=0).
-				 */
+				if (ps > rsp_len - host_hdr)
+					ps = rsp_len - host_hdr;
 				if ((st == 0x33u || st == 0x23u) &&
 				    req.hClient != snap->h_internal_client) {
 					nv_vgpu_info(ctx->vgpu,
 						     "vgsp-gb10b-rm: CTRL FWD cmd=0x%08x guest hc=0x%x -> 0x%x; falling back to local OK",
 						     req.cmd, req.hClient, st);
 				} else {
-					reply = kvzalloc(hdr_sz + ps, GFP_KERNEL);
+					u32 out_ps = (st == 0 && ps != req.paramsSize &&
+						      (req.cmd == TU104_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE ||
+						       req.cmd == TU104_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO ||
+						       req.cmd == TU104_CTRL_STATIC_KGR_GET_GLOBAL_SM_ORDER ||
+						       req.cmd == TU104_CTRL_STATIC_KGR_GET_INFO)) ?
+						     req.paramsSize : ps;
+					reply = kvzalloc(hdr_sz + out_ps, GFP_KERNEL);
 					if (reply) {
 						memcpy(reply + 0, &req.hClient, 4);
 						memcpy(reply + 4, &req.hObject, 4);
 						memcpy(reply + 8, &req.cmd, 4);
 						memcpy(reply + 12, &st, 4);
-						memcpy(reply + 16, &ps, 4);
+						memcpy(reply + 16, &out_ps, 4);
 						memcpy(reply + 20, &req.flags, 4);
-						if (ps)
-							memcpy(reply + hdr_sz,
-							       (u8 *)rsp + hdr_sz, ps);
-						/*
-						 * Clamp PCI BAR1 info (0x20801803) to the guest's
-						 * virtual BAR1 size (256 MiB) on discrete GA102/GB202
-						 * hosts where ReBAR expands physical BAR1 to 24/32 GiB.
-						 */
+						if (hdr_sz > 24u)
+							memcpy(reply + 24, req_data + 24, hdr_sz - 24u);
+						if (out_ps) {
+							if (!gsp_rm_translate_ctrl_reply(
+								req.cmd,
+								(const u8 *)rsp + host_hdr, ps,
+								reply + hdr_sz, out_ps))
+								memcpy(reply + hdr_sz,
+								       (u8 *)rsp + host_hdr,
+								       min(ps, out_ps));
+						}
 						if (req.cmd == 0x20801803u && st == 0 &&
 						    ctx->vgpu && !ctx->vgpu->is_gb10b &&
-						    ps >= 48u && ctx->vgpu->bars[1].size) {
+						    out_ps >= 48u && ctx->vgpu->bars[1].size) {
 							u32 bar_cnt = 0;
 
 							memcpy(&bar_cnt, reply + hdr_sz, 4);
@@ -6503,20 +7023,14 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 						    st == 0)
 							gsp_rm_kgr_snap_sanitize_ctxbuf(
 								ctx, req.cmd,
-								reply + hdr_sz, ps);
+								reply + hdr_sz, out_ps);
 						out_status = st;
-						out_params_size = ps;
+						out_params_size = out_ps;
 						forwarded = true;
-						/*
-						 * Snoop engine non-stall interrupt vectors from
-						 * INTERNAL_INTR_GET_KERNEL_TABLE (0x20800a5c) so
-						 * verbatim completions can raise direct hardware
-						 * non-stall IRQs (cudaEventBlockingSync wakeup).
-						 */
 						if (req.cmd == TU104_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE &&
 						    st == 0 && ps >= 4u) {
 							u32 tlen = 0, ti;
-							const u8 *tp = (const u8 *)rsp + hdr_sz;
+							const u8 *tp = (const u8 *)rsp + host_hdr;
 
 							memcpy(&tlen, tp, 4);
 							if (tlen > TU104_INTR_TABLE_MAX_SIZE)
@@ -6578,6 +7092,8 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 		memcpy(reply + 12, &out_status, 4);
 		memcpy(reply + 16, &out_params_size, 4);
 		memcpy(reply + 20, &req.flags, 4);
+		if (hdr_sz > 24u)
+			memcpy(reply + 24, req_data + 24, hdr_sz - 24u);
 		if (copy_in)
 			memcpy(reply + hdr_sz, req_data + hdr_sz, copy_in);
 		/* Guest VAS/PDB bookkeeping for Blackwell GMMU v3 walker & verbatim. */
@@ -6734,9 +7250,12 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 				     const u8 *elem, u32 sequence)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
-	const u8 *req_data = elem + GSPRM_ELEM_HDR_SIZE +
+	const struct gsprm_rpc_header *rpc_hdr =
+		(const struct gsprm_rpc_header *)(elem + gsp_rm_elem_hdr_size(rm));
+	const u8 *req_data = elem + gsp_rm_elem_hdr_size(rm) +
 			     sizeof(struct gsprm_rpc_header);
 	struct gsp_rm_control_req req;
+	u32 ctrl_hdr;
 	u32 reply_data_len;
 	u8 *reply;
 	u32 out_status = 0;
@@ -6752,7 +7271,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		return;
 	}
 
-	memcpy(&req, req_data, GSP_RM_CTRL_HDR_SIZE);
+	memcpy(&req, req_data, sizeof(req));
+	ctrl_hdr = gsp_rm_detect_ctrl_hdr_size(rm, ctx, rpc_hdr, &req);
 
 	/*
 	 * CONT.405: bounded step trace for the direct-GL client's RM clients
@@ -6800,23 +7320,18 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			     req.cmd, req.hClient, req.hObject, req.paramsSize);
 
 	/* Allocate reply: control header + max possible params */
-	reply_data_len = GSP_RM_CTRL_HDR_SIZE + max(req.paramsSize, (u32)4096);
-	reply = kzalloc(reply_data_len, GFP_KERNEL);
+	reply_data_len = ctrl_hdr + max(req.paramsSize, (u32)4096);
+	reply = kvzalloc(reply_data_len, GFP_KERNEL);
 	if (!reply) {
 		nv_vgpu_err(ctx->vgpu, "vgsp-rm: RM_CONTROL reply alloc failed");
 		return;
 	}
 
-	/*
-	 * P3: when enabled, forward a whitelist of read-only queries to the
-	 * live backend. The helper builds and sends the reply itself; a false
-	 * return means nothing was sent and the emulated switch below runs
-	 * byte-identically to the parameter-off path.
-	 */
 	if ((gsp_phys_ctrl_forward_enabled() || gsp_rm_binapi07_fwd_param) &&
-	    gsp_rm_ctrl_forward(ctx, &req, req_data + GSP_RM_CTRL_HDR_SIZE,
+	    gsp_rm_ctrl_forward(ctx, &req, req_data, ctrl_hdr,
+				req_data + ctrl_hdr,
 				reply, reply_data_len, sequence)) {
-		kfree(reply);
+		kvfree(reply);
 		return;
 	}
 
@@ -6828,8 +7343,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	 * snapshot exists (backend not READY, other boot mode, cmd not captured).
 	 */
 	if (gsp_rm_kgr_snap_serve(ctx, req.cmd, req.paramsSize,
-				  reply + GSP_RM_CTRL_HDR_SIZE,
-				  reply_data_len - GSP_RM_CTRL_HDR_SIZE,
+				  reply + ctrl_hdr,
+				  reply_data_len - ctrl_hdr,
 				  &out_params_size))
 		goto rm_control_reply;
 
@@ -6843,7 +7358,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	 */
 	case 0x20810103:
 		if (gsp_disp_engine_vgpu_enabled()) {
-			u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+			u8 *rp = reply + ctrl_hdr;
 
 			if (req.paramsSize >= 1)
 				rp[0] = 1;
@@ -6881,7 +7396,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			u64 max_pixels;
 			struct { u32 max_h; u32 max_v; } res[4];
 		} __packed p;
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
 
 		memset(&p, 0, sizeof(p));
 		if (gsp_disp_engine_vgpu_enabled()) {
@@ -6904,7 +7419,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case 0x20810108: {
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
 
 		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize >= 1) {
 			/*
@@ -6925,7 +7440,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case 0x20810109: {
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
 
 		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize >= 4) {
 			/*
@@ -6953,7 +7468,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case GSPRM_VGPU_CTRL_GET_CLASSLIST_V2: {
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
 		u32 n = 0;
 
 		if (gsp_disp_engine_vgpu_enabled())
@@ -6969,7 +7484,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case GSPRM_VGPU_CTRL_GET_VIRT_MODE: {
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
 		u32 mode = 0;
 
 		if (gsp_disp_engine_vgpu_enabled()) {
@@ -6985,7 +7500,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case GSPRM_VGPU_CTRL_GET_NUM_HEADS: {
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
 		u32 heads[2] = { 1, 1 };
 
 		if (gsp_disp_engine_vgpu_enabled())
@@ -6997,8 +7512,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case GSPRM_VGPU_CTRL_GET_MAX_RESOLUTION: {
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
-		const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
+		const u8 *pp = req_data + ctrl_hdr;
 		u32 r[3] = { 0, GSPRM_VGPU_MAX_H_RES, GSPRM_VGPU_MAX_V_RES };
 
 		if (gsp_disp_engine_vgpu_enabled()) {
@@ -7015,8 +7530,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case GSPRM_VGPU_CTRL_GET_DEFAULT_EDID: {
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
-		const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
+		const u8 *pp = req_data + ctrl_hdr;
 		u64 p_edid = 0;
 		u32 edid_size = 0;
 
@@ -7050,7 +7565,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 	case GSPRM_VGPU_CTRL_IS_ACTIVE:
 	case GSPRM_VGPU_CTRL_IS_CONNECTED: {
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
 		u32 v = 1;
 
 		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize >= 4)
@@ -7061,7 +7576,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case GSPRM_VGPU_CTRL_GET_MAX_PIXELS: {
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
 		u64 mp = GSPRM_VGPU_MAX_PIXELS;
 
 		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize >= 8)
@@ -7072,7 +7587,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case GSPRM_VGPU_CTRL_VGPU_GET_CONFIG: {
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
 
 		/* All caps off: no PCIe blit, no SRIOV, no UVM features. */
 		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize)
@@ -7087,14 +7602,14 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 	case GSPRM_VGPU_CTRL_SET_SURFACE: {
 		gsp_rm_handle_vgpu_surface(ctx, &req,
-					   req_data + GSP_RM_CTRL_HDR_SIZE,
-					   reply + GSP_RM_CTRL_HDR_SIZE,
+					   req_data + ctrl_hdr,
+					   reply + ctrl_hdr,
 					   &out_status, &out_params_size);
 		break;
 	}
 
 	case GSPRM_VGPU_CTRL_CLEANUP_SURFACE: {
-		const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
+		const u8 *pp = req_data + ctrl_hdr;
 		u32 head = 0;
 
 		if (req.paramsSize >= 4)
@@ -7107,14 +7622,14 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 	case TU104_CTRL_FIFO_GET_DEVICE_INFO_TABLE:
 		gsp_rm_handle_fifo_device_table(ctx, sequence, &req,
-			req_data + GSP_RM_CTRL_HDR_SIZE,
+			req_data + ctrl_hdr,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case 0x90f10106: /* NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES */
 		gsp_rm_handle_copy_server_pdes(ctx, req.hClient, req.hObject,
-					       req_data + GSP_RM_CTRL_HDR_SIZE,
+					       req_data + ctrl_hdr,
 					       req.paramsSize);
 		out_status = 0;
 		out_params_size = 0;
@@ -7122,7 +7637,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 	case 0x00801813u: /* NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY */
 		if (req.paramsSize >= 20) {
-			const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
+			const u8 *pp = req_data + ctrl_hdr;
 			struct sema_vaspace_desc vdesc;
 			u64 phys = 0;
 			u32 nent = 0, fl = 0, hvas = 0, vas_key;
@@ -7156,13 +7671,15 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 							   phys, nent, vidmem);
 			}
 		}
+		if (req.paramsSize && ctrl_hdr + req.paramsSize <= reply_data_len)
+			memcpy(reply + ctrl_hdr, req_data + ctrl_hdr, req.paramsSize);
 		out_status = 0;
 		out_params_size = req.paramsSize;
 		break;
 
 	case 0x00801814u: /* NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY */
 		if (req.paramsSize >= 4) {
-			const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
+			const u8 *pp = req_data + ctrl_hdr;
 			u32 hvas = 0, vas_key;
 
 			memcpy(&hvas, pp + 0, 4);
@@ -7183,52 +7700,54 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 							    vas_key);
 			}
 		}
+		if (req.paramsSize && ctrl_hdr + req.paramsSize <= reply_data_len)
+			memcpy(reply + ctrl_hdr, req_data + ctrl_hdr, req.paramsSize);
 		out_status = 0;
 		out_params_size = req.paramsSize;
 		break;
 
 	case GSPRM_CTRL_PROMOTE_FAULT_METHOD_BUFFERS:
 		gsp_rm_handle_promote_fault_method_buffers(
-			ctx, &req, req_data + GSP_RM_CTRL_HDR_SIZE,
+			ctx, &req, req_data + ctrl_hdr,
 			req.paramsSize);
 		out_status = 0;
 		out_params_size = req.paramsSize;
 		break;
 
 	case TU104_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE:
-		gsp_rm_handle_intr_kernel_table(ctx, sequence,
+		gsp_rm_handle_intr_kernel_table(ctx, sequence, req.paramsSize,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_GPU_GET_CONSTRUCTED_FALCON_INFO:
 		gsp_rm_handle_constructed_falcon_info(ctx, sequence,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_INTERNAL_GET_DEVICE_INFO_TABLE:
 		gsp_rm_handle_internal_device_table(ctx, sequence,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case 0x20800a41: /* INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP */
 		gsp_rm_handle_user_register_access_map(ctx, sequence,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_INTERNAL_FIFO_GET_NUM_CHANNELS:
 		gsp_rm_handle_fifo_get_num_channels(ctx, sequence,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_BUS_GET_PCI_BAR_INFO:
 		gsp_rm_handle_bus_get_pci_bar_info(ctx, sequence,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_CLK_DOMAIN_MASK:
@@ -7236,32 +7755,32 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case TU104_CTRL_CLK_DOMAIN_SEL:
 		gsp_rm_handle_clk_domain_info(ctx, req.cmd, req.paramsSize,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO:
 		gsp_rm_handle_display_get_static_info(ctx, sequence,
-			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			req.paramsSize, &out_status,
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_INTERNAL_DISPLAY_GET_IP_VERSION:
 		gsp_rm_handle_display_get_ip_version(ctx, sequence,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case 0xc3700104: /* NVC370_CTRL_CMD_GET_CHANNEL_INFO */
 		gsp_rm_handle_display_channel_info(ctx,
-			req_data + GSP_RM_CTRL_HDR_SIZE, req.paramsSize,
+			req_data + ctrl_hdr, req.paramsSize,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case 0x20800a5d: /* NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_ACTIVE_DISPLAY_DEVICES */
 		gsp_rm_handle_display_active_devices(ctx,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER: {
@@ -7273,8 +7792,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		 * exact inputs the host-side EVO engine needs (see
 		 * gsp_display_engine.c).  The reply stays a verbatim echo.
 		 */
-		const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+		const u8 *pp = req_data + ctrl_hdr;
+		u8 *rp = reply + ctrl_hdr;
 
 		/*
 		 * The real struct (NV2080_CTRL_INTERNAL_DISPLAY_CHANNEL_
@@ -7294,7 +7813,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			req.paramsSize >= 36 ? *(const u32 *)(pp + 32) : 0,
 			req.paramsSize >= 37 ? pp[36] : 0);
 		if (req.paramsSize >= 40 &&
-		    req.paramsSize + GSP_RM_CTRL_HDR_SIZE <=
+		    req.paramsSize + ctrl_hdr <=
 				GSPRM_MAX_SINGLE_ELEM_DATA) {
 			u32 address_space = 0, hclass = 0, instance = 0;
 			u8 valid = 0;
@@ -7329,15 +7848,15 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		 * Params: instMemPhysAddr@0 (u64), instMemSize@8 (u64),
 		 * instMemAddrSpace@16 (u32), instMemCpuCacheAttr@20 (u32).
 		 */
-		const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+		const u8 *pp = req_data + ctrl_hdr;
+		u8 *rp = reply + ctrl_hdr;
 
 		pr_info("rm-ctl: display write inst mem size=%u pa=0x%llx space=%u\n",
 			req.paramsSize,
 			req.paramsSize >= 16 ? *(const u64 *)(pp + 0) : 0,
 			req.paramsSize >= 24 ? *(const u32 *)(pp + 16) : 0);
 		if (req.paramsSize >= 24 &&
-		    req.paramsSize + GSP_RM_CTRL_HDR_SIZE <=
+		    req.paramsSize + ctrl_hdr <=
 				GSPRM_MAX_SINGLE_ELEM_DATA) {
 			u64 pa = 0, size = 0;
 			u32 space = 0;
@@ -7355,9 +7874,9 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 	case 0x801707: /* NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES */
 		gsp_rm_handle_fifo_engine_ctx_props(ctx,
-			req_data + GSP_RM_CTRL_HDR_SIZE, req.paramsSize,
+			req_data + ctrl_hdr, req.paramsSize,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case 0x730102:	/* NV0073_CTRL_CMD_SYSTEM_GET_NUM_HEADS */
@@ -7372,16 +7891,16 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case 0x73010b:	/* NV0073_CTRL_CMD_SYSTEM_GET_HEAD_ROUTING_MAP */
 	case 0x731140:	/* NV0073_CTRL_CMD_DFP_GET_INFO */
 		gsp_rm_handle_display_heads(ctx, req.cmd, req.paramsSize,
-			req_data + GSP_RM_CTRL_HDR_SIZE,
+			req_data + ctrl_hdr,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case 0x730245:	/* NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2 */
 		gsp_rm_handle_display_get_edid(ctx, req.paramsSize,
-			req_data + GSP_RM_CTRL_HDR_SIZE,
+			req_data + ctrl_hdr,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case 0xc3720101: { /* NVC372_CTRL_CMD_IS_MODE_POSSIBLE (IMP) */
@@ -7395,8 +7914,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		 * "not possible", which made every EDID mode fail with
 		 * "GPU extended capability check failed" before any mode set.
 		 */
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
-		const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
+		const u8 *pp = req_data + ctrl_hdr;
 
 		if (req.paramsSize >= 1905 &&
 		    req.paramsSize <= GSPRM_MAX_SINGLE_ELEM_DATA) {
@@ -7417,14 +7936,14 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case 0x2080121fu: { /* NV2080_CTRL_CMD_GR_GFX_POOL_QUERY_SIZE (WDDM GfxP pool) */
-		u8 *pp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *pp = reply + ctrl_hdr;
 		u32 max_slots = 2u;
 		u32 slot_stride = 0x200000u; /* 2 MiB per GfxP slot */
 		u64 ctrl_sz = 0x1000ULL, ctrl_align = 0x1000ULL;
 		u64 pool_sz, pool_align = 0x10000ULL;
 
 		if (req.paramsSize >= 4)
-			memcpy(&max_slots, req_data + GSP_RM_CTRL_HDR_SIZE, 4);
+			memcpy(&max_slots, req_data + ctrl_hdr, 4);
 		if (!max_slots)
 			max_slots = 2u;
 		pool_sz = (u64)max_slots * (u64)slot_stride;
@@ -7446,12 +7965,12 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case 0x20803801u: { /* NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO */
-		u8 *pp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *pp = reply + ctrl_hdr;
 		u32 copy_len = min_t(u32, req.paramsSize, 1928u);
 		u16 nq = 0, qi;
 
 		if (copy_len > 0)
-			memcpy(pp, req_data + GSP_RM_CTRL_HDR_SIZE, copy_len);
+			memcpy(pp, req_data + ctrl_hdr, copy_len);
 		if (copy_len >= 8u)
 			memcpy(&nq, pp, 2);
 		for (qi = 0; qi < nq && (u32)(8u + (qi + 1u) * 20u) <= copy_len; qi++) {
@@ -7504,7 +8023,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case 0x20800a36u: { /* NV2080_CTRL_CMD_INTERNAL_GPU_GET_CHIP_INFO */
-		u8 *pp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *pp = reply + ctrl_hdr;
 		u32 copy_len = min_t(u32, req.paramsSize, 88u);
 		u16 dev_id = 0x1e81u, subdev_id = 0x13a0u, subven_id = 0x10deu;
 		u32 pci_dev, pci_subdev, pci_rev = 0xa1u;
@@ -7529,12 +8048,12 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case 0x0080170eu: { /* NV0080_CTRL_CMD_FIFO_GET_LATENCY_BUFFER_SIZE */
-		u8 *pp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *pp = reply + ctrl_hdr;
 		u32 copy_len = min_t(u32, req.paramsSize, 12u);
 		u32 gp_ent = 64u, pb_ent = 64u;
 
 		if (copy_len > 0)
-			memcpy(pp, req_data + GSP_RM_CTRL_HDR_SIZE, copy_len);
+			memcpy(pp, req_data + ctrl_hdr, copy_len);
 		if (copy_len >= 12u) {
 			memcpy(pp + 4, &gp_ent, 4);
 			memcpy(pp + 8, &pb_ent, 4);
@@ -7545,12 +8064,12 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case 0x20802a0fu: { /* NV2080_CTRL_CMD_INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE */
-		u8 *pp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *pp = reply + ctrl_hdr;
 		u32 copy_len = min_t(u32, req.paramsSize, 32u);
 		u32 num_pces = 5u, num_lces = 5u, pce_mask = 0x1fu, lce_mask = 0x1fu;
 
 		if (copy_len > 0)
-			memcpy(pp, req_data + GSP_RM_CTRL_HDR_SIZE, copy_len);
+			memcpy(pp, req_data + ctrl_hdr, copy_len);
 		if (copy_len >= 24u) {
 			memcpy(pp + 8,  &num_pces, 4);
 			memcpy(pp + 12, &num_lces, 4);
@@ -7565,41 +8084,41 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case TU104_CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE:
 		gsp_rm_handle_ce_get_fault_method_buffer_size(ctx, sequence,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_CE_GET_PHYSICAL_CAPS:
 		gsp_rm_handle_ce_physical_caps(ctx,
-			req_data + GSP_RM_CTRL_HDR_SIZE, req.paramsSize,
+			req_data + ctrl_hdr, req.paramsSize,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_CE_GET_CE_PCE_MASK:
 		gsp_rm_handle_ce_pce_mask(ctx,
-			req_data + GSP_RM_CTRL_HDR_SIZE, req.paramsSize,
+			req_data + ctrl_hdr, req.paramsSize,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_CE_GET_ALL_CAPS:
 	case TU104_CTRL_CE_GET_ALL_PHYSICAL_CAPS:
 		gsp_rm_handle_ce_all_caps(ctx,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_INTERNAL_GMMU_GET_STATIC_INFO:
 		gsp_rm_handle_gmmu_get_static_info(ctx, sequence,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG:
 		if (gsp_rm_memsys_static_config)
 			gsp_rm_handle_memsys_get_static_config(ctx,
-				reply + GSP_RM_CTRL_HDR_SIZE,
-				reply_data_len - GSP_RM_CTRL_HDR_SIZE,
+				reply + ctrl_hdr,
+				reply_data_len - ctrl_hdr,
 				&out_status, &out_params_size);
 		else {
 			/* legacy path: generic zero reply */
@@ -7610,58 +8129,58 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 	case TU104_CTRL_STATIC_KGR_GET_GLOBAL_SM_ORDER:
 		gsp_rm_handle_kgr_get_global_sm_order(ctx, sequence,
-			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			req.paramsSize, &out_status,
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_STATIC_KGR_GET_INFO:
-		gsp_rm_handle_kgr_get_info(ctx, sequence,
+		gsp_rm_handle_kgr_get_info(ctx, sequence, req.paramsSize,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO:
 		gsp_rm_handle_kgr_get_context_buffers_info(ctx, sequence,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_FB_GET_INFO_V2:
 		gsp_rm_handle_fb_get_info_v2(ctx,
-			req_data + GSP_RM_CTRL_HDR_SIZE, req.paramsSize,
+			req_data + ctrl_hdr, req.paramsSize,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_BUS_GET_INFO_V2:
 		gsp_rm_handle_bus_get_info_v2(ctx,
-			req_data + GSP_RM_CTRL_HDR_SIZE, req.paramsSize,
+			req_data + ctrl_hdr, req.paramsSize,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_STATIC_KGR_GET_FLOORSWEEPING_MASKS:
 		gsp_rm_handle_kgr_get_floorsweeping_masks(ctx, sequence,
 			&out_status,
-			reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_INTERNAL_MEMSYS_L2_INVALIDATE_EVICT:
 		gsp_rm_handle_memsys_l2_invalidate_evict(ctx,
-			req_data + GSP_RM_CTRL_HDR_SIZE, req.paramsSize,
-			&out_status, reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			req_data + ctrl_hdr, req.paramsSize,
+			&out_status, reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_INTERNAL_GR_GET_FECS_TRACE_HW_ENABLE:
 		gsp_rm_handle_gr_get_fecs_trace_hw_enable(ctx, sequence,
-			req_data + GSP_RM_CTRL_HDR_SIZE, req.paramsSize,
-			&out_status, reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			req_data + ctrl_hdr, req.paramsSize,
+			&out_status, reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case TU104_CTRL_SYSTEM_MAP_SHARED_DATA:
 		gsp_rm_handle_system_map_shared_data(ctx, sequence,
-			req_data + GSP_RM_CTRL_HDR_SIZE, req.paramsSize,
-			&out_status, reply + GSP_RM_CTRL_HDR_SIZE, &out_params_size);
+			req_data + ctrl_hdr, req.paramsSize,
+			&out_status, reply + ctrl_hdr, &out_params_size);
 		break;
 
 	case 0x2080012b: { /* NV2080_CTRL_CMD_GPU_PROMOTE_CTX */
@@ -7673,7 +8192,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		 * capture them (all fields, all entries) so the physical ladder
 		 * can be driven with the exact same promote shape.
 		 */
-		const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
+		const u8 *pp = req_data + ctrl_hdr;
 		u32 engine_type = 0, h_cli = 0, ch_id = 0, h_chan_cli = 0;
 		u32 h_obj = 0, h_virt = 0, entry_count = 0, i, ecap;
 
@@ -7744,9 +8263,9 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		out_status = 0;
 		out_params_size = req.paramsSize;
 		if (req.paramsSize &&
-		    req.paramsSize + GSP_RM_CTRL_HDR_SIZE <=
+		    req.paramsSize + ctrl_hdr <=
 				GSPRM_MAX_SINGLE_ELEM_DATA) {
-			u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+			u8 *rp = reply + ctrl_hdr;
 			u32 init_entries = 0, k;
 
 			/*
@@ -7818,13 +8337,14 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			   * request (the caller may read the address back) and log
 			   * the address once so the page can be correlated with
 			   * guest RAM during diagnosis. */
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
-		const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
+		const u8 *pp = req_data + ctrl_hdr;
 
 		if (req.paramsSize >= 8) {
-			u64 phys_addr;
+			u64 phys_addr = 0;
+			u32 pa_off = (req.paramsSize >= 16u) ? 8u : 0u;
 
-			memcpy(&phys_addr, pp, 8);
+			memcpy(&phys_addr, pp + pa_off, 8);
 			memcpy(rp, pp, req.paramsSize);
 			rm->rusd_phys_addr = phys_addr;
 			rm->rusd_init_seen = true;
@@ -7864,11 +8384,11 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			   * Reply: verbatim echo (the request records are the
 			   * client's own query data) with the tunable words
 			   * applied. Defaults keep the completion-style flag. */
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
-		const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
+		const u8 *pp = req_data + ctrl_hdr;
 
 		if (req.paramsSize >= 0x490 &&
-		    req.paramsSize + GSP_RM_CTRL_HDR_SIZE <=
+		    req.paramsSize + ctrl_hdr <=
 				GSPRM_MAX_SINGLE_ELEM_DATA) {
 			u32 count = 0, flag;
 			static const u32 *const recp[8] = {
@@ -7907,8 +8427,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case 0x90960106: { /* NV04_VID_HEAP_CONTROL block-index range (m112b) */
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
-		const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
+		const u8 *pp = req_data + ctrl_hdr;
 
 		if (req.paramsSize >= 12) {
 			memcpy(rp, pp, req.paramsSize);
@@ -7925,8 +8445,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case 0x90960107: { /* NV04_VID_HEAP_CONTROL block entry by index (m112b) */
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
-		const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
+		const u8 *pp = req_data + ctrl_hdr;
 
 		if (req.paramsSize >= 56) {
 			memcpy(rp, pp, req.paramsSize);
@@ -7963,7 +8483,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm:   ctrl 0x%x params[0..%u]=%*phN",
 				     req.cmd, req.paramsSize, req.paramsSize,
-				     req_data + GSP_RM_CTRL_HDR_SIZE);
+				     req_data + ctrl_hdr);
 		}
 		out_status = 0;
 		out_params_size = req.paramsSize;
@@ -7995,8 +8515,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		 * feature without a rebuild: 0x0101 = both bytes set,
 		 * 0x0100 = byte[1] only. Default 0 reproduces {0,0}.
 		 */
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
-		const u8 *pp = req_data + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
+		const u8 *pp = req_data + ctrl_hdr;
 
 		if (req.paramsSize >= 2 && req.paramsSize <= 16) {
 			memcpy(rp, pp, req.paramsSize);
@@ -8025,9 +8545,9 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		out_status = 0x56; /* NV_ERR_NOT_SUPPORTED */
 		out_params_size = req.paramsSize;
 		if (req.paramsSize &&
-		    req.paramsSize + GSP_RM_CTRL_HDR_SIZE <= GSPRM_MAX_SINGLE_ELEM_DATA)
-			memcpy(reply + GSP_RM_CTRL_HDR_SIZE,
-			       req_data + GSP_RM_CTRL_HDR_SIZE, req.paramsSize);
+		    req.paramsSize + ctrl_hdr <= GSPRM_MAX_SINGLE_ELEM_DATA)
+			memcpy(reply + ctrl_hdr,
+			       req_data + ctrl_hdr, req.paramsSize);
 		break;
 	}
 
@@ -8060,7 +8580,7 @@ rm_control_reply:
 	 * RM default). Off by default; read-only.
 	 */
 	if (gsp_rm_log_ffff_param && out_params_size) {
-		u8 *rp = reply + GSP_RM_CTRL_HDR_SIZE;
+		u8 *rp = reply + ctrl_hdr;
 		u32 off;
 
 		for (off = 0; off + 4 <= out_params_size; off += 4) {
@@ -8096,6 +8616,8 @@ rm_control_reply:
 	memcpy(reply + 12, &out_status, 4);
 	memcpy(reply + 16, &out_params_size, 4);
 	memcpy(reply + 20, &req.flags, 4);
+	if (ctrl_hdr > 24u)
+		memcpy(reply + 24, req_data + 24, ctrl_hdr - 24u);
 
 	{
 		u64 dt_us = div_u64(ktime_get_ns() - t0, 1000);
@@ -8124,13 +8646,13 @@ rm_control_reply:
 	}
 
 	if (gsp_rm_send_rm_control(ctx, sequence, reply,
-				   GSP_RM_CTRL_HDR_SIZE + out_params_size))
+				   ctrl_hdr + out_params_size))
 		nv_vgpu_err(ctx->vgpu, "vgsp-rm: RM_CONTROL reply send failed cmd=0x%x",
 			    req.cmd);
 	else
 		rm->rpcs_replied++;
 
-	kfree(reply);
+	kvfree(reply);
 }
 
 /*
@@ -8157,8 +8679,8 @@ static void gsp_rm_handle_dup_object(struct gsp_emu_context *ctx,
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
 	const struct gsprm_rpc_header *hdr =
-		(const struct gsprm_rpc_header *)(elem + GSPRM_ELEM_HDR_SIZE);
-	const u8 *req = elem + GSPRM_ELEM_HDR_SIZE + sizeof(*hdr);
+		(const struct gsprm_rpc_header *)(elem + gsp_rm_elem_hdr_size(rm));
+	const u8 *req = elem + gsp_rm_elem_hdr_size(rm) + sizeof(*hdr);
 	u8 params[28];	/* NVOS55_PARAMETERS_v03_00 */
 	u32 hDstClient = 0, hDstObject = 0, hSrcClient = 0, hSrcObject = 0;
 
@@ -8239,8 +8761,8 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
 	const struct gsprm_rpc_header *hdr =
-		(const struct gsprm_rpc_header *)(elem + GSPRM_ELEM_HDR_SIZE);
-	const u8 *req = elem + GSPRM_ELEM_HDR_SIZE + sizeof(*hdr);
+		(const struct gsprm_rpc_header *)(elem + gsp_rm_elem_hdr_size(rm));
+	const u8 *req = elem + gsp_rm_elem_hdr_size(rm) + sizeof(*hdr);
 	u8 params[16]; /* NVOS00_PARAMETERS: hRoot, hObjectParent, hObjectOld, status */
 	u32 hObjOld = 0, hRoot = 0;
 	u32 removed = 0, i;
@@ -8385,7 +8907,7 @@ static void gsp_rm_handle_set_page_directory(struct gsp_emu_context *ctx,
 					     const u8 *elem, u32 sequence,
 					     u32 length)
 {
-	const u8 *p = elem + GSPRM_ELEM_HDR_SIZE +
+	const u8 *p = elem + gsp_rm_elem_hdr_size(ctx->rm_emu) +
 		      sizeof(struct gsprm_rpc_header);
 	struct sema_vaspace_desc desc;
 	u64 phys = 0;
@@ -8492,7 +9014,7 @@ static void gsp_rm_handle_unset_page_directory(struct gsp_emu_context *ctx,
 					       const u8 *elem, u32 sequence,
 					       u32 length)
 {
-	const u8 *p = elem + GSPRM_ELEM_HDR_SIZE +
+	const u8 *p = elem + gsp_rm_elem_hdr_size(ctx->rm_emu) +
 		      sizeof(struct gsprm_rpc_header);
 	u32 h_client = 0, h_vas = 0, vas_key = 0;
 
@@ -8597,8 +9119,9 @@ static void gsp_rm_handle_vgpu_surface_rpc(struct gsp_emu_context *ctx,
 static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
+	u32 ehdr = gsp_rm_elem_hdr_size(rm);
 	const struct gsprm_rpc_header *hdr =
-		(const struct gsprm_rpc_header *)(elem + GSPRM_ELEM_HDR_SIZE);
+		(const struct gsprm_rpc_header *)(elem + ehdr);
 	u32 function = hdr->function;
 	u32 sequence = hdr->sequence;
 
@@ -8606,8 +9129,7 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem)
 
 	if (ctx->vgpu && ctx->vgpu->is_gb10b && rm->rpcs_seen <= 140) {
 		u32 extra0 = 0, extra1 = 0, extra2 = 0;
-		const u8 *pl = elem + GSPRM_ELEM_HDR_SIZE +
-			       sizeof(struct gsprm_rpc_header);
+		const u8 *pl = elem + ehdr + sizeof(struct gsprm_rpc_header);
 
 		if (hdr->length >= sizeof(struct gsprm_rpc_header) + 16) {
 			memcpy(&extra0, pl + 0, 4);
@@ -8629,11 +9151,11 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem)
 			     gsp_rm_rpc_name(function), function, sequence,
 			     hdr->length);
 		/* Detect Windows WDDM early from GspSystemInfo.bTdrEventSupported
-		 * (offset 909 in the 928-byte GspSystemInfo ABI) before
+		 * (offset 909 across 570..610+ GspSystemInfo ABI) before
 		 * FIFO_GET_DEVICE_INFO_TABLE is queried. */
 		if (ctx->vgpu && !ctx->vgpu->is_gb10b &&
 		    function == GSPRM_RPC_FUNC_GSP_SET_SYSTEM_INFO) {
-			const u8 *pl = elem + GSPRM_ELEM_HDR_SIZE +
+			const u8 *pl = elem + ehdr +
 				       sizeof(struct gsprm_rpc_header);
 			u32 plen = hdr->length > sizeof(struct gsprm_rpc_header) ?
 				   hdr->length - sizeof(struct gsprm_rpc_header) : 0;
@@ -8645,7 +9167,7 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem)
 			}
 		}
 		if (ctx->vgpu && ctx->vgpu->is_gb10b) {
-			const u8 *pl = elem + GSPRM_ELEM_HDR_SIZE +
+			const u8 *pl = elem + ehdr +
 				       sizeof(struct gsprm_rpc_header);
 			u32 plen = hdr->length > sizeof(struct gsprm_rpc_header) ?
 				   hdr->length - sizeof(struct gsprm_rpc_header) : 0;
@@ -8720,7 +9242,7 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem)
 		return;
 
 	case GSPRM_RPC_FUNC_GET_GSP_STATIC_INFO:
-		gsp_rm_handle_get_static_info(ctx, sequence);
+		gsp_rm_handle_get_static_info(ctx, elem, sequence);
 		return;
 
 	case GSPRM_RPC_FUNC_GSP_RM_ALLOC:
@@ -8800,6 +9322,9 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem)
 			rm->rpcs_replied++;
 		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202)
 			gsp_emu_clear_boot_state(ctx, "GB202 UNLOADING_GUEST_DRIVER");
+		else
+			gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_MAILBOX0,
+					       0x80000000u);
 		return;
 
 	default:
@@ -8957,10 +9482,11 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 
 	/* Consume records until we catch up with the (wrapped) writePtr */
 	while (rm->cmd_read != tx.writePtr) {
-		u8 *elem;
+		u8 *elem, *full_elem = NULL;
 		u64 elem_off = rm->cmd_off + rm->entry_off +
 			       (u64)(rm->cmd_read % rm->cmd_msgcount) * GSPRM_QUEUE_ELEMENT_SIZE;
-		u32 signature, elem_count;
+		u32 ehdr = gsp_rm_elem_hdr_size(rm);
+		u32 signature, elem_count = 0;
 		const struct gsprm_rpc_header *hdr;
 
 		elem = kmalloc(GSPRM_QUEUE_ELEMENT_SIZE, GFP_KERNEL);
@@ -8972,19 +9498,40 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 			return handled;
 		}
 
-		hdr = (const struct gsprm_rpc_header *)(elem + GSPRM_ELEM_HDR_SIZE);
+		hdr = (const struct gsprm_rpc_header *)(elem + ehdr);
 		signature = hdr->signature;
-		memcpy(&elem_count, elem + 0x28, 4);
+		/* Fallback auto-detect if a 610+ MCTP/NVDM guest arrives without
+		 * prior queueElementHdrSize discovery. */
+		if (!rm->elem_is_mctp && signature != GSPRM_RPC_SIGNATURE) {
+			const struct gsprm_rpc_header *mhdr =
+				(const struct gsprm_rpc_header *)(elem + GSPRM_ELEM_HDR_SIZE_MCTP);
+			if (mhdr->signature == GSPRM_RPC_SIGNATURE &&
+			    mhdr->header_version == GSPRM_RPC_HEADER_VERSION) {
+				rm->elem_hdr_size = GSPRM_ELEM_HDR_SIZE_MCTP;
+				rm->elem_is_mctp = true;
+				rm->guest_ctrl_hdr_size = 40u;
+				rm->cont_seq_inc = true;
+				ehdr = GSPRM_ELEM_HDR_SIZE_MCTP;
+				hdr = mhdr;
+				signature = hdr->signature;
+				nv_vgpu_info(ctx->vgpu,
+					     "vgsp-rm: fallback-detected OpenRM 610+ MCTP/NVDM framing");
+			}
+		}
+
+		if (rm->elem_is_mctp) {
+			/* 610+ removed elemCount; derive element span from hdr->length */
+			u32 msg_len = ehdr + hdr->length;
+
+			elem_count = (hdr->length >= sizeof(*hdr) &&
+				      msg_len <= 16u * GSPRM_QUEUE_ELEMENT_SIZE) ?
+				     DIV_ROUND_UP(msg_len, GSPRM_QUEUE_ELEMENT_SIZE) : 0u;
+		} else {
+			memcpy(&elem_count, elem + 0x28, 4);
+		}
 
 		if (signature != GSPRM_RPC_SIGNATURE || elem_count == 0 ||
 		    elem_count > rm->cmd_msgcount) {
-			/* Garbage element: could be teardown (driver stopped
-			 * writing valid elements after UNLOADING_GUEST_DRIVER/
-			 * FREE sequence) or genuine queue death. Don't declare
-			 * death here - stop polling quietly and let the
-			 * Booter-unload kick (SEC2 CPUCTL) trigger the reset
-			 * via gsp_emu_clear_boot_state. This allows the
-			 * driver's cleanup frees to complete. */
 			if (gsp_sema_dbg)
 				pr_info_ratelimited("vgsp-rm: garbage element idx=%u sig=0x%x elemCount=%u fn=%u, stopping poll (teardown?)\n",
 						    rm->cmd_read, signature, elem_count,
@@ -8993,7 +9540,30 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 			return handled;
 		}
 
-		gsp_rm_handle_element(ctx, elem);
+		if (elem_count > 1u && elem_count <= 16u) {
+			u32 ei;
+
+			full_elem = kvzalloc(elem_count * GSPRM_QUEUE_ELEMENT_SIZE,
+					     GFP_KERNEL);
+			if (full_elem) {
+				memcpy(full_elem, elem, GSPRM_QUEUE_ELEMENT_SIZE);
+				for (ei = 1u; ei < elem_count; ei++) {
+					u32 s = (rm->cmd_read + ei) % rm->cmd_msgcount;
+					u64 soff = rm->cmd_off + rm->entry_off +
+						   (u64)s * GSPRM_QUEUE_ELEMENT_SIZE;
+					if (gsp_rm_read_buf(ctx, soff,
+							    full_elem + ei * GSPRM_QUEUE_ELEMENT_SIZE,
+							    GSPRM_QUEUE_ELEMENT_SIZE)) {
+						kvfree(full_elem);
+						full_elem = NULL;
+						break;
+					}
+				}
+			}
+		}
+
+		gsp_rm_handle_element(ctx, full_elem ? full_elem : elem);
+		kvfree(full_elem);
 		kfree(elem);
 		handled = true;
 
@@ -9113,6 +9683,11 @@ void gsp_rm_emu_reset(struct gsp_emu_context *ctx)
 	rm->parsed = false;
 	rm->active = false;
 	rm->init_done_sent = false;
+	rm->elem_hdr_size = 0;
+	rm->elem_is_mctp = false;
+	rm->guest_ctrl_hdr_size = 0;
+	rm->guest_sci_size = 0;
+	rm->cont_seq_inc = false;
 	rm->libos_args_gpa = 0;
 	rm->gsp_args_gpa = 0;
 	rm->cmd_read = 0;
