@@ -467,7 +467,17 @@ EXPORT_SYMBOL(nv_vgpu_find_type_info);
 
 static struct pci_dev *nv_vgpu_find_parent_gpu(void)
 {
+    const char *bdf = gsp_phys_bdf_filter();
     struct pci_dev *pdev = NULL;
+
+    if (bdf) {
+        while ((pdev = pci_get_device(0x10de, PCI_ANY_ID, pdev)) != NULL) {
+            if (strcmp(pci_name(pdev), bdf) == 0)
+                return pdev;
+        }
+        pr_err("vgsp: gsp_phys_bdf=%s not found for mdev parent registration\n", bdf);
+        return NULL;
+    }
 
     /* Prefer known validated GPUs first (TU104BM, GA102, GB10B, GB202), then any NVIDIA VGA/3D GPU */
     pdev = pci_get_device(0x10de, 0x1ed3, NULL);
@@ -490,9 +500,10 @@ static struct pci_dev *nv_vgpu_find_parent_gpu(void)
     return NULL;
 }
 
-static void nv_vgpu_create_static_types(void)
+static void nv_vgpu_create_static_types(struct pci_dev *pdev)
 {
-    int i;
+    int i, registered = 0;
+    u32 host_id = pdev ? (((u32)pdev->vendor << 16) | (u32)pdev->device) : 0u;
     static struct nv_vgpu_type_info static_types[] = {
         { .name = "nvidia-vgpu-ampere", .description = "NVIDIA Ampere vGPU", .vdev_id = 0x10de2235, .pdev_id = 0x10de2235, .max_instances = 1, .vram_mb = 512 },
         { .name = "nvidia-vgpu-hopper", .description = "NVIDIA Hopper vGPU", .vdev_id = 0x10de2331, .pdev_id = 0x10de2331, .max_instances = 1, .vram_mb = 512 },
@@ -516,9 +527,35 @@ static void nv_vgpu_create_static_types(void)
         { .name = "nvidia-vgpu-pascal", .description = "NVIDIA Pascal vGPU", .vdev_id = 0x10de1db1, .pdev_id = 0x10de1db1, .max_instances = 1, .vram_mb = 512 },
     };
 
-    for (i = 0; i < (int)ARRAY_SIZE(static_types); i++) {
-        nv_vgpu_register_type_info(&static_types[i]);
+    /* Filter to only mdev profiles matching the claimed/parent host GPU. */
+    if (host_id) {
+        for (i = 0; i < (int)ARRAY_SIZE(static_types); i++) {
+            if (static_types[i].pdev_id == host_id) {
+                nv_vgpu_register_type_info(&static_types[i]);
+                registered++;
+            }
+        }
     }
+    if (!registered) {
+        /* Fallback for unlisted NVIDIA PCI IDs: match by detected architecture. */
+        enum vgsp_gpu_arch arch = pdev ? vgsp_arch_from_pci_dev(pdev->device) : VGSP_ARCH_TU104;
+        u32 arch_id = 0x10de1ed3u;
+
+        if (arch == VGSP_ARCH_GA102)
+            arch_id = 0x10de2204u;
+        else if (arch == VGSP_ARCH_GB10B)
+            arch_id = 0x10de2e12u;
+        else if (arch == VGSP_ARCH_GB202)
+            arch_id = 0x10de2b85u;
+        for (i = 0; i < (int)ARRAY_SIZE(static_types); i++) {
+            if (static_types[i].pdev_id == arch_id) {
+                nv_vgpu_register_type_info(&static_types[i]);
+                registered++;
+            }
+        }
+    }
+    pr_info("vgsp: registered %d host-matching mdev type(s) for GPU 0x%08x\n",
+            registered, host_id);
 }
 
 int nv_vgpu_create_mdev_types(void)
@@ -1793,44 +1830,41 @@ static int __init nv_vgpu_init(void)
 	}
 	pr_info("vgsp: class created\n");
 
-	/* Create static vGPU types as fallback (userspace can override via ioctl) */
-	nv_vgpu_create_static_types();
+	/* Find the target parent PCI device FIRST so mdev types match the host GPU. */
+	pdev = nv_vgpu_find_parent_gpu();
+	if (!pdev) {
+		pr_err("vgsp: Failed to find supported NVIDIA GPU for mdev parent registration\n");
+		ret = -ENODEV;
+		goto err_class;
+	}
+	pr_info("vgsp: found GPU %s (%04x:%04x)\n", pci_name(pdev), pdev->vendor, pdev->device);
+
+	/* Create host-matching static vGPU types as fallback (userspace can override via ioctl) */
+	nv_vgpu_create_static_types(pdev);
 	pr_info("vgsp: static types created\n");
 
 	/* Create mdev types from registered vGPU types */
 	ret = nv_vgpu_create_mdev_types();
 	if (ret) {
 		pr_err("vgsp: Failed to create mdev types: %d\n", ret);
-		goto err_class;
+		goto err_put_pdev;
 	}
 	pr_info("vgsp: mdev types created\n");
 
-	/* Find the parent PCI device to register mdev parent */
-	pdev = nv_vgpu_find_parent_gpu();
-	if (!pdev) {
-		pr_err("vgsp: Failed to find supported NVIDIA GPU for mdev parent registration\n");
-		ret = -ENODEV;
-		goto err_types;
-	}
-	pr_info("vgsp: found GPU %s (%04x:%04x)\n", pci_name(pdev), pdev->vendor, pdev->device);
-
-	/* Register mdev parent via nvidia.ko */
+	/* Register mdev parent */
 	ret = nv_vgpu_mdev_register_parent(pdev);
 	if (ret) {
 		pr_err("vgsp: Failed to register mdev parent: %d\n", ret);
-		goto err_put_pdev;
+		goto err_types;
 	}
 	pr_info("vgsp: mdev parent registered\n");
 
 	ret = mdev_register_driver(&nv_vgpu_mdev_driver);
 	if (ret) {
 		pr_err("vgsp: Failed to register mdev driver: %d\n", ret);
-		goto err_types;
+		goto err_parent;
 	}
 	pr_info("vgsp: mdev driver registered\n");
-
-	pci_dev_put(pdev);
-	pdev = NULL;
 
 	/* Provide VFIO ops to host driver (nvidia.ko) */
 	ret = nvidia_vgpu_vfio_set_ops(&nv_vgpu_vfio_ops);
@@ -1843,27 +1877,21 @@ static int __init nv_vgpu_init(void)
 	if (gsp_phys_gpu_param && !gsp_phys_mdev_owned_enabled()) {
 		ret = gsp_phys_gpu_claim();
 		if (ret) {
-			pr_warn("vgsp: physical GPU claim failed: %d\n",
-				ret);
-		} else {
-			/*
-			 * G0.4 (P2 prep): expose the load-time module-owned
-			 * claim as a READY backend session. The join path only
-			 * marks the state and schedules the static-config
-			 * snapshot probe (a work item); failure is non-fatal,
-			 * module load keeps the emulation path. The claim
-			 * itself is still released at rmmod.
-			 */
-			ret = gsp_phys_backend_start();
-			if (ret)
-				pr_warn("vgsp: physical backend start failed: %d\n",
-					ret);
+			pr_err("vgsp: physical GPU claim/boot failed (%d); aborting module load (fail-closed)\n",
+			       ret);
+			goto err_vfio_ops;
 		}
+		ret = gsp_phys_backend_start();
+		if (ret)
+			pr_warn("vgsp: physical backend start failed: %d\n", ret);
 	} else if (gsp_phys_gpu_param) {
 		pr_info("vgsp: gsp_phys_mdev_owned=1: physical GPU claim+boot deferred to the first mdev create\n");
 	} else if (gsp_phys_mdev_owned_enabled()) {
 		pr_warn("vgsp: gsp_phys_mdev_owned=1 requires gsp_phys_gpu=1; physical backend stays off\n");
 	}
+
+	pci_dev_put(pdev);
+	pdev = NULL;
 
 	/* Test-enabling trigger for the GSP-RM unload RPC plus the read-only
 	 * state snapshot; inert unless a stage-3d boot ran on a live claim
@@ -1883,8 +1911,13 @@ static int __init nv_vgpu_init(void)
 	pr_info("vgsp: init complete\n");
 	return 0;
 
+err_vfio_ops:
+	nvidia_vgpu_vfio_set_ops(NULL);
 err_driver:
 	mdev_unregister_driver(&nv_vgpu_mdev_driver);
+err_parent:
+	if (pdev)
+		nv_vgpu_mdev_unregister_parent(pdev);
 err_types:
 	nv_vgpu_free_type_info();
 err_put_pdev:

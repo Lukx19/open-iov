@@ -12,6 +12,8 @@ struct nv_vgpu_device;
  */
 bool gsp_phys_gpu_claimed(void);
 enum vgsp_gpu_arch gsp_phys_gpu_arch(void);
+const char *gsp_phys_bdf_filter(void);
+bool gsp_phys_bdf_matches(const struct pci_dev *pdev);
 int gsp_phys_gpu_claim(void);
 void gsp_phys_gpu_release(void);
 void __iomem *gsp_phys_gpu_bar0(void);

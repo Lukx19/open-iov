@@ -120,6 +120,14 @@ static char *gsp_phys_fw_name;
 module_param_named(gsp_phys_fw, gsp_phys_fw_name, charp, 0644);
 MODULE_PARM_DESC(gsp_phys_fw, "GSP firmware image to load (default auto per GPU: tu10x, ga102, gb10b, gb202)");
 
+static char *gsp_phys_bdf_param;
+module_param_named(gsp_phys_bdf, gsp_phys_bdf_param, charp, 0644);
+MODULE_PARM_DESC(gsp_phys_bdf, "Optional PCI BDF filter (e.g. 0000:81:00.0) to target a single GPU on multi-GPU hosts");
+
+static bool gsp_phys_auto_resume = true;
+module_param_named(gsp_phys_auto_resume, gsp_phys_auto_resume, bool, 0644);
+MODULE_PARM_DESC(gsp_phys_auto_resume, "Attempt pm_runtime_get_sync() on runtime-suspended non-Optimus GPUs before claim (default 1)");
+
 /*
  * Second gate for the claim path: gsp_phys_gpu=1 alone is not enough.
  * The claim unbinds the distribution driver, which can power-gate the
@@ -1614,6 +1622,7 @@ struct gsp_phys_power_lock {
 
 struct gsp_phys_gpu {
 	struct pci_dev *pdev;
+	struct pci_dev *target_pdev;	/* exact GPU selected for claim (guards multi-GPU probe) */
 	void __iomem *bar0;
 	void __iomem *bar1;
 	void __iomem *bar3;
@@ -1650,6 +1659,26 @@ struct gsp_phys_gpu {
 };
 
 static struct gsp_phys_gpu phys;
+static DEFINE_MUTEX(phys_probe_lock);
+
+const char *gsp_phys_bdf_filter(void)
+{
+	return (gsp_phys_bdf_param && gsp_phys_bdf_param[0]) ?
+		gsp_phys_bdf_param : NULL;
+}
+EXPORT_SYMBOL_GPL(gsp_phys_bdf_filter);
+
+bool gsp_phys_bdf_matches(const struct pci_dev *pdev)
+{
+	const char *bdf = gsp_phys_bdf_filter();
+
+	if (!pdev)
+		return false;
+	if (!bdf)
+		return true;
+	return strcmp(pci_name((struct pci_dev *)pdev), bdf) == 0;
+}
+EXPORT_SYMBOL_GPL(gsp_phys_bdf_matches);
 
 static void gsp_phys_gb10b_clks_boost(struct pci_dev *pdev, void __iomem *bar0)
 {
@@ -2801,8 +2830,26 @@ static struct pci_dev *gsp_phys_find_gpu(void)
 		GSP_PHYS_DEVICE_GB10B,
 		GSP_PHYS_DEVICE_GB202,
 	};
-	struct pci_dev *pdev;
+	const char *bdf = gsp_phys_bdf_filter();
+	struct pci_dev *pdev = NULL;
 	unsigned int i;
+
+	if (bdf) {
+		while ((pdev = pci_get_device(GSP_PHYS_VENDOR, PCI_ANY_ID, pdev)) != NULL) {
+			if (strcmp(pci_name(pdev), bdf) == 0) {
+				for (i = 0; i < ARRAY_SIZE(supported_devs); i++) {
+					if (pdev->device == supported_devs[i])
+						return pdev;
+				}
+				pr_err("vgsp: gsp_phys_bdf=%s matches unsupported PCI ID %04x:%04x\n",
+				       bdf, pdev->vendor, pdev->device);
+				pci_dev_put(pdev);
+				return NULL;
+			}
+		}
+		pr_err("vgsp: gsp_phys_bdf=%s not found among NVIDIA PCI devices\n", bdf);
+		return NULL;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(supported_devs); i++) {
 		pdev = pci_get_device(GSP_PHYS_VENDOR, supported_devs[i], NULL);
@@ -3000,6 +3047,32 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	u16 pci_cmd = 0;
 	int ret;
 
+	/*
+	 * Multi-GPU guard: refuse any GPU that does not match gsp_phys_bdf=
+	 * (or the exact target GPU we selected in gsp_phys_gpu_claim()), and
+	 * never allow a second GPU to clobber the singleton phys.pdev state.
+	 */
+	if (!gsp_phys_bdf_matches(pdev)) {
+		pr_info("vgsp: skipping non-matching GPU %s (gsp_phys_bdf=%s)\n",
+			pci_name(pdev), gsp_phys_bdf_filter());
+		return -ENODEV;
+	}
+	mutex_lock(&phys_probe_lock);
+	if (phys.target_pdev && pdev != phys.target_pdev) {
+		pr_info("vgsp: skipping secondary GPU %s (target is %s)\n",
+			pci_name(pdev), pci_name(phys.target_pdev));
+		mutex_unlock(&phys_probe_lock);
+		return -ENODEV;
+	}
+	if (phys.pdev) {
+		pr_warn("vgsp: refusing second GPU %s (already claimed %s)\n",
+			pci_name(pdev), pci_name(phys.pdev));
+		mutex_unlock(&phys_probe_lock);
+		return -EBUSY;
+	}
+	phys.pdev = pdev;
+	mutex_unlock(&phys_probe_lock);
+
 	pr_info("vgsp: probe %s\n", pci_name(pdev));
 
 	ret = pci_enable_device(pdev);
@@ -3120,13 +3193,16 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		gsp_phys_dump_falcon();
 	}
 
-	phys.pdev = pdev;
 	phys.claimed = true;
 	pr_info("vgsp: claimed %s\n", pci_name(pdev));
 	return 0;
 
 err_unmap:
 	gsp_phys_unmap(pdev);
+	mutex_lock(&phys_probe_lock);
+	if (phys.pdev == pdev)
+		phys.pdev = NULL;
+	mutex_unlock(&phys_probe_lock);
 	return ret;
 }
 
@@ -3134,9 +3210,15 @@ static void gsp_phys_remove(struct pci_dev *pdev)
 {
 	pr_info("vgsp: remove %s\n", pci_name(pdev));
 
+	mutex_lock(&phys_probe_lock);
+	if (phys.pdev && phys.pdev != pdev) {
+		mutex_unlock(&phys_probe_lock);
+		return;
+	}
 	phys.claimed = false;
 	gsp_phys_unmap(pdev);
 	phys.pdev = NULL;
+	mutex_unlock(&phys_probe_lock);
 }
 
 static const struct pci_device_id gsp_phys_ids[] = {
@@ -3371,27 +3453,54 @@ int gsp_phys_gpu_claim(void)
 	}
 
 	/*
-	 * Pre-lock readiness: pm_runtime_forbid() below calls rpm_resume(),
-	 * which on an already power-gated board runs the exact freeze path
-	 * we are trying to avoid. If the GPU or its root port is already
-	 * runtime-suspended, refuse instead of resuming it.
+	 * Pre-lock readiness: on Optimus laptop TU104BM (10de:1ed3) an already
+	 * runtime-suspended GPU/root-port may have cut the board ACPI rail, so
+	 * keep the conservative refusal there unless power/control=on was set.
+	 * On desktop/datacenter GPUs (GA102, GB202, GB10B), stock udev rules
+	 * routinely leave power/control=auto after unloading nvidia; resume the
+	 * upstream bridge and GPU cleanly into D0 via pm_runtime_get_sync()
+	 * when gsp_phys_auto_resume=1.
 	 */
-	if (pdev->dev.power.runtime_status == RPM_SUSPENDED ||
-	    (pci_upstream_bridge(pdev) &&
-	     pci_upstream_bridge(pdev)->dev.power.runtime_status == RPM_SUSPENDED)) {
-		pr_err("vgsp: refusing claim: GPU or root port already runtime-suspended; the board may be power-gated (refusing to resume it)\n");
-		pci_dev_put(pdev);
-		return -EBUSY;
-	}
+	{
+		struct pci_dev *root = pci_upstream_bridge(pdev);
+		bool suspended = (pdev->dev.power.runtime_status == RPM_SUSPENDED) ||
+				 (root && root->dev.power.runtime_status == RPM_SUSPENDED);
 
-	/*
-	 * Lock the whole board and its root port into D0 before the unbind;
-	 * see the hazard note at the top of this file.
-	 */
-	ret = gsp_phys_power_lock(pdev);
-	if (ret) {
-		pci_dev_put(pdev);
-		return ret;
+		if (suspended) {
+			if (gsp_phys_auto_resume && pdev->device != GSP_PHYS_DEVICE) {
+				pr_info("vgsp: %s runtime-suspended (status GPU=%d port=%d); resuming to D0\n",
+					pci_name(pdev),
+					pdev->dev.power.runtime_status,
+					root ? root->dev.power.runtime_status : -1);
+				if (root)
+					pm_runtime_get_sync(&root->dev);
+				pm_runtime_get_sync(&pdev->dev);
+				pci_set_power_state(pdev, PCI_D0);
+				ret = gsp_phys_power_lock(pdev);
+				pm_runtime_put_noidle(&pdev->dev);
+				if (root)
+					pm_runtime_put_noidle(&root->dev);
+				if (ret) {
+					pci_dev_put(pdev);
+					return ret;
+				}
+			} else {
+				pr_err("vgsp: refusing claim: %s or root port already runtime-suspended; set power/control=on (e.g. echo on > /sys/bus/pci/devices/%s/power/control) or pass gsp_phys_auto_resume=1\n",
+				       pci_name(pdev), pci_name(pdev));
+				pci_dev_put(pdev);
+				return -EBUSY;
+			}
+		} else {
+			/*
+			 * Lock the whole board and its root port into D0 before the unbind;
+			 * see the hazard note at the top of this file.
+			 */
+			ret = gsp_phys_power_lock(pdev);
+			if (ret) {
+				pci_dev_put(pdev);
+				return ret;
+			}
+		}
 	}
 
 	/*
@@ -3436,14 +3545,24 @@ int gsp_phys_gpu_claim(void)
 		goto err_recover;
 	}
 
+	mutex_lock(&phys_probe_lock);
+	phys.target_pdev = pdev;
+	mutex_unlock(&phys_probe_lock);
+
 	ret = pci_register_driver(&gsp_phys_driver);
 	if (ret) {
+		mutex_lock(&phys_probe_lock);
+		phys.target_pdev = NULL;
+		mutex_unlock(&phys_probe_lock);
 		pr_err("vgsp: register driver failed: %d\n", ret);
 		goto err_recover;
 	}
 	phys.drv_registered = true;
 
 	if (!phys.claimed) {
+		mutex_lock(&phys_probe_lock);
+		phys.target_pdev = NULL;
+		mutex_unlock(&phys_probe_lock);
 		pr_err("vgsp: our driver did not bind %s\n", pci_name(pdev));
 		ret = -ENODEV;
 		goto err_recover;
@@ -3700,6 +3819,13 @@ int gsp_phys_gpu_claim(void)
 			}
 		}
 	}
+	/* Fail-closed: if gsp_phys_boot=1 was requested, Stage 3 boot must reach READY. */
+	if (gsp_phys_boot_enabled() && !gsp_phys_boot_dryrun_enabled() &&
+	    !gsp_phys_fwsec_dryrun_enabled() && !gsp_phys_boot_rm_ready()) {
+		pr_err("vgsp: gsp_phys_boot=1 failed to bring GSP-RM to READY; releasing claim (fail-closed)\n");
+		gsp_phys_gpu_release();
+		return -EIO;
+	}
 	return 0;
 
 err_board:
@@ -3707,6 +3833,9 @@ err_board:
 		pci_unregister_driver(&gsp_phys_driver);
 		phys.drv_registered = false;
 	}
+	mutex_lock(&phys_probe_lock);
+	phys.target_pdev = NULL;
+	mutex_unlock(&phys_probe_lock);
 	phys.claimed = false;
 	/*
 	 * Balance note: the runtime-PM reference is taken only after this
@@ -3720,6 +3849,9 @@ err_board:
 	return ret;
 
 err_recover:
+	mutex_lock(&phys_probe_lock);
+	phys.target_pdev = NULL;
+	mutex_unlock(&phys_probe_lock);
 	gsp_phys_claim_failed(pdev);
 	pci_dev_put(pdev);
 	return ret;
