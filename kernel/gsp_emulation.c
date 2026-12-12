@@ -950,8 +950,10 @@ static int gsp_emu_thread_fn(void *data)
         /* Keep the guest-visible GPU timer advancing (RM timed waits) */
         gsp_emu_tick_ptimer(ctx);
 
-        /* Read doorbell (skip legacy PV doorbell on Blackwell; 0x110c00 is GSP-RM cmdq doorbell) */
-        doorbell_val = (ctx->vgpu && vgsp_arch_is_blackwell(ctx->vgpu->arch)) ? 0 :
+        /* Read doorbell (skip legacy PV doorbell on Blackwell and whenever the
+         * GSP-RM msgq is active, since 0x110c00 is NV_PGSP_QUEUE_HEAD(0) in MSGQ v2.0). */
+        doorbell_val = ((ctx->vgpu && vgsp_arch_is_blackwell(ctx->vgpu->arch)) ||
+                        (ctx->rm_emu && ctx->rm_emu->parsed)) ? 0 :
                        gsp_emu_read_doorbell(ctx);
 
         /* Watch GSP falcon boot registers (physical GSP boot tracing) */

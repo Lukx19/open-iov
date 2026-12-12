@@ -368,8 +368,18 @@ static u32 gsp_rm_checksum32(const void *data, u32 len)
  */
 #define GSPRM_ELEM_HDR_SIZE		0x30u
 #define GSPRM_ELEM_HDR_SIZE_MCTP	0x10u
+#define GSPRM_ELEM_HDR_SIZE_MCTP_V2	0x18u
+#define GSPRM_GSP_ARGS_MAGIC		0x20505347u /* "GSP " (OpenRM 620+) */
+#define GSPRM_MCTP_MAGIC		0x4D435450u /* "MCTP" (OpenRM 620+) */
 #define GSPRM_MCTP_TRANSPORT_HDR	0xC0000001u
+#define GSPRM_NVDM_TYPE_RM_RPC		0x25u
+#define GSPRM_NVDM_TYPE_GMCAPI		0x26u
 #define GSPRM_NVDM_RM_RPC_HDR		0x2510DE7Eu
+#define GSPRM_NVDM_GMCAPI_HDR		0x2610DE7Eu
+#define GSPRM_GMCAPI_CMD_GSP_INIT	0x00010001u
+#define GSPRM_GMCAPI_CMD_GSP_SUSPEND	0x00010004u
+#define GSPRM_GMCAPI_FLAG_RESPONSE	0x01000000u
+#define GSPRM_GMCAPI_HDR_SIZE		40u
 
 /* rpc_gsp_rm_alloc_v03_00 fixed header: hClient, hParent, hObject, hClass,
  * status, paramsSize, flags, reserved[4]. */
@@ -436,7 +446,17 @@ static u32 gsp_rm_build_record(struct gsp_rm_emu *rm, u8 *buf, u32 buf_size,
 	memset(buf, 0, elem_count * GSPRM_QUEUE_ELEMENT_SIZE);
 
 	/* First element: transport header + rpc header + start of data */
-	if (rm->elem_is_mctp) {
+	if (rm->elem_is_mctp_v2) {
+		u32 magic = GSPRM_MCTP_MAGIC;
+		u32 mctp = GSPRM_MCTP_TRANSPORT_HDR;
+		u32 nvdm = GSPRM_NVDM_RM_RPC_HDR;
+
+		memcpy(buf + 0x00, &magic, 4);
+		memcpy(buf + 0x04, &msg_len, 4);	/* mctpPayloadSize */
+		memcpy(buf + 0x08, &mctp, 4);
+		memcpy(buf + 0x0c, &nvdm, 4);
+		memcpy(buf + 0x10, &rpc_len, 4);	/* nvdmPayloadSize */
+	} else if (rm->elem_is_mctp) {
 		u32 mctp = GSPRM_MCTP_TRANSPORT_HDR;
 		u32 nvdm = GSPRM_NVDM_RM_RPC_HDR;
 
@@ -478,12 +498,14 @@ static u32 gsp_rm_build_record(struct gsp_rm_emu *rm, u8 *buf, u32 buf_size,
 		}
 	}
 
-	/* checksum covers msg_len zero-padded to 8 (buffer already zeroed) */
-	aligned_len = (msg_len + 7) & ~7U;
-	if (rm->elem_is_mctp)
-		*(u32 *)(buf + 0x08) = gsp_rm_checksum32(buf, aligned_len);
-	else
-		*(u32 *)(buf + 0x20) = gsp_rm_checksum32(buf, aligned_len);
+	/* checksum covers msg_len zero-padded to 8 (MCTP v2 has no checksum) */
+	if (!rm->elem_is_mctp_v2) {
+		aligned_len = (msg_len + 7) & ~7U;
+		if (rm->elem_is_mctp)
+			*(u32 *)(buf + 0x08) = gsp_rm_checksum32(buf, aligned_len);
+		else
+			*(u32 *)(buf + 0x20) = gsp_rm_checksum32(buf, aligned_len);
+	}
 
 	*out_elem_count = elem_count;
 	return elem_count * GSPRM_QUEUE_ELEMENT_SIZE;
@@ -670,20 +692,30 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 			 * busy or unavailable" (the boot lottery) and every
 			 * later RPC fails until a fresh boot.
 			 */
-			if (gsp_rm_read_buf(ctx, rm->cmd_off, shdr, sizeof(shdr)))
-				break;
-			memcpy(&rxoff, shdr + 24, 4);
-			if (!rxoff || rxoff >= 0x1000)
-				break;
-			if (gsp_rm_read_buf(ctx, rm->cmd_off + rxoff, &peer_read, 4) ||
-			    peer_read >= rm->stat_msgcount)
-				break;	/* no usable cursor: blind write */
-			have_peer = true;
-			used = (rm->stat_write + rm->stat_msgcount -
-				peer_read) % rm->stat_msgcount;
-			space = rm->stat_msgcount - used - 1u;
-			if (need_space <= space)
-				break;
+			if (rm->elem_is_mctp_v2) {
+				peer_read = gsp_emu_shadow_read32(ctx, 0x110c84u);
+				have_peer = true;
+				used = (u32)(rm->stat_write - peer_read);
+				space = (used < rm->stat_msgcount) ?
+					(rm->stat_msgcount - used) : 0u;
+				if (need_space <= space)
+					break;
+			} else {
+				if (gsp_rm_read_buf(ctx, rm->cmd_off, shdr, sizeof(shdr)))
+					break;
+				memcpy(&rxoff, shdr + 24, 4);
+				if (!rxoff || rxoff >= 0x1000)
+					break;
+				if (gsp_rm_read_buf(ctx, rm->cmd_off + rxoff, &peer_read, 4) ||
+				    peer_read >= rm->stat_msgcount)
+					break;	/* no usable cursor: blind write */
+				have_peer = true;
+				used = (rm->stat_write + rm->stat_msgcount -
+					peer_read) % rm->stat_msgcount;
+				space = rm->stat_msgcount - used - 1u;
+				if (need_space <= space)
+					break;
+			}
 			/*
 			 * Only event wake-ups drop freely; a reply waits
 			 * (bounded) and then proceeds - dropping replies
@@ -709,9 +741,17 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 			mutex_lock(&rm->stat_lock);
 		}
 		if (have_peer) {
-			u32 used = (rm->stat_write + rm->stat_msgcount -
-				    peer_read) % rm->stat_msgcount;
-			u32 space = rm->stat_msgcount - used - 1u;
+			u32 used, space;
+
+			if (rm->elem_is_mctp_v2) {
+				used = (u32)(rm->stat_write - peer_read);
+				space = (used < rm->stat_msgcount) ?
+					(rm->stat_msgcount - used) : 0u;
+			} else {
+				used = (rm->stat_write + rm->stat_msgcount -
+					peer_read) % rm->stat_msgcount;
+				space = rm->stat_msgcount - used - 1u;
+			}
 
 			if (need_space > space &&
 			    function == GSPRM_RPC_EVENT_POST_EVENT) {
@@ -775,17 +815,19 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 
 	kvfree(buf);
 
-	/* Advance the write pointer with the same wrap semantics as the
-	 * driver's msgq (slot index in [0, msgCount) - the peer's free-space
-	 * and slot math breaks on unbounded values). stat_seq stays
-	 * monotonic per-record. */
-	rm->stat_write = (rm->stat_write + elem_count) % rm->stat_msgcount;
-	rm->stat_seq++;
-
-	/* bump status TX header writePtr (offset 0x10) */
-	new_wp = rm->stat_write;
-	ret = gsp_rm_write_buf(ctx, rm->stat_off + 0x10,
-			       &new_wp, sizeof(new_wp));
+	/* Advance writePtr: monotonic in MSGQ v2.0 (R620+), wrapped at msgCount in v0. */
+	if (rm->elem_is_mctp_v2) {
+		rm->stat_write += elem_count;
+		rm->stat_seq++;
+		gsp_emu_shadow_write32(ctx, 0x110c80u, rm->stat_write);
+		ret = 0;
+	} else {
+		rm->stat_write = (rm->stat_write + elem_count) % rm->stat_msgcount;
+		rm->stat_seq++;
+		new_wp = rm->stat_write;
+		ret = gsp_rm_write_buf(ctx, rm->stat_off + 0x10,
+				       &new_wp, sizeof(new_wp));
+	}
 	if (ret) {
 		nv_vgpu_err(ctx->vgpu, "vgsp-rm: status writePtr update failed ret=%d", ret);
 		mutex_unlock(&rm->stat_lock);
@@ -812,6 +854,81 @@ static int gsp_rm_send(struct gsp_emu_context *ctx, u32 function,
 {
 	return gsp_rm_send_flags(ctx, function, sequence, result, data,
 				 data_len, false);
+}
+
+/*
+ * Send an OpenRM 620+ NVDM_TYPE_GMCAPI response over the status queue
+ * (MCTP v2 0x18 header + 40-byte GMCAPI_HEADER + payload).
+ */
+static int gsp_rm_send_gmcapi(struct gsp_emu_context *ctx, u32 cmd_id,
+			      u64 sequence, u32 status, const void *data,
+			      u32 data_len)
+{
+	struct gsp_rm_emu *rm = ctx->rm_emu;
+	u32 ehdr = gsp_rm_elem_hdr_size(rm);
+	u32 gmc_len = GSPRM_GMCAPI_HDR_SIZE + data_len;
+	u32 msg_len = ehdr + gmc_len;
+	u32 elem_count = DIV_ROUND_UP(msg_len, GSPRM_QUEUE_ELEMENT_SIZE);
+	u32 buf_size, slot;
+	u32 magic = GSPRM_MCTP_MAGIC;
+	u32 mctp = GSPRM_MCTP_TRANSPORT_HDR;
+	u32 nvdm = GSPRM_NVDM_GMCAPI_HDR;
+	u32 resp_cmd = (cmd_id & 0x00ffffffu) | GSPRM_GMCAPI_FLAG_RESPONSE;
+	u8 *buf;
+	int ret;
+
+	if (!elem_count)
+		elem_count = 1;
+	buf_size = elem_count * GSPRM_QUEUE_ELEMENT_SIZE;
+	buf = kvzalloc(buf_size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	memcpy(buf + 0x00, &magic, 4);
+	memcpy(buf + 0x04, &msg_len, 4);
+	memcpy(buf + 0x08, &mctp, 4);
+	memcpy(buf + 0x0c, &nvdm, 4);
+	memcpy(buf + 0x10, &gmc_len, 4);
+
+	memcpy(buf + ehdr + 0,  &resp_cmd, 4);
+	memcpy(buf + ehdr + 4,  &data_len, 4);
+	memcpy(buf + ehdr + 8,  &sequence, 8);
+	memcpy(buf + ehdr + 16, &status, 4);
+	if (data && data_len)
+		memcpy(buf + ehdr + GSPRM_GMCAPI_HDR_SIZE, data, data_len);
+
+	mutex_lock(&rm->stat_lock);
+	if (elem_count > rm->stat_msgcount) {
+		kvfree(buf);
+		mutex_unlock(&rm->stat_lock);
+		return -EOVERFLOW;
+	}
+	slot = rm->stat_write % rm->stat_msgcount;
+	{
+		u32 elems_to_end = rm->stat_msgcount - slot;
+		u32 first_chunk = min(elem_count, elems_to_end);
+		u32 second_chunk = elem_count - first_chunk;
+		u64 rec_off = rm->stat_off + rm->entry_off +
+			      (u64)slot * GSPRM_QUEUE_ELEMENT_SIZE;
+
+		ret = gsp_rm_write_buf(ctx, rec_off, buf,
+				       first_chunk * GSPRM_QUEUE_ELEMENT_SIZE);
+		if (!ret && second_chunk > 0)
+			ret = gsp_rm_write_buf(ctx, rm->stat_off + rm->entry_off,
+					       buf + first_chunk * GSPRM_QUEUE_ELEMENT_SIZE,
+					       second_chunk * GSPRM_QUEUE_ELEMENT_SIZE);
+	}
+	kvfree(buf);
+	if (ret) {
+		mutex_unlock(&rm->stat_lock);
+		return ret;
+	}
+	rm->stat_write += elem_count;
+	rm->stat_seq++;
+	gsp_emu_shadow_write32(ctx, 0x110c80u, rm->stat_write);
+	gsp_emu_inject_completion_interrupt(ctx, rm->stat_seq);
+	mutex_unlock(&rm->stat_lock);
+	return 0;
 }
 
 /*
@@ -1542,11 +1659,54 @@ static int gsp_rm_parse_queue_chain(struct gsp_emu_context *ctx)
 	}
 	rm->gsp_args_gpa = gsp_args_gpa;
 
-	/* 3. Read GSP_ARGUMENTS_CACHED (MESSAGE_QUEUE_INIT_ARGUMENTS first) */
-	ret = gsp_rm_read(ctx, gsp_args_gpa, &rm->mq, sizeof(rm->mq));
-	if (ret) {
-		nv_vgpu_err(ctx->vgpu, "vgsp-rm: GSP_ARGUMENTS_CACHED read failed ret=%d", ret);
-		goto out;
+	/* 3. Read GSP_ARGUMENTS_CACHED:
+	 *   - OpenRM 620+: starts with magic "GSP " (0x20505347) at +0, followed
+	 *     by MESSAGE_QUEUE_INIT_ARGUMENTS (64 B) at +16 (flags@+0,
+	 *     sharedMemPhysAddr@+8, cmdQueueOffset@+16, statQueueOffset@+24,
+	 *     queueElementHdrSize@+32, Min@+36, Max@+40, hdrAlign@+44,
+	 *     elemAlign@+48, pageTableEntryCount@+52).
+	 *   - OpenRM 570..610: starts directly with legacy MESSAGE_QUEUE_INIT_ARGUMENTS at +0. */
+	{
+		u8 raw_args[80];
+		u32 magic = 0;
+
+		ret = gsp_rm_read(ctx, gsp_args_gpa, raw_args, sizeof(raw_args));
+		if (ret) {
+			nv_vgpu_err(ctx->vgpu, "vgsp-rm: GSP_ARGUMENTS_CACHED read failed ret=%d", ret);
+			goto out;
+		}
+		memcpy(&magic, raw_args, 4);
+		if (magic == GSPRM_GSP_ARGS_MAGIC) {
+			u32 hdr_sz32 = 0, min32 = 0, max32 = 0, ptes32 = 0;
+
+			memset(&rm->mq, 0, sizeof(rm->mq));
+			memcpy(&rm->mq.sharedMemPhysAddr, raw_args + 24, 8);
+			memcpy(&rm->mq.cmdQueueOffset,    raw_args + 32, 8);
+			memcpy(&rm->mq.statQueueOffset,   raw_args + 40, 8);
+			memcpy(&hdr_sz32,                 raw_args + 48, 4);
+			memcpy(&min32,                    raw_args + 52, 4);
+			memcpy(&max32,                    raw_args + 56, 4);
+			memcpy(&rm->mq.queueHeaderAlign,  raw_args + 60, 4);
+			memcpy(&rm->mq.queueElementAlign, raw_args + 64, 4);
+			memcpy(&ptes32,                   raw_args + 68, 4);
+			rm->mq.queueElementHdrSize = hdr_sz32;
+			rm->mq.queueElementSizeMin = min32;
+			rm->mq.queueElementSizeMax = max32;
+			rm->mq.pageTableEntryCount = ptes32;
+			rm->elem_is_mctp_v2 = true;
+			rm->elem_is_mctp = true;
+			rm->elem_hdr_size = (hdr_sz32 >= GSPRM_ELEM_HDR_SIZE_MCTP_V2 &&
+					     hdr_sz32 <= 0x40u) ?
+					    hdr_sz32 : GSPRM_ELEM_HDR_SIZE_MCTP_V2;
+			rm->guest_ctrl_hdr_size = 40u;
+			rm->cont_seq_inc = true;
+			nv_vgpu_info(ctx->vgpu,
+				     "vgsp-rm: detected OpenRM 620+ 'GSP ' MCTP v2 + GMCAPI framing (elemHdr=0x%x, ctrlHdr=40)",
+				     rm->elem_hdr_size);
+		} else {
+			memcpy(&rm->mq, raw_args, sizeof(rm->mq));
+			rm->elem_is_mctp_v2 = false;
+		}
 	}
 
 	nv_vgpu_info(ctx->vgpu, "vgsp-rm: queue args sharedPA=0x%llx ptes=%u cmdOff=0x%llx statOff=0x%llx hdrSize=0x%llx elemMin=0x%llx elemMax=0x%llx hdrAlign=%u elemAlign=%u",
@@ -1565,14 +1725,16 @@ static int gsp_rm_parse_queue_chain(struct gsp_emu_context *ctx)
 		goto out;
 	}
 
-	/* Auto-detect OpenRM queue element framing from MESSAGE_QUEUE_INIT_ARGUMENTS:
+	/* Auto-detect OpenRM 570..610 queue element framing when not R620+:
 	 *   - 570..590: bytes +0x20.. are GSP_SR_INIT_ARGUMENTS (queueElementSizeMin == 0)
 	 *     -> legacy 0x30 element header.
 	 *   - 595: explicit queueElementSizeMin == 0x1000, queueElementHdrSize == 0x30
 	 *     -> legacy 0x30 element header + 40 B control header + 580+ continuation seq.
-	 *   - 610+: explicit queueElementSizeMin == 0x1000, queueElementHdrSize == 0x10
+	 *   - 610: explicit queueElementSizeMin == 0x1000, queueElementHdrSize == 0x10
 	 *     -> MCTP/NVDM 0x10 element header + 40 B control header + 580+ continuation seq. */
-	if (rm->mq.queueElementSizeMin == GSPRM_QUEUE_ELEMENT_SIZE &&
+	if (rm->elem_is_mctp_v2) {
+		/* already configured above */
+	} else if (rm->mq.queueElementSizeMin == GSPRM_QUEUE_ELEMENT_SIZE &&
 	    rm->mq.queueElementHdrSize == GSPRM_ELEM_HDR_SIZE_MCTP) {
 		rm->elem_hdr_size = GSPRM_ELEM_HDR_SIZE_MCTP;
 		rm->elem_is_mctp = true;
@@ -1652,6 +1814,41 @@ static int gsp_rm_link_status_queue(struct gsp_emu_context *ctx)
 	struct gsprm_msgq_tx_header tx;
 	u32 zero = 0;
 	int ret;
+
+	if (rm->elem_is_mctp_v2) {
+		/* MSGQ Protocol v2.0 (OpenRM 620+):
+		 *   +0x00 u16 versionMajor=2, u16 versionMinor=0
+		 *   +0x04 u32 size
+		 *   +0x08 u32 msgSize
+		 *   +0x0c u32 msgCount
+		 *   +0x10 u32 entryOff
+		 *   +0x14 u32 reserved[3]
+		 * Head/tail pointers are monotonic counters in BAR0 registers:
+		 *   0x110c00 QUEUE_HEAD(0) = cmd writePtr (guest)
+		 *   0x110c04 QUEUE_TAIL(0) = cmd readPtr  (host)
+		 *   0x110c80 MSGQ_HEAD(0)  = stat writePtr (host)
+		 *   0x110c84 MSGQ_TAIL(0)  = stat readPtr  (guest) */
+		u8 v2[32] = { 0 };
+		u16 maj = 2u, min = 0u;
+		u32 msz = GSPRM_QUEUE_ELEMENT_SIZE;
+
+		memcpy(v2 + 0x00, &maj, 2);
+		memcpy(v2 + 0x02, &min, 2);
+		memcpy(v2 + 0x04, &rm->stat_size, 4);
+		memcpy(v2 + 0x08, &msz, 4);
+		memcpy(v2 + 0x0c, &rm->stat_msgcount, 4);
+		memcpy(v2 + 0x10, &rm->entry_off, 4);
+		gsp_emu_shadow_write32(ctx, 0x110c04u, 0);
+		gsp_emu_shadow_write32(ctx, 0x110c80u, 0);
+		ret = gsp_rm_write_buf(ctx, rm->stat_off, v2, sizeof(v2));
+		if (ret) {
+			nv_vgpu_err(ctx->vgpu, "vgsp-rm: status TX v2 header write failed ret=%d", ret);
+			return ret;
+		}
+		nv_vgpu_info(ctx->vgpu, "vgsp-rm: status queue linked v2.0 (size=0x%x msgCount=%u)",
+			     rm->stat_size, rm->stat_msgcount);
+		return 0;
+	}
 
 	memset(&tx, 0, sizeof(tx));
 	tx.version = GSPRM_MSGQ_VERSION;
@@ -2431,6 +2628,9 @@ static void gsp_rm_handle_fifo_device_table(struct gsp_emu_context *ctx,
 	struct tu104_fifo_get_device_info_params *fifo_params;
 	u32 base, count, i, copy_count;
 
+	bool wide_r620 = (req->paramsSize >= 3468u);
+	u32 ent_stride = wide_r620 ? 108u : (u32)sizeof(struct tu104_fifo_device_entry);
+
 	fifo_params = (struct tu104_fifo_get_device_info_params *)out_params;
 	base = 0;
 	if (req->paramsSize >= 4 &&
@@ -2453,29 +2653,39 @@ static void gsp_rm_handle_fifo_device_table(struct gsp_emu_context *ctx,
 	fifo_params->bMore = (base + copy_count) < TU104_ENGINE_TABLE_SIZE;
 
 	for (i = 0; i < copy_count; i++) {
-		memcpy(&fifo_params->entries[i], &tu104_engine_table[base + i],
-		       sizeof(struct tu104_fifo_device_entry));
+		struct tu104_fifo_device_entry ent = tu104_engine_table[base + i];
+		u8 *dst = out_params + 12u + i * ent_stride;
+
 		/* Windows WDDM expects CE2 on GR0 runlist 0 (GRCE); Linux UVM
 		 * requires CE2 on its own async runlist 2 so TSG keys
 		 * (runlist_id << 32 | tsg_id) never collide with GR0. */
 		if (ctx->vgpu && ctx->vgpu->is_wddm_guest &&
 		    base + i == 3 &&
-		    fifo_params->entries[i].engineData[EI_RM_ENGINE_TYPE] ==
-		    TU104_RM_ENGINE_CE2) {
-			fifo_params->entries[i].engineData[EI_RUNLIST] = 0;
-			fifo_params->entries[i].pbdmaIds[0] = 0;
-			fifo_params->entries[i].pbdmaFaultIds[0] =
-				TU104_PBDMA_FAULT_ID_BASE + 0;
+		    ent.engineData[EI_RM_ENGINE_TYPE] == TU104_RM_ENGINE_CE2) {
+			ent.engineData[EI_RUNLIST] = 0;
+			ent.pbdmaIds[0] = 0;
+			ent.pbdmaFaultIds[0] = TU104_PBDMA_FAULT_ID_BASE + 0;
+		}
+		if (wide_r620) {
+			/* R620+ ENGINE_DATA_TYPES = 18: engineData[18]@0, pbdmaIds@72,
+			 * pbdmaFaultIds@80, numPbdmas@88, engineName@92 (108 B). */
+			memset(dst, 0, 108u);
+			memcpy(dst + 0,  ent.engineData, 64u);
+			memcpy(dst + 72, ent.pbdmaIds, 8u);
+			memcpy(dst + 80, ent.pbdmaFaultIds, 8u);
+			memcpy(dst + 88, &ent.numPbdmas, 4u);
+			memcpy(dst + 92, ent.engineName, 16u);
+		} else {
+			memcpy(dst, &ent, sizeof(ent));
 		}
 	}
 
-	*out_params_size = offsetof(struct tu104_fifo_get_device_info_params,
-				     entries) +
-			   copy_count * sizeof(struct tu104_fifo_device_entry);
+	*out_params_size = wide_r620 ? req->paramsSize :
+			   (12u + copy_count * ent_stride);
 	*out_status = 0; /* NV_OK */
 
-	nv_vgpu_info(ctx->vgpu, "vgsp-rm: FIFO_GET_DEVICE_INFO_TABLE base=%u count=%u more=%u",
-		     base, copy_count, fifo_params->bMore);
+	nv_vgpu_info(ctx->vgpu, "vgsp-rm: FIFO_GET_DEVICE_INFO_TABLE base=%u count=%u more=%u stride=%u",
+		     base, copy_count, fifo_params->bMore, ent_stride);
 }
 
 static void gsp_rm_handle_intr_kernel_table(struct gsp_emu_context *ctx,
@@ -2506,18 +2716,25 @@ static void gsp_rm_handle_intr_kernel_table(struct gsp_emu_context *ctx,
 	}
 
 	/*
-	 * Subtree map layout changed in OpenRM 580+:
+	 * Subtree map layout changed in OpenRM 580+ and 620+:
 	 *   - 570..575 (paramsSize == 2068): 7 x {u8 start, u8 end} at +2052 (INVALID=0xff)
-	 *   - 580..610 (paramsSize >= 2112): 7 x u64 subtreeMask (8-byte aligned at +2056, INVALID=0)
+	 *   - 580..610 (paramsSize == 2112): 7 x u64 subtreeMask (8-byte aligned at +2056)
+	 *   - 620+     (paramsSize >= 2128): 8 x u64 subtreeMask at +2056 + disabledGinMessage@2120
 	 */
 	if (req_params_size >= 2112u) {
-		u64 masks[7] = { 0 };
+		u64 masks[8] = { 0 };
+		u32 nmasks = (req_params_size >= 2128u) ? 8u : 7u;
 
 		masks[TU104_INTR_CATEGORY_ESCHED_DRIVEN_ENGINE] = 1ULL << 3;
 		masks[TU104_INTR_CATEGORY_ESCHED_DRIVEN_ENGINE_NOTIFICATION] = 1ULL << 0;
 		masks[TU104_INTR_CATEGORY_UVM_OWNED] = 1ULL << 1;
 		masks[TU104_INTR_CATEGORY_UVM_SHARED] = 1ULL << 2;
-		memcpy(out_params + 2056, masks, sizeof(masks));
+		memcpy(out_params + 2056, masks, nmasks * sizeof(u64));
+		if (req_params_size >= 2128u) {
+			u32 dis_gin = 511u;
+
+			memcpy(out_params + 2120, &dis_gin, 4);
+		}
 		*out_params_size = req_params_size;
 	} else {
 		u32 c;
@@ -3466,9 +3683,12 @@ static void gsp_rm_handle_kgr_get_global_sm_order(struct gsp_emu_context *ctx,
 				v = g_tpc;      memcpy(ep + 6, &v, 2);  /* globalTpcId */
 				v = (u16)gpc;   memcpy(ep + 8, &v, 2);  /* virtualGpcId */
 				v = g_tpc;      memcpy(ep + 10, &v, 2); /* migratableTpcId */
-				if (ent_sz >= 18u) {
+				if (ent_sz == 18u) {
 					v = g_tpc;
-					memcpy(ep + 16, &v, 2);         /* virtualTpcId (610+) */
+					memcpy(ep + 16, &v, 2);         /* virtualTpcId (610) */
+				} else if (ent_sz >= 20u) {
+					v = g_tpc;
+					memcpy(ep + 18, &v, 2);         /* virtualTpcId (620+) */
 				}
 			}
 		}
@@ -6750,7 +6970,7 @@ static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
 		memset(dst, 0, req_sz);
 		memcpy(dst, src, 2052u); /* tableLen + table[128] */
 		if (src_sz < 2112u && req_sz >= 2112u) {
-			/* 570/575 {u8 start, u8 end} @ +2052 -> 580..610 u64 mask @ +2056 */
+			/* 570/575 {u8 start, u8 end} @ +2052 -> 580..621 u64 mask @ +2056 */
 			u32 c;
 
 			for (c = 0; c < 7u; c++) {
@@ -6766,10 +6986,29 @@ static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
 				}
 				memcpy(dst + 2056u + c * 8u, &mask, 8);
 			}
+			if (req_sz >= 2128u) {
+				u32 dis_gin = 511u;
+
+				memcpy(dst + 2120u, &dis_gin, 4);
+			}
+			return true;
+		}
+		if (src_sz >= 2112u && req_sz >= 2112u) {
+			/* 580..610 (2112 B) <-> 620+ (2128 B) */
+			u32 copy_masks = (min(src_sz, req_sz) >= 2128u) ? 64u : 56u;
+
+			memcpy(dst + 2056u, src + 2056u, copy_masks);
+			if (req_sz >= 2128u) {
+				u32 dis_gin = 511u;
+
+				if (src_sz >= 2128u)
+					memcpy(&dis_gin, src + 2120u, 4);
+				memcpy(dst + 2120u, &dis_gin, 4);
+			}
 			return true;
 		}
 		if (src_sz >= 2112u && req_sz < 2112u) {
-			/* 580..610 u64 mask @ +2056 -> 570/575 {u8 start, u8 end} @ +2052 */
+			/* 580..621 u64 mask @ +2056 -> 570/575 {u8 start, u8 end} @ +2052 */
 			u32 c;
 
 			for (c = 0; c < 7u; c++) {
@@ -6786,6 +7025,30 @@ static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
 			}
 			return true;
 		}
+	}
+
+	if (cmd == TU104_CTRL_FIFO_GET_DEVICE_INFO_TABLE &&
+	    ((src_sz == 3212u && req_sz == 3468u) ||
+	     (src_sz == 3468u && req_sz == 3212u))) {
+		u32 s_ent = (src_sz == 3468u) ? 108u : 100u;
+		u32 d_ent = (req_sz == 3468u) ? 108u : 100u;
+		u32 s_tail = (src_sz == 3468u) ? 72u : 64u;
+		u32 d_tail = (req_sz == 3468u) ? 72u : 64u;
+		u32 nent = 0, i;
+
+		memset(dst, 0, req_sz);
+		memcpy(dst, src, 12u);
+		memcpy(&nent, src + 4u, 4);
+		if (nent > 32u)
+			nent = 32u;
+		for (i = 0; i < nent; i++) {
+			const u8 *sp = src + 12u + i * s_ent;
+			u8 *dp = dst + 12u + i * d_ent;
+
+			memcpy(dp, sp, 64u);             /* engineData[0..15] */
+			memcpy(dp + d_tail, sp + s_tail, 36u); /* pbdmaIds + faultIds + numPbdmas + name */
+		}
+		return true;
 	}
 
 	if (cmd == TU104_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO &&
@@ -6824,9 +7087,16 @@ static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
 				for (k = 0; k < lim; k++) {
 					memcpy(dp + k * d_ent, sp + k * s_ent,
 					       min(s_ent, d_ent));
-					if (d_ent >= 18u && s_ent < 18u)
+					if (d_ent == 18u && s_ent < 18u)
 						memcpy(dp + k * d_ent + 16u,
 						       sp + k * s_ent + 6u, 2);
+					else if (d_ent >= 20u && s_ent < 20u) {
+						u16 zero16 = 0;
+
+						memcpy(dp + k * d_ent + 16u, &zero16, 2);
+						memcpy(dp + k * d_ent + 18u,
+						       sp + k * s_ent + 6u, 2);
+					}
 				}
 				memcpy(dp + d_per - 4u, &num_sm, 2);
 				memcpy(dp + d_per - 2u, &num_tpc, 2);
@@ -6892,14 +7162,14 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 
 	if (gsp_rm_gb10b_ctrl_should_forward(req.cmd,
 					     ctx->vgpu && ctx->vgpu->is_gb10b) &&
-	    req.paramsSize <= 80000u)
+	    req.paramsSize <= 100000u)
 		snap = kzalloc(sizeof(*snap), GFP_KERNEL);
 
 	if (snap &&
 	    !gsp_phys_backend_static_get(snap) &&
 	    snap->h_internal_client && snap->h_internal_device &&
 	    snap->h_internal_subdevice) {
-		u32 try_sizes[6];
+		u32 try_sizes[8];
 		u32 n_tries = 0, ti;
 		void *rsp = NULL;
 		u32 rsp_len = 0;
@@ -6916,7 +7186,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 		try_sizes[n_tries++] = req.paramsSize;
 		if (req.cmd == TU104_CTRL_STATIC_KGR_GET_GLOBAL_SM_ORDER) {
 			static const u32 kgr_sm_alts[] = {
-				34592u, 30752u, 26912u, 23072u, 73760u
+				34592u, 30752u, 26912u, 23072u, 73760u, 81952u
 			};
 			for (ti = 0; ti < ARRAY_SIZE(kgr_sm_alts) &&
 				     n_tries < ARRAY_SIZE(try_sizes); ti++)
@@ -6925,7 +7195,13 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 		} else if (req.cmd == TU104_CTRL_STATIC_KGR_GET_INFO) {
 			try_sizes[n_tries++] = (req.paramsSize == 3712u) ? 4032u : 3712u;
 		} else if (req.cmd == TU104_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE) {
-			try_sizes[n_tries++] = (req.paramsSize >= 2112u) ? 2068u : 2112u;
+			static const u32 intr_alts[] = { 2112u, 2128u, 2068u };
+			for (ti = 0; ti < ARRAY_SIZE(intr_alts) &&
+				     n_tries < ARRAY_SIZE(try_sizes); ti++)
+				if (intr_alts[ti] != req.paramsSize)
+					try_sizes[n_tries++] = intr_alts[ti];
+		} else if (req.cmd == TU104_CTRL_FIFO_GET_DEVICE_INFO_TABLE) {
+			try_sizes[n_tries++] = (req.paramsSize == 3468u) ? 3212u : 3468u;
 		} else if (req.cmd == TU104_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO) {
 			try_sizes[n_tries++] = (req.paramsSize == 32u) ? 36u : 32u;
 		}
@@ -6982,6 +7258,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 				} else {
 					u32 out_ps = (st == 0 && ps != req.paramsSize &&
 						      (req.cmd == TU104_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE ||
+						       req.cmd == TU104_CTRL_FIFO_GET_DEVICE_INFO_TABLE ||
 						       req.cmd == TU104_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO ||
 						       req.cmd == TU104_CTRL_STATIC_KGR_GET_GLOBAL_SM_ORDER ||
 						       req.cmd == TU104_CTRL_STATIC_KGR_GET_INFO)) ?
@@ -9369,6 +9646,327 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem)
 	}
 }
 
+/* ============================================================
+ * OpenRM 620+ GMCAPI + NVKV handler (NVDM_TYPE_GMCAPI = 0x26)
+ * ============================================================ */
+
+struct gsp_nvkv_enc {
+	u64 *words;
+	u32 pos;
+	u32 cap;
+};
+
+static void nvkv_put_imm32(struct gsp_nvkv_enc *e, u16 idx, u16 key, u32 val)
+{
+	if (e->pos >= e->cap)
+		return;
+	e->words[e->pos++] = ((u64)val << 32) | (0ULL << 28) |
+			     ((u64)(idx & 0xfffu) << 16) | (u64)key;
+}
+
+static void nvkv_put_u64(struct gsp_nvkv_enc *e, u16 idx, u16 key, u64 val)
+{
+	if (e->pos + 2u > e->cap)
+		return;
+	e->words[e->pos++] = (1ULL << 32) | (2ULL << 28) |
+			     ((u64)(idx & 0xfffu) << 16) | (u64)key;
+	e->words[e->pos++] = val;
+}
+
+static void nvkv_put_array8(struct gsp_nvkv_enc *e, u16 idx, u16 key,
+			    const void *src, u32 len)
+{
+	u32 n64 = DIV_ROUND_UP(len, 8u);
+
+	if (!len || e->pos + 1u + n64 > e->cap)
+		return;
+	e->words[e->pos++] = ((u64)len << 32) | (3ULL << 28) |
+			     ((u64)(idx & 0xfffu) << 16) | (u64)key;
+	memset(&e->words[e->pos], 0, (size_t)n64 * 8u);
+	memcpy(&e->words[e->pos], src, len);
+	e->pos += n64;
+}
+
+static void nvkv_put_array64(struct gsp_nvkv_enc *e, u16 idx, u16 key,
+			     const u64 *vals, u32 cnt)
+{
+	if (!cnt || e->pos + 1u + cnt > e->cap)
+		return;
+	e->words[e->pos++] = ((u64)cnt << 32) | (5ULL << 28) |
+			     ((u64)(idx & 0xfffu) << 16) | (u64)key;
+	memcpy(&e->words[e->pos], vals, (size_t)cnt * 8u);
+	e->pos += cnt;
+}
+
+/* Scan NVKV-encoded GspSystemInfo (GMCAPI_CMD_GSP_INIT request) for OS type. */
+static void gsp_rm_gmcapi_scan_sysinfo(struct gsp_emu_context *ctx,
+				       const u8 *data, u32 len)
+{
+	u32 n = len / 8u, i = 0;
+
+	while (i < n) {
+		u64 w = 0;
+		u16 key;
+		u32 op, cnt;
+
+		memcpy(&w, data + i * 8u, 8);
+		i++;
+		key = (u16)(w & 0xffffu);
+		op  = (u32)((w >> 28) & 0xfu);
+		cnt = (u32)(w >> 32);
+
+		if (op == 0u) { /* IMM32 */
+			if (key == 0x0071u && cnt == 2u && ctx->vgpu &&
+			    !ctx->vgpu->is_wddm_guest) {
+				ctx->vgpu->is_wddm_guest = true;
+				nv_vgpu_info(ctx->vgpu,
+					     "vgsp-rm: WDDM guest detected via GMCAPI_CMD_GSP_INIT (HOST_OS_TYPE=WINDOWS)");
+			}
+		} else if (op == 1u || op == 4u) { /* SEQ32 / ARRAY32 */
+			u32 skip = DIV_ROUND_UP(cnt * 4u, 8u);
+			if (i + skip > n)
+				break;
+			i += skip;
+		} else if (op == 2u || op == 5u) { /* SEQ64 / ARRAY64 */
+			if (i + cnt > n)
+				break;
+			i += cnt;
+		} else if (op == 3u) { /* ARRAY8 */
+			u32 skip = DIV_ROUND_UP(cnt, 8u);
+			if (i + skip > n)
+				break;
+			i += skip;
+		} else {
+			break;
+		}
+	}
+}
+
+/* Encode a 610-layout GspStaticConfigInfo buffer into R620+ NVGMC_SC NVKV. */
+static u32 gsp_rm_encode_sci_nvkv(struct gsp_emu_context *ctx,
+				  const u8 *sci,
+				  const struct gsp_sci_layout *l,
+				  u64 *out_words, u32 max_words)
+{
+	struct gsp_nvkv_enc e = { .words = out_words, .pos = 0, .cap = max_words };
+	u64 fb_len = 0, bar1_pde = 0, bar2_pde = 0, non_wpr = 0, frts = 0;
+	u64 sriov_b0 = 0, sriov_b1 = 0, sriov_b2 = 0, branding = 0, misc = 0;
+	u64 eng_masks[20] = { 0 };
+	u32 v32 = 0, num_reg = 0, i;
+	bool is_gb10b = ctx->vgpu && ctx->vgpu->is_gb10b;
+	const char *name = (const char *)(sci + l->off_gpuNameString);
+	const char *sname = (const char *)(sci + l->off_gpuShortNameString);
+	size_t nlen = strnlen(name, 63), snlen = strnlen(sname, 63);
+
+	/* Strings & GID */
+	if (nlen)
+		nvkv_put_array8(&e, 0, 0x2000u, name, (u32)nlen + 1u);
+	if (snlen)
+		nvkv_put_array8(&e, 0, 0x2001u, sname, (u32)snlen + 1u);
+	nvkv_put_array8(&e, 0, 0x2002u, sci + l->off_gidInfo + 12u, 16u);
+
+	/* SKU info (NV2080_CTRL_BIOS_GET_SKU_INFO_PARAMS, 48 B):
+	 *   BoardID@0(4), chipSKU@4(9), chipSKUMod@13(5), skuConfigVersion@20(4),
+	 *   project@24(5), projectSKU@29(5), CDP@34(6), projectSKUMod@40(2),
+	 *   businessCycle@44(4). */
+	memcpy(&v32, sci + l->off_SKUInfo + 0, 4);
+	nvkv_put_imm32(&e, 0, 0x0001u, v32);
+	nvkv_put_array8(&e, 0, 0x2003u, sci + l->off_SKUInfo + 4,  9u);
+	nvkv_put_array8(&e, 0, 0x2004u, sci + l->off_SKUInfo + 13, 5u);
+	memcpy(&v32, sci + l->off_SKUInfo + 20, 4);
+	nvkv_put_imm32(&e, 0, 0x0002u, v32);
+	nvkv_put_array8(&e, 0, 0x2005u, sci + l->off_SKUInfo + 24, 5u);
+	nvkv_put_array8(&e, 0, 0x2006u, sci + l->off_SKUInfo + 29, 5u);
+	nvkv_put_array8(&e, 0, 0x2008u, sci + l->off_SKUInfo + 34, 6u);
+	nvkv_put_array8(&e, 0, 0x2007u, sci + l->off_SKUInfo + 40, 2u);
+	memcpy(&v32, sci + l->off_SKUInfo + 44, 4);
+	nvkv_put_imm32(&e, 0, 0x0003u, v32);
+
+	/* Internal RM handles */
+	memcpy(&v32, sci + l->off_hInternalClient, 4);
+	nvkv_put_imm32(&e, 0, 0x0FF0u, v32);
+	memcpy(&v32, sci + l->off_hInternalDevice, 4);
+	nvkv_put_imm32(&e, 0, 0x0FF1u, v32);
+	memcpy(&v32, sci + l->off_hInternalSubdevice, 4);
+	nvkv_put_imm32(&e, 0, 0x0FF2u, v32);
+
+	/* FB regions (count MUST precede indexed region entries) */
+	memcpy(&num_reg, sci + l->off_fbRegionInfoParams, 4);
+	if (num_reg > 16u)
+		num_reg = 16u;
+	nvkv_put_imm32(&e, 0, 0x0010u, num_reg);
+	for (i = 0; i < num_reg; i++) {
+		const u8 *r = sci + l->off_fbRegionInfoParams + 8u +
+			      i * l->fb_region_stride;
+		u64 base = 0, limit = 0, rsvd = 0;
+		u32 perf = 0, rflags = 0;
+
+		memcpy(&base,  r + 0,  8);
+		memcpy(&limit, r + 8,  8);
+		memcpy(&rsvd,  r + 16, 8);
+		memcpy(&perf,  r + 24, 4);
+		if (r[28]) rflags |= BIT(0); /* supportCompressed */
+		if (r[29]) rflags |= BIT(1); /* supportISO */
+		if (r[30]) rflags |= BIT(2); /* bProtected */
+		nvkv_put_u64(&e, (u16)i, 0x1011u, base);
+		nvkv_put_u64(&e, (u16)i, 0x1012u, limit);
+		nvkv_put_u64(&e, (u16)i, 0x1013u, rsvd);
+		nvkv_put_imm32(&e, (u16)i, 0x0011u, perf);
+		nvkv_put_imm32(&e, (u16)i, 0x0012u, rflags);
+	}
+
+	/* Memory, BAR PDE bases, WPR layout, SR-IOV, VBIOS */
+	memcpy(&fb_len, sci + l->off_fb_length, 8);
+	nvkv_put_u64(&e, 0, 0x1010u, fb_len);
+	memcpy(&bar1_pde, sci + l->off_bar1PdeBase, 8);
+	memcpy(&bar2_pde, sci + l->off_bar2PdeBase, 8);
+	nvkv_put_u64(&e, 0, 0x1020u, bar1_pde);
+	nvkv_put_u64(&e, 0, 0x1021u, bar2_pde);
+	memcpy(&non_wpr, sci + l->off_fwWprLayoutOffset, 8);
+	memcpy(&frts, sci + l->off_fwWprLayoutOffset + 8, 8);
+	nvkv_put_u64(&e, 0, 0x1080u, non_wpr);
+	nvkv_put_u64(&e, 0, 0x1081u, frts);
+
+	memcpy(&v32, sci + l->off_sriovMaxGfid, 4);
+	nvkv_put_imm32(&e, 0, 0x0200u, v32);
+	memcpy(&sriov_b0, sci + l->off_sriovCaps + 16, 8);
+	memcpy(&sriov_b1, sci + l->off_sriovCaps + 24, 8);
+	memcpy(&sriov_b2, sci + l->off_sriovCaps + 32, 8);
+	nvkv_put_u64(&e, 0, 0x1200u, sriov_b0);
+	nvkv_put_u64(&e, 0, 0x1201u, sriov_b1);
+	nvkv_put_u64(&e, 0, 0x1202u, sriov_b2);
+
+	if (sci[l->off_bVbiosValid]) {
+		memcpy(&v32, sci + l->off_vbiosSubVendor, 4);
+		nvkv_put_imm32(&e, 0, 0x0050u, v32);
+		memcpy(&v32, sci + l->off_vbiosSubDevice, 4);
+		nvkv_put_imm32(&e, 0, 0x0051u, v32);
+	}
+
+	/* Branding & Misc feature bitmasks */
+	if (sci[l->off_bIsMobile])
+		branding |= BIT_ULL(6);
+	nvkv_put_u64(&e, 0, 0x1000u, branding);
+
+	if (sci[l->off_poisonFuseEnabled])
+		misc |= BIT_ULL(9);
+	if (is_gb10b) {
+		misc |= BIT_ULL(1);  /* bSelfHosted */
+		misc |= BIT_ULL(7);  /* bSplitVasBetweenServerClientRm */
+		misc |= BIT_ULL(10); /* bSysL2CacheCoherent */
+	} else {
+		misc |= BIT_ULL(7);  /* bSplitVasBetweenServerClientRm */
+	}
+	nvkv_put_u64(&e, 0, 0x1001u, misc);
+
+	/* Engine capability masks (indexed by NVGMC_ENGINE_TYPE 0..19) */
+	eng_masks[1]  = 0x1ULL;                    /* GR0 */
+	eng_masks[2]  = is_gb10b ? 0x3ffULL : 0x1fULL; /* COPY (CE0..4 / CE0..9) */
+	eng_masks[3]  = 0x1ULL;                    /* NVDEC0 */
+	eng_masks[4]  = 0x1ULL;                    /* NVENC0 */
+	eng_masks[9]  = 0x1ULL;                    /* SW */
+	eng_masks[13] = 0x1ULL;                    /* SEC2 */
+	eng_masks[14] = 0x1ULL;                    /* HOST */
+	nvkv_put_array64(&e, 0, 0x1100u, eng_masks, ARRAY_SIZE(eng_masks));
+
+	/* VGX RPC IP version: major=0x30 (48), minor=0x0C (12) -> 0x300C0000 */
+	nvkv_put_imm32(&e, 0, 0x0210u, 0x300C0000u);
+
+	return e.pos * 8u;
+}
+
+static void gsp_rm_handle_gmcapi(struct gsp_emu_context *ctx,
+				 const u8 *gmc_buf, u32 gmc_len)
+{
+	struct gsp_rm_emu *rm = ctx->rm_emu;
+	u32 raw_cmd = 0, cmd_id, payload_sz = 0, max_rsp = 0;
+	u64 seq = 0;
+
+	if (gmc_len < GSPRM_GMCAPI_HDR_SIZE)
+		return;
+	memcpy(&raw_cmd,    gmc_buf + 0,  4);
+	memcpy(&payload_sz, gmc_buf + 4,  4);
+	memcpy(&seq,        gmc_buf + 8,  8);
+	memcpy(&max_rsp,    gmc_buf + 16, 4);
+	cmd_id = raw_cmd & 0x00ffffffu;
+	rm->rpcs_seen++;
+
+	if (cmd_id == GSPRM_GMCAPI_CMD_GSP_INIT) {
+		const struct gsp_sci_layout *lay610 = gsp_sci_layout_for_size(1600u);
+		u8 *sci;
+		u64 *kv;
+		u32 kv_bytes = 0;
+		bool got_live = false;
+
+		if (payload_sz && GSPRM_GMCAPI_HDR_SIZE + payload_sz <= gmc_len)
+			gsp_rm_gmcapi_scan_sysinfo(ctx,
+						   gmc_buf + GSPRM_GMCAPI_HDR_SIZE,
+						   payload_sz);
+
+		sci = kzalloc(lay610->total_size, GFP_KERNEL);
+		kv = kvzalloc(8192u, GFP_KERNEL);
+		if (!sci || !kv) {
+			kfree(sci);
+			kvfree(kv);
+			return;
+		}
+		if (ctx->vgpu &&
+		    (ctx->vgpu->is_gb10b ||
+		     ctx->vgpu->arch == VGSP_ARCH_GA102 ||
+		     ctx->vgpu->arch == VGSP_ARCH_GB202)) {
+			struct gsp_phys_backend_static_config *snap =
+				kzalloc(sizeof(*snap), GFP_KERNEL);
+			int sret = snap ? gsp_phys_backend_static_wait(snap, 5000) : -ENOMEM;
+
+			if (!sret && snap && snap->raw_sci_len >= 1592u &&
+			    gsp_rm_translate_static_info(snap->raw_sci,
+							 snap->raw_sci_len,
+							 sci, lay610)) {
+				if (!ctx->vgpu->is_gb10b)
+					gsp_rm_patch_slice_static_info_layout(
+						sci, lay610,
+						nv_vgpu_fb_emul_size(ctx->vgpu));
+				got_live = true;
+			}
+			kfree(snap);
+		}
+		if (!got_live) {
+			u64 fb_sz = nv_vgpu_fb_emul_size(ctx->vgpu);
+
+			gsp_rm_build_static_info_layout(sci, lay610, fb_sz);
+			gsp_rm_apply_static_overlay_layout(ctx, sci, lay610);
+		}
+		kv_bytes = gsp_rm_encode_sci_nvkv(ctx, sci, lay610, kv, 8192u / 8u);
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-rm: GMCAPI_CMD_GSP_INIT seq=%llu in=%u -> NVKV %u bytes (live=%d wddm=%d)",
+			     seq, payload_sz, kv_bytes, got_live,
+			     ctx->vgpu ? ctx->vgpu->is_wddm_guest : 0);
+		if (!gsp_rm_send_gmcapi(ctx, cmd_id, seq, 0, kv, kv_bytes))
+			rm->rpcs_replied++;
+		kfree(sci);
+		kvfree(kv);
+		return;
+	}
+
+	if (cmd_id == GSPRM_GMCAPI_CMD_GSP_SUSPEND) {
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-rm: GMCAPI_CMD_GSP_SUSPEND seq=%llu (fire-and-forget)",
+			     seq);
+		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202)
+			gsp_emu_clear_boot_state(ctx, "GB202 GMCAPI_CMD_GSP_SUSPEND");
+		else
+			gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_MAILBOX0,
+					       0x80000000u);
+		return;
+	}
+
+	nv_vgpu_info(ctx->vgpu,
+		     "vgsp-rm: GMCAPI cmd=0x%08x seq=%llu in=%u max_rsp=%u -> generic OK",
+		     cmd_id, seq, payload_sz, max_rsp);
+	if (!gsp_rm_send_gmcapi(ctx, cmd_id, seq, 0, NULL, 0))
+		rm->rpcs_replied++;
+}
+
 /*
  * Poll the command queue TX writePtr; consume and handle new records.
  * A record spans elemCount consecutive queue elements.
@@ -9456,32 +10054,46 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
 	struct gsprm_msgq_tx_header tx;
+	u32 write_ptr;
 	bool handled = false;
 	int ret;
 
-	ret = gsp_rm_read_cmd_hdr(ctx, &tx);
-	if (ret) {
-		/* VM may be gone or device closed; stay quiet, retry later */
-		return false;
+	if (rm->elem_is_mctp_v2) {
+		write_ptr = gsp_emu_shadow_read32(ctx, 0x110c00u);
+		if (rm->cmd_read == write_ptr)
+			return false;
+		if ((u32)(write_ptr - rm->cmd_read) > rm->cmd_msgcount) {
+			nv_vgpu_warn(ctx->vgpu, "vgsp-rm: insane v2 cmd QUEUE_HEAD %u vs read %u (mc=%u), GSP boot declared dead",
+				     write_ptr, rm->cmd_read, rm->cmd_msgcount);
+			gsp_emu_clear_boot_state(ctx, "stale GSP-RM v2 queue header");
+			gsp_rm_emu_reset(ctx);
+			return false;
+		}
+	} else {
+		ret = gsp_rm_read_cmd_hdr(ctx, &tx);
+		if (ret) {
+			/* VM may be gone or device closed; stay quiet, retry later */
+			return false;
+		}
+
+		/* A healthy driver ALWAYS has writePtr < msgCount. Anything else
+		 * means the queue header is garbage (buffer freed on unload/crash
+		 * without an observable GSP shutdown) - declare the emulated GSP
+		 * dead so the next probe's WPR2-up check passes and it re-boots. */
+		if (tx.writePtr >= rm->cmd_msgcount) {
+			nv_vgpu_warn(ctx->vgpu, "vgsp-rm: insane cmd writePtr %u (msgCount=%u), GSP boot declared dead",
+				     tx.writePtr, rm->cmd_msgcount);
+			gsp_emu_clear_boot_state(ctx, "stale GSP-RM queue header");
+			gsp_rm_emu_reset(ctx);
+			return false;
+		}
+		write_ptr = tx.writePtr;
+		if (rm->cmd_read == write_ptr)
+			return false;
 	}
 
-	/* A healthy driver ALWAYS has writePtr < msgCount. Anything else
-	 * means the queue header is garbage (buffer freed on unload/crash
-	 * without an observable GSP shutdown) - declare the emulated GSP
-	 * dead so the next probe's WPR2-up check passes and it re-boots. */
-	if (tx.writePtr >= rm->cmd_msgcount) {
-		nv_vgpu_warn(ctx->vgpu, "vgsp-rm: insane cmd writePtr %u (msgCount=%u), GSP boot declared dead",
-			     tx.writePtr, rm->cmd_msgcount);
-		gsp_emu_clear_boot_state(ctx, "stale GSP-RM queue header");
-		gsp_rm_emu_reset(ctx);
-		return false;
-	}
-
-	if (rm->cmd_read == tx.writePtr)
-		return false;
-
-	/* Consume records until we catch up with the (wrapped) writePtr */
-	while (rm->cmd_read != tx.writePtr) {
+	/* Consume records until we catch up with write_ptr */
+	while (rm->cmd_read != write_ptr) {
 		u8 *elem, *full_elem = NULL;
 		u64 elem_off = rm->cmd_off + rm->entry_off +
 			       (u64)(rm->cmd_read % rm->cmd_msgcount) * GSPRM_QUEUE_ELEMENT_SIZE;
@@ -9496,6 +10108,63 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 		if (ret) {
 			kfree(elem);
 			return handled;
+		}
+
+		if (rm->elem_is_mctp_v2) {
+			u32 mctp_magic = 0, mctp_psz = 0, nvdm_hdr = 0, nvdm_psz = 0;
+			u8 nvdm_type;
+
+			memcpy(&mctp_magic, elem + 0x00, 4);
+			memcpy(&mctp_psz,   elem + 0x04, 4);
+			memcpy(&nvdm_hdr,   elem + 0x0c, 4);
+			memcpy(&nvdm_psz,   elem + 0x10, 4);
+			nvdm_type = (u8)((nvdm_hdr >> 24) & 0xffu);
+			elem_count = (mctp_magic == GSPRM_MCTP_MAGIC &&
+				      mctp_psz >= ehdr &&
+				      mctp_psz <= 16u * GSPRM_QUEUE_ELEMENT_SIZE) ?
+				     DIV_ROUND_UP(mctp_psz, GSPRM_QUEUE_ELEMENT_SIZE) : 0u;
+			if (elem_count == 0 || elem_count > rm->cmd_msgcount) {
+				if (gsp_sema_dbg)
+					pr_info_ratelimited("vgsp-rm: garbage MCTP v2 elem idx=%u magic=0x%x psz=%u\n",
+							    rm->cmd_read, mctp_magic, mctp_psz);
+				kfree(elem);
+				return handled;
+			}
+			if (elem_count > 1u && elem_count <= 16u) {
+				u32 ei;
+
+				full_elem = kvzalloc(elem_count * GSPRM_QUEUE_ELEMENT_SIZE,
+						     GFP_KERNEL);
+				if (full_elem) {
+					memcpy(full_elem, elem, GSPRM_QUEUE_ELEMENT_SIZE);
+					for (ei = 1u; ei < elem_count; ei++) {
+						u32 s = (rm->cmd_read + ei) % rm->cmd_msgcount;
+						u64 soff = rm->cmd_off + rm->entry_off +
+							   (u64)s * GSPRM_QUEUE_ELEMENT_SIZE;
+						if (gsp_rm_read_buf(ctx, soff,
+								    full_elem + ei * GSPRM_QUEUE_ELEMENT_SIZE,
+								    GSPRM_QUEUE_ELEMENT_SIZE)) {
+							kvfree(full_elem);
+							full_elem = NULL;
+							break;
+						}
+					}
+				}
+			}
+			if (nvdm_type == GSPRM_NVDM_TYPE_GMCAPI) {
+				const u8 *src = full_elem ? full_elem : elem;
+				u32 max_p = elem_count * GSPRM_QUEUE_ELEMENT_SIZE - ehdr;
+
+				gsp_rm_handle_gmcapi(ctx, src + ehdr,
+						     min(nvdm_psz, max_p));
+			} else {
+				gsp_rm_handle_element(ctx, full_elem ? full_elem : elem);
+			}
+			kvfree(full_elem);
+			kfree(elem);
+			handled = true;
+			rm->cmd_read += elem_count;
+			continue;
 		}
 
 		hdr = (const struct gsprm_rpc_header *)(elem + ehdr);
@@ -9572,10 +10241,14 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 		rm->cmd_read = (rm->cmd_read + elem_count) % rm->cmd_msgcount;
 	}
 
-	/* Publish our command-queue read position into the status queue RX
-	 * header (MSGQ_FLAGS_SWAP_RX: read pointers live in the peer's queue). */
-	gsp_rm_write_buf(ctx, rm->stat_off + 0x20,
-			 &rm->cmd_read, sizeof(rm->cmd_read));
+	/* Publish our command-queue read position:
+	 *   - MSGQ v2.0 (R620+): monotonic counter in NV_PGSP_QUEUE_TAIL(0) (0x110c04)
+	 *   - MSGQ v0 (570..610): wrapped slot in status queue RX header (+0x20) */
+	if (rm->elem_is_mctp_v2)
+		gsp_emu_shadow_write32(ctx, 0x110c04u, rm->cmd_read);
+	else
+		gsp_rm_write_buf(ctx, rm->stat_off + 0x20,
+				 &rm->cmd_read, sizeof(rm->cmd_read));
 	return handled;
 }
 
@@ -9685,6 +10358,7 @@ void gsp_rm_emu_reset(struct gsp_emu_context *ctx)
 	rm->init_done_sent = false;
 	rm->elem_hdr_size = 0;
 	rm->elem_is_mctp = false;
+	rm->elem_is_mctp_v2 = false;
 	rm->guest_ctrl_hdr_size = 0;
 	rm->guest_sci_size = 0;
 	rm->cont_seq_inc = false;
@@ -9744,6 +10418,14 @@ static void gsp_rm_emu_start_with_gpa(struct gsp_emu_context *ctx,
 	rm->parsed = true;
 	rm->active = true;
 	rm->gb10b_carveout_queries = 0;
+
+	if (rm->elem_is_mctp_v2) {
+		/* OpenRM 620+ drives init via GMCAPI_CMD_GSP_INIT once the status
+		 * queue is linked; do not emit a legacy GSP_INIT_DONE event. */
+		rm->init_done_sent = true;
+		nv_vgpu_info(ctx->vgpu, "vgsp-rm: status queue linked (R620+ GMCAPI/MCTP v2 loop active)");
+		return;
+	}
 
 	/* Emit GSP_INIT_DONE (function 0x1001, sequence 0, init_done_v17_00) */
 	ret = gsp_rm_send(ctx, GSPRM_RPC_EVENT_GSP_INIT_DONE, 0, 0,
