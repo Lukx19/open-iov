@@ -42,10 +42,10 @@ help:
 	@echo "  firmware-check - Verify GSP firmware exists"
 	@echo ""
 
-# Kernel module build
+# Kernel module build (firmware is loaded from /lib/firmware/nvidia/ at runtime)
 kernel: $(KERNEL_MODULE_SRC)
 
-$(KERNEL_MODULE_SRC): firmware-check
+$(KERNEL_MODULE_SRC):
 	$(MAKE) -C $(KERNEL_DIR)
 
 # Userspace library build

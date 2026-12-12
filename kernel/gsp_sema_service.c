@@ -3870,7 +3870,7 @@ static u32 svc_cand_ovw_log;	/* C9: candidate overwrite witness */
 static u32 svc_gr_push_dump;	/* SESSION 127: bounded capture tail dump
 				 * (sema_dbg only, 4 per boot) */
 static u32 svc_inline_recs_log;	/* C10: inline-recs digest witness */
-static u32 svc_gr_await_log;	/* r351: launch-held-for-trust witness */
+static u32 svc_gr_await_log __maybe_unused;	/* r351: launch-held-for-trust witness */
 static u32 svc_gr_retry_log;	/* r351: retry-forward/proceed witness */
 static bool svc_hold_bypass(void);	/* r563: stall self-heal forward decl */
 
@@ -12478,7 +12478,7 @@ static u32 svc_gl_vs_call[5];
 static u8 svc_gl_vs_call_ok;
 static u32 svc_gl_vs_call_log;
 
-bool gsp_sema_gl_vs_call(u32 out[3])
+bool gsp_sema_gl_vs_call(u32 out[5])
 {
 	if (!out || !READ_ONCE(svc_gl_vs_call_ok))
 		return false;
@@ -12997,7 +12997,7 @@ static struct {
 	u64 hash;
 } svc_gl_cap_hist[SVC_GL_CAP_HIST];
 static u32 svc_gl_cap_next;
-static u32 svc_gl_cap_seen_log;
+static u32 svc_gl_cap_seen_log __maybe_unused;
 
 static bool svc_gl_cap_seen(u64 push_va, u64 hash)
 {
@@ -17207,7 +17207,7 @@ static void svc_gl_flush(struct nv_vgpu_device *vgpu,
 	 * (the GL program page), else the observed LID payload bounded to its
 	 * own run. r888's blob=64 over-read the 12 B LID run.
 	 */
-	u8 blob[SVC_GR_INLINE_BYTES];
+	static u8 blob[SVC_GR_INLINE_BYTES];
 	u32 blob_n = 0;
 	int blob_rc = -1;
 	bool blob_trusted = false;
@@ -23889,10 +23889,10 @@ static void svc_gr_init_sem_author(struct nv_vgpu_device *vgpu)
 {
 	static unsigned long last;
 	static u32 svc_grinit_push_log;
-	u32 hs[SVC_MAX_CHANNELS];
-	u32 vass[SVC_MAX_CHANNELS];
-	u64 cnts[SVC_MAX_CHANNELS];
-	struct svc_channel *chs[SVC_MAX_CHANNELS];
+	static u32 hs[SVC_MAX_CHANNELS];
+	static u32 vass[SVC_MAX_CHANNELS];
+	static u64 cnts[SVC_MAX_CHANNELS];
+	static struct svc_channel *chs[SVC_MAX_CHANNELS];
 	const u64 page = 0x20400fff0ULL & ~(u64)(SEMA_PAGE_SIZE - 1);
 	unsigned long flags;
 	int n = 0, i, k;
@@ -25531,7 +25531,7 @@ static void svc_mme_census(const u8 *buf, u32 len, u64 push_va, u32 h_object)
 {
 	u32 off = 0;
 	u32 nhit = 0;
-	char line[1600];
+	static char line[1600];
 	int lc = 0;
 
 	if (!READ_ONCE(svc_mme_census_flag) || svc_mme_census_n >= 128)
@@ -26108,7 +26108,7 @@ static void svc_gl_cb_dump_matrix(const u8 *buf, const char *src, u64 pa,
 		src, pa, ap, ssrc, w[0], w[1], w[2], w[3], w[4], w[5],
 		w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14],
 		w[15], svc_gl_cb_matrix_ok(buf));
-	pr_info("vgsp-sema: sema-gl: cb-const src=%s c[0x2a0..0x2a8]=%08x %08x %08x c[0x780..0x7c8]=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x c[0x820..0x828]=%08x %08x %08x c[0x850..0x858]=%08x %08x %08x c[0x870..0x888]=%08x %08x %08x %08x %08x %08x %08x\n",
+	pr_info("vgsp-sema: sema-gl: cb-const src=%s c[0x2a0..0x2a8]=%08x %08x %08x c[0x780..0x7c8]=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x c[0x820..0x828]=%08x %08x %08x c[0x850..0x858]=%08x %08x %08x c[0x870..0x888]=%08x %08x %08x %08x %08x %08x\n",
 		src,
 		get_unaligned_le32(buf + 0x2a0), get_unaligned_le32(buf + 0x2a4),
 		get_unaligned_le32(buf + 0x2a8),
@@ -27172,7 +27172,7 @@ static void svc_gl_cover_log(struct nv_vgpu_device *vgpu, const u8 *buf,
 	const u8 *cbp;
 	u32 cbm[16], cbfirst[8];
 	u32 vbase = 0, vpa = 0, vap = 0, vbase_fb = 0;
-	u32 idx[SVC_GL_COVER_IDX_MAX];
+	static u32 idx[SVC_GL_COVER_IDX_MAX];
 	u32 nidx = 0, i, nsamp, nvert = 0, nwle0 = 0, ninside = 0;
 	u32 nclip = 0, nbad = 0;
 	s64 M[4][4];
@@ -28746,10 +28746,9 @@ int gsp_sema_surf_clean_restore(u64 va, u64 npages)
 			break;
 		changed++;
 	}
-	if (!svc_vas_lookup_h(vgpu, svc_surf_clean_hvas, va, &page, &ap) &&
-	    !svc_read_ap(vgpu, page & ~(u64)(SEMA_PAGE_SIZE - 1),
-			 svc_ap_of(ap), cur, SEMA_PAGE_SIZE))
-		;
+	if (!svc_vas_lookup_h(vgpu, svc_surf_clean_hvas, va, &page, &ap))
+		(void)svc_read_ap(vgpu, page & ~(u64)(SEMA_PAGE_SIZE - 1),
+				  svc_ap_of(ap), cur, SEMA_PAGE_SIZE);
 	if (svc_surf_clean_restore_log < 16u) {
 		svc_surf_clean_restore_log++;
 		pr_info("SURF-CLEAN-RESTORE va=0x%llx pages=%llu changed=%u before8=%08x %08x after8=%08x %08x (screen code-heap quarantine)\n",
@@ -36905,9 +36904,9 @@ static bool svc_fb_userd_pristine_scan(struct nv_vgpu_device *vgpu,
 	 * handle order, so first-hit assignment handed the highest channel
 	 * the lowest page and reversed the whole pool (r37b).
 	 */
-	u64 cand_off[SVC_MAX_CHANNELS];
-	u32 cand_put[SVC_MAX_CHANNELS];
-	u32 cand_get[SVC_MAX_CHANNELS];
+	static u64 cand_off[SVC_MAX_CHANNELS];
+	static u32 cand_put[SVC_MAX_CHANNELS];
+	static u32 cand_get[SVC_MAX_CHANNELS];
 	u32 nc = 0, want;
 
 	if (!base || !ch->gpfifo_entries)
@@ -40472,8 +40471,8 @@ ce_fb_scan:
 		 * here is deliberate: a foreign block must not become the
 		 * write target for GP_GET.
 		 */
-		u64 foreign_userd_pages[SVC_MAX_CHANNELS];
-		u32 foreign_userd_as[SVC_MAX_CHANNELS];
+		static u64 foreign_userd_pages[SVC_MAX_CHANNELS];
+		static u32 foreign_userd_as[SVC_MAX_CHANNELS];
 		unsigned long chflags;
 		u32 foreign_userd_n = 0;
 		u32 oi;
@@ -46186,9 +46185,9 @@ static void svc_gr_ring_autopin(struct nv_vgpu_device *vgpu,
 			bool pool = svc_pool_ring_va(ch->gpfifo_va);
 			int want_cls = ch->engine_type ? SVC_RING_CLASS_CE :
 							SVC_RING_CLASS_GR;
-			u64 c_roff[32], c_off[32], c_delta[32];
-			u64 c_pva[32];
-			u32 c_plen[32], c_put[32], c_get[32];
+			static u64 c_roff[32], c_off[32], c_delta[32];
+			static u64 c_pva[32];
+			static u32 c_plen[32], c_put[32], c_get[32];
 			u32 nc = 0, want = pool ?
 					   svc_pool_ordinal(vgpu, ch) : 0;
 
@@ -46341,8 +46340,8 @@ static void svc_gr_ring_autopin(struct nv_vgpu_device *vgpu,
 			}
 			/* pass 2: ring-entry-shaped pages (below) */
 			{
-			u64 q_roff[32], q_upa[32], q_delta[32], q_pva[32];
-			u32 q_plen[32], q_put[32], q_get[32];
+			static u64 q_roff[32], q_upa[32], q_delta[32], q_pva[32];
+			static u32 q_plen[32], q_put[32], q_get[32];
 			u32 nq = 0;
 
 			for (off = 0; off + 8 <= lim; off += 0x100) {
@@ -49316,7 +49315,7 @@ static bool svc_gr_missre_arm(const struct svc_fwd_rel *rel, u8 nrel)
 		u32 ri;
 
 		svc_gr_missre_exp_n++;
-		pr_warn("vgsp-gr: MISS-RETRY episode expired push=0x%llx h=0x%x tries=%u waited_ms=%lu (falling back to software completion)\n",
+		pr_warn("vgsp-gr: MISS-RETRY episode expired push=0x%llx h=0x%x tries=%u waited_ms=%u (falling back to software completion)\n",
 			svc_gr_missre.push_va, svc_gr_missre.h_object,
 			svc_gr_missre.tries,
 			jiffies_to_msecs(now - svc_gr_missre.first_at));
@@ -54045,12 +54044,20 @@ static bool svc_page_nonzero(const u8 *p, size_t n)
 static int svc_gr_sys_backing_walk(struct nv_vgpu_device *vgpu, u64 va,
 				   u64 *gpa_out)
 {
-	struct svc_vaspace local[SVC_LOCAL_VASPACES];
+	struct svc_vaspace *local;
 	unsigned long flags;
-	unsigned long stamps[SVC_LOCAL_VASPACES];
+	unsigned long *stamps;
 	u64 page = va & ~(u64)(SEMA_PAGE_SIZE - 1);
 	u8 tmp[32];
 	int i, n = 0;
+
+	local = kmalloc_array(SVC_LOCAL_VASPACES, sizeof(*local), GFP_KERNEL);
+	stamps = kmalloc_array(SVC_LOCAL_VASPACES, sizeof(*stamps), GFP_KERNEL);
+	if (!local || !stamps) {
+		kfree(local);
+		kfree(stamps);
+		return -ENOMEM;
+	}
 
 	/*
 	 * The channel currently being serviced is the most specific answer;
@@ -54067,6 +54074,8 @@ static int svc_gr_sys_backing_walk(struct nv_vgpu_device *vgpu, u64 va,
 				 sizeof(tmp)) &&
 		    svc_page_nonzero(tmp, sizeof(tmp))) {
 			*gpa_out = pa;
+			kfree(local);
+			kfree(stamps);
 			return 0;
 		}
 	}
@@ -54125,9 +54134,13 @@ static int svc_gr_sys_backing_walk(struct nv_vgpu_device *vgpu, u64 va,
 			if (!svc_page_nonzero(tmp, sizeof(tmp)))
 				continue;
 			*gpa_out = pa;
+			kfree(local);
+			kfree(stamps);
 			return 0;
 		}
 	}
+	kfree(local);
+	kfree(stamps);
 	return -ENOENT;
 }
 
@@ -54155,8 +54168,7 @@ bool gsp_sema_gr_fetch_sys_into(u64 va, u64 fb_pa, u64 *gpa_out)
 	 * receipt shows both sides of the delivery even when the copy itself
 	 * is what the engine later reads.
 	 */
-	if (!svc_read_ap(vgpu, gpa, SVC_APERTURE_SYS, wsys, sizeof(wsys)))
-		;
+	(void)svc_read_ap(vgpu, gpa, SVC_APERTURE_SYS, wsys, sizeof(wsys));
 	for (k = 0; k < 8u; k++)
 		memcpy(&wfb[k], dst + (size_t)k * 4u, 4);
 	if (svc_read_ap(vgpu, gpa, SVC_APERTURE_SYS, dst, SEMA_PAGE_SIZE))
@@ -55398,7 +55410,7 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 		const struct svc_gr_page *pp = &svc_fwd_req.gr_pages[i];
 		u64 hpa = 0;
 		const u8 *page;
-		u8 pbuf[SEMA_PAGE_SIZE];
+		static u8 pbuf[SEMA_PAGE_SIZE];
 		u32 k;
 
 		if (pp->qmd_word != 32u)
@@ -55513,7 +55525,7 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 		const struct svc_gr_page *pp = &svc_fwd_req.gr_pages[i];
 		u64 hpa = 0;
 		const u8 *page;
-		u8 pbuf[SEMA_PAGE_SIZE];
+		static u8 pbuf[SEMA_PAGE_SIZE];
 		u32 k;
 
 		if (pp->qmd_word != 32u || !pp->pa)
@@ -55574,7 +55586,7 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 		const struct svc_gr_page *pp = &svc_fwd_req.gr_pages[i];
 		u64 hpa = 0;
 		const u8 *page;
-		u8 pbuf[SEMA_PAGE_SIZE];
+		static u8 pbuf[SEMA_PAGE_SIZE];
 		u32 k;
 
 		/* SESSION 139: include word 48 (see the r788 finding: the
@@ -56354,7 +56366,7 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 			 * boot's misses were ever printed). A larger buffer
 			 * with a clamped append keeps every registered
 			 * VASpace's walk verdict visible. */
-			char vb[512];
+			static char vb[512];
 			int o = 0;
 
 			svc_gr_src_log++;
@@ -59394,7 +59406,7 @@ static void svc_gr_stale_wedge_check(struct nv_vgpu_device *vgpu,
 	ch->wd_put = put;
 	ch->wd_last_get = ch->last_get;
 	svc.gr_stale_wedge++;
-	pr_warn_ratelimited("vgsp-gr: GR-STALL-stale-wedge h=0x%x va=0x%llx last=%u put=%u get=%u sub=%llu waited_ms=%u action=recover reason=%s\n",
+	pr_warn_ratelimited("vgsp-gr: GR-STALL-stale-wedge h=0x%x va=0x%llx last=%u put=%u get=%u sub=%llu waited_ms=%lu action=recover reason=%s\n",
 			    ch->h_object, ch->gpfifo_va, (u32)ch->last_get,
 			    put, get, ch->submissions, waited, reason);
 }

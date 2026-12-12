@@ -1708,12 +1708,16 @@ static void gsp_disp_run(struct nv_vgpu_device *vgpu, struct gsp_disp_chan *ch,
 
 void gsp_disp_engine_pump(struct nv_vgpu_device *vgpu)
 {
-	struct gsp_disp_chan snap[GSP_DISP_MAX_CHANNELS];
+	struct gsp_disp_chan *snap;
 	unsigned long flags;
 	unsigned long now = jiffies;
 	int n = 0, i;
 
 	if (!gsp_disp_engine || !vgpu)
+		return;
+
+	snap = kmalloc_array(GSP_DISP_MAX_CHANNELS, sizeof(*snap), GFP_KERNEL);
+	if (!snap)
 		return;
 
 	if (READ_ONCE(gsp_disp_dump)) {
@@ -1938,6 +1942,7 @@ bookkeeping:
 		}
 		spin_unlock_irqrestore(&disp.lock, flags);
 	}
+	kfree(snap);
 }
 
 void gsp_disp_engine_vgpu_cleanup(struct nv_vgpu_device *vgpu)

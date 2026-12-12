@@ -69,7 +69,33 @@
  * so the DRAW_IAB call (slot 34) runs deterministically on every boot
  * (the full-capture profile becomes a per-boot lottery otherwise).
  */
+#if __has_include("golden-mme-tu104.h")
 #include "golden-mme-tu104.h"
+#else
+/*
+ * Fallback stub when the optional local TU104 MME slot library header is not
+ * present (fresh clone / GA102 / GB202 / GB10B hosts). No slots are marked
+ * GMME_F_PRESENT, so gsp_phys_gr_golden_slot() cleanly returns NULL.
+ */
+#define GOLDEN_MME_TU104_MAGIC   0x314d4d47u
+#define GOLDEN_MME_TU104_VERSION 1u
+#define GOLDEN_MME_TU104_SLOTS   64u
+#define GOLDEN_MME_TU104_WORDS   1u
+#define GOLDEN_MME_TU104_INSTR   0u
+#define GMME_F_PRESENT           0x1u
+#define GMME_F_DRIVER            0x2u
+#define GMME_F_LIVE_VARIANT      0x4u
+#define GMME_F_GEFORCE           0x8u
+struct golden_mme_tu104_slot {
+	u32 entry;
+	u32 words;
+	u32 off;
+	u32 flags;
+};
+static const u32 golden_mme_tu104_words[GOLDEN_MME_TU104_WORDS] = { 0 };
+static const struct golden_mme_tu104_slot golden_mme_tu104_sa[GOLDEN_MME_TU104_SLOTS] = { { 0 } };
+static const char *const golden_mme_tu104_names[GOLDEN_MME_TU104_SLOTS] = { NULL };
+#endif
 #include "gsp_rm_tu104.h"
 #include "gsp_phys_registry_img_srvctx.h"
 
@@ -9808,11 +9834,6 @@ EXPORT_SYMBOL_GPL(gsp_phys_kgr_snap_get);
  */
 static int gsp_phys_kgr_dump_show(struct seq_file *m, void *v)
 {
-	static const u32 cmds[] = {
-		0x20800a1fu, 0x20800a2au, 0x20800a2cu, 0x20800a2eu,
-		0x20800a30u, 0x20800a32u, 0x20800a34u, 0x20800a3du,
-		0x20800a3fu, 0x20800a48u,
-	};
 	unsigned int i, e, b;
 
 	if (gsp_phys_backend_state() != GSP_PHYS_BACKEND_READY)
@@ -22656,13 +22677,17 @@ MODULE_PARM_DESC(sema_gl_mme_park_body,
 static void gsp_phys_gr_mme_park_wset(u32 w[3], unsigned int hi,
 				      unsigned int lo, u32 v)
 {
-	u64 val = ((u64)w[0] << 64) | ((u64)w[1] << 32) | (u64)w[2];
-	u64 mask = ((1ull << (hi - lo + 1u)) - 1ull) << lo;
+	unsigned int b;
 
-	val = (val & ~mask) | (((u64)v << lo) & mask);
-	w[0] = (u32)(val >> 64);
-	w[1] = (u32)(val >> 32);
-	w[2] = (u32)val;
+	for (b = lo; b <= hi && b < 96u; b++) {
+		unsigned int idx = 2u - (b / 32u);
+		unsigned int bit = b % 32u;
+
+		if ((v >> (b - lo)) & 1u)
+			w[idx] |= BIT(bit);
+		else
+			w[idx] &= ~BIT(bit);
+	}
 }
 
 static u32 gsp_phys_gr_mme_park_body_build(u32 *out, u32 off, u32 mode)
@@ -23131,7 +23156,6 @@ static u64 gsp_phys_gr_mme_pack_cap_hash;
 static u32 gsp_phys_gr_mme_pack_cap_sa[64];
 static u64 gsp_phys_gr_mme_pack_cap_sa_mask;
 static u32 gsp_phys_gr_mme_client_live_gen;
-static u32 gsp_phys_gr_mme_client_regen_log;
 
 /*
  * r1797 REARM-CHANNEL: the post-completion call release (MME-PACK-REARM)
@@ -25376,7 +25400,8 @@ bool gsp_phys_gr_mme_release_fill(struct gsp_phys_gr_submit *out)
 		 */
 		if (READ_ONCE(gsp_phys_rmcall_gr_vs_autobind)) {
 			u32 vcall[5], pre[24], pre_n = 0;
-			u32 base = 0, end = 0, sz = 0x100000u, r = 0;
+			u64 base = 0, end = 0;
+			u32 sz = 0x100000u, r = 0;
 			bool has_pair = false, has_size = false;
 			bool has_call = false, have = false;
 
@@ -25441,7 +25466,7 @@ bool gsp_phys_gr_mme_release_fill(struct gsp_phys_gr_submit *out)
 					(size_t)s->stream_n * 4u);
 				memcpy(s->win, pre, (size_t)pre_n * 4u);
 				out->stream_n = s->stream_n + pre_n;
-				pr_info("vgsp-gr: MME-VS-FILL base=0x%x end=0x%x size=0x%x pre=%u h=0x%x\n",
+				pr_info("vgsp-gr: MME-VS-FILL base=0x%llx end=0x%llx size=0x%x pre=%u h=0x%x\n",
 					base, end, sz, pre_n, s->h_object);
 			}
 		}
@@ -28816,7 +28841,7 @@ static void gsp_phys_gr_mme_lostpack_end(const char *why)
 		return;
 	j = READ_ONCE(gsp_phys_gr_mme_lostpack_j);
 	WRITE_ONCE(gsp_phys_gr_mme_lostpack_on, false);
-	pr_info("vgsp-gr: MME-LOSTPACK end gen=%u reason=%s retired=%u waited_ms=%lu\n",
+	pr_info("vgsp-gr: MME-LOSTPACK end gen=%u reason=%s retired=%u waited_ms=%u\n",
 		READ_ONCE(gsp_phys_gr_mme_lostpack_gen),
 		why ? why : "unspecified",
 		READ_ONCE(gsp_phys_gr_mme_lostpack_n),
@@ -29567,11 +29592,11 @@ MODULE_PARM_DESC(sema_gl_mme_fe_wait_ms,
 	"How long a load-only MME carrier may be busy-deferred waiting for the FE idle witness (0x400504 == 1) before the pack load is suppressed for that generation (clamped 0..30000 ms; default 5000)");
 static u32 gsp_phys_gr_mme_fe_defer_gen;
 static u32 gsp_phys_gr_mme_fe_defer_n;
-static u32 gsp_phys_gr_mme_fe_wait_j;	/* jiffies deadline, 0 = unarmed */
+static unsigned long gsp_phys_gr_mme_fe_wait_j;	/* jiffies deadline, 0 = unarmed */
 static u32 gsp_phys_gr_mme_fe_starve_gen;	/* generation whose load is suppressed */
 static bool gsp_phys_gr_mme_fe_starve_logged;
 
-bool gsp_phys_gr_mme_fe_starved(u32 gen)
+static bool gsp_phys_gr_mme_fe_starved(u32 gen)
 {
 	/*
 	 * r1797: the STARVE marker is an episode, not a per-generation
@@ -31807,12 +31832,12 @@ static u32 gsp_phys_rmcall_build_gr_launch(u32 *pb,
 		 * 0x3800+j*8 and INC/ONEINC runs writing any 0x3800..0x39f8
 		 * method, the .Macro half of each pair).
 		 */
-		u32 sa_ent[64];
+		static u32 sa_ent[64];
 		u64 sa_mask = 0;
-		u32 sa_stub[40];
-		u32 sa_stub_ent[40];
-		u32 sa_cov[40];
-		u32 sa_cov_ent[40];
+		static u32 sa_stub[40];
+		static u32 sa_stub_ent[40];
+		static u32 sa_cov[40];
+		static u32 sa_cov_ent[40];
 		u32 sa_nstub = 0, sa_ncov = 0, sa_block = 0;
 
 		if (gsp_sema_gr_sa_stub_value() && win3d && win3d_n) {
@@ -32368,10 +32393,10 @@ if (gsp_phys_gr_slot_kept(j, sa_mask,
 	if (release && !mme_reload_win)
 		emit_prelude = false;
 
-		*p++ = ((u32)GSP_PHYS_RMCALL_METHOD_IMM << 29) | (1u << 16) |
-		       (0u << 13) |
-		       (GSP_PHYS_RMCALL_GR_SET_OBJECT >> 2);
-		*p++ = GSP_PHYS_RMCALL_CLASS_GR_3D;
+	*p++ = ((u32)GSP_PHYS_RMCALL_METHOD_IMM << 29) | (1u << 16) |
+	       (0u << 13) |
+	       (GSP_PHYS_RMCALL_GR_SET_OBJECT >> 2);
+	*p++ = GSP_PHYS_RMCALL_CLASS_GR_3D;
 		/*
 		 * SESSION 153-CONTINUED-90: SET_SHADER_EXCEPTIONS (0x1528)
 		 * <- 0, the first write of NVIDIA's own Turing 3D channel
@@ -33302,7 +33327,7 @@ if (gsp_phys_gr_slot_kept(j, sa_mask,
 			bool packed = false;
 
 			if (READ_ONCE(gsp_phys_rmcall_gr_mme_prelude_pack)) {
-				u32 sa_ent[64];
+				static u32 sa_ent[64];
 				u64 sa_mask = gsp_sema_mme_sa_get(sa_ent, 64);
 				u32 maxa = 0, r = 0, nruns = 0, npair = 0;
 				u32 need, kk;
@@ -33413,7 +33438,7 @@ if (gsp_phys_gr_slot_kept(j, sa_mask,
 					 * entries added by this loop must not
 					 * influence it.
 					 */
-					u32 cap_ent[64];
+					static u32 cap_ent[64];
 					u64 cap_mask = sa_mask;
 
 					memcpy(cap_ent, sa_ent, sizeof(cap_ent));
@@ -33763,7 +33788,7 @@ if (gsp_phys_gr_slot_kept(j, sa_mask,
 					 * capture, never by the host's own rewrite.
 					 */
 					if (keep_client) {
-						u32 sa_now[64];
+						static u32 sa_now[64];
 						u64 sa_now_mask =
 							gsp_sema_mme_sa_get(sa_now,
 									    64);
@@ -34466,7 +34491,7 @@ if (gsp_phys_gr_slot_kept(j, sa_mask,
 									win3d,
 									win3d_n,
 									&wo) && wo) {
-									u32 sa_ent[64];
+									static u32 sa_ent[64];
 									u64 sa_mask;
 									u32 wi = wo >> 2;
 									u32 s48, s48a = 0;
@@ -34713,7 +34738,7 @@ if (gsp_phys_gr_slot_kept(j, sa_mask,
 				 */
 				if (!gsp_phys_gr_mme_pre_full_dump) {
 					u32 k, sj;
-					u32 sa_ent[64];
+					static u32 sa_ent[64];
 					u64 sa_mask;
 					u32 cov_n = 0;
 
@@ -35410,7 +35435,7 @@ pack_rearm_done:
 				sa_nstub, sa_block, stub_pc, req->h_object,
 				req->push_va);
 			{
-				char sb[192];
+				static char sb[192];
 				u32 k, o = 0;
 
 				sb[0] = '\0';
@@ -35422,7 +35447,7 @@ pack_rearm_done:
 				pr_info("vgsp-gr: MME-SA-STUB list=[%s]\n", sb);
 			}
 			{
-				char sb[192];
+				static char sb[192];
 				u32 k, o = 0;
 
 				sb[0] = '\0';
@@ -35668,7 +35693,7 @@ pack_rearm_done:
 		    READ_ONCE(gsp_phys_rmcall_gr_mme_sa_arm_all) ||
 		    (release &&
 		     READ_ONCE(gsp_phys_rmcall_gr_mme_release_sa_arm))) {
-			u32 sa_ent[64];
+			static u32 sa_ent[64];
 			u64 sa_mask = gsp_sema_mme_sa_get(sa_ent, 64);
 			u32 r = 0, rearm = 0;
 
@@ -35949,7 +35974,7 @@ pack_rearm_done:
 			    gsp_phys_gr_surf_alias_ready()) {
 				u32 w = 0, lim, cn = 0;
 				u32 used = (u32)(p - pb);
-				u32 clr[GSP_PHYS_GR_CLEAR_SAVE_WORDS];
+				static u32 clr[GSP_PHYS_GR_CLEAR_SAVE_WORDS];
 				const u32 *csrc;
 				const char *csname;
 
@@ -36817,7 +36842,7 @@ clear_first_done:
 				    (op == 4u || op == 0u || op == 1u ||
 				     op == 3u || op == 5u) &&
 				    READ_ONCE(gsp_phys_rmcall_gr_mme_draw_exec)) {
-					u32 sa_ent[64];
+					static u32 sa_ent[64];
 					u64 sa_mask = gsp_sema_mme_sa_get(sa_ent, 64);
 					u32 addr = (sa_mask & (1ull << 34)) ?
 						   sa_ent[34] : 0u;
@@ -38922,9 +38947,12 @@ static u32 gsp_phys_gr_fill_bounce(const struct gsp_phys_gr_submit *req,
 		u64 va;
 		u64 hpa;
 		u32 csum;
-	} census[GSP_PHYS_GR_IN_CENSUS];
+	} *census;
 	u32 n_census = 0;
 	u32 di, copied = 0;
+
+	census = kmalloc_array(GSP_PHYS_GR_IN_CENSUS, sizeof(*census),
+			       GFP_KERNEL);
 
 	for (di = 0; di < req->n_data; di++) {
 		u32 bi = gsp_phys_gr_data_bi(req->data[di].reloc_va);
@@ -38956,7 +38984,7 @@ static u32 gsp_phys_gr_fill_bounce(const struct gsp_phys_gr_submit *req,
 		 * add-sum above survives only as the all-zero test). */
 		csum_in[bi] = gsp_phys_gr_fnv1a64(dst, GSP_PHYS_PAGE_SIZE);
 		zero = gsp_phys_gr_page_all_zero(csum, dst);
-		if (!zero && gsp_phys_gr_copywit_enabled()) {
+		if (!zero && census && gsp_phys_gr_copywit_enabled()) {
 			u32 j;
 
 			for (j = 0; j < n_census; j++) {
@@ -38992,6 +39020,7 @@ static u32 gsp_phys_gr_fill_bounce(const struct gsp_phys_gr_submit *req,
 		copied++;
 	}
 	dma_wmb();
+	kfree(census);
 	return copied;
 }
 
@@ -45392,7 +45421,7 @@ static bool gsp_phys_gr_cb_alias_locked(const struct gsp_phys_gr_submit *req,
 	gsp_phys_gr_cb_alias_valid = true;
 	if (gsp_phys_gr_cb_alias_log < 8u) {
 		gsp_phys_gr_cb_alias_log++;
-		pr_info("vgsp-gr: MME-CB-ALIAS va=0x%llx pages=%u -> alias=0x%llx h=0x%x push=0x%llx\n",
+		pr_info("vgsp-gr: MME-CB-ALIAS va=0x%llx pages=%llu -> alias=0x%llx h=0x%x push=0x%llx\n",
 			page_va, map_pages, first_va, req->h_object,
 			req->push_va);
 	}
@@ -47651,7 +47680,7 @@ int gsp_phys_backend_guest_gr_submit(const struct gsp_phys_gr_submit *req,
 					req->h_object, req->push_va,
 					req->push_len, req->raw_words, dn);
 				for (di = 0; di < dn; di += 16u) {
-					char db[160];
+					static char db[160];
 					u32 dj, dofs = 0;
 
 					for (dj = di; dj < di + 16u && dj < dn;
@@ -49255,7 +49284,7 @@ gr_page_unmapped:
 		 */
 		if (READ_ONCE(gsp_phys_rmcall_gr_call_drop) &&
 		    gsp_sema_gr_sa_stub_value()) {
-			u32 sa_ent[64];
+			static u32 sa_ent[64];
 			u64 sa_mask = gsp_sema_mme_sa_get(sa_ent, 64);
 			u64 dmask = 0;
 			u32 ndrop_c = gsp_phys_gr_mme_drop_calls(
@@ -49279,7 +49308,7 @@ gr_page_unmapped:
 		 */
 		if (READ_ONCE(gsp_phys_rmcall_gr_mme_call_census)) {
 			static u32 census_n;
-			u32 sa_ent[64];
+			static u32 sa_ent[64];
 			u64 sa_mask = gsp_sema_mme_sa_get(sa_ent, 64);
 			u32 cr = 0, ccalls = 0;
 
@@ -49376,7 +49405,7 @@ gr_page_unmapped:
 			 * 0x16f0300, all-zero page, 0/300 pages changed).
 			 */
 			bool j1_bound = false;
-			u32 in[128], out[128];
+			static u32 in[128], out[128];
 			u32 nfin = 0, nrun = 0, on = 0, odrop = 0, orel;
 			u32 bi;
 			/*
@@ -49723,7 +49752,7 @@ gr_page_unmapped:
 				const struct gsp_phys_gr_page *gpg2 = NULL;
 				u32 gsoff = gsp_phys_rmcall_gr_sph_gs_addr_value() ?
 					0xe80u : 0x780u;
-				u8 gsw[128];
+				static u8 gsw[128];
 				u32 glen, gpi, gi;
 				bool govl = false;
 
@@ -50830,7 +50859,7 @@ gr_page_unmapped:
 		 */
 		if (READ_ONCE(gsp_phys_rmcall_gr_vs_prelude) && beef_lane &&
 		    stream3d && !release) {
-			u32 vcall[5], vin[16], vout[16];
+			static u32 vcall[5], vin[16], vout[16];
 			u32 von = 0, vodrop = 0, vrel = 0, vn = 0;
 			u32 vrel_exp = 0, voff = 0;
 			u64 vbase = 0, vend = 0;
@@ -50939,7 +50968,7 @@ gr_page_unmapped:
 				READ_ONCE(gsp_phys_rmcall_gr_mme_draw_retry);
 			static u32 draw_iab_done, draw_iab_log, draw_iab_scan_n;
 			u32 budget = READ_ONCE(gsp_phys_rmcall_gr_mme_draw_iab);
-			u32 din[192], dout[192];
+			static u32 din[192], dout[192];
 			u32 dn = 0, don = 0, ddrop = 0, drel = 0, drel_exp = 0;
 			u32 ins = win3d_n, r = 0, call0 = 0, call0span = 0;
 			u32 first_run_end = 0;
@@ -50948,7 +50977,7 @@ gr_page_unmapped:
 			u32 dorder = 0, drt0 = 0, dcb57 = 0, dbindg = 0;
 			u64 drt0_va = 0;
 			u32 drt0_fmt = 0;
-			u32 sa_ent[64];
+			static u32 sa_ent[64];
 			u64 sa_mask, dbase = 0, dsubst = 0;
 			u32 dsz = 0x00100000u, dfmt = 0x1014u;
 			u32 vcall[5], gent = 0, gn = 0, sa_val = 0;
@@ -51948,8 +51977,8 @@ draw_iab_done:
 			} else if (win3d_n +
 				   GSP_PHYS_GR_RT0_BIND_EXT_WORDS + 2u + 8u <=
 				   GSP_PHYS_RMCALL_GR_METHOD_WORDS) {
-				u32 sw[GSP_PHYS_GR_RT0_BIND_EXT_WORDS];
-				u32 out[GSP_PHYS_GR_RT0_BIND_EXT_WORDS + 2u];
+				static u32 sw[GSP_PHYS_GR_RT0_BIND_EXT_WORDS];
+				static u32 out[GSP_PHYS_GR_RT0_BIND_EXT_WORDS + 2u];
 				u32 sn = ttd ? GSP_PHYS_GR_RT0_BIND_EXT_WORDS :
 					       GSP_PHYS_GR_RT0_BIND_WORDS;
 				u32 on = 0, drop = 0, srel;
@@ -52129,7 +52158,7 @@ draw_iab_done:
 				u32 rt0_n = rt0_td ?
 					GSP_PHYS_GR_RT0_BIND_EXT_WORDS :
 					GSP_PHYS_GR_RT0_BIND_WORDS;
-				u32 rt0_words[GSP_PHYS_GR_RT0_BIND_EXT_WORDS];
+				static u32 rt0_words[GSP_PHYS_GR_RT0_BIND_EXT_WORDS];
 
 				if (rt0_td)
 					memcpy(rt0_words, gsp_phys_gr_rt0_bind_ext,
@@ -52223,7 +52252,7 @@ draw_iab_done:
 						     q < 128u;
 						     q += 8u) {
 							u32 k2;
-							char kb[128];
+							static char kb[128];
 							int ko = 0;
 
 							kb[0] = '\0';
@@ -52664,7 +52693,7 @@ draw_iab_done:
 	 * the skedrec param (default on); one long line per launch.
 	 */
 	if (gsp_phys_rmcall_gr_skedrec_value()) {
-		char qb[64 * 9 + 1];
+		static char qb[64 * 9 + 1];
 		int qo = 0;
 
 		for (i = 0; i < GSP_PHYS_GR_QMD_WORDS && qo < (int)sizeof(qb) - 10; i++)
@@ -60878,7 +60907,7 @@ static int gsp_phys_gb10b_golden_init(void)
 	u8 vas_buf[56];
 	struct gsp_phys_rmcall_vas_params *vp = (void *)vas_buf;
 	struct gsp_phys_rmcall_vas_copy_pdes_params *cp = NULL;
-	struct gsp_phys_rmcall_channel_params gch;
+	struct gsp_phys_rmcall_channel_params *gch = NULL;
 	struct gsp_phys_rmcall_promote_params *pp = NULL;
 	struct gsp_phys_hw_pt pd[6];		/* pd4, pd3, pd2, pd1, pd0_srv, pd0_ctx */
 	struct gsp_phys_hw_pt ctx_pt[16];	/* 0x120000000..0x121ffffff */
@@ -60905,7 +60934,8 @@ static int gsp_phys_gb10b_golden_init(void)
 
 	cp = kvzalloc(sizeof(*cp), GFP_KERNEL);
 	pp = kvzalloc(sizeof(*pp), GFP_KERNEL);
-	if (!cp || !pp) {
+	gch = kvzalloc(sizeof(*gch), GFP_KERNEL);
+	if (!cp || !pp || !gch) {
 		ret = -ENOMEM;
 		goto out_free;
 	}
@@ -61110,24 +61140,23 @@ static int gsp_phys_gb10b_golden_init(void)
 			goto out_free_vas;
 	}
 
-	memset(&gch, 0, sizeof(gch));
-	gch.gp_fifo_offset = cpu_to_le64(0);
-	gch.gp_fifo_entries = cpu_to_le32(32u);
-	gch.flags = cpu_to_le32(0x00200120u);
-	gch.h_va_space = cpu_to_le32(h_gvas);
-	gch.h_userd_memory[0] = cpu_to_le32(0);
-	gch.engine_type = cpu_to_le32(GSP_PHYS_RMCALL_ENGINE_GR0);
-	gch.h_phys_channel_group = cpu_to_le32(0xcaf19002u);
-	gch.internal_flags = cpu_to_le32(0x16u); /* KERNEL(2) | NOTIF_NONE(4) | ECC_NONE(16) */
-	gch.instance_mem = gsp_phys_hw_sys_mem_desc(&gi[0], GSP_PHYS_PAGE_SIZE);
-	gch.ramfc_mem = gsp_phys_hw_sys_mem_desc(&gi[0], 0x200);
-	gch.userd_mem = gsp_phys_hw_sys_mem_desc(&gi[1], 0x200);
-	gch.userd_mem.cache_attrib = cpu_to_le32(1u); /* UNCACHED */
-	gch.mthdbuf_mem = gsp_phys_hw_sys_mem_desc(&gi[2], GSP_PHYS_GB10B_FAULT_SIZE); /* 0x3000 */
+	gch->gp_fifo_offset = cpu_to_le64(0);
+	gch->gp_fifo_entries = cpu_to_le32(32u);
+	gch->flags = cpu_to_le32(0x00200120u);
+	gch->h_va_space = cpu_to_le32(h_gvas);
+	gch->h_userd_memory[0] = cpu_to_le32(0);
+	gch->engine_type = cpu_to_le32(GSP_PHYS_RMCALL_ENGINE_GR0);
+	gch->h_phys_channel_group = cpu_to_le32(0xcaf19002u);
+	gch->internal_flags = cpu_to_le32(0x16u); /* KERNEL(2) | NOTIF_NONE(4) | ECC_NONE(16) */
+	gch->instance_mem = gsp_phys_hw_sys_mem_desc(&gi[0], GSP_PHYS_PAGE_SIZE);
+	gch->ramfc_mem = gsp_phys_hw_sys_mem_desc(&gi[0], 0x200);
+	gch->userd_mem = gsp_phys_hw_sys_mem_desc(&gi[1], 0x200);
+	gch->userd_mem.cache_attrib = cpu_to_le32(1u); /* UNCACHED */
+	gch->mthdbuf_mem = gsp_phys_hw_sys_mem_desc(&gi[2], GSP_PHYS_GB10B_FAULT_SIZE); /* 0x3000 */
 	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 				    boot_stage.rmcall_device, h_gch,
 				    gsp_phys_rmcall_class_channel(),
-				    &gch, sizeof(gch), false, NULL,
+				    gch, sizeof(*gch), false, NULL,
 				    "GB10B golden 0xca6f (0x200120)", true, &gr, &gs);
 	pr_info("vgsp-gb10b: golden 0xca6f ret=%d st=0x%x rpc=0x%x\n", ret, gs, gr);
 	if (ret)
@@ -61252,6 +61281,7 @@ out_free:
 		gsp_phys_hw_pt_free(&ctx_pt[i]);
 	for (i = 0; i < 6; i++)
 		gsp_phys_hw_pt_free(&pd[i]);
+	kvfree(gch);
 	kvfree(pp);
 	kvfree(cp);
 	return ret;
