@@ -1070,8 +1070,15 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 	    (offset == 0x1700ULL ||
 	     (vgpu->arch == VGSP_ARCH_GB202 && offset == 0x10fd40ULL))) {
 		u32 w = *val32;
-		u32 new_base = w & 0xFFFFFFu;
-		u32 new_target = (w >> 24) & 0x3u;
+		/*
+		 * NV_PBUS_BAR0_WINDOW (0x1700) packs TARGET in bits 25:24 and
+		 * 64 KiB-shifted BASE in bits 23:0.
+		 * NV_XAL_EP_ZB_BAR0_WINDOW (0x10fd40 on GB202) is VIDMEM-only
+		 * (target = 0) with BASE in bits 24:0 (no target field).
+		 */
+		u32 new_base = (offset == 0x10fd40ULL) ? (w & 0x01FFFFFFu) :
+							 (w & 0x00FFFFFFu);
+		u32 new_target = (offset == 0x10fd40ULL) ? 0u : ((w >> 24) & 0x3u);
 		u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
 		u8 *fb = vgpu->bars[1].vaddr;
 		u8 *pramin = (u8 *)ctx->bar0_shadow + 0x700000ULL;

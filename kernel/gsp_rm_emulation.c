@@ -5918,47 +5918,140 @@ static void gsp_rm_handle_memsys_l2_invalidate_evict(struct gsp_emu_context *ctx
 		u8 *fb = vgpu->bars[1].vaddr;
 		u64 fb_sz = nv_vgpu_fb_emul_size(vgpu);
 		u8 *pramin = (u8 *)bctx->bar0_shadow + 0x700000ULL;
+		u64 win_base_fb = (u64)bctx->bar0_win_base << 16;
 
 		if (!rm->bar2_test_armed) {
 			u64 off;
+			bool found_bar3 = false;
 
+			/*
+			 * kbusVerifyBar2_GB202 Call #1 (BAR0 window pre-test):
+			 * Before writing BAR2, GB202 programs BAR0_WINDOW to
+			 * testMemoryOffset >> 16, writes SAMPLEDATA (0xabcdabcd)
+			 * to PRAMIN + (testMemoryOffset & 0xffff), and calls
+			 * MEMSYS_L2_INVALIDATE_EVICT. Capture the exact
+			 * testMemoryOffset here while BAR0_WINDOW points at it,
+			 * because Call #2 arrives after BAR0_WINDOW has been
+			 * restored and before it is re-programmed for readback.
+			 */
+			if (bctx->bar0_win_valid && bctx->bar0_win_target == 0 &&
+			    win_base_fb < fb_sz) {
+				u32 po;
+
+				for (po = 0; po + 4u <= 0x10000u; po += 0x1000u) {
+					if (*(const u32 *)(pramin + po) == 0xabcdabcdU &&
+					    win_base_fb + po + 0x1000ULL <= fb_sz) {
+						rm->bar2_test_hint_fb_off = win_base_fb + po;
+						rm->bar2_test_hint_valid = true;
+						memcpy(fb + win_base_fb + po, pramin + po, 0x1000);
+						nv_vgpu_info(vgpu, "vgsp-rm: kbusVerifyBar2 pre-test captured FB+0x%llx (win=0x%x po=0x%x)",
+							     rm->bar2_test_hint_fb_off,
+							     bctx->bar0_win_base, po);
+						break;
+					}
+				}
+				if (!rm->bar2_test_hint_valid) {
+					for (po = 0; po + 4u <= 0x10000u; po += 0x10u) {
+						if (*(const u32 *)(pramin + po) == 0xabcdabcdU &&
+						    win_base_fb + po + 0x10ULL <= fb_sz) {
+							rm->bar2_test_hint_fb_off = win_base_fb + po;
+							rm->bar2_test_hint_valid = true;
+							memcpy(fb + win_base_fb + po, pramin + po, 0x10);
+							nv_vgpu_info(vgpu, "vgsp-rm: kbusVerifyBar2 pre-test captured FB+0x%llx (subpage win=0x%x po=0x%x)",
+								     rm->bar2_test_hint_fb_off,
+								     bctx->bar0_win_base, po);
+							break;
+						}
+					}
+				}
+			}
+
+			/* Pass 1: locate 0xabcdabcd written through virtual BAR2 (BAR3). */
 			for (off = 0; off + 0x1000ULL <= bar3_sz; off += 0x1000ULL) {
 				if (*(const u32 *)(bar3 + off) == 0xabcdabcdU &&
 				    *(const u32 *)(bar3 + off + 4) == 0xabcdabcdU) {
-					u64 fb_off = (fb_sz >= 0x40000ULL) ?
-						     (fb_sz - 0x40000ULL + 0xe000ULL) : 0;
+					found_bar3 = true;
+					break;
+				}
+			}
+			if (!found_bar3) {
+				u64 lim = min_t(u64, bar3_sz, 0x400000ULL);
+
+				for (off = 0; off + 0x10ULL <= lim; off += 0x10ULL) {
+					if (*(const u32 *)(bar3 + off) == 0xabcdabcdU &&
+					    *(const u32 *)(bar3 + off + 4) == 0xabcdabcdU &&
+					    *(const u32 *)(bar3 + off + 8) == 0xabcdabcdU &&
+					    *(const u32 *)(bar3 + off + 12) == 0xabcdabcdU) {
+						found_bar3 = true;
+						break;
+					}
+				}
+			}
+			if (found_bar3) {
+				u64 fb_off = (fb_sz >= 0x40000ULL) ?
+					     (fb_sz - 0x40000ULL + 0xe000ULL) : 0;
+				size_t copy_len = ((off & 0xfffULL) == 0 &&
+						   off + 0x1000ULL <= bar3_sz) ? 0x1000 : 0x10;
+
+				if (rm->bar2_test_hint_valid &&
+				    rm->bar2_test_hint_fb_off + copy_len <= fb_sz) {
+					fb_off = rm->bar2_test_hint_fb_off;
+				} else if (bctx->bar0_win_valid &&
+					   bctx->bar0_win_target == 0 &&
+					   win_base_fb + 0xe000ULL + copy_len <= fb_sz &&
+					   bctx->bar0_win_base >= 0x7f00u) {
+					fb_off = win_base_fb + 0xe000ULL;
+				}
+				if (fb_off + copy_len <= fb_sz) {
+					memcpy(fb + fb_off, bar3 + off, copy_len);
 					if (bctx->bar0_win_valid &&
 					    bctx->bar0_win_target == 0 &&
-					    ((u64)bctx->bar0_win_base << 16) + 0xe000ULL + 0x1000ULL <= fb_sz &&
-					    bctx->bar0_win_base >= 0x7f00u)
-						fb_off = ((u64)bctx->bar0_win_base << 16) + 0xe000ULL;
-					if (fb_off + 0x1000ULL <= fb_sz) {
-						memcpy(fb + fb_off, bar3 + off, 0x1000);
+					    fb_off >= win_base_fb &&
+					    fb_off - win_base_fb + copy_len <= 0x100000ULL) {
+						memcpy(pramin + (fb_off - win_base_fb),
+						       bar3 + off, copy_len);
+					} else if (!rm->bar2_test_hint_valid &&
+						   copy_len == 0x1000) {
 						memcpy(pramin + 0xe000ULL, bar3 + off, 0x1000);
-						rm->bar2_test_bar3_off = off;
-						rm->bar2_test_fb_off = fb_off;
-						rm->bar2_test_armed = true;
-						nv_vgpu_info(vgpu, "vgsp-rm: kbusVerifyBar2 pass1 BAR3+0x%llx -> FB+0x%llx (0xabcdabcd)",
-							     off, fb_off);
 					}
-					break;
+					rm->bar2_test_bar3_off = off;
+					rm->bar2_test_fb_off = fb_off;
+					rm->bar2_test_armed = true;
+					nv_vgpu_info(vgpu, "vgsp-rm: kbusVerifyBar2 pass1 BAR3+0x%llx -> FB+0x%llx len=0x%zx (0xabcdabcd)",
+						     off, fb_off, copy_len);
 				}
 			}
 		} else {
 			u64 b3 = rm->bar2_test_bar3_off;
 			u64 fbo = rm->bar2_test_fb_off;
+			size_t copy_len = ((b3 & 0xfffULL) == 0 &&
+					   b3 + 0x1000ULL <= bar3_sz &&
+					   fbo + 0x1000ULL <= fb_sz) ? 0x1000 : 0x10;
 
-			if (b3 + 0x1000ULL <= bar3_sz && fbo + 0x1000ULL <= fb_sz) {
+			if (b3 + copy_len <= bar3_sz && fbo + copy_len <= fb_sz) {
 				if (*(const u32 *)(fb + fbo) == 0xabcdabddU) {
-					memcpy(bar3 + b3, fb + fbo, 0x1000);
+					memcpy(bar3 + b3, fb + fbo, copy_len);
 					nv_vgpu_info(vgpu, "vgsp-rm: kbusVerifyBar2 pass2 FB+0x%llx -> BAR3+0x%llx (0xabcdabdd)",
 						     fbo, b3);
 					rm->bar2_test_armed = false;
-				} else if (*(const u32 *)(pramin + 0xe000ULL) == 0xabcdabddU) {
-					memcpy(bar3 + b3, pramin + 0xe000ULL, 0x1000);
+					rm->bar2_test_hint_valid = false;
+				} else if (bctx->bar0_win_valid &&
+					   bctx->bar0_win_target == 0 &&
+					   fbo >= win_base_fb &&
+					   fbo - win_base_fb + copy_len <= 0x100000ULL &&
+					   *(const u32 *)(pramin + (fbo - win_base_fb)) == 0xabcdabddU) {
+					memcpy(bar3 + b3, pramin + (fbo - win_base_fb), copy_len);
+					nv_vgpu_info(vgpu, "vgsp-rm: kbusVerifyBar2 pass2 PRAMIN+0x%llx -> BAR3+0x%llx (0xabcdabdd)",
+						     fbo - win_base_fb, b3);
+					rm->bar2_test_armed = false;
+					rm->bar2_test_hint_valid = false;
+				} else if (!rm->bar2_test_hint_valid &&
+					   *(const u32 *)(pramin + 0xe000ULL) == 0xabcdabddU) {
+					memcpy(bar3 + b3, pramin + 0xe000ULL, copy_len);
 					nv_vgpu_info(vgpu, "vgsp-rm: kbusVerifyBar2 pass2 PRAMIN -> BAR3+0x%llx (0xabcdabdd)",
 						     b3);
 					rm->bar2_test_armed = false;
+					rm->bar2_test_hint_valid = false;
 				}
 			}
 		}
@@ -10377,6 +10470,8 @@ void gsp_rm_emu_reset(struct gsp_emu_context *ctx)
 	rm->ptes = NULL;
 	rm->parsed = false;
 	rm->active = false;
+	rm->bar2_test_armed = false;
+	rm->bar2_test_hint_valid = false;
 	rm->init_done_sent = false;
 	rm->elem_hdr_size = 0;
 	rm->elem_is_mctp = false;
