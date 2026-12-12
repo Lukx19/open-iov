@@ -2180,32 +2180,53 @@ static int ga102_fwsec_v3_patch_cmd(u8 *img, const struct gsp_phys_fwsec_desc *d
 {
 	u8 *dmem = img + d->imem_load_size;
 	u32 if_off = d->interface_offset;
-	u32 count, i, mapper_off = 0, cmd_in_off;
+	u32 count, i, mapper_off = 0, cmd_in_off, cmd_in_size;
 
-	if ((u64)if_off + 4 > d->dmem_load_size)
+	if ((u64)if_off + 4 > d->dmem_load_size) {
+		pr_err("vgsp-fwsec: GA102 V3 interface_offset 0x%x out of dmem (0x%x)\n",
+		       if_off, d->dmem_load_size);
 		return -EINVAL;
-	count = dmem[if_off + 1];
+	}
+	/* APP_INTERFACE header: +0=version, +1=hdrSize, +2=entrySize, +3=entryCount */
+	count = dmem[if_off + 3];
 	for (i = 0; i < count; i++) {
 		u32 eoff = if_off + 4u + i * 8u;
 
-		if ((u64)eoff + 8 > d->dmem_load_size)
+		if ((u64)eoff + 8 > d->dmem_load_size) {
+			pr_err("vgsp-fwsec: GA102 V3 app_iface[%u/%u] off=0x%x out of dmem (0x%x)\n",
+			       i, count, eoff, d->dmem_load_size);
 			return -EINVAL;
+		}
 		if (get_unaligned_le32(dmem + eoff) ==
 		    GSP_PHYS_FWSEC_IFACE_ID_DMEMMAPPER) {
 			mapper_off = get_unaligned_le32(dmem + eoff + 4);
 			break;
 		}
 	}
-	if (!mapper_off || (u64)mapper_off + 0x38u > d->dmem_load_size)
+	if (!mapper_off || (u64)mapper_off + 0x30u > d->dmem_load_size) {
+		pr_err("vgsp-fwsec: GA102 V3 DMEMMAPPER not found or out of bounds (count=%u mapper_off=0x%x dmem=0x%x)\n",
+		       count, mapper_off, d->dmem_load_size);
 		return -EINVAL;
-	/* dmem_mapper: cmd_in_buffer_offset @ +0x18, init_cmd @ +0x34 */
-	cmd_in_off = get_unaligned_le32(dmem + mapper_off + 0x18u);
+	}
+	/*
+	 * DMEMMAPPER layout:
+	 *   +0x08: cmd_in_buffer_offset
+	 *   +0x0c: cmd_in_buffer_size
+	 *   +0x2c: init_cmd
+	 */
+	cmd_in_off = get_unaligned_le32(dmem + mapper_off + 0x08u);
+	cmd_in_size = get_unaligned_le32(dmem + mapper_off + 0x0cu);
 	if (payload && payload_len) {
-		if ((u64)cmd_in_off + payload_len > d->dmem_load_size)
+		if ((cmd_in_size && payload_len > cmd_in_size) ||
+		    (u64)cmd_in_off + payload_len > d->dmem_load_size) {
+			pr_err("vgsp-fwsec: GA102 V3 cmd_in_buf out of bounds (off=0x%x size=0x%x payload=%zu dmem=0x%x)\n",
+			       cmd_in_off, cmd_in_size, payload_len,
+			       d->dmem_load_size);
 			return -EINVAL;
+		}
 		memcpy(dmem + cmd_in_off, payload, payload_len);
 	}
-	put_unaligned_le32(cmd_id, dmem + mapper_off + 0x34u);
+	put_unaligned_le32(cmd_id, dmem + mapper_off + 0x2cu);
 	return 0;
 }
 
