@@ -47196,7 +47196,7 @@ int gsp_phys_backend_guest_gr_submit(const struct gsp_phys_gr_submit *req,
 	struct gsp_phys_boot_chunk *pb =
 		&boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_PB];
 	void __iomem *bar0;
-	struct gsp_phys_rmcall_ce_submit sub;
+	static struct gsp_phys_rmcall_ce_submit sub;
 	/*
 	 * Static scratch: the only caller is the single-inflight sema work
 	 * item (ordered gsp-phys-work queue), so no concurrent submission can
