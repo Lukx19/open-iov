@@ -162,7 +162,7 @@ int fw_analyzer_analyze(const u8 *fw_data, size_t fw_len, struct fw_analysis_res
     for (size_t i = 0; i < ARRAY_SIZE(known_signatures); i++) {
         if (known_signatures[i].crc32 == result->crc32 &&
             memcmp(known_signatures[i].sha256, result->sha256, 32) == 0) {
-            strncpy(result->version, known_signatures[i].version, sizeof(result->version) - 1);
+            strscpy(result->version, known_signatures[i].version, sizeof(result->version));
             result->addresses = known_signatures[i].addrs;
             result->matched = true;
             pr_info("Matched known firmware version: %s\n", result->version);
