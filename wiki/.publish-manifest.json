@@ -244,11 +244,11 @@
  },
  "MediaWiki:Sidebar": {
   "file": "MediaWiki-Sidebar.wiki",
-  "new_revid": 24449,
-  "old_revid": 24405,
-  "source_sha": "394385a1ee28799b",
-  "summary": "Open-IOV v1.0.2: add Guest Drivers and Operating Systems to sidebar",
-  "timestamp": "2026-12-13T02:05:55Z",
+  "new_revid": 24452,
+  "old_revid": 24449,
+  "source_sha": "254f6de9fb017780",
+  "summary": "Fix MediaWiki:Sidebar target|label syntax and plain-text ampersands so all sections render",
+  "timestamp": "2026-12-13T16:39:05Z",
   "title": "MediaWiki:Sidebar"
  },
  "Migration Protocol": {

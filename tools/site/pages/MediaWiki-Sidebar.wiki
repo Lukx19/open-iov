@@ -1,52 +1,52 @@
 * navigation
 ** mainpage|mainpage-description
-** Project Status
-** Install and First Run
-** Documentation
-** Performance
-** FAQ
+** Project Status|Project Status
+** Install and First Run|Install and First Run
+** Documentation|Documentation
+** Performance|Performance
+** FAQ|FAQ
 ** recentchanges-url|recentchanges
 * Fundamentals
-** Virtualization Fundamentals
-** Virtual I/O Internals
-** System Overview
-** Interfaces and Stability
+** Virtualization Fundamentals|Virtualization Fundamentals
+** Virtual I/O Internals|Virtual I/O Internals
+** System Overview|System Overview
+** Interfaces and Stability|Interfaces and Stability
 * Architecture
-** GSP and GSP-RM
-** The vGSP Execution Plane (vEP)
-** The Host Module (vgsp.ko)
-** Introduction to GMMU
-** GMMU Multi-Tenant Protection
-** Physical GPU Backend and Guest Wiring
-** UVM in the Guest
-** The Guest Stack and CUDASW
-** CUDA Userspace Driver
-** Guest Driver Lifecycle: A Field Guide
-** The Execution Frontier
-* Multi-Node &amp; I/O
-** P2PDMA and RoCE RDMA
-** vhost-blk-uring Virtual Storage
+** GSP and GSP-RM|GSP and GSP-RM
+** The vGSP Execution Plane (vEP)|The vGSP Execution Plane (vEP)
+** The Host Module (vgsp.ko)|The Host Module (vgsp.ko)
+** Introduction to GMMU|Introduction to GMMU
+** GMMU Multi-Tenant Protection|GMMU Multi-Tenant Protection
+** Physical GPU Backend and Guest Wiring|Physical GPU Backend and Guest Wiring
+** UVM in the Guest|UVM in the Guest
+** The Guest Stack and CUDASW|The Guest Stack and CUDASW
+** CUDA Userspace Driver|CUDA Userspace Driver
+** Guest Driver Lifecycle: A Field Guide|Guest Driver Lifecycle: A Field Guide
+** The Execution Frontier|The Execution Frontier
+* Multi-Node & I/O
+** P2PDMA and RoCE RDMA|P2PDMA and RoCE RDMA
+** vhost-blk-uring Virtual Storage|vhost-blk-uring Virtual Storage
 * Graphics
-** Graphics Execution
-** OpenGL
-** Vulkan
-** DirectX
-** Virtual Display
-** Looking Glass KVMFR
-* Ecosystem &amp; Project
-** Projects
-** Hardware and Software Matrix
-** Guest Drivers and Operating Systems
-** High Assurance Platform + AI and Collaboration
-** LIME Is Mediated Emulation
-** Developer Onboarding and Contributing
-** Project Goals
-** Project Plan
-** risc-v-gsp-rm-debugger
-** Glossary
+** Graphics Execution|Graphics Execution
+** OpenGL|OpenGL
+** Vulkan|Vulkan
+** DirectX|DirectX
+** Virtual Display|Virtual Display
+** Looking Glass KVMFR|Looking Glass KVMFR
+* Ecosystem & Project
+** Projects|Projects
+** Hardware and Software Matrix|Hardware and Software Matrix
+** Guest Drivers and Operating Systems|Guest Drivers and Operating Systems
+** High Assurance Platform + AI and Collaboration|High Assurance Platform + AI and Collaboration
+** LIME Is Mediated Emulation|LIME Is Mediated Emulation
+** Developer Onboarding and Contributing|Developer Onboarding and Contributing
+** Project Goals|Project Goals
+** Project Plan|Project Plan
+** risc-v-gsp-rm-debugger|risc-v-gsp-rm-debugger
+** Glossary|Glossary
 ** Open-IOV:About|About Open-IOV
 * Community
-** Community
+** Community|Community
 ** https://github.com/arthurrasmusson/open-iov|GitHub
 ** https://git.vgpu.io/open-iov.git/|Git Mirror
 ** https://vgpu.io/blog/open-iov-vgsp/|Launch Blog
