@@ -7591,19 +7591,21 @@ static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
 	return false;
 }
 
+#define GSPRM_MAX_CTRL_PARAMS	131072u	/* 128 KiB upper bound for guest RM_CONTROL paramsSize */
+
 static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
-					   const u8 *elem, u32 sequence)
+					   const u8 *elem, size_t elem_bytes,
+					   u32 sequence)
 {
 	const u32 host_hdr = (ctx->vgpu && ctx->vgpu->is_gb10b) ? 40u : 24u;
 	struct gsp_rm_emu *rm = ctx->rm_emu;
-	const struct gsprm_rpc_header *rpc_hdr =
-		(const struct gsprm_rpc_header *)(elem + gsp_rm_elem_hdr_size(rm));
-	const u8 *req_data = elem + gsp_rm_elem_hdr_size(rm) +
-			     sizeof(struct gsprm_rpc_header);
+	u32 ehdr = gsp_rm_elem_hdr_size(rm);
+	const struct gsprm_rpc_header *rpc_hdr;
+	const u8 *req_data;
 	struct gsp_rm_control_req req;
 	u32 hdr_sz;
 	struct gsp_phys_backend_static_config *snap = NULL;
-	u32 avail_params = 0;
+	u32 avail_req, avail_params = 0;
 	u32 copy_in;
 	u8 *reply = NULL;
 	u32 out_status = 0;
@@ -7611,10 +7613,28 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	bool forwarded = false;
 	static u32 gb10b_ctrl_log;
 
+	if (elem_bytes < (size_t)ehdr + sizeof(*rpc_hdr) + sizeof(req))
+		return;
+	rpc_hdr = (const struct gsprm_rpc_header *)(elem + ehdr);
+	req_data = elem + ehdr + sizeof(struct gsprm_rpc_header);
+	avail_req = (u32)min_t(size_t,
+			       elem_bytes - ehdr - sizeof(struct gsprm_rpc_header),
+			       rpc_hdr->length > sizeof(*rpc_hdr) ?
+				       rpc_hdr->length - sizeof(*rpc_hdr) : 0u);
+	if (avail_req < sizeof(req))
+		return;
+
 	memcpy(&req, req_data, sizeof(req));
+	if (req.paramsSize > GSPRM_MAX_CTRL_PARAMS) {
+		pr_warn_ratelimited("vgsp-gb10b-rm: rejecting oversized CTRL cmd=0x%08x paramsSize=%u\n",
+				    req.cmd, req.paramsSize);
+		return;
+	}
 	hdr_sz = gsp_rm_detect_ctrl_hdr_size(rm, ctx, rpc_hdr, &req);
-	if (rpc_hdr->length > sizeof(*rpc_hdr) + hdr_sz)
-		avail_params = rpc_hdr->length - sizeof(*rpc_hdr) - hdr_sz;
+	if (hdr_sz > avail_req)
+		hdr_sz = sizeof(req);
+	if (avail_req > hdr_sz)
+		avail_params = avail_req - hdr_sz;
 	copy_in = min(req.paramsSize, avail_params);
 
 	if (gb10b_ctrl_log < 128) {
@@ -7786,7 +7806,11 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 						       req.cmd == 0x2080121bu ||
 						       req.cmd == 0x20800aa2u)) ?
 						     req.paramsSize : ps;
-					reply = kvzalloc(hdr_sz + out_ps, GFP_KERNEL);
+					u32 alloc_sz = 0;
+
+					if (out_ps <= GSPRM_MAX_CTRL_PARAMS &&
+					    !check_add_overflow(hdr_sz, out_ps, &alloc_sz))
+						reply = kvzalloc(alloc_sz, GFP_KERNEL);
 					if (reply) {
 						memcpy(reply + 0, &req.hClient, 4);
 						memcpy(reply + 4, &req.hObject, 4);
@@ -7888,8 +7912,12 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	kfree(snap);
 
 	if (!forwarded) {
+		u32 alloc_sz = 0;
+
 		out_params_size = req.paramsSize;
-		reply = kvzalloc(hdr_sz + out_params_size, GFP_KERNEL);
+		if (check_add_overflow(hdr_sz, out_params_size, &alloc_sz))
+			return;
+		reply = kvzalloc(alloc_sz, GFP_KERNEL);
 		if (!reply)
 			return;
 		memcpy(reply + 0, &req.hClient, 4);
@@ -8068,16 +8096,19 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 }
 
 static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
-				     const u8 *elem, u32 sequence)
+				     const u8 *elem, size_t elem_bytes,
+				     u32 sequence)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
-	const struct gsprm_rpc_header *rpc_hdr =
-		(const struct gsprm_rpc_header *)(elem + gsp_rm_elem_hdr_size(rm));
-	const u8 *req_data = elem + gsp_rm_elem_hdr_size(rm) +
-			     sizeof(struct gsprm_rpc_header);
+	u32 ehdr = gsp_rm_elem_hdr_size(rm);
+	const struct gsprm_rpc_header *rpc_hdr;
+	const u8 *raw_req_data;
+	const u8 *req_data;
+	u8 *safe_req = NULL;
 	struct gsp_rm_control_req req;
 	u32 ctrl_hdr;
-	u32 reply_data_len;
+	u32 avail_req;
+	u32 reply_data_len = 0;
 	u8 *reply;
 	u32 out_status = 0;
 	u32 out_params_size = 0;
@@ -8088,12 +8119,30 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	    (ctx->vgpu->is_gb10b ||
 	     ctx->vgpu->arch == VGSP_ARCH_GA102 ||
 	     ctx->vgpu->arch == VGSP_ARCH_GB202)) {
-		gsp_rm_gb10b_handle_rm_control(ctx, elem, sequence);
+		gsp_rm_gb10b_handle_rm_control(ctx, elem, elem_bytes, sequence);
 		return;
 	}
 
-	memcpy(&req, req_data, sizeof(req));
+	if (elem_bytes < (size_t)ehdr + sizeof(*rpc_hdr) + sizeof(req))
+		return;
+	rpc_hdr = (const struct gsprm_rpc_header *)(elem + ehdr);
+	raw_req_data = elem + ehdr + sizeof(struct gsprm_rpc_header);
+	avail_req = (u32)min_t(size_t,
+			       elem_bytes - ehdr - sizeof(struct gsprm_rpc_header),
+			       rpc_hdr->length > sizeof(*rpc_hdr) ?
+				       rpc_hdr->length - sizeof(*rpc_hdr) : 0u);
+	if (avail_req < sizeof(req))
+		return;
+
+	memcpy(&req, raw_req_data, sizeof(req));
+	if (req.paramsSize > GSPRM_MAX_CTRL_PARAMS) {
+		pr_warn_ratelimited("vgsp-rm: rejecting oversized RM_CONTROL cmd=0x%x paramsSize=%u\n",
+				    req.cmd, req.paramsSize);
+		return;
+	}
 	ctrl_hdr = gsp_rm_detect_ctrl_hdr_size(rm, ctx, rpc_hdr, &req);
+	if (ctrl_hdr > avail_req)
+		ctrl_hdr = sizeof(req);
 
 	/*
 	 * CONT.405: bounded step trace for the direct-GL client's RM clients
@@ -8140,18 +8189,30 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			     "vgsp-rm: VGPU-CTRL cmd=0x%x hClient=0x%x hObject=0x%x params=%u",
 			     req.cmd, req.hClient, req.hObject, req.paramsSize);
 
-	/* Allocate reply: control header + max possible params */
-	reply_data_len = ctrl_hdr + max(req.paramsSize, (u32)4096);
+	/* Allocate reply + zero-padded bounded request copy so no control handler
+	 * can ever read past the guest element or wrap u32 size arithmetic. */
+	if (check_add_overflow(ctrl_hdr, max(req.paramsSize, (u32)4096),
+			       &reply_data_len)) {
+		pr_warn_ratelimited("vgsp-rm: RM_CONTROL size overflow cmd=0x%x hdr=%u ps=%u\n",
+				    req.cmd, ctrl_hdr, req.paramsSize);
+		return;
+	}
+	safe_req = kvzalloc(reply_data_len, GFP_KERNEL);
 	reply = kvzalloc(reply_data_len, GFP_KERNEL);
-	if (!reply) {
+	if (!safe_req || !reply) {
+		kvfree(safe_req);
+		kvfree(reply);
 		nv_vgpu_err(ctx->vgpu, "vgsp-rm: RM_CONTROL reply alloc failed");
 		return;
 	}
+	memcpy(safe_req, raw_req_data, min(avail_req, reply_data_len));
+	req_data = safe_req;
 
 	if ((gsp_phys_ctrl_forward_enabled() || gsp_rm_binapi07_fwd_param) &&
 	    gsp_rm_ctrl_forward(ctx, &req, req_data, ctrl_hdr,
 				req_data + ctrl_hdr,
 				reply, reply_data_len, sequence)) {
+		kvfree(safe_req);
 		kvfree(reply);
 		return;
 	}
@@ -9786,6 +9847,7 @@ rm_control_reply:
 	else
 		rm->rpcs_replied++;
 
+	kvfree(safe_req);
 	kvfree(reply);
 }
 
@@ -10251,14 +10313,26 @@ static void gsp_rm_handle_vgpu_surface_rpc(struct gsp_emu_context *ctx,
 		ctx->rm_emu->rpcs_replied++;
 }
 
-static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem)
+static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
+				  size_t elem_bytes)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
 	u32 ehdr = gsp_rm_elem_hdr_size(rm);
-	const struct gsprm_rpc_header *hdr =
-		(const struct gsprm_rpc_header *)(elem + ehdr);
-	u32 function = hdr->function;
-	u32 sequence = hdr->sequence;
+	const struct gsprm_rpc_header *hdr;
+	u32 function, sequence, msg_len = 0;
+
+	if (!elem || elem_bytes < (size_t)ehdr + sizeof(*hdr))
+		return;
+	hdr = (const struct gsprm_rpc_header *)(elem + ehdr);
+	if (hdr->length < sizeof(*hdr) ||
+	    check_add_overflow(ehdr, hdr->length, &msg_len) ||
+	    (size_t)msg_len > elem_bytes) {
+		pr_warn_ratelimited("vgsp-rm: rejecting malformed RPC element ehdr=%u len=%u avail=%zu fn=%u\n",
+				    ehdr, hdr->length, elem_bytes, hdr->function);
+		return;
+	}
+	function = hdr->function;
+	sequence = hdr->sequence;
 
 	rm->rpcs_seen++;
 
@@ -10339,17 +10413,23 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem)
 					     plen, tsz, nent);
 				for (k = 0; k < nent && k < 64 &&
 				     8u + (k + 1u) * 16u <= plen; k++) {
-					u32 noff = 0, val = 0;
+					u32 noff = 0, val = 0, nmax;
 					u8 typ = pl[8u + k * 16u + 4u];
 					const char *nm;
 
 					memcpy(&noff, pl + 8u + k * 16u, 4);
 					memcpy(&val, pl + 8u + k * 16u + 8u, 4);
-					nm = (noff < plen) ? (const char *)(pl + noff) : "?";
+					if (noff < plen) {
+						nm = (const char *)(pl + noff);
+						nmax = plen - noff;
+					} else {
+						nm = "?";
+						nmax = 1u;
+					}
 					nv_vgpu_info(ctx->vgpu,
 						     "vgsp-gb10b-bootdump:   reg[%2u] typ=%u %.*s = 0x%x (%u)",
 						     k, typ,
-						     (int)strnlen(nm, plen - min_t(u32, noff, plen)),
+						     (int)strnlen(nm, nmax),
 						     nm, val, val);
 				}
 			}
@@ -10386,7 +10466,7 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem)
 		return;
 
 	case GSPRM_RPC_FUNC_GSP_RM_CONTROL:
-		gsp_rm_handle_rm_control(ctx, elem, sequence);
+		gsp_rm_handle_rm_control(ctx, elem, elem_bytes, sequence);
 		gsp_phys_verbatim_note_pte_dirty();
 		return;
 
@@ -11010,14 +11090,18 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 					}
 				}
 			}
-			if (nvdm_type == GSPRM_NVDM_TYPE_GMCAPI) {
+			if (elem_count == 1u || full_elem) {
 				const u8 *src = full_elem ? full_elem : elem;
-				u32 max_p = elem_count * GSPRM_QUEUE_ELEMENT_SIZE - ehdr;
+				size_t src_bytes = (size_t)elem_count * GSPRM_QUEUE_ELEMENT_SIZE;
 
-				gsp_rm_handle_gmcapi(ctx, src + ehdr,
-						     min(nvdm_psz, max_p));
-			} else {
-				gsp_rm_handle_element(ctx, full_elem ? full_elem : elem);
+				if (nvdm_type == GSPRM_NVDM_TYPE_GMCAPI) {
+					u32 max_p = (u32)(src_bytes - ehdr);
+
+					gsp_rm_handle_gmcapi(ctx, src + ehdr,
+							     min(nvdm_psz, max_p));
+				} else {
+					gsp_rm_handle_element(ctx, src, src_bytes);
+				}
 			}
 			kvfree(full_elem);
 			kfree(elem);
@@ -11049,9 +11133,10 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 
 		if (rm->elem_is_mctp) {
 			/* 610+ removed elemCount; derive element span from hdr->length */
-			u32 msg_len = ehdr + hdr->length;
+			u32 msg_len = 0;
 
 			elem_count = (hdr->length >= sizeof(*hdr) &&
+				      !check_add_overflow(ehdr, hdr->length, &msg_len) &&
 				      msg_len <= 16u * GSPRM_QUEUE_ELEMENT_SIZE) ?
 				     DIV_ROUND_UP(msg_len, GSPRM_QUEUE_ELEMENT_SIZE) : 0u;
 		} else {
@@ -11059,7 +11144,7 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 		}
 
 		if (signature != GSPRM_RPC_SIGNATURE || elem_count == 0 ||
-		    elem_count > rm->cmd_msgcount) {
+		    elem_count > 16u || elem_count > rm->cmd_msgcount) {
 			if (gsp_sema_dbg)
 				pr_info_ratelimited("vgsp-rm: garbage element idx=%u sig=0x%x elemCount=%u fn=%u, stopping poll (teardown?)\n",
 						    rm->cmd_read, signature, elem_count,
@@ -11068,7 +11153,7 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 			return handled;
 		}
 
-		if (elem_count > 1u && elem_count <= 16u) {
+		if (elem_count > 1u) {
 			u32 ei;
 
 			full_elem = kvzalloc(elem_count * GSPRM_QUEUE_ELEMENT_SIZE,
@@ -11090,7 +11175,9 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 			}
 		}
 
-		gsp_rm_handle_element(ctx, full_elem ? full_elem : elem);
+		if (elem_count == 1u || full_elem)
+			gsp_rm_handle_element(ctx, full_elem ? full_elem : elem,
+					      (size_t)elem_count * GSPRM_QUEUE_ELEMENT_SIZE);
 		kvfree(full_elem);
 		kfree(elem);
 		handled = true;

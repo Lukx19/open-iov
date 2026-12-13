@@ -210,28 +210,30 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 * osVerifySystemEnvironment fails, bailing RmInitAdapter. */
 	sw_vector = gsp_emu_shadow_read32(ctx, GSP_EMU_REG_CPU_INTR_LEAF_TRIGGER);
 	if (sw_vector) {
-		u32 leaf_idx = sw_vector / 32;
-		u32 leaf_bit = sw_vector % 32;
-		u32 subtree  = sw_vector / 64;
-		u32 top_idx  = subtree / 32;
-		u32 top_bit  = subtree % 32;
-		u32 leaf_val = gsp_emu_shadow_read32(ctx,
-				GSP_EMU_REG_CPU_INTR_LEAF_BASE + leaf_idx * 4);
-		u32 top_val  = gsp_emu_shadow_read32(ctx,
-				GSP_EMU_REG_CPU_INTR_TOP_BASE + top_idx * 4);
-
-		gsp_emu_shadow_write32(ctx,
-			GSP_EMU_REG_CPU_INTR_LEAF_BASE + leaf_idx * 4,
-			leaf_val | (1U << leaf_bit));
-		gsp_emu_shadow_write32(ctx,
-			GSP_EMU_REG_CPU_INTR_TOP_BASE + top_idx * 4,
-			top_val | (1U << top_bit));
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_CPU_INTR_LEAF_TRIGGER, 0);
+		if (sw_vector < 512u) {
+			u32 leaf_idx = sw_vector / 32u;
+			u32 leaf_bit = sw_vector % 32u;
+			u32 subtree  = sw_vector / 64u;
+			u32 top_idx  = subtree / 32u;
+			u32 top_bit  = subtree % 32u;
+			u32 leaf_val = gsp_emu_shadow_read32(ctx,
+					GSP_EMU_REG_CPU_INTR_LEAF_BASE + leaf_idx * 4u);
+			u32 top_val  = gsp_emu_shadow_read32(ctx,
+					GSP_EMU_REG_CPU_INTR_TOP_BASE + top_idx * 4u);
 
-		nv_vgpu_info(ctx->vgpu, "GSP-BOOT: SW interrupt vector %u -> LEAF[%u]|=0x%x TOP[%u]|=0x%x, MSI-X",
-			     sw_vector, leaf_idx, 1U << leaf_bit, top_idx,
-			     1U << top_bit);
-		gsp_emu_inject_completion_interrupt(ctx, 0);
+			gsp_emu_shadow_write32(ctx,
+				GSP_EMU_REG_CPU_INTR_LEAF_BASE + leaf_idx * 4u,
+				leaf_val | (1U << leaf_bit));
+			gsp_emu_shadow_write32(ctx,
+				GSP_EMU_REG_CPU_INTR_TOP_BASE + top_idx * 4u,
+				top_val | (1U << top_bit));
+
+			nv_vgpu_info(ctx->vgpu, "GSP-BOOT: SW interrupt vector %u -> LEAF[%u]|=0x%x TOP[%u]|=0x%x, MSI-X",
+				     sw_vector, leaf_idx, 1U << leaf_bit, top_idx,
+				     1U << top_bit);
+			gsp_emu_inject_completion_interrupt(ctx, 0);
+		}
 	}
 
 	/* TLB invalidate auto-complete: the driver sets TRIGGER then spins
@@ -1102,6 +1104,7 @@ int gsp_emu_init(struct nv_vgpu_device *vgpu)
     }
 
     ctx->bar0_vaddr = (void __iomem *)bar_ctx->bar0_shadow;
+    ctx->bar0_size = bar_ctx->bar0_shadow_size;
 
     /* Doorbell register at BAR0+0x110C00 (guest-visible shadow) */
     ctx->doorbell_reg = ctx->bar0_vaddr + GSP_EMU_DOORBELL_OFFSET;

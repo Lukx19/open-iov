@@ -880,34 +880,31 @@ int nv_vgpu_bar_emul_read(struct nv_vgpu_device *vgpu, int bar_idx,
 	u64 *val64 = val;
 	u64 msix_tbl_off, msix_pba_off;
 
-	if (!ctx || bar_idx != 0 || offset + size > ctx->bar0_shadow_size)
+	if (!ctx || bar_idx != 0 || size > ctx->bar0_shadow_size ||
+	    offset > ctx->bar0_shadow_size - size)
 		return -EINVAL;
 
 	msix_tbl_off = vgpu->is_gb10b ? 0x00b90000ULL : GSP_EMU_MSIX_TABLE_OFFSET;
 	msix_pba_off = vgpu->is_gb10b ? 0x00ba0000ULL : GSP_EMU_MSIX_PBA_OFFSET;
 
-	/* Handle MSI-X Table reads */
+	/* Handle MSI-X Table reads (zero-pad all sizes to prevent stack leaks) */
 	if (offset >= msix_tbl_off &&
 	    offset < msix_tbl_off + NV_VGPU_MSIX_TABLE_SIZE) {
 		u32 msix_offset = offset - msix_tbl_off;
-		u64 v = nv_vgpu_msix_read_table(ctx, msix_offset, size);
+		__le64 v = cpu_to_le64(nv_vgpu_msix_read_table(ctx, msix_offset, size));
 
-		if (size == 4)
-			*val32 = (u32)v;
-		else if (size == 8)
-			*val64 = v;
+		memset(val, 0, size);
+		memcpy(val, &v, min_t(size_t, size, sizeof(v)));
 		return 0;
 	}
 
-	/* Handle MSI-X PBA reads */
+	/* Handle MSI-X PBA reads (zero-pad all sizes to prevent stack leaks) */
 	if (offset >= msix_pba_off &&
 	    offset < msix_pba_off + NV_VGPU_MSIX_PBA_SIZE) {
-		u64 v = nv_vgpu_msix_read_pba(ctx, size);
+		__le64 v = cpu_to_le64(nv_vgpu_msix_read_pba(ctx, size));
 
-		if (size == 4)
-			*val32 = (u32)v;
-		else if (size == 8)
-			*val64 = v;
+		memset(val, 0, size);
+		memcpy(val, &v, min_t(size_t, size, sizeof(v)));
 		return 0;
 	}
 
@@ -1086,7 +1083,8 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 	u64 msix_tbl_off;
 	int i;
 
-	if (!ctx || bar_idx != 0 || offset + size > ctx->bar0_shadow_size)
+	if (!ctx || bar_idx != 0 || size > ctx->bar0_shadow_size ||
+	    offset > ctx->bar0_shadow_size - size)
 		return -EINVAL;
 
 	msix_tbl_off = vgpu->is_gb10b ? 0x00b90000ULL : GSP_EMU_MSIX_TABLE_OFFSET;
@@ -1095,11 +1093,16 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 	if (offset >= msix_tbl_off &&
 	    offset < msix_tbl_off + NV_VGPU_MSIX_TABLE_SIZE) {
 		u32 msix_offset = offset - msix_tbl_off;
-		u64 wv = (size == 4) ? (u64)*val32 : *val64;
+		__le64 wv = 0;
 
-		nv_vgpu_msix_write_table(ctx, msix_offset, wv, size);
+		memcpy(&wv, val, min_t(size_t, size, sizeof(wv)));
+		nv_vgpu_msix_write_table(ctx, msix_offset, le64_to_cpu(wv), size);
 		return 0;
 	}
+
+	/* Clamp guest SW interrupt trigger vector (< 512) on all architectures. */
+	if (size == 4 && offset == 0xB81640ULL && *val32 >= 512u)
+		return 0;
 
 	/*
 	 * NV_UFLUSH_FB_FLUSH (BAR0+0x70000) / NV_UFLUSH_L2_FLUSH_DIRTY (0x70010):

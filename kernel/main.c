@@ -996,7 +996,7 @@ static ssize_t nv_vgpu_vfio_dev_read(struct vfio_device *vdev, char __user *buf,
 	 * the shadow (and the trap table) - refusing them makes the guest driver
 	 * poll a register forever. */
 	if (pos >= 0 && (u64)pos < vgpu->bars[0].size && count <= 8) {
-		u8 tmp[8];
+		u8 tmp[8] = { 0 };
 		int ret;
 
 		if (!vgpu->bar_emul_ctx)
@@ -1511,8 +1511,8 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 		pr_info("vgsp: SET_IRQS hdr: argsz=%u flags=0x%x index=%u start=%u count=%u\n",
 			irq_set_hdr.argsz, irq_set_hdr.flags, irq_set_hdr.index, irq_set_hdr.start, irq_set_hdr.count);
 
-		if (irq_set_hdr.argsz < minsz) {
-			pr_err("vgsp: SET_IRQS argsz too small: %u < %lu\n", irq_set_hdr.argsz, minsz);
+		if (irq_set_hdr.argsz < minsz || irq_set_hdr.argsz > PAGE_SIZE) {
+			pr_err("vgsp: SET_IRQS invalid argsz: %u\n", irq_set_hdr.argsz);
 			return -EINVAL;
 		}
 
@@ -1542,6 +1542,7 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 
 		/* Handle DATA_EVENTFD */
 		if (irq_set_ptr->flags & VFIO_IRQ_SET_DATA_EVENTFD) {
+			u32 irq_end;
 			int i, idx, wired = 0;
 
 			if (irq_set_ptr->count == 0) {
@@ -1550,9 +1551,13 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 			}
 
 			if (irq_set_ptr->index > VFIO_PCI_REQ_IRQ_INDEX ||
-			    irq_set_ptr->start + irq_set_ptr->count > NV_VGPU_MAX_IRQS) {
-				pr_err("vgsp: SET_IRQS out of range: index=%u start=%u count=%u\n",
-				       irq_set_ptr->index, irq_set_ptr->start, irq_set_ptr->count);
+			    check_add_overflow(irq_set_ptr->start,
+					       irq_set_ptr->count, &irq_end) ||
+			    irq_end > NV_VGPU_MAX_IRQS ||
+			    irq_set_ptr->count > (irq_set_ptr->argsz - minsz) / sizeof(int)) {
+				pr_err("vgsp: SET_IRQS out of range: index=%u start=%u count=%u argsz=%u\n",
+				       irq_set_ptr->index, irq_set_ptr->start,
+				       irq_set_ptr->count, irq_set_ptr->argsz);
 				kfree(irq_set_ptr);
 				return -EINVAL;
 			}

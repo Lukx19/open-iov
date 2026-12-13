@@ -210,17 +210,22 @@ struct gsp_emu_context {
     /* Per-context adaptive polling state (isolated across concurrent VMs) */
     int poll_count;
     u64 gb10b_last_rm_ns;
+    size_t bar0_size;
 };
 
 /* Shadow accessors shared with gsp_rm_emulation.c */
 static inline void gsp_emu_shadow_write32(struct gsp_emu_context *ctx,
 					  u32 offset, u32 val)
 {
+	if (!ctx || !ctx->bar0_vaddr || (u64)offset + 4ULL > ctx->bar0_size)
+		return;
 	writel(val, ctx->bar0_vaddr + offset);
 }
 
 static inline u32 gsp_emu_shadow_read32(struct gsp_emu_context *ctx, u32 offset)
 {
+	if (!ctx || !ctx->bar0_vaddr || (u64)offset + 4ULL > ctx->bar0_size)
+		return 0;
 	return readl(ctx->bar0_vaddr + offset);
 }
 

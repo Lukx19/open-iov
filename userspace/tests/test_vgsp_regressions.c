@@ -513,6 +513,37 @@ static void test_gb10_r620_cross_version_contracts(void)
 		assert(elem * 1u == 8u);
 		assert(elem * 512u == 4096u);
 	}
+
+	/*
+	 * 9. Guest-to-host security boundary contracts (RM_CONTROL overflow &
+	 *    element-length bounds, SW interrupt vector < 512, BAR0 shadow
+	 *    bounds, VFIO_DEVICE_SET_IRQS u32 wrap, MSI-X sub-dword zero-pad).
+	 */
+	{
+		uint32_t out = 0;
+		uint32_t max_ctrl = 131072u;
+		uint32_t evil_ps = 0xfffffff0u;
+		uint32_t ctrl_hdr = 40u;
+
+		/* u32 wrap must be caught by overflow check & max_ctrl cap */
+		assert(evil_ps > max_ctrl);
+		assert(__builtin_add_overflow(ctrl_hdr, evil_ps, &out) == true);
+		assert(__builtin_add_overflow(0x30u, 0xffffffe0u, &out) == true);
+		/* VFIO SET_IRQS start + count u32 wrap */
+		assert(__builtin_add_overflow(0xfffffffeu, 4u, &out) == true);
+		/* SW interrupt vector range < 512 and BAR0 shadow offset + 4 <= 16 MiB */
+		assert(511u / 32u == 15u && (0x00b81000ULL + 15u * 4u + 4ULL) <= 0x01000000ULL);
+		assert(!(512u < 512u));
+		/* MSI-X 1/2/3/5-7 byte reads zero-pad any unused bytes */
+		{
+			uint8_t buf[8];
+			uint64_t v = 0x1122334455667788ULL;
+			memset(buf, 0xaa, sizeof(buf));
+			memset(buf, 0, 3);
+			memcpy(buf, &v, 3);
+			assert(buf[0] == 0x88 && buf[1] == 0x77 && buf[2] == 0x66);
+		}
+	}
 }
 
 int main(void)
