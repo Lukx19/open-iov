@@ -100,6 +100,7 @@ struct gsp_rm_mem_object {
 /* Max event records written between two replies (status-ring safety). */
 #define GSPRM_EVENT_BURST_MAX			24
 #define GSPRM_RPC_EVENT_GSP_INIT_DONE		0x1001
+#define GSPRM_RPC_EVENT_UPDATE_GRID_DISPLAYLESS_PARAMS	0x1028
 
 /* rpc_set_guest_system_info_v03_00: version fields the driver reads back
  * from the reply to negotiate the RPC interface version (ipVersion). */
@@ -247,6 +248,7 @@ struct gsp_rm_emu {
 	u64		rusd_phys_addr;	/* last registered RUSD phys address */
 	bool		rusd_init_seen;	/* a registration was acknowledged */
 	u32		vdisp_binapi_client; /* client that probed 0x20810103/0105 */
+	bool		grid_displayless_params_sent; /* 0x1028 sent for WDDM a083 */
 
 	/*
 	 * NV01_EVENT objects (class 0x5, allocated via class 0x79 in the

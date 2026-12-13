@@ -1901,7 +1901,46 @@ static const char *gsp_rm_rpc_name(u32 function)
 	case GSPRM_RPC_FUNC_DUP_OBJECT:			return "DUP_OBJECT";
 	case GSPRM_RPC_FUNC_SET_SURFACE_PROPERTIES:	return "SET_SURFACE_PROPERTIES";
 	case GSPRM_RPC_FUNC_CLEANUP_SURFACE:		return "CLEANUP_SURFACE";
+	case GSPRM_RPC_EVENT_UPDATE_GRID_DISPLAYLESS_PARAMS:
+							return "UPDATE_GRID_DISPLAYLESS_PARAMS";
 	default:					return "UNKNOWN";
+	}
+}
+
+/*
+ * Push NV_VGPU_MSG_EVENT_UPDATE_GRID_DISPLAYLESS_PARAMS (0x1028) ahead of an
+ * early synchronous RPC reply for WDDM guests so unmodified Windows Kernel-RM
+ * updates OBJGRIDDISPLAYLESS from its 1280x1024 default to full resolution
+ * before display mode enumeration on NVA083_GRID_DISPLAYLESS.
+ */
+static void gsp_rm_maybe_send_grid_displayless_params(struct gsp_emu_context *ctx)
+{
+	struct gsp_rm_emu *rm = ctx->rm_emu;
+	struct {
+		__le32 num_heads;
+		__le32 max_h_res;
+		__le32 max_v_res;
+		__le32 pad;
+		__le64 max_pixels;
+	} __packed gdp;
+
+	if (!rm || rm->grid_displayless_params_sent ||
+	    !gsp_disp_engine_vgpu_enabled() ||
+	    !ctx->vgpu || !ctx->vgpu->is_wddm_guest)
+		return;
+
+	gdp.num_heads  = cpu_to_le32(1u);
+	gdp.max_h_res  = cpu_to_le32(7680u);
+	gdp.max_v_res  = cpu_to_le32(4320u);
+	gdp.pad        = 0;
+	gdp.max_pixels = cpu_to_le64(7680ULL * 4320ULL);
+
+	if (!gsp_rm_send(ctx, GSPRM_RPC_EVENT_UPDATE_GRID_DISPLAYLESS_PARAMS,
+			 0, 0, &gdp, sizeof(gdp))) {
+		rm->grid_displayless_params_sent = true;
+		pr_info("vgsp-rm: sent UPDATE_GRID_DISPLAYLESS_PARAMS (0x%x): heads=1 max=%ux%u maxPixels=%llu\n",
+			GSPRM_RPC_EVENT_UPDATE_GRID_DISPLAYLESS_PARAMS,
+			7680u, 4320u, (unsigned long long)(7680ULL * 4320ULL));
 	}
 }
 
@@ -6042,6 +6081,9 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 		}
 	}
 
+	if (class_id == 0x2080u && rm->rpcs_seen > 20)
+		gsp_rm_maybe_send_grid_displayless_params(ctx);
+
 	if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_GSP_RM_ALLOC, sequence, rpc_res,
 			reply, reply_len))
 		nv_vgpu_err(ctx->vgpu, "vgsp-rm: GSP_RM_ALLOC reply send failed");
@@ -7591,7 +7633,42 @@ static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
 	return false;
 }
 
-#define GSPRM_MAX_CTRL_PARAMS	131072u	/* 128 KiB upper bound for guest RM_CONTROL paramsSize */
+/*
+ * Upper bound on guest-supplied RM_CONTROL paramsSize. Legitimate R620 WDDM
+ * telemetry controls (e.g. 0x2080a619) reach ~397 KiB, so cap at 1 MiB while
+ * keeping reply/safe_req allocations strictly bounded and overflow-safe.
+ */
+#define GSPRM_MAX_CTRL_PARAMS	1048576u	/* 1 MiB upper bound for guest RM_CONTROL paramsSize */
+
+/*
+ * Send a header-only RM_CONTROL error reply (0 payload bytes) without
+ * allocating guest-controlled sizes, so rejected controls fail cleanly rather
+ * than leaving the guest polling for an unanswered RPC under its RM lock.
+ */
+static void gsp_rm_send_ctrl_error(struct gsp_emu_context *ctx, u32 sequence,
+				   const struct gsp_rm_control_req *req,
+				   const u8 *raw_req_data, u32 avail_req,
+				   u32 ctrl_hdr, u32 status)
+{
+	u8 hdr[40] = { 0 };
+	u32 hdr_len = min_t(u32, ctrl_hdr, sizeof(hdr));
+	u32 zero_ps = 0;
+
+	if (hdr_len < sizeof(*req))
+		hdr_len = sizeof(*req);
+	memcpy(hdr + 0,  &req->hClient, 4);
+	memcpy(hdr + 4,  &req->hObject, 4);
+	memcpy(hdr + 8,  &req->cmd, 4);
+	memcpy(hdr + 12, &status, 4);
+	memcpy(hdr + 16, &zero_ps, 4);
+	memcpy(hdr + 20, &req->flags, 4);
+	if (hdr_len > 24u && avail_req >= hdr_len)
+		memcpy(hdr + 24, raw_req_data + 24, hdr_len - 24u);
+
+	if (!gsp_rm_send(ctx, GSPRM_RPC_FUNC_GSP_RM_CONTROL, sequence, 0,
+			 hdr, hdr_len) && ctx->rm_emu)
+		ctx->rm_emu->rpcs_replied++;
+}
 
 static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 					   const u8 *elem, size_t elem_bytes,
@@ -7625,14 +7702,16 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 		return;
 
 	memcpy(&req, req_data, sizeof(req));
-	if (req.paramsSize > GSPRM_MAX_CTRL_PARAMS) {
-		pr_warn_ratelimited("vgsp-gb10b-rm: rejecting oversized CTRL cmd=0x%08x paramsSize=%u\n",
-				    req.cmd, req.paramsSize);
-		return;
-	}
 	hdr_sz = gsp_rm_detect_ctrl_hdr_size(rm, ctx, rpc_hdr, &req);
 	if (hdr_sz > avail_req)
 		hdr_sz = sizeof(req);
+	if (req.paramsSize > GSPRM_MAX_CTRL_PARAMS) {
+		pr_warn_ratelimited("vgsp-gb10b-rm: rejecting oversized CTRL cmd=0x%08x paramsSize=%u\n",
+				    req.cmd, req.paramsSize);
+		gsp_rm_send_ctrl_error(ctx, sequence, &req, req_data, avail_req,
+				       hdr_sz, 0x1fu /* NV_ERR_INVALID_ARGUMENT */);
+		return;
+	}
 	if (avail_req > hdr_sz)
 		avail_params = avail_req - hdr_sz;
 	copy_in = min(req.paramsSize, avail_params);
@@ -8135,14 +8214,17 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		return;
 
 	memcpy(&req, raw_req_data, sizeof(req));
-	if (req.paramsSize > GSPRM_MAX_CTRL_PARAMS) {
-		pr_warn_ratelimited("vgsp-rm: rejecting oversized RM_CONTROL cmd=0x%x paramsSize=%u\n",
-				    req.cmd, req.paramsSize);
-		return;
-	}
 	ctrl_hdr = gsp_rm_detect_ctrl_hdr_size(rm, ctx, rpc_hdr, &req);
 	if (ctrl_hdr > avail_req)
 		ctrl_hdr = sizeof(req);
+	if (req.paramsSize > GSPRM_MAX_CTRL_PARAMS) {
+		pr_warn_ratelimited("vgsp-rm: rejecting oversized RM_CONTROL cmd=0x%x paramsSize=%u\n",
+				    req.cmd, req.paramsSize);
+		gsp_rm_send_ctrl_error(ctx, sequence, &req, raw_req_data,
+				       avail_req, ctrl_hdr,
+				       0x1fu /* NV_ERR_INVALID_ARGUMENT */);
+		return;
+	}
 
 	/*
 	 * CONT.405: bounded step trace for the direct-GL client's RM clients
@@ -8360,6 +8442,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 				 rm->vdisp_binapi_client &&
 				 req.hClient == rm->vdisp_binapi_client;
 
+		gsp_rm_maybe_send_grid_displayless_params(ctx);
 		if (gsp_disp_engine_vgpu_enabled())
 			n = gsp_rm_vgpu_classlist_reply(rp, req.paramsSize,
 							vgpu_disp);
@@ -11306,6 +11389,8 @@ void gsp_rm_emu_reset(struct gsp_emu_context *ctx)
 	rm->bar2_test_armed = false;
 	rm->bar2_test_hint_valid = false;
 	rm->init_done_sent = false;
+	rm->grid_displayless_params_sent = false;
+	rm->vdisp_binapi_client = 0;
 	rm->elem_hdr_size = 0;
 	rm->elem_is_mctp = false;
 	rm->elem_is_mctp_v2 = false;

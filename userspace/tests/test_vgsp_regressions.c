@@ -521,11 +521,12 @@ static void test_gb10_r620_cross_version_contracts(void)
 	 */
 	{
 		uint32_t out = 0;
-		uint32_t max_ctrl = 131072u;
+		uint32_t max_ctrl = 1048576u;
 		uint32_t evil_ps = 0xfffffff0u;
 		uint32_t ctrl_hdr = 40u;
 
-		/* u32 wrap must be caught by overflow check & max_ctrl cap */
+		/* Legitimate R620 WDDM 0x2080a619 (~397 KiB) fits; u32 wrap rejected */
+		assert(397048u <= max_ctrl);
 		assert(evil_ps > max_ctrl);
 		assert(__builtin_add_overflow(ctrl_hdr, evil_ps, &out) == true);
 		assert(__builtin_add_overflow(0x30u, 0xffffffe0u, &out) == true);
@@ -542,6 +543,18 @@ static void test_gb10_r620_cross_version_contracts(void)
 			memset(buf, 0, 3);
 			memcpy(buf, &v, 3);
 			assert(buf[0] == 0x88 && buf[1] == 0x77 && buf[2] == 0x66);
+		}
+		/* UPDATE_GRID_DISPLAYLESS_PARAMS (0x1028) payload layout: 24 B */
+		{
+			struct __attribute__((packed)) {
+				uint32_t num_heads;
+				uint32_t max_h_res;
+				uint32_t max_v_res;
+				uint32_t pad;
+				uint64_t max_pixels;
+			} gdp = { 1u, 7680u, 4320u, 0u, 7680ULL * 4320ULL };
+			assert(sizeof(gdp) == 24u);
+			assert(gdp.max_pixels == 33177600ULL);
 		}
 	}
 }
