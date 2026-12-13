@@ -1,4 +1,5 @@
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 
@@ -278,8 +279,8 @@ int nv_vgpu_ioctl_register_vgpu_type(void __user *arg)
 		return -EFAULT;
 
 	memset(&info, 0, sizeof(info));
-	strncpy(info.name, params.name, sizeof(info.name) - 1);
-	strncpy(info.description, params.description, sizeof(info.description) - 1);
+	strscpy(info.name, params.name, sizeof(info.name));
+	strscpy(info.description, params.description, sizeof(info.description));
 	info.vdev_id = params.vdev_id;
 	info.pdev_id = params.pdev_id;
 	info.max_instances = params.max_instances;

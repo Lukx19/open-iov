@@ -17,17 +17,23 @@ if [ -f "$FW" ]; then
         t_not_ok "GSP 570.144 firmware md5 matches the pinned image" "got $md5"
     fi
 else
-    t_not_ok "GSP 570.144 firmware present" "missing $FW"
+    t_skip "GSP 570.144 firmware present" "untracked proprietary blob absent ($FW)"
+    t_skip "GSP 570.144 firmware md5 matches the pinned image" "firmware blob absent"
 fi
 
 for f in kernel/Makefile userspace/Makefile \
-         scripts/vgpu_vm.py scripts/stack_manager.sh \
+         scripts/stack_manager.sh \
          tools/guest-diag/cycle-r1780.sh \
          tools/guest-diag/push_gl_tools.sh \
          tools/guest-diag/final-video-record.sh \
          tests/acceptance/run.sh; do
     [ -e "$REPO/$f" ] && t_ok "required file: $f" || t_not_ok "required file: $f" "missing"
 done
+if [ -e "$REPO/scripts/vgpu_vm.py" ]; then
+    t_ok "optional local harness: scripts/vgpu_vm.py"
+else
+    t_skip "optional local harness: scripts/vgpu_vm.py" "gitignored local QEMU wrapper absent"
+fi
 
 # Shell syntax of the suite plus the live harness scripts we depend on.
 bad=0
@@ -148,6 +154,10 @@ grep -q 'gsp_rm_patch_slice_static_info' "$REPO/kernel/gsp_rm_emulation.c" && \
     grep -q 'min_t(u64, bar_size, 256ULL \* 1024 \* 1024)' "$REPO/kernel/bar_init.c" && \
     t_ok "Discrete GA102/GB202 slice static-info patching and ReBAR 256 MiB BAR1 clamp present" || \
     t_not_ok "Discrete GA102/GB202 slice static-info patching and ReBAR 256 MiB BAR1 clamp present" "missing"
+
+! grep -rq --include='*.[ch]' '\bstrncpy(' "$REPO/kernel/" && \
+    t_ok "No deprecated strncpy() calls remain in kernel/ (Linux 7.3+ compat)" || \
+    t_not_ok "No deprecated strncpy() calls remain in kernel/ (Linux 7.3+ compat)" "found strncpy()"
 
 rm -rf "$REPO/scripts/__pycache__" "$REPO/tools/guest-diag/__pycache__" 2>/dev/null || true
 t_finish
