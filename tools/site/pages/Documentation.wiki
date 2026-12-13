@@ -1,6 +1,6 @@
 {{About message}}
 
-This is the complete documentation index of the Open-IOV wiki ('''2026-12-11, <code>v1.0.0</code>'''). If you are new, start with '''[[Project Status]]''' and '''[[System Overview]]''', or build from first principles via '''[[Virtualization Fundamentals]]''' and '''[[Virtual I/O Internals]]'''. Each page links to its canonical source in the [https://github.com/arthurrasmusson/open-iov repository] ([https://git.vgpu.io/open-iov.git/ mirror]).
+This is the complete documentation index of the Open-IOV wiki ('''2026-12-12, <code>v1.0.2</code>'''). If you are new, start with '''[[Project Status]]''' and '''[[System Overview]]''', or build from first principles via '''[[Virtualization Fundamentals]]''' and '''[[Virtual I/O Internals]]'''. Each page links to its canonical source in the [https://github.com/arthurrasmusson/open-iov repository] ([https://git.vgpu.io/open-iov.git/ mirror]).
 
 == Start here &amp; first principles ==
 * [[Project Goals]]: mission, non-goals, and goal-by-goal status
@@ -46,6 +46,7 @@ This is the complete documentation index of the Open-IOV wiki ('''2026-12-11, <c
 
 == Portability, ecosystem &amp; contributing ==
 * [[Hardware and Software Matrix]]: Reference (Turing TU104), Supported (Blackwell DGX Spark GB10), Community (RTX 3090 Rust fork), and Targets
+* [[Guest Drivers and Operating Systems]]: verified Linux (<code>x86_64</code> &amp; <code>aarch64</code>) and Windows 10 guest matrix, stock NVIDIA <code>570</code>–<code>621.47</code> drivers, open-source Rust <code>nvdriver</code> / <code>nvdriver-windows</code> interop, and A/B benchmarks
 * [[Developer Onboarding and Contributing]]: build, <code>make test-fast</code>, contribution tracks, and zero-regression merge rules
 * [[Projects]]: ecosystem index including <code>luke/open-iov-rs</code>, Looking Glass KVMFR, LIME, hypervisors, and AI serving engines
 * [[Looking Glass KVMFR]]: zero-copy shared-memory host display relay (<code>IVSHMEM</code> / <code>LGMP</code>)

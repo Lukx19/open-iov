@@ -61,6 +61,7 @@
 
 ### Portability, Ecosystem, Projects & Contributing
 - [Hardware and Software Matrix](Hardware-Software-Matrix.md): Turing Reference, Blackwell GB10 Supported, RTX 3090 community Rust fork, Targets
+- [Guest Drivers and Operating Systems](Guest-Drivers-and-Operating-Systems.md): verified Linux/Windows OS matrix, stock `570`–`621.47` drivers, Rust `nvdriver` / `nvdriver-windows` interop & A/B benchmarks
 - [Developer Onboarding and Contributing](Developer-Onboarding.md): how to build, test, and contribute
 - [Projects](Projects.md): ecosystem projects, `luke/open-iov-rs`, Looking Glass KVMFR, LIME, hypervisors
 - [Looking Glass KVMFR](Looking-Glass-KVMFR.md): zero-copy shared-memory display relay (`IVSHMEM` / `LGMP`)

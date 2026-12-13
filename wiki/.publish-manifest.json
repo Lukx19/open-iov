@@ -55,11 +55,11 @@
  },
  "Documentation": {
   "file": "Documentation.wiki",
-  "new_revid": 24444,
-  "old_revid": 24430,
-  "source_sha": "55e0e51a560c47b5",
-  "summary": "Open-IOV vGSP 1.0.0 release: Windows 10 WDDM (D3D11/12/GL/VK/CUDA, Crysis Remastered & Unigine Heaven), multi-tenant VRAM quotas & zero-scrub, 1.0.0 install steps",
-  "timestamp": "2026-12-11T19:43:25Z",
+  "new_revid": 24448,
+  "old_revid": 24444,
+  "source_sha": "59c0bb0a0b08c090",
+  "summary": "Open-IOV v1.0.2: link Guest Drivers and Operating Systems page",
+  "timestamp": "2026-12-13T02:05:53Z",
   "title": "Documentation"
  },
  "Error Codes": {
@@ -152,6 +152,15 @@
   "timestamp": "2026-12-08T22:24:10Z",
   "title": "Guest Driver Lifecycle: A Field Guide"
  },
+ "Guest Drivers and Operating Systems": {
+  "file": "Guest-Drivers-and-Operating-Systems.wiki",
+  "new_revid": 24450,
+  "old_revid": 24446,
+  "source_sha": "0c102e057aa83a57",
+  "summary": "Open-IOV 1.0.2: unmodified nvdriver/nvdriver-windows support + GB10 R620 SKED_REFLECTED CUDA graph fix",
+  "timestamp": "2026-12-13T06:08:52Z",
+  "title": "Guest Drivers and Operating Systems"
+ },
  "HAAEEP and Collaboration": {
   "file": "redirect-haaeep.wiki",
   "new_revid": 24408,
@@ -163,11 +172,11 @@
  },
  "Hardware and Software Matrix": {
   "file": "Hardware-Software-Matrix.wiki",
-  "new_revid": 24435,
-  "old_revid": 24424,
-  "source_sha": "e49076a37eb83e76",
-  "summary": "Open-IOV vGSP 1.0.0 release: Windows 10 WDDM (D3D11/12/GL/VK/CUDA, Crysis Remastered & Unigine Heaven), multi-tenant VRAM quotas & zero-scrub, 1.0.0 install steps",
-  "timestamp": "2026-12-11T19:42:57Z",
+  "new_revid": 24451,
+  "old_revid": 24447,
+  "source_sha": "62c38a224223aeb5",
+  "summary": "Open-IOV 1.0.2: unmodified nvdriver/nvdriver-windows support + GB10 R620 SKED_REFLECTED CUDA graph fix",
+  "timestamp": "2026-12-13T06:08:52Z",
   "title": "Hardware and Software Matrix"
  },
  "High Assurance Platform + AI and Collaboration": {
@@ -235,11 +244,11 @@
  },
  "MediaWiki:Sidebar": {
   "file": "MediaWiki-Sidebar.wiki",
-  "new_revid": 24405,
-  "old_revid": 24294,
-  "source_sha": "5f088437669028ff",
-  "summary": "2026-12-08 sidebar refresh (0c809a3a)",
-  "timestamp": "2026-12-08T22:25:10Z",
+  "new_revid": 24449,
+  "old_revid": 24405,
+  "source_sha": "394385a1ee28799b",
+  "summary": "Open-IOV v1.0.2: add Guest Drivers and Operating Systems to sidebar",
+  "timestamp": "2026-12-13T02:05:55Z",
   "title": "MediaWiki:Sidebar"
  },
  "Migration Protocol": {

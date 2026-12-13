@@ -36,6 +36,7 @@
 * Ecosystem &amp; Project
 ** Projects
 ** Hardware and Software Matrix
+** Guest Drivers and Operating Systems
 ** High Assurance Platform + AI and Collaboration
 ** LIME Is Mediated Emulation
 ** Developer Onboarding and Contributing
