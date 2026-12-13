@@ -44,9 +44,9 @@ static u32 test_seq;
 
 static int test_failures;
 
-#define T_CHECK(cond, name, ...) do {					\
+#define T_CHECK(cond, name, fmt, ...) do {				\
 	if (!(cond)) {							\
-		pr_err("FAIL %s: " #name ": " __VA_ARGS__); \
+		pr_err("FAIL %s: " #name ": " fmt, __func__, ##__VA_ARGS__); \
 		test_failures++;					\
 		return -1;						\
 	}								\
