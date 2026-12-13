@@ -427,7 +427,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 
 		if (READ_ONCE(bctx->gb10b_cot_pending)) {
 			u64 fmc_gpa = bctx->gb10b_fmc_args_gpa;
-			u8 fmc_buf[0x60];
+			u8 fmc_buf[0x90];
 			u64 libos_gpa = 0;
 			int dret;
 
@@ -436,14 +436,29 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			dret = vfio_dma_rw(&ctx->vgpu->vfio_dev, fmc_gpa,
 					   fmc_buf, sizeof(fmc_buf), false);
 			if (!dret) {
+				u32 fmc_magic = 0;
 				u64 wpr_gpa = 0;
 				u8 wbuf[256];
 
-				memcpy(&wpr_gpa, fmc_buf + 0x10, 8);
-				memcpy(&libos_gpa, fmc_buf + 0x30, 8);
+				/*
+				 * R620+ prepends a 0x40-byte magic/version header
+				 * ("FMC " = 0x20434d46) and expands
+				 * bootGspRmParams + reserved3 so gspRmDescOffset
+				 * moves from +0x10 to +0x48 and
+				 * gspRmParams.bootArgsOffset moves from +0x30
+				 * to +0x88.
+				 */
+				memcpy(&fmc_magic, fmc_buf, 4);
+				if (fmc_magic == 0x20434d46u) {
+					memcpy(&wpr_gpa, fmc_buf + 0x48, 8);
+					memcpy(&libos_gpa, fmc_buf + 0x88, 8);
+				} else {
+					memcpy(&wpr_gpa, fmc_buf + 0x10, 8);
+					memcpy(&libos_gpa, fmc_buf + 0x30, 8);
+				}
 				nv_vgpu_info(ctx->vgpu,
-					     "GB10B-BOOT: fmc_args@0x%llx [0..48]=%*phN [48..96]=%*phN",
-					     fmc_gpa, 48, fmc_buf, 48, fmc_buf + 48);
+					     "GB10B-BOOT: fmc_args@0x%llx magic=0x%08x wpr=0x%llx libos=0x%llx",
+					     fmc_gpa, fmc_magic, wpr_gpa, libos_gpa);
 				if (wpr_gpa && !vfio_dma_rw(&ctx->vgpu->vfio_dev, wpr_gpa,
 							    wbuf, sizeof(wbuf), false)) {
 					nv_vgpu_info(ctx->vgpu, "GB10B-BOOT: wprMeta[0..64]=%*phN", 64, wbuf);

@@ -31844,7 +31844,8 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				if (count >= 2) {
 					st.remap_comp = v1;
 					st.have_remap_c = 1;
-					if (vgpu && vgpu->is_wddm_guest)
+					if (vgpu && (vgpu->is_wddm_guest ||
+						     vgpu->is_gb10b))
 						st.have_remap = 1;
 				}
 			}
@@ -31853,7 +31854,8 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 			if (count >= 1) {
 				st.remap_comp = v0;
 				st.have_remap_c = 1;
-				if (vgpu && vgpu->is_wddm_guest)
+				if (vgpu && (vgpu->is_wddm_guest ||
+					     vgpu->is_gb10b))
 					st.have_remap = 1;
 			}
 			break;
@@ -32355,16 +32357,22 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 						m->value = 0;
 					m->elem = st.have_remap ?
 						(csz + 1) * (ndst + 1) : 1;
-					if (vgpu && vgpu->is_wddm_guest &&
-					    st.have_remap) {
-						/*
-						 * On NVC5B5 with REMAP_ENABLE,
-						 * LINE_LENGTH_IN is element
-						 * count (e.g. WDDM VidMm PTE
-						 * clears with elem=8: 0x10->
-						 * 128B + 0x18 copy + 0x1ed->
-						 * 3944B = 4096B page table).
-						 */
+					/*
+					 * On NVIDIA Copy Engine hardware
+					 * (NVC5B5..NVCAB5) with REMAP_ENABLE,
+					 * LINE_LENGTH_IN is element count, not
+					 * bytes (e.g. UVM memset_8 of one 8-B
+					 * SKED reflected PTE 0x0f0f passes
+					 * elem=8, LINE_LENGTH_IN=1; a 4 KiB PT
+					 * clear passes elem=8, LINE_LENGTH_IN=512).
+					 */
+					{
+					bool remap_elem_cnt = st.have_remap &&
+						((vgpu && (vgpu->is_wddm_guest ||
+							   vgpu->is_gb10b)) ||
+						 DMA_DST_TYPE_PHYSICAL(dma));
+
+					if (remap_elem_cnt) {
 						m->count = st.line_length;
 					} else if (m->elem > 1 &&
 						   st.line_length % m->elem) {
@@ -32376,41 +32384,20 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 						m->count = st.line_length /
 							m->elem;
 					}
-					/*
-					 * r402: a 2D fill (cudaMemset2D):
-					 * LINE_COUNT rows of
-					 * LINE_LENGTH_IN bytes at
-					 * PITCH_OUT stride. A pitch WIDER
-					 * than the row selects row mode; a
-					 * flat fill carries pitch == row
-					 * length (or no pitch method) and
-					 * keeps the historical single-run
-					 * path.
-					 *
-					 * r420c: LINE_COUNT is
-					 * authoritative for the flat case
-					 * too - cudaMemset2D with pitch ==
-					 * width (victory_memset2d,
-					 * pitch=4096/w=4096) is CONTIGUOUS
-					 * rows, so the single run must
-					 * cover rows*line bytes. The
-					 * historical path filled one row
-					 * and the readback lost the rest
-					 * (bad ~= 12.5M of 12.58M).
-					 */
 					if (st.line_count > 1) {
+						u32 row_bytes = remap_elem_cnt ?
+							st.line_length * m->elem :
+							st.line_length;
 						s32 fpitch = st.have_pitch_out ?
 							(s32)st.pitch_out :
-							(s32)st.line_length;
+							(s32)row_bytes;
 
 						if (fpitch < 0 ||
-						    fpitch > (s32)st.line_length) {
+						    fpitch > (s32)row_bytes) {
 							m->rows =
 								st.line_count;
 							m->dpitch = (u32)fpitch;
-						} else if (vgpu &&
-							   vgpu->is_wddm_guest &&
-							   st.have_remap) {
+						} else if (remap_elem_cnt) {
 							m->count =
 								st.line_length *
 								st.line_count;
@@ -32426,6 +32413,7 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 								 m->elem) *
 								st.line_count;
 						}
+					}
 					}
 					if (m->rows > 1 && svc_pitch_log < 32) {
 						svc_pitch_log++;

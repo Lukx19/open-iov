@@ -2268,8 +2268,14 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 	vgpu->arch = vgsp_arch_from_pci_dev(device_id);
 	vgpu->is_gb10b = (vgpu->arch == VGSP_ARCH_GB10B);
 	if (vgpu->is_gb10b) {
+		/*
+		 * Expose NVIDIA's reference GB10 subsystem ID (10de:21ec) by
+		 * default so both stock OpenRM (580/620+) and unmodified
+		 * upstream nvdriver match PCI 10de:2e12 out of the box.
+		 */
 		subsys_vendor = 0x10de;
-		subsys_device = 0x0000;
+		subsys_device = vdisp_pci_subdev ?
+				(u16)(vdisp_pci_subdev & 0xFFFF) : 0x21ec;
 	}
 
 	/* PCI Header (offset 0x00-0x3F) */

@@ -2467,6 +2467,36 @@ static void gsp_rm_patch_slice_static_info_layout(u8 *buf,
 	memcpy(buf + l->off_fwWprLayoutOffset + 8, &val64, 8);
 }
 
+static void gsp_rm_fill_gid_uuid(struct nv_vgpu_device *vgpu, u8 uuid[16])
+{
+	static const u8 fallback_uuid[16] = {
+		0x4f, 0x50, 0x45, 0x4e, 0x49, 0x4f, 0x56, 0x31,
+		0x10, 0xde, 0x1e, 0xd3, 0x00, 0x00, 0x00, 0x01,
+	};
+
+	if (vgpu && vgpu->mdev)
+		memcpy(uuid, &vgpu->mdev->uuid, 16);
+	else
+		memcpy(uuid, fallback_uuid, 16);
+}
+
+static void gsp_rm_stamp_gid_uuid(struct nv_vgpu_device *vgpu, u8 *buf,
+				  const struct gsp_sci_layout *l)
+{
+	u8 uuid[16];
+	u8 *gp;
+	u32 fl = 0x80000000u, len = 16u;
+
+	if (!buf || !l)
+		return;
+	gp = buf + l->off_gidInfo;
+	gsp_rm_fill_gid_uuid(vgpu, uuid);
+	memset(gp, 0, 268u);
+	memcpy(gp + 4, &fl, 4);
+	memcpy(gp + 8, &len, 4);
+	memcpy(gp + 12, uuid, 16);
+}
+
 static void gsp_rm_handle_get_static_info(struct gsp_emu_context *ctx,
 					   const u8 *elem, u32 sequence)
 {
@@ -2587,6 +2617,7 @@ static void gsp_rm_handle_get_static_info(struct gsp_emu_context *ctx,
 	gsp_rm_build_static_info_layout(reply, dst_lay,
 					nv_vgpu_fb_emul_size(ctx->vgpu));
 	gsp_rm_apply_static_overlay_layout(ctx, reply, dst_lay);
+	gsp_rm_stamp_gid_uuid(ctx->vgpu, reply, dst_lay);
 
 	nv_vgpu_info(ctx->vgpu, "vgsp-rm: GET_GSP_STATIC_INFO seq=%u -> %u bytes (abi=%s req=%u fb=%lluMB)",
 		     sequence, dst_lay->total_size, dst_lay->label, req_sci_sz,
@@ -7060,16 +7091,23 @@ static const u8 gsp_rm_vgpu_edid[128] = {
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xdc,
 };
 
-static u32 gsp_rm_vgpu_classlist_reply(u8 *rp, u32 params_size)
+static u32 gsp_rm_vgpu_classlist_reply(u8 *rp, u32 params_size,
+				       bool include_vgpu)
 {
 	u32 maxn = params_size >= 4 ? (params_size - 4) / 4 : 0;
-	u32 n = min_t(u32, (u32)ARRAY_SIZE(gsp_rm_vgpu_classlist), maxn);
+	u32 i, n = 0;
 
 	if (params_size < 4)
 		return 0;
+	for (i = 0; i < (u32)ARRAY_SIZE(gsp_rm_vgpu_classlist) && n < maxn; i++) {
+		u32 cls = gsp_rm_vgpu_classlist[i];
+
+		if (!include_vgpu && cls >= 0xa080u && cls <= 0xa084u)
+			continue;
+		memcpy(rp + 4 + n * 4, &cls, 4);
+		n++;
+	}
 	memcpy(rp, &n, 4);
-	if (n)
-		memcpy(rp + 4, gsp_rm_vgpu_classlist, n * 4);
 	return n;
 }
 
@@ -7165,6 +7203,17 @@ static bool gsp_rm_gb10b_ctrl_should_forward(u32 cmd, bool is_gb10b)
 	case 0x20802092u: /* PERF_SET_AUX_POWER_STATE */
 	case 0x20800161u: /* GPU_RESET */
 	case 0x20800a4cu: /* INTERNAL_DISPLAY_PRE_UNIX_CONSOLE */
+	case 0x20800ac6u: /* INTERNAL_INIT_BRIGHTC_STATE_LOAD (backlight, host-display) */
+	case 0x20800a0fu: /* INTERNAL_UVM_GET_ACCESS_CNTR_BUFFER_ENABLED (R620+, 0 = disabled) */
+	case 0x20800aa2u: /* INTERNAL_STATIC_GRMGR_GET_SKYLINE_INFO (R620+ MIG, validEntries=0) */
+	case 0x2080012fu: /* GPU_QUERY_ECC_STATUS (size grew in R620; 0FB/vGPU ECC disabled) */
+	case 0x20802a04u: /* CE_SET_PCE_LCE_CONFIG (host-mutating) */
+	case 0x20802a05u: /* CE_UPDATE_PCE_LCE_MAPPINGS (host-mutating) */
+	case 0x20802a0du: /* CE_UPDATE_PCE_LCE_MAPPINGS_V2 (host-mutating, R620+) */
+	case 0x20802a0fu: /* INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE (R620+) */
+	case 0x20802a11u: /* CE_GET_DECOMP_LCE_MASK (R620+) */
+	case 0x20802a12u: /* CE_IS_DECOMP_LCE_ENABLED (R620+) */
+	case 0x20802a13u: /* INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_MIG_GPU_INSTANCE (R620+) */
 	case 0x20800afeu: /* INTERNAL_INIT_USER_SHARED_DATA (guest DMA addr) */
 	case 0x20800affu: /* INTERNAL_USER_SHARED_DATA_SET_DATA */
 	case 0x20800301u: /* EVENT_SET_NOTIFICATION (guest event handle) */
@@ -7203,6 +7252,26 @@ static bool gsp_rm_gb10b_ctrl_should_forward(u32 cmd, bool is_gb10b)
 
 	/* Forward subdevice (0x2080), device (0x0080), and root (0x0000) queries. */
 	return (cls == 0x2080u || cls == 0x0080u || cls == 0x0000u);
+}
+
+static bool gsp_rm_floorsweep_decode(u32 sz, u32 *max_gpc, u32 *max_tpc,
+				     bool *has_tail)
+{
+	switch (sz) {
+	case 2304u:  *max_gpc = 12u; *max_tpc = 10u; *has_tail = false; return true;
+	case 2368u:  *max_gpc = 12u; *max_tpc = 10u; *has_tail = true;  return true;
+	case 2944u:  *max_gpc = 16u; *max_tpc = 10u; *has_tail = false; return true;
+	case 3008u:  *max_gpc = 16u; *max_tpc = 10u; *has_tail = true;  return true;
+	case 5504u:  *max_gpc = 32u; *max_tpc = 10u; *has_tail = false; return true;
+	case 5568u:  *max_gpc = 32u; *max_tpc = 10u; *has_tail = true;  return true;
+	case 10624u: *max_gpc = 64u; *max_tpc = 10u; *has_tail = false; return true;
+	case 10688u: *max_gpc = 64u; *max_tpc = 10u; *has_tail = true;  return true;
+	case 10784u: *max_gpc = 64u; *max_tpc = 15u; *has_tail = false; return true;
+	case 10848u: *max_gpc = 64u; *max_tpc = 15u; *has_tail = true;  return true;
+	case 11328u: *max_gpc = 64u; *max_tpc = 32u; *has_tail = false; return true;
+	case 11392u: *max_gpc = 64u; *max_tpc = 32u; *has_tail = true;  return true;
+	default: return false;
+	}
 }
 
 /*
@@ -7356,6 +7425,152 @@ static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
 		}
 	}
 
+	if (cmd == 0x20800a41u && src_sz > 4108u && req_sz > 4108u) {
+		/* NV2080_CTRL_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP_PARAMS:
+		 *   u32 userRegisterAccessMapSize @ +0
+		 *   u32 compressedSize            @ +4
+		 *   u8  compressedData[MAX_COMP]  @ +8 (4096 in 570..580 -> 8204 B;
+		 *                                       8192 in 590..610 -> 12300 B;
+		 *                                      16384 in 620+     -> 20492 B)
+		 *   u32 profilingRangesSize       @ +8 + MAX_COMP
+		 *   u8  profilingRanges[4096]     @ +12 + MAX_COMP
+		 */
+		u32 s_comp = src_sz - 4108u;
+		u32 d_comp = req_sz - 4108u;
+
+		memset(dst, 0, req_sz);
+		memcpy(dst, src, 8u);
+		memcpy(dst + 8u, src + 8u, min(s_comp, d_comp));
+		memcpy(dst + 8u + d_comp, src + 8u + s_comp, 4100u);
+		return true;
+	}
+
+	if (cmd == TU104_CTRL_STATIC_KGR_GET_FLOORSWEEPING_MASKS) {
+		u32 sg, st, dg, dt, e;
+		bool stail, dtail;
+
+		if (gsp_rm_floorsweep_decode(src_sz, &sg, &st, &stail) &&
+		    gsp_rm_floorsweep_decode(req_sz, &dg, &dt, &dtail)) {
+			u32 s_per = src_sz / 8u, d_per = req_sz / 8u;
+			u32 cg = min(sg, dg) * 4u, ct = min(st, dt) * 4u;
+
+			memset(dst, 0, req_sz);
+			for (e = 0; e < 8u; e++) {
+				const u8 *sp = src + e * s_per;
+				u8 *dp = dst + e * d_per;
+				u32 so = 0, doff = 0;
+
+				memcpy(dp + doff, sp + so, 4u); so += 4u; doff += 4u; /* gpcMask */
+				memcpy(dp + doff, sp + so, cg); so += sg * 4u; doff += dg * 4u; /* tpcMask */
+				memcpy(dp + doff, sp + so, cg); so += sg * 4u; doff += dg * 4u; /* tpcCount */
+				memcpy(dp + doff, sp + so, 4u); so += 4u; doff += 4u; /* physGpcMask */
+				memcpy(dp + doff, sp + so, cg); so += sg * 4u; doff += dg * 4u; /* mmuPerGpc */
+				memcpy(dp + doff, sp + so, ct); so += st * 4u; doff += dt * 4u; /* tpcToPesMap */
+				memcpy(dp + doff, sp + so, cg); so += sg * 4u; doff += dg * 4u; /* numPesPerGpc */
+				memcpy(dp + doff, sp + so, cg); so += sg * 4u; doff += dg * 4u; /* zcullMask */
+				if (dtail) {
+					if (stail) {
+						memcpy(dp + doff, sp + so, 8u);
+					} else {
+						/* Derive physGfxGpcMask = physGpcMask, numGfxTpc = sum(tpcCount) */
+						u32 pgm = 0, g, ntpc = 0;
+
+						memcpy(&pgm, dp + 4u + 2u * dg * 4u, 4u);
+						for (g = 0; g < dg; g++) {
+							u32 tc = 0;
+
+							memcpy(&tc, dp + 4u + dg * 4u + g * 4u, 4u);
+							ntpc += tc;
+						}
+						memcpy(dp + doff, &pgm, 4u);
+						memcpy(dp + doff + 4u, &ntpc, 4u);
+					}
+				}
+			}
+			return true;
+		}
+	}
+
+	if ((cmd == 0x20800a30u || cmd == TU104_CTRL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO) &&
+	    (src_sz % 8u) == 0u && (req_sz % 8u) == 0u) {
+		u32 s_per = src_sz / 8u, d_per = req_sz / 8u, e;
+
+		memset(dst, 0, req_sz);
+		for (e = 0; e < 8u; e++)
+			memcpy(dst + e * d_per, src + e * s_per, min(s_per, d_per));
+		return true;
+	}
+
+	if (cmd == 0x20800102u && src_sz >= 4u && req_sz >= 4u) {
+		/* NV2080_CTRL_CMD_GPU_GET_INFO_V2: u32 listSize + {u32 idx, u32 data}[N] */
+		memset(dst, 0, req_sz);
+		memcpy(dst, src, min(src_sz, req_sz));
+		return true;
+	}
+
+	if (cmd == 0x2080121bu && src_sz >= 0x2404u && req_sz >= 0x2404u) {
+		/* NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER:
+		 *   570..610: 512 * 18 B + numSm@0x2400 + numTpc@0x2402 (+ route@0x2408)
+		 *   620+:     512 * 20 B + numSm@0x2800 + numTpc@0x2802 (+ route@0x2808)
+		 */
+		bool s620 = (src_sz >= 0x2804u);
+		bool d620 = (req_sz >= 0x2804u);
+		u32 s_ent = s620 ? 20u : 18u, d_ent = d620 ? 20u : 18u;
+		u32 s_tail = s620 ? 0x2800u : 0x2400u;
+		u32 d_tail = d620 ? 0x2800u : 0x2400u;
+		u16 nsm = 0, ntpc = 0;
+		u32 k, lim;
+
+		memset(dst, 0, req_sz);
+		memcpy(&nsm, src + s_tail, 2u);
+		memcpy(&ntpc, src + s_tail + 2u, 2u);
+		lim = min_t(u32, nsm, 512u);
+		for (k = 0; k < lim; k++) {
+			const u8 *sp = src + k * s_ent;
+			u8 *dp = dst + k * d_ent;
+
+			memcpy(dp, sp, 10u); /* gpcId..virtualGpcId */
+			if (d620 && !s620) {
+				/* 18B: migTpc@10, vTpc@16 -> 20B: migTpc@12, vTpc@18 */
+				memcpy(dp + 12u, sp + 10u, 6u);
+				memcpy(dp + 18u, sp + 16u, 2u);
+			} else if (!d620 && s620) {
+				memcpy(dp + 10u, sp + 12u, 6u);
+				memcpy(dp + 16u, sp + 18u, 2u);
+			} else {
+				memcpy(dp, sp, min(s_ent, d_ent));
+			}
+		}
+		memcpy(dst + d_tail, &nsm, 2u);
+		memcpy(dst + d_tail + 2u, &ntpc, 2u);
+		if (src_sz >= s_tail + 24u && req_sz >= d_tail + 24u)
+			memcpy(dst + d_tail + 8u, src + s_tail + 8u, 16u);
+		return true;
+	}
+
+	if (cmd == 0x20800aa2u && src_sz > 4u && req_sz > 4u &&
+	    ((src_sz - 4u) % 9u) == 0u && ((req_sz - 4u) % 9u) == 0u) {
+		/* NV2080_CTRL_CMD_INTERNAL_STATIC_GRMGR_GET_SKYLINE_INFO:
+		 *   9 * { u8 skylineVgpcSize[MAX_VGPCS], u32 tail[4] } + u32 validEntries
+		 */
+		u32 s_per = (src_sz - 4u) / 9u, d_per = (req_sz - 4u) / 9u;
+
+		if (s_per >= 16u && d_per >= 16u) {
+			u32 s_v = s_per - 16u, d_v = d_per - 16u, i;
+
+			memset(dst, 0, req_sz);
+			for (i = 0; i < 9u; i++) {
+				const u8 *sp = src + i * s_per;
+				u8 *dp = dst + i * d_per;
+
+				memcpy(dp, sp, min(s_v, d_v));
+				memcpy(dp + d_v, sp + s_v, 16u);
+			}
+			memcpy(dst + 9u * d_per, src + 9u * s_per, 4u);
+			return true;
+		}
+	}
+
 	if (cmd == TU104_CTRL_STATIC_KGR_GET_INFO &&
 	    (src_sz % 8u) == 0u && (req_sz % 8u) == 0u) {
 		u32 s_per = src_sz / 8u, d_per = req_sz / 8u;
@@ -7420,7 +7635,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	    !gsp_phys_backend_static_get(snap) &&
 	    snap->h_internal_client && snap->h_internal_device &&
 	    snap->h_internal_subdevice) {
-		u32 try_sizes[8];
+		u32 try_sizes[12];
 		u32 n_tries = 0, ti;
 		void *rsp = NULL;
 		u32 rsp_len = 0;
@@ -7437,7 +7652,8 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 		try_sizes[n_tries++] = req.paramsSize;
 		if (req.cmd == TU104_CTRL_STATIC_KGR_GET_GLOBAL_SM_ORDER) {
 			static const u32 kgr_sm_alts[] = {
-				34592u, 30752u, 26912u, 23072u, 73760u, 81952u
+				34592u, 30752u, 26912u, 23072u, 49184u, 57376u,
+				73760u, 81952u
 			};
 			for (ti = 0; ti < ARRAY_SIZE(kgr_sm_alts) &&
 				     n_tries < ARRAY_SIZE(try_sizes); ti++)
@@ -7455,6 +7671,53 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			try_sizes[n_tries++] = (req.paramsSize == 3468u) ? 3212u : 3468u;
 		} else if (req.cmd == TU104_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO) {
 			try_sizes[n_tries++] = (req.paramsSize == 32u) ? 36u : 32u;
+		} else if (req.cmd == 0x20800a41u) {
+			static const u32 ramap_alts[] = { 8204u, 12300u, 20492u };
+			for (ti = 0; ti < ARRAY_SIZE(ramap_alts) &&
+				     n_tries < ARRAY_SIZE(try_sizes); ti++)
+				if (ramap_alts[ti] != req.paramsSize)
+					try_sizes[n_tries++] = ramap_alts[ti];
+		} else if (req.cmd == TU104_CTRL_STATIC_KGR_GET_FLOORSWEEPING_MASKS) {
+			static const u32 fs_alts[] = {
+				5504u, 5568u, 2944u, 3008u, 10624u, 10688u,
+				10784u, 10848u, 11328u, 11392u, 2304u
+			};
+			for (ti = 0; ti < ARRAY_SIZE(fs_alts) &&
+				     n_tries < ARRAY_SIZE(try_sizes); ti++)
+				if (fs_alts[ti] != req.paramsSize)
+					try_sizes[n_tries++] = fs_alts[ti];
+		} else if (req.cmd == 0x20800a30u) {
+			static const u32 ppc_alts[] = { 1024u, 512u, 2048u, 384u };
+			for (ti = 0; ti < ARRAY_SIZE(ppc_alts) &&
+				     n_tries < ARRAY_SIZE(try_sizes); ti++)
+				if (ppc_alts[ti] != req.paramsSize)
+					try_sizes[n_tries++] = ppc_alts[ti];
+		} else if (req.cmd == TU104_CTRL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO) {
+			try_sizes[n_tries++] = (req.paramsSize == 1664u) ? 1600u : 1664u;
+		} else if (req.cmd == 0x20800102u) {
+			static const u32 ginfo_alts[] = {
+				556u, 564u, 572u, 580u, 548u, 540u, 588u, 596u
+			};
+			for (ti = 0; ti < ARRAY_SIZE(ginfo_alts) &&
+				     n_tries < ARRAY_SIZE(try_sizes); ti++)
+				if (ginfo_alts[ti] != req.paramsSize)
+					try_sizes[n_tries++] = ginfo_alts[ti];
+		} else if (req.cmd == 0x2080121bu) {
+			static const u32 smord_alts[] = {
+				9236u, 9220u, 10280u, 10264u, 10332u
+			};
+			for (ti = 0; ti < ARRAY_SIZE(smord_alts) &&
+				     n_tries < ARRAY_SIZE(try_sizes); ti++)
+				if (smord_alts[ti] != req.paramsSize)
+					try_sizes[n_tries++] = smord_alts[ti];
+		} else if (req.cmd == 0x20800aa2u) {
+			static const u32 sky_alts[] = {
+				436u, 364u, 292u, 256u, 724u
+			};
+			for (ti = 0; ti < ARRAY_SIZE(sky_alts) &&
+				     n_tries < ARRAY_SIZE(try_sizes); ti++)
+				if (sky_alts[ti] != req.paramsSize)
+					try_sizes[n_tries++] = sky_alts[ti];
 		}
 
 		for (ti = 0; ti < n_tries; ti++) {
@@ -7480,6 +7743,8 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 						   fwd_req, fwd_len,
 						   &rsp, &rsp_len, 2000);
 			kvfree(fwd_req);
+			if (ret == -EMSGSIZE || ret == -EINVAL)
+				continue;
 			if (ret || !rsp || rsp_len < host_hdr)
 				break;
 			memcpy(&st_try, (u8 *)rsp + 12, 4);
@@ -7512,7 +7777,14 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 						       req.cmd == TU104_CTRL_FIFO_GET_DEVICE_INFO_TABLE ||
 						       req.cmd == TU104_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO ||
 						       req.cmd == TU104_CTRL_STATIC_KGR_GET_GLOBAL_SM_ORDER ||
-						       req.cmd == TU104_CTRL_STATIC_KGR_GET_INFO)) ?
+						       req.cmd == TU104_CTRL_STATIC_KGR_GET_FLOORSWEEPING_MASKS ||
+						       req.cmd == 0x20800a30u ||
+						       req.cmd == TU104_CTRL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO ||
+						       req.cmd == TU104_CTRL_STATIC_KGR_GET_INFO ||
+						       req.cmd == 0x20800a41u ||
+						       req.cmd == 0x20800102u ||
+						       req.cmd == 0x2080121bu ||
+						       req.cmd == 0x20800aa2u)) ?
 						     req.paramsSize : ps;
 					reply = kvzalloc(hdr_sz + out_ps, GFP_KERNEL);
 					if (reply) {
@@ -7603,10 +7875,10 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 								     ctx->vgpu->nonstall_vec_ce[3],
 								     ctx->vgpu->nonstall_vec_ce_any);
 						}
-						if (gb10b_ctrl_log < 128)
+						if (gb10b_ctrl_log < 128 || st == 0x1fu)
 							nv_vgpu_info(ctx->vgpu,
-								     "vgsp-gb10b-rm: CTRL FWD cmd=0x%08x -> status=0x%x out=%u",
-								     req.cmd, st, ps);
+								     "vgsp-gb10b-rm: CTRL FWD cmd=0x%08x -> status=0x%x out=%u (req=%u)",
+								     req.cmd, st, ps, req.paramsSize);
 					}
 				}
 			}
@@ -7675,6 +7947,21 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 				nv_vgpu_info(ctx->vgpu,
 					     "vgsp-gb10b-rm: DMA_SET_PAGE_DIRECTORY pdb=0x%llx entries=%u flags=0x%x hVas=0x%x",
 					     phys, nent, fl, hvas);
+			}
+		} else if (req.cmd == 0x20802a0fu && out_params_size >= 24u) {
+			/* R620+ NV2080_CTRL_CMD_INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE:
+			 * return 0 for unsupported LCE types (e.g. DECOMP on GB10) or
+			 * conservative CE config when queried with generic type 0. */
+			u32 lce_type = 0;
+
+			memcpy(&lce_type, reply + hdr_sz, 4);
+			if (lce_type == 0u) {
+				u32 np = 4u, nl = 4u, pm = 0xfu, lm = 0xfu;
+
+				memcpy(reply + hdr_sz + 8u, &np, 4);
+				memcpy(reply + hdr_sz + 12u, &nl, 4);
+				memcpy(reply + hdr_sz + 16u, &pm, 4);
+				memcpy(reply + hdr_sz + 20u, &lm, 4);
 			}
 		} else if (req.cmd == 0x20801360u) {
 			/*
@@ -7894,6 +8181,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		if (gsp_disp_engine_vgpu_enabled()) {
 			u8 *rp = reply + ctrl_hdr;
 
+			rm->vdisp_binapi_client = req.hClient;
 			if (req.paramsSize >= 1)
 				rp[0] = 1;
 			nv_vgpu_info(ctx->vgpu,
@@ -7934,6 +8222,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 		memset(&p, 0, sizeof(p));
 		if (gsp_disp_engine_vgpu_enabled()) {
+			rm->vdisp_binapi_client = req.hClient;
 			p.num_heads = 1;
 			p.max_num_heads = 1;
 			p.max_pixels = GSPRM_VGPU_MAX_PIXELS;
@@ -7955,14 +8244,16 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case 0x20810108: {
 		u8 *rp = reply + ctrl_hdr;
 
-		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize >= 1) {
-			/*
-			 * reply[0] = nvIsVgpu().  The X driver reads the
-			 * first byte of this reply (nvInitDispHalVirtual ->
-			 * SetGridLicenseSupportInfo); the license feature
-			 * count it parses at reply[0x84] stays zero, so no
-			 * signed license blob is required.
-			 */
+		/*
+		 * Set reply[0] = 1 (nvIsVgpu()) only for virtual-display
+		 * clients that probed 0x20810103/0x20810105 (Xorg virtual HAL).
+		 * Headless CUDA / nvidia-smi / unmodified nvdriver clients get
+		 * an all-zero unlicensed bare-metal blob, satisfying nvdriver's
+		 * strict R620->R580 all-zero check without guest patches.
+		 */
+		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize >= 1 &&
+		    rm->vdisp_binapi_client &&
+		    req.hClient == rm->vdisp_binapi_client) {
 			rp[0] = 1;
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm: BINAPI licensable features -> isVgpu=1 features=0 (params=%u)",
@@ -8004,9 +8295,13 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case GSPRM_VGPU_CTRL_GET_CLASSLIST_V2: {
 		u8 *rp = reply + ctrl_hdr;
 		u32 n = 0;
+		bool vgpu_disp = gsp_disp_engine_vgpu_enabled() &&
+				 rm->vdisp_binapi_client &&
+				 req.hClient == rm->vdisp_binapi_client;
 
 		if (gsp_disp_engine_vgpu_enabled())
-			n = gsp_rm_vgpu_classlist_reply(rp, req.paramsSize);
+			n = gsp_rm_vgpu_classlist_reply(rp, req.paramsSize,
+							vgpu_disp);
 		if (gsp_disp_engine_vgpu_enabled() || gsp_sema_dbg)
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm: GET_CLASSLIST_V2 hClient=0x%x hObject=0x%x params=%u -> %u classes%s",
@@ -8021,7 +8316,15 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u8 *rp = reply + ctrl_hdr;
 		u32 mode = 0;
 
-		if (gsp_disp_engine_vgpu_enabled()) {
+		/*
+		 * Advertise VGX (2) only to virtual-display clients that probed
+		 * 0x20810103/0x20810105 (Xorg virtual HAL). Headless CUDA and
+		 * unmodified nvdriver clients receive NONE (0) so libcuda never
+		 * allocates KEPLER_DEVICE_VGPU (0xa080) or queries 0xa0800301.
+		 */
+		if (gsp_disp_engine_vgpu_enabled() &&
+		    rm->vdisp_binapi_client &&
+		    req.hClient == rm->vdisp_binapi_client) {
 			mode = 2;	/* NV0080_CTRL_GPU_VIRTUALIZATION_MODE_VGX */
 			if (req.paramsSize >= 4)
 				memcpy(rp, &mode, 4);
@@ -8354,14 +8657,10 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 	case 0x2080014au: /* NV2080_CTRL_CMD_GPU_GET_GID_INFO */
 	{
-		u8 uuid[16] = {
-			0x4f, 0x50, 0x45, 0x4e, 0x49, 0x4f, 0x56, 0x31,
-			0x10, 0xde, 0x1e, 0xd3, 0x00, 0x00, 0x00, 0x01,
-		};
+		u8 uuid[16];
 		u32 index = 0, flags = 0;
 
-		if (ctx->vgpu && ctx->vgpu->mdev)
-			memcpy(uuid, &ctx->vgpu->mdev->uuid, 16);
+		gsp_rm_fill_gid_uuid(ctx->vgpu, uuid);
 		if (req.paramsSize >= 8u) {
 			memcpy(&index, req_data + ctrl_hdr + 0, 4);
 			memcpy(&flags, req_data + ctrl_hdr + 4, 4);
@@ -10494,6 +10793,7 @@ static void gsp_rm_handle_gmcapi(struct gsp_emu_context *ctx,
 
 			gsp_rm_build_static_info_layout(sci, lay610, fb_sz);
 			gsp_rm_apply_static_overlay_layout(ctx, sci, lay610);
+			gsp_rm_stamp_gid_uuid(ctx->vgpu, sci, lay610);
 		}
 		kv_bytes = gsp_rm_encode_sci_nvkv(ctx, sci, lay610, kv, 8192u / 8u);
 		nv_vgpu_info(ctx->vgpu,
@@ -10511,8 +10811,8 @@ static void gsp_rm_handle_gmcapi(struct gsp_emu_context *ctx,
 		nv_vgpu_info(ctx->vgpu,
 			     "vgsp-rm: GMCAPI_CMD_GSP_SUSPEND seq=%llu (fire-and-forget)",
 			     seq);
-		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202)
-			gsp_emu_clear_boot_state(ctx, "GB202 GMCAPI_CMD_GSP_SUSPEND");
+		if (ctx->vgpu && vgsp_arch_is_blackwell(ctx->vgpu->arch))
+			gsp_emu_clear_boot_state(ctx, "Blackwell GMCAPI_CMD_GSP_SUSPEND");
 		else
 			gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_MAILBOX0,
 					       0x80000000u);

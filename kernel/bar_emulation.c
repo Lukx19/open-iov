@@ -533,7 +533,10 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x840100) = 0x00000010;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x840118) = 0x00000002;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x841668) = 0x00000001;
+		*(u32 *)((u8 *)ctx->bar0_shadow + 0xad00bc) = 0x000000ff;
 	} else {
+		u64 fb = nv_vgpu_fb_emul_size(ctx->vgpu);
+
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x000) = 0x164000a1;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x004) = 0x00000000;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0xa00) = 0x164a1000;
@@ -542,6 +545,8 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 		/* NV_P{GSP,SEC}_FALCON_HWCFG: 64 KiB IMEM (0x100) | 64 KiB DMEM (0x100 << 9) */
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x110108) = 0x00020100;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x840108) = 0x00020100;
+		*(u32 *)((u8 *)ctx->bar0_shadow + 0x1183a4) = (u32)(fb >> 20);
+		*(u32 *)((u8 *)ctx->bar0_shadow + 0xad00bc) = 0x000000ff;
 	}
 
 	/*
@@ -1347,7 +1352,7 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			spin_lock_irqsave(&ctx->shadow_lock, flags);
 			tail = *(u32 *)((u8 *)ctx->bar0_shadow + 0x8f2c04);
 			*(u32 *)((u8 *)ctx->bar0_shadow + 0x8f2c00) = tail;
-			if (tail >= 16u && tail + 4u <= sizeof(ctx->sec2_emem)) {
+			if (tail >= 8u && tail + 4u <= sizeof(ctx->sec2_emem)) {
 				memcpy(&dw0, ctx->sec2_emem + 0, 4);
 				memcpy(&dw1, ctx->sec2_emem + 4, 4);
 				if (dw1 == 0x1410de7eu && tail + 4u >= 868u) {
@@ -1361,7 +1366,8 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			ctx->sec2_resp[0] = 0xc0000000u;
 			ctx->sec2_resp[1] = 0x1510de7eu;
 			ctx->sec2_resp[2] = 0x00000000u;
-			ctx->sec2_resp[3] = 0x00000014u;
+			ctx->sec2_resp[3] = ((dw1 & 0x00ffffffu) == 0x0010de7eu) ?
+					    ((dw1 >> 24) & 0xffu) : 0x00000014u;
 			ctx->sec2_resp[4] = 0x00000000u;
 			ctx->sec2_resp_dwords = 5u;
 			ctx->sec2_resp_active = true;

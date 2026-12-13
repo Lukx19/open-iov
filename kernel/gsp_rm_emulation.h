@@ -246,6 +246,7 @@ struct gsp_rm_emu {
 	/* NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA bookkeeping */
 	u64		rusd_phys_addr;	/* last registered RUSD phys address */
 	bool		rusd_init_seen;	/* a registration was acknowledged */
+	u32		vdisp_binapi_client; /* client that probed 0x20810103/0105 */
 
 	/*
 	 * NV01_EVENT objects (class 0x5, allocated via class 0x79 in the

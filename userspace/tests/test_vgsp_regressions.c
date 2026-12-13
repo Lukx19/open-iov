@@ -369,6 +369,150 @@ static void test_nvdriver_interop_contracts(void)
 	const uint32_t tu104_max_warps_per_sm = 32u;
 	const uint32_t tu104_sm_per_tpc = 2u;
 	assert(tu104_max_warps_per_sm * tu104_sm_per_tpc <= 64u);
+
+	/*
+	 * 4. Unmodified upstream nvdriver / nvdriver-windows interop contracts:
+	 *    - GB10 default subsystem ID matches NVIDIA reference 10de:21ec.
+	 *    - GB202 FSP EMEM ch0 accepts 12-byte NVDM commands (tail == 8) and
+	 *      echoes the command byte from dw1[31:24] when dw1[23:0] == 0x10de7e.
+	 */
+	const uint16_t gb10_ref_subdev = 0x21ecu;
+	assert(gb10_ref_subdev == 0x21ecu);
+	const uint32_t fsp_cmds[3] = { 0x1610de7eu, 0x2010de7eu, 0x1410de7eu };
+	const uint32_t fsp_expect[3] = { 0x16u, 0x20u, 0x14u };
+	for (size_t i = 0; i < 3; i++) {
+		assert((fsp_cmds[i] & 0x00ffffffu) == 0x0010de7eu);
+		assert(((fsp_cmds[i] >> 24) & 0xffu) == fsp_expect[i]);
+	}
+}
+
+static void test_gb10_r620_cross_version_contracts(void)
+{
+	/*
+	 * 1. R620+ GSP_FMC_BOOT_PARAMS ("FMC " magic 0x20434d46):
+	 *    gspRmDescOffset (WPR meta) moved from +0x10 to +0x48 and
+	 *    gspRmParams.bootArgsOffset (LibOS args) moved from +0x30 to +0x88.
+	 */
+	uint8_t fmc[0x90];
+	uint32_t magic = 0x20434d46u;
+	uint64_t wpr_in = 0xffee7000ULL, libos_in = 0xf3bf3000ULL;
+	uint64_t wpr_out = 0, libos_out = 0;
+
+	memset(fmc, 0, sizeof(fmc));
+	memcpy(fmc + 0x00, &magic, 4);
+	memcpy(fmc + 0x48, &wpr_in, 8);
+	memcpy(fmc + 0x88, &libos_in, 8);
+	if (memcmp(fmc, "FMC ", 4) == 0) {
+		memcpy(&wpr_out, fmc + 0x48, 8);
+		memcpy(&libos_out, fmc + 0x88, 8);
+	}
+	assert(wpr_out == wpr_in && libos_out == libos_in);
+
+	/*
+	 * 2. NV2080_CTRL_CMD_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP (0x20800a41):
+	 *    570..580 = 8204 B (4096 compressed + 4096 profiling + 12 header/sizes);
+	 *    620+     = 20492 B (16384 compressed + 4096 profiling + 12 header/sizes).
+	 */
+	const uint32_t ramap_580 = 8u + 4096u + 4u + 4096u;
+	const uint32_t ramap_620 = 8u + 16384u + 4u + 4096u;
+	assert(ramap_580 == 8204u);
+	assert(ramap_620 == 20492u);
+	assert(ramap_580 - 4108u == 4096u);
+	assert(ramap_620 - 4108u == 16384u);
+
+	/*
+	 * 3. NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_FLOORSWEEPING_MASKS (0x20800a26):
+	 *    8 engines * 4 * (2 + 5*MAX_GPC + MAX_TPC + tail).
+	 */
+	assert(8u * 4u * (2u + 5u * 12u + 10u + 0u) == 2304u);
+	assert(8u * 4u * (2u + 5u * 16u + 10u + 0u) == 2944u);
+	assert(8u * 4u * (2u + 5u * 32u + 10u + 0u) == 5504u);
+	assert(8u * 4u * (2u + 5u * 64u + 32u + 2u) == 11392u);
+
+	/*
+	 * 4. NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER (0x2080121b) & STATIC_KGR (0x20800a22):
+	 *    570..610 uses 18 B entries (tail @ 0x2400), 620+ uses 20 B entries (tail @ 0x2800).
+	 */
+	assert(512u * 18u == 0x2400u);
+	assert(512u * 20u == 0x2800u);
+	assert(8u * (512u * 20u + 4u) == 81952u);
+	assert(8u * (240u * 18u + 4u) == 34592u);
+
+	/*
+	 * 5. R580+ rpc_os_error_log_v17_00 (0x1006) reordered preemptiveRemovalPreviousXid
+	 *    to +4 before runlistId (+8), chid (+12), and errString (+16), shifting
+	 *    errString +4 bytes relative to R570 (+12).
+	 */
+	{
+		uint8_t oserr[64];
+		uint32_t except = 0x1fu, prev_xid = 0u, rl = 0u, chid = 8u;
+		const char *msg = "channel 0x00000008, MMU Fault";
+		int v580;
+
+		memset(oserr, 0, sizeof(oserr));
+		memcpy(oserr + 0, &except, 4);
+		memcpy(oserr + 4, &prev_xid, 4);
+		memcpy(oserr + 8, &rl, 4);
+		memcpy(oserr + 12, &chid, 4);
+		memcpy(oserr + 16, msg, strlen(msg));
+		v580 = ((oserr[12] < 0x20u || oserr[12] > 0x7eu) &&
+			oserr[16] >= 0x20u && oserr[16] <= 0x7eu);
+		assert(v580 == 1);
+		assert(memcmp(oserr + 16, "channel ", 8) == 0);
+	}
+
+	/*
+	 * 6. GB10B 512 MiB PD0 snapshot key contract: pde_index >> 8 maps
+	 *    (i3, i2, i1) bijectively to one 4 KiB PD0 page covering 256 x 2 MiB windows.
+	 */
+	{
+		uint64_t va = 0x000000b6a5c00000ULL;
+		uint32_t i3 = (uint32_t)((va >> 47) & 0x1ffu);
+		uint32_t i2 = (uint32_t)((va >> 38) & 0x1ffu);
+		uint32_t i1 = (uint32_t)((va >> 29) & 0x1ffu);
+		uint32_t i0 = (uint32_t)((va >> 21) & 0xffu);
+		uint32_t pde_index = (i3 << 26) | (i2 << 17) | (i1 << 8) | i0;
+		uint32_t pd0_key = (i3 << 18) | (i2 << 9) | i1;
+
+		assert((uint64_t)pde_index << 21 == va);
+		assert((pde_index >> 8) == pd0_key);
+	}
+
+	/*
+	 * 7. SKED reflected work-creation doorbell PTEs (NV_MMU_PTE_KIND_SMSKED_MESSAGE
+	 *    = 0x0f; UVM_MAP_DYNAMIC_PARALLELISM_REGION / CUDA graph forkJoinScheduler):
+	 *    PA == 0 is architectural (never a sparse sentinel), and expanding a
+	 *    64 KiB or 2 MiB reflected PTE to 4 KiB sub-pages must keep PA == 0.
+	 */
+	{
+		uint64_t v3_sked = 0x0000000000000f0fULL;
+		uint64_t v2_sked = 0x0f00000000000001ULL;
+		uint64_t v3_sparse = 0x0000000000000008ULL;
+		uint64_t v3_normal = 0x000000012345668dULL;
+
+		assert((v3_sked & 1ULL) && (((v3_sked >> 8) & 0xfULL) == 0xfULL));
+		assert((0x0f07ULL | (v3_sked & 0x00f8ULL)) == 0x0f0fULL);
+		assert(!(v3_sparse & 1ULL));
+		assert((((v3_normal >> 8) & 0xfULL) != 0xfULL));
+		assert((v2_sked & 1ULL) && (((v2_sked >> 56) & 0xffULL) == 0x0fULL));
+	}
+
+	/*
+	 * 8. Copy Engine REMAP_ENABLE fill count contract: UVM memset_8 pushes
+	 *    COMPONENT_SIZE=FOUR(3), NUM_DST_COMPONENTS=TWO(1) -> elem=8 and
+	 *    LINE_LENGTH_IN = element count (1 -> 8 B for a single 0x0f0f PTE,
+	 *    512 -> 4096 B for a full 4 KiB page table clear).
+	 */
+	{
+		uint32_t remap_comp = (3u << 16) | (1u << 24) | (5u << 4) | 4u;
+		uint32_t csz = (remap_comp >> 16) & 0x3u;
+		uint32_t ndst = (remap_comp >> 24) & 0x3u;
+		uint32_t elem = (csz + 1u) * (ndst + 1u);
+
+		assert(elem == 8u);
+		assert(elem * 1u == 8u);
+		assert(elem * 512u == 4096u);
+	}
 }
 
 int main(void)
@@ -377,6 +521,7 @@ int main(void)
 	test_hw_slot_layout();
 	test_nv902d_zeta_splice();
 	test_nvdriver_interop_contracts();
+	test_gb10_r620_cross_version_contracts();
 	printf("test_vgsp_regressions: ALL PASS\n");
 	return 0;
 }

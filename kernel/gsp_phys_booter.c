@@ -5659,6 +5659,7 @@ static void gsp_phys_oserr_decode(const struct gsp_phys_rx_record *rec,
 {
 	const u8 *p = rec->buf + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
 	u32 len = rec->payload_len;
+	bool v580;
 
 	memset(out, 0, sizeof(*out));
 	if (len > rec->buf_len - GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF)
@@ -5668,17 +5669,38 @@ static void gsp_phys_oserr_decode(const struct gsp_phys_rx_record *rec,
 	if (len >= GSP_PHYS_OSERR_OFF_EXCEPTTYPE + 4)
 		out->except_type = get_unaligned_le32(p +
 					GSP_PHYS_OSERR_OFF_EXCEPTTYPE);
-	if (len >= GSP_PHYS_OSERR_OFF_RUNLISTID + 4)
-		out->runlist_id = get_unaligned_le32(p +
-					GSP_PHYS_OSERR_OFF_RUNLISTID);
-	if (len >= GSP_PHYS_OSERR_OFF_CHID + 4)
-		out->chid = get_unaligned_le32(p + GSP_PHYS_OSERR_OFF_CHID);
-	if (len >= GSP_PHYS_OSERR_OFF_PREVXID + 4)
-		out->prev_xid = get_unaligned_le32(p +
-					GSP_PHYS_OSERR_OFF_PREVXID);
-	gsp_phys_nocat_copy_str(out->err, sizeof(out->err), p, len,
-				GSP_PHYS_OSERR_OFF_ERRSTRING,
-				GSP_PHYS_OSERR_LEN_ERRSTRING);
+	/*
+	 * R580+ reordered rpc_os_error_log_v17_00 to place
+	 * preemptiveRemovalPreviousXid at +4 before runlistId (+8), chid (+12),
+	 * and errString (+16). Detect Blackwell or non-printable chid at +12
+	 * followed by printable text at +16.
+	 */
+	v580 = vgsp_arch_is_blackwell(boot_stage.arch) ||
+	       (len >= 20u && (p[12] < 0x20u || p[12] > 0x7eu) &&
+		p[16] >= 0x20u && p[16] <= 0x7eu);
+	if (v580) {
+		if (len >= 8u)
+			out->prev_xid = get_unaligned_le32(p + 4u);
+		if (len >= 12u)
+			out->runlist_id = get_unaligned_le32(p + 8u);
+		if (len >= 16u)
+			out->chid = get_unaligned_le32(p + 12u);
+		gsp_phys_nocat_copy_str(out->err, sizeof(out->err), p, len,
+					16u, GSP_PHYS_OSERR_LEN_ERRSTRING);
+	} else {
+		if (len >= GSP_PHYS_OSERR_OFF_RUNLISTID + 4)
+			out->runlist_id = get_unaligned_le32(p +
+						GSP_PHYS_OSERR_OFF_RUNLISTID);
+		if (len >= GSP_PHYS_OSERR_OFF_CHID + 4)
+			out->chid = get_unaligned_le32(p +
+						GSP_PHYS_OSERR_OFF_CHID);
+		if (len >= GSP_PHYS_OSERR_OFF_PREVXID + 4)
+			out->prev_xid = get_unaligned_le32(p +
+						GSP_PHYS_OSERR_OFF_PREVXID);
+		gsp_phys_nocat_copy_str(out->err, sizeof(out->err), p, len,
+					GSP_PHYS_OSERR_OFF_ERRSTRING,
+					GSP_PHYS_OSERR_LEN_ERRSTRING);
+	}
 }
 
 /*
