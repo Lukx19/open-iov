@@ -2296,6 +2296,7 @@ static void gsp_rm_build_static_info_layout(u8 *buf,
 	val32 = 1;		memcpy(p, &val32, 4);		/* numFBRegions = 1 */
 	{
 		struct tu104_fb_region *region = (void *)(p + 8); /* 8-aligned */
+
 		val64 = 0;		memcpy(&region->base, &val64, 8);
 		val64 = (fb_size - 1);
 		memcpy(&region->limit, &val64, 8);
@@ -5748,6 +5749,7 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 			if (class_id == 0xca6f && params_size >= 360) {
 				u32 eng = 0, ifl = 0, hcs = 0, hvas = 0, gpe = 0, cfl = 0;
 				u64 gpo = 0;
+
 				memcpy(&gpo, params + 8, 8);
 				memcpy(&gpe, params + 16, 4);
 				memcpy(&cfl, params + 20, 4);
@@ -7906,6 +7908,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			try_sizes[n_tries++] = (req.paramsSize == 3712u) ? 4032u : 3712u;
 		} else if (req.cmd == TU104_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE) {
 			static const u32 intr_alts[] = { 2112u, 2128u, 2068u };
+
 			for (ti = 0; ti < ARRAY_SIZE(intr_alts) &&
 				     n_tries < ARRAY_SIZE(try_sizes); ti++)
 				if (intr_alts[ti] != req.paramsSize)
@@ -7916,6 +7919,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			try_sizes[n_tries++] = (req.paramsSize == 32u) ? 36u : 32u;
 		} else if (req.cmd == 0x20800a41u) {
 			static const u32 ramap_alts[] = { 8204u, 12300u, 20492u };
+
 			for (ti = 0; ti < ARRAY_SIZE(ramap_alts) &&
 				     n_tries < ARRAY_SIZE(try_sizes); ti++)
 				if (ramap_alts[ti] != req.paramsSize)
@@ -7931,6 +7935,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 					try_sizes[n_tries++] = fs_alts[ti];
 		} else if (req.cmd == 0x20800a30u) {
 			static const u32 ppc_alts[] = { 1024u, 512u, 2048u, 384u };
+
 			for (ti = 0; ti < ARRAY_SIZE(ppc_alts) &&
 				     n_tries < ARRAY_SIZE(try_sizes); ti++)
 				if (ppc_alts[ti] != req.paramsSize)
@@ -10383,6 +10388,7 @@ static void gsp_rm_handle_set_page_directory(struct gsp_emu_context *ctx,
 
 		for (i = 0; i < (int)dlen; i += 4) {
 			u32 v = 0;
+
 			memcpy(&v, p + i, 4);
 			o += snprintf(dump + o, sizeof(dump) - o, "%08x ",
 				      v);
@@ -10922,6 +10928,7 @@ static void gsp_rm_gmcapi_scan_sysinfo(struct gsp_emu_context *ctx,
 			}
 		} else if (op == 1u || op == 4u) { /* SEQ32 / ARRAY32 */
 			u32 skip = DIV_ROUND_UP(cnt * 4u, 8u);
+
 			if (i + skip > n)
 				break;
 			i += skip;
@@ -10931,6 +10938,7 @@ static void gsp_rm_gmcapi_scan_sysinfo(struct gsp_emu_context *ctx,
 			i += cnt;
 		} else if (op == 3u) { /* ARRAY8 */
 			u32 skip = DIV_ROUND_UP(cnt, 8u);
+
 			if (i + skip > n)
 				break;
 			i += skip;

@@ -56122,6 +56122,7 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 
 		for (w = 0; w < n_cand && !found; w++) {
 			u32 p;
+
 			if (!is_arg[w] || wins[w] < 0x40000000000ULL)
 				continue;
 			for (p = 0; p < SVC_GR_CROSS_ANCHOR_PROBE; p++) {
@@ -69257,6 +69258,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 												break;
 											}
 										}
+										/* Pairs with smp_store_release(&svc_fwd_req.done) */
 										if (!svc_fwd_hold.active &&
 										    !test_bit(SVC_FWD_INFLIGHT,
 											      &svc_fwd_state) &&

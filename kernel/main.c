@@ -496,6 +496,7 @@ static struct pci_dev *nv_vgpu_find_parent_gpu(void)
 		return pdev;
 	while ((pdev = pci_get_device(0x10de, PCI_ANY_ID, pdev)) != NULL) {
 		u8 base_class = (pdev->class >> 16) & 0xff;
+
 		if (base_class == PCI_BASE_CLASS_DISPLAY)
 			return pdev;
 	}
@@ -593,6 +594,7 @@ err_types:
 void nv_vgpu_free_type_info(void)
 {
 	int i;
+
 	for (i = 0; i < g_num_vgpu_types; i++) {
 		if (!nv_vgpu_mdev_types[i])
 			continue;
@@ -1000,6 +1002,7 @@ static ssize_t nv_vgpu_vfio_dev_read(struct vfio_device *vdev, char __user *buf,
 	if (pos >= 0x70000000000ULL && pos < 0x70000000000ULL + 4096) {
 		loff_t cfg_pos = pos - 0x70000000000ULL;
 		size_t to_read = min(count, (size_t)(4096 - cfg_pos));
+
 		if (copy_to_user(buf, vgpu->pci_config + cfg_pos, to_read))
 			return -EFAULT;
 		*ppos += to_read;
@@ -4315,11 +4318,11 @@ static int nv_vgpu_dump_vidmem_set(const char *val, const struct kernel_param *k
 					u32 v;
 
 					memcpy(&v, base + o, 4);
-					if (v) {
-						if (!nz)
-							first = (u32)(o & 0xFFFFF);
-						nz++;
-					}
+					if (!v)
+						continue;
+					if (!nz)
+						first = (u32)(o & 0xFFFFF);
+					nz++;
 				}
 				if (nz)
 					pr_info("vgsp: vidmem map blk 0x%zx nz=%u first=0x%x\n",

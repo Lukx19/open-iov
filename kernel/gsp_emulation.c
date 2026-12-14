@@ -497,6 +497,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 
 					for (li = 0; li < 8; li++) {
 						u64 id8 = 0, pa = 0, sz = 0;
+
+
 						memcpy(&id8, wbuf + li * 32, 8);
 						memcpy(&pa, wbuf + li * 32 + 8, 8);
 						memcpy(&sz, wbuf + li * 32 + 16, 8);
@@ -651,6 +653,7 @@ static int gsp_emu_dispatch_rpc(struct gsp_emu_context *ctx,
 	}
 
 	case GSP_RPC_FREE: {
+
 		u64 handle = req->payload[0];
 		ret = gsp_rpc_free(ctx->rpc_client, handle);
 		break;
@@ -675,6 +678,7 @@ static int gsp_emu_dispatch_rpc(struct gsp_emu_context *ctx,
 	case GSP_RPC_UNMAP: {
 		u64 handle = req->payload[0];
 		u64 gpu_va = req->payload[1];
+
 		u64 size = req->payload[2];
 		ret = gsp_rpc_unmap(ctx->rpc_client, handle, gpu_va, size);
 		break;
@@ -700,12 +704,14 @@ static int gsp_emu_dispatch_rpc(struct gsp_emu_context *ctx,
 	case GSP_RPC_UNPIN: {
 		u64 handle = req->payload[0];
 		u64 offset = req->payload[1];
+
 		u64 size = req->payload[2];
 		ret = gsp_rpc_unpin(ctx->rpc_client, handle, offset, size);
 		break;
 	}
 
 	case GSP_RPC_SCHEDULE: {
+
 		struct gsp_sched_req *sreq = (struct gsp_sched_req *)req->payload;
 		ret = gsp_rpc_schedule(ctx->rpc_client,
 							   sreq->work_handle, sreq->callback, sreq->arg,
@@ -798,6 +804,7 @@ void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id
 	if (ctx->bar0_vaddr) {
 		u32 pba_off = (ctx->vgpu && ctx->vgpu->is_gb10b) ? 0x00ba0000u :
 					  GSP_EMU_MSIX_PBA_OFFSET;
+
 		u32 *pba = (u32 *)(ctx->bar0_vaddr + pba_off);
 		writel(1, pba); /* Set pending bit for vector 0 */
 	}

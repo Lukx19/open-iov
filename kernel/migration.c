@@ -138,6 +138,7 @@ int nv_vgpu_migration_save_state(struct nv_vgpu_device *vgpu, u8 **data, size_t 
 	sections[0].checksum = crc32(0, dev_state, sizeof(*dev_state));
 
 	u8 *data_ptr = (u8 *)dev_state + sizeof(*dev_state);
+
 	for (i = 0; i < NV_VGPU_MAX_REGIONS; i++) {
 		if (!vgpu->bars[i].mapped)
 			continue;

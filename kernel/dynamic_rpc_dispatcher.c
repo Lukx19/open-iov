@@ -290,6 +290,7 @@ struct rpc_interface *dynamic_dispatcher_get_interface(void)
 bool dynamic_dispatcher_use_emulation(enum gsp_rpc_type type)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface)
 		return true;
 
@@ -303,6 +304,7 @@ int dynamic_dispatcher_alloc(struct gsp_client *client, u64 size, u64 alignment,
 							 u32 flags, u64 addr_hint, u32 pid, u64 *gpu_va, u64 *handle, u64 *actual_size)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface || !iface->alloc)
 		return -ENODEV;
 	return iface->alloc(client, size, alignment, mem_type, flags, addr_hint, pid, gpu_va, handle, actual_size);
@@ -311,6 +313,7 @@ int dynamic_dispatcher_alloc(struct gsp_client *client, u64 size, u64 alignment,
 int dynamic_dispatcher_free(struct gsp_client *client, u64 handle)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface || !iface->free)
 		return -ENODEV;
 	return iface->free(client, handle);
@@ -320,6 +323,7 @@ int dynamic_dispatcher_map(struct gsp_client *client, u64 handle, u64 gpu_va, u6
 						   u32 prot, u32 flags, u64 offset, u64 *mapped_va)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface || !iface->map)
 		return -ENODEV;
 	return iface->map(client, handle, gpu_va, size, prot, flags, offset, mapped_va);
@@ -328,6 +332,7 @@ int dynamic_dispatcher_map(struct gsp_client *client, u64 handle, u64 gpu_va, u6
 int dynamic_dispatcher_unmap(struct gsp_client *client, u64 handle, u64 gpu_va, u64 size)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface || !iface->unmap)
 		return -ENODEV;
 	return iface->unmap(client, handle, gpu_va, size);
@@ -337,6 +342,7 @@ int dynamic_dispatcher_pin(struct gsp_client *client, u64 handle, u64 offset, u6
 						   u32 flags, u64 *dma_addr, u32 *num_pages)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface || !iface->pin)
 		return -ENODEV;
 	return iface->pin(client, handle, offset, size, flags, dma_addr, num_pages);
@@ -345,6 +351,7 @@ int dynamic_dispatcher_pin(struct gsp_client *client, u64 handle, u64 offset, u6
 int dynamic_dispatcher_unpin(struct gsp_client *client, u64 handle, u64 offset, u64 size)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface || !iface->unpin)
 		return -ENODEV;
 	return iface->unpin(client, handle, offset, size);
@@ -354,6 +361,7 @@ int dynamic_dispatcher_schedule(struct gsp_client *client, u64 work_handle, u64 
 								u32 priority, u32 flags)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface || !iface->schedule)
 		return -ENODEV;
 	return iface->schedule(client, work_handle, callback, arg, priority, flags);
@@ -362,6 +370,7 @@ int dynamic_dispatcher_schedule(struct gsp_client *client, u64 work_handle, u64 
 int dynamic_dispatcher_yield(struct gsp_client *client)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface || !iface->yield)
 		return -ENODEV;
 	return iface->yield(client);
@@ -371,6 +380,7 @@ int dynamic_dispatcher_bar_trap(struct gsp_client *client, u64 bar_addr, u32 acc
 								u64 value, u32 bar_num, u64 *ret_value)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface || !iface->bar_trap)
 		return -ENODEV;
 	return iface->bar_trap(client, bar_addr, access_type, size, value, bar_num, ret_value);
@@ -380,6 +390,7 @@ int dynamic_dispatcher_migrate_save(struct gsp_client *client, u64 src_gpu_id, u
 									u64 memory_bitmap, u64 page_table_ptr, u64 *checkpoint)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface || !iface->migrate_save)
 		return -ENODEV;
 	return iface->migrate_save(client, src_gpu_id, dst_gpu_id, memory_bitmap, page_table_ptr, checkpoint);
@@ -389,6 +400,7 @@ int dynamic_dispatcher_migrate_restore(struct gsp_client *client, u64 src_gpu_id
 									   u64 memory_bitmap, u64 page_table_ptr, u64 checkpoint)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface || !iface->migrate_restore)
 		return -ENODEV;
 	return iface->migrate_restore(client, src_gpu_id, dst_gpu_id, memory_bitmap, page_table_ptr, checkpoint);
@@ -399,6 +411,7 @@ int dynamic_dispatcher_notify_register(struct gsp_client *client, u32 type,
 									   void *ctx)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (!iface || !iface->notify_register)
 		return -ENODEV;
 	return iface->notify_register(client, type, callback, ctx);
@@ -407,6 +420,7 @@ int dynamic_dispatcher_notify_register(struct gsp_client *client, u32 type,
 void dynamic_dispatcher_notify_unregister(struct gsp_client *client, u32 type)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	if (iface && iface->notify_unregister)
 		iface->notify_unregister(client, type);
 }
@@ -414,12 +428,14 @@ void dynamic_dispatcher_notify_unregister(struct gsp_client *client, u32 type)
 const char *dynamic_dispatcher_get_version(void)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	return iface ? iface->version : "unknown";
 }
 
 const struct fw_addresses *dynamic_dispatcher_get_fw_addresses(void)
 {
 	struct rpc_interface *iface = dynamic_dispatcher_get_interface();
+
 	return iface ? &iface->fw_addrs : NULL;
 }
 

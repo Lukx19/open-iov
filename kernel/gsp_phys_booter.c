@@ -5070,11 +5070,13 @@ static void gsp_phys_fault_corroborate(struct gsp_phys_fault_info *out);
 /* Local re-declaration of the reference record, only for the offset asserts. */
 struct gsp_phys_nocat_journal_record {
 	u32 flags;
+
 	u64 timestamp __aligned(8);
 	u8 rec_type;
 	u32 bugcheck;
 	char source[GSP_PHYS_NOCAT_LEN_SOURCE];
 	u32 subsystem;
+
 	u64 error_code __aligned(8);
 	char faulting_engine[GSP_PHYS_NOCAT_LEN_SOURCE];
 	u32 tdr_reason;
@@ -9792,10 +9794,13 @@ int gsp_phys_backend_static_probe(void)
 		mutex_lock(&gsp_phys_rm_lock);
 		if (!boot_stage.rmcall_client) {
 			int sret = gsp_phys_rmcall_stage1(bar0);
+
 			if (!sret) {
 				void *kgr_buf = kvzalloc(1664u, GFP_KERNEL);
+
 				if (kgr_buf) {
 					u32 krpc = 0, kst = 0;
+
 					gsp_phys_rmcall_control(bar0,
 						boot_stage.rmcall_subdevice,
 						0x20800a32u, kgr_buf, 1664u,
@@ -12499,6 +12504,7 @@ static int gsp_phys_rmcall_alloc_gr_object_class(void __iomem *bar0,
 static int gsp_phys_rmcall_alloc_gr_object(void __iomem *bar0)
 {
 	int ret;
+
 	ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
 			gsp_phys_rmcall_class_compute(),
 			GSP_PHYS_RMCALL_HANDLE_GR_OBJ,
@@ -47605,6 +47611,7 @@ int gsp_phys_backend_guest_gr_submit(const struct gsp_phys_gr_submit *req,
 	 * gsp-phys-work item is the only caller.
 	 */
 	static u64 bounce_staged_hpa[GSP_PHYS_RMCALL_GR_DATA_BOUNCE_PAGES];
+
 	sked_tick = 0;
 	sked_first = true;
 	guest_param_pg = NULL;
@@ -52834,6 +52841,7 @@ draw_iab_done:
 	pb_gpu_va = gsp_phys_gr_pb_prepare(methods, words);
 	{
 		static u32 pbalt_log;
+
 		if (pbalt_log < 16u && pb_gpu_va != boot_stage.rmcall_va_pb) {
 			pbalt_log++;
 			pr_info("vgsp-gr: PB-ALT h=0x%x push=0x%llx words=%u block_va=0x%llx (fresh start page forces a new PB fetch)\n",
@@ -61494,6 +61502,7 @@ static int gsp_phys_gb10b_golden_init(void)
 			nz_m, nz_p4, p3 ? p3[8] : 0ULL, p3 ? p3[9] : 0ULL);
 		if (ip) {
 			u32 ilog = 0;
+
 			for (w = 0; w < 1024u; w++) {
 				if (ip[w] && ilog < 32u) {
 					ilog++;
@@ -61570,6 +61579,7 @@ static u32 gsp_phys_gb10b_sysheap_nz_pages(u32 *first_p, u32 *last_p,
 		for (j = 0; j < np; j++, p_idx++) {
 			const u32 *w = page_address(base + j);
 			const u64 *q = (const u64 *)w;
+
 			if (q && (q[0] || q[1] || q[3] || q[4] || q[16] || q[20] || q[64] || q[256] || q[511])) {
 				if (fp == 0xffffffffu)
 					fp = p_idx;
@@ -61695,6 +61705,7 @@ static int gsp_phys_gb10b_gr_selftest(void)
 							"GET_LIBOS_HEAP_STATS");
 					u64 tot = get_unaligned_le64(lhs + 1024);
 					u8 pcnt = lhs[1032];
+
 					pr_info("vgsp-gb10b-gr-test: LIBOS_HEAP_STATS ret=%d st=0x%x rpc=0x%x totalHeapSize=0x%llx (%llu MB) poolCount=%u\n",
 						lret, lst, lrpc, tot, tot >> 20, pcnt);
 					if (!lret && !lst) {
@@ -61720,6 +61731,7 @@ static int gsp_phys_gb10b_gr_selftest(void)
 
 				for (b = 0; b < boot_stage.gb10b_sysheap_nblocks; b++) {
 					const u64 *pg = page_address(boot_stage.gb10b_sysheap_blocks[b]);
+
 					if (pg && (pg[0] || pg[1] || pg[64] || pg[511]))
 						nz++;
 				}

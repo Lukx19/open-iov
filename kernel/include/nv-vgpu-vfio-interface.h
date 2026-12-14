@@ -79,7 +79,7 @@ typedef struct {
 extern NV_STATUS nvidia_vgpu_vfio_set_ops(vgpu_vfio_ops_t *vgpu_vfio_ops);
 extern NV_STATUS nvidia_vgpu_vfio_get_ops(rm_vgpu_vfio_ops_t *ops);
 
-extern NV_STATUS nvidia_vgpu_vfio_probe(struct pci_dev *);
-extern void nvidia_vgpu_vfio_remove(struct pci_dev *, NvBool);
+extern NV_STATUS nvidia_vgpu_vfio_probe(struct pci_dev *dev);
+extern void nvidia_vgpu_vfio_remove(struct pci_dev *dev, NvBool remove_device);
 
 #endif /* _NV_VGPU_VFIO_INTERFACE_H_ */

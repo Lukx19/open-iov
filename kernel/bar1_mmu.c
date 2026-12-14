@@ -807,10 +807,118 @@ static void nv_vgpu_bar1_translate(struct nv_vgpu_device *vgpu, u64 bar1_off,
 	bar1_walk_pd2(vgpu, pd2_pa, pd2_ap, bar1_off, true, out);
 }
 
-/*
- * Build a complete page-indexed BAR1 translation snapshot outside all BAR1
- * locks (using vfio_dma_rw safely in gsp_emu_thread when guest_ram_active is
- * false). Hierarchical walk reads each populated directory/table in bulk.
+static inline void bar1_snap_store_pte(u64 *snap, u32 idx, int lap,
+				       u64 pa, u64 fb_size)
+{
+	if (lap == BAR1_AP_FB) {
+		if (pa + PAGE_SIZE <= fb_size)
+			snap[idx] = (pa & BAR1_SNAP_PA_MASK) | BAR1_TGT_VIDMEM;
+	} else {
+		snap[idx] = (pa & BAR1_SNAP_PA_MASK) | BAR1_TGT_SYSMEM;
+	}
+}
+
+static void bar1_snap_walk_pt_small(struct nv_vgpu_device *vgpu,
+				    struct bar1_snap_scratch *sc,
+				    u64 *snap, u32 base_pg, u32 pg_lim,
+				    u64 small, u64 fb_size)
+{
+	int sap = gmmu_v2_pde_ap(small);
+	u64 pt;
+	u32 s;
+
+	if ((small & 1ULL) || sap < 0)
+		return;
+	pt = gmmu_v2_addr_4k(small, sap == BAR1_AP_FB);
+	if (!bar1_pa_valid(pt, sap) ||
+	    bar1_read_mem(vgpu, pt, (u32)sap, sc->pt4k, sizeof(sc->pt4k), true))
+		return;
+
+	for (s = 0; s < pg_lim; s++) {
+		u64 pte = sc->pt4k[s];
+		int lap;
+		u64 pa;
+
+		if (!(pte & 1ULL))
+			continue;
+		lap = gmmu_v2_pte_ap(pte);
+		if (lap < 0)
+			continue;
+		pa = gmmu_v2_addr_4k(pte, lap == BAR1_AP_FB);
+		bar1_snap_store_pte(snap, base_pg + s, lap, pa, fb_size);
+	}
+}
+
+static void bar1_snap_walk_pt_big(struct nv_vgpu_device *vgpu,
+				  struct bar1_snap_scratch *sc,
+				  u64 *snap, u32 base_pg, u32 pg_lim,
+				  u64 big, u64 fb_size)
+{
+	int bap;
+	u64 pt;
+	u32 k, j, s;
+
+	if (big & 1ULL) {
+		int lap = gmmu_v2_pte_ap(big);
+		u64 base_pa;
+
+		if (lap < 0)
+			return;
+		base_pa = gmmu_v2_addr_4k(big, lap == BAR1_AP_FB);
+		for (s = 0; s < pg_lim; s++) {
+			if (snap[base_pg + s])
+				continue;
+			bar1_snap_store_pte(snap, base_pg + s, lap,
+					    base_pa + ((u64)s << PAGE_SHIFT),
+					    fb_size);
+		}
+		return;
+	}
+
+	bap = gmmu_v2_pde_ap(big);
+	if (bap < 0)
+		return;
+	pt = gmmu_v2_dual_pde_big_addr(big, bap == BAR1_AP_FB);
+	if (!bar1_pa_valid(pt, bap) ||
+	    bar1_read_mem(vgpu, pt, (u32)bap, sc->pt64k, sizeof(sc->pt64k),
+			  true))
+		return;
+
+	for (k = 0; k < 32u; k++) {
+		u64 pte = sc->pt64k[k];
+		int lap;
+		u64 base_pa;
+
+		if (!(pte & 1ULL))
+			continue;
+		lap = gmmu_v2_pte_ap(pte);
+		if (lap < 0)
+			continue;
+		base_pa = gmmu_v2_addr_4k(pte, lap == BAR1_AP_FB);
+		for (j = 0; j < 16u; j++) {
+			s = k * 16u + j;
+			if (s >= pg_lim)
+				break;
+			if (snap[base_pg + s])
+				continue;
+			bar1_snap_store_pte(snap, base_pg + s, lap,
+					    base_pa + ((u64)j << PAGE_SHIFT),
+					    fb_size);
+		}
+	}
+}
+
+/**
+ * bar1_build_snap - Build a page-indexed BAR1 GMMU translation snapshot
+ * @vgpu: Target vGPU mediated device
+ * @pd2_pa: Physical address of the guest BAR1 PD2 root
+ * @pd2_ap: Aperture of @pd2_pa (FB or SYS)
+ * @pages_out: Receives the number of 4 KiB BAR1 pages covered by the snapshot
+ *
+ * Walks the guest's BAR1 GMMU hierarchy in bulk outside BAR1 locks so
+ * demand-paged VMA faults can resolve translations locklessly.
+ *
+ * Return: Allocated snapshot array of @pages_out entries, or NULL on failure.
  */
 static u64 *bar1_build_snap(struct nv_vgpu_device *vgpu, u64 pd2_pa, u32 pd2_ap,
 			    u32 *pages_out)
@@ -874,9 +982,8 @@ static u64 *bar1_build_snap(struct nv_vgpu_device *vgpu, u64 pd2_pa, u32 pd2_ap,
 
 		for (i0 = 0; i0 < 256u; i0++) {
 			u32 base_pg = (i1 << 17) + (i0 << 9);
-			u32 pg_lim, s;
+			u32 pg_lim;
 			u64 big, small;
-			int sap, bap;
 
 			if (base_pg >= n_pages)
 				break;
@@ -889,122 +996,11 @@ static u64 *bar1_build_snap(struct nv_vgpu_device *vgpu, u64 pd2_pa, u32 pd2_ap,
 				continue;
 
 			/* 1. 4 KiB PT_SMALL */
-			sap = gmmu_v2_pde_ap(small);
-			if (!(small & 1ULL) && sap >= 0) {
-				u64 pt = gmmu_v2_addr_4k(small,
-							 sap == BAR1_AP_FB);
-
-				if (bar1_pa_valid(pt, sap) &&
-				    !bar1_read_mem(vgpu, pt, (u32)sap,
-						   sc->pt4k,
-						   sizeof(sc->pt4k),
-						   true)) {
-					for (s = 0; s < pg_lim; s++) {
-						u64 pte = sc->pt4k[s];
-						int lap;
-						u64 pa;
-
-						if (!(pte & 1ULL))
-							continue;
-						lap = gmmu_v2_pte_ap(pte);
-						if (lap < 0)
-							continue;
-						pa = gmmu_v2_addr_4k(pte,
-							lap == BAR1_AP_FB);
-						if (lap == BAR1_AP_FB) {
-							if (pa + PAGE_SIZE <= fb_size)
-								snap[base_pg + s] =
-									(pa & BAR1_SNAP_PA_MASK) |
-									BAR1_TGT_VIDMEM;
-						} else {
-							snap[base_pg + s] =
-								(pa & BAR1_SNAP_PA_MASK) |
-								BAR1_TGT_SYSMEM;
-						}
-					}
-				}
-			}
-
-			/* 2. 2 MiB leaf in big half */
-			if (big & 1ULL) {
-				int lap = gmmu_v2_pte_ap(big);
-
-				if (lap >= 0) {
-					u64 base_pa = gmmu_v2_addr_4k(big,
-							lap == BAR1_AP_FB);
-
-					for (s = 0; s < pg_lim; s++) {
-						u64 pa;
-
-						if (snap[base_pg + s])
-							continue;
-						pa = base_pa +
-						     ((u64)s << PAGE_SHIFT);
-						if (lap == BAR1_AP_FB) {
-							if (pa + PAGE_SIZE <= fb_size)
-								snap[base_pg + s] =
-									(pa & BAR1_SNAP_PA_MASK) |
-									BAR1_TGT_VIDMEM;
-						} else {
-							snap[base_pg + s] =
-								(pa & BAR1_SNAP_PA_MASK) |
-								BAR1_TGT_SYSMEM;
-						}
-					}
-				}
-			} else {
-				/* 3. 64 KiB PT_BIG (shift-8 decode) */
-				bap = gmmu_v2_pde_ap(big);
-				if (bap >= 0) {
-					u64 pt = gmmu_v2_dual_pde_big_addr(big,
-							bap == BAR1_AP_FB);
-
-					if (bar1_pa_valid(pt, bap) &&
-					    !bar1_read_mem(vgpu, pt,
-							   (u32)bap,
-							   sc->pt64k,
-							   sizeof(sc->pt64k),
-							   true)) {
-						u32 k, j;
-
-						for (k = 0; k < 32u; k++) {
-							u64 pte = sc->pt64k[k];
-							int lap;
-							u64 base_pa;
-
-							if (!(pte & 1ULL))
-								continue;
-							lap = gmmu_v2_pte_ap(pte);
-							if (lap < 0)
-								continue;
-							base_pa = gmmu_v2_addr_4k(
-								pte,
-								lap == BAR1_AP_FB);
-							for (j = 0; j < 16u; j++) {
-								u64 pa;
-
-								s = k * 16u + j;
-								if (s >= pg_lim)
-									break;
-								if (snap[base_pg + s])
-									continue;
-								pa = base_pa +
-								     ((u64)j << PAGE_SHIFT);
-								if (lap == BAR1_AP_FB) {
-									if (pa + PAGE_SIZE <= fb_size)
-										snap[base_pg + s] =
-											(pa & BAR1_SNAP_PA_MASK) |
-											BAR1_TGT_VIDMEM;
-								} else {
-									snap[base_pg + s] =
-										(pa & BAR1_SNAP_PA_MASK) |
-										BAR1_TGT_SYSMEM;
-								}
-							}
-						}
-					}
-				}
-			}
+			bar1_snap_walk_pt_small(vgpu, sc, snap, base_pg,
+						pg_lim, small, fb_size);
+			/* 2 & 3. 2 MiB leaf or 64 KiB PT_BIG in big half */
+			bar1_snap_walk_pt_big(vgpu, sc, snap, base_pg,
+					      pg_lim, big, fb_size);
 		}
 	}
 

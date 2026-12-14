@@ -586,6 +586,7 @@ static void gsp_sched_worker(struct work_struct *work)
 static struct gsp_vram_alloc *gsp_find_vram_alloc(u64 handle)
 {
 	struct gsp_vram_alloc *alloc;
+
 	spin_lock(&gsp_vram_lock);
 	list_for_each_entry(alloc, &gsp_vram_allocs, list) {
 		if (alloc->handle == handle) {
@@ -601,6 +602,7 @@ static struct gsp_vram_alloc *gsp_find_vram_alloc(u64 handle)
 static struct gsp_vram_alloc *gsp_find_vram_by_va(u64 gpu_va)
 {
 	struct gsp_vram_alloc *alloc;
+
 	spin_lock(&gsp_vram_lock);
 	list_for_each_entry(alloc, &gsp_vram_allocs, list) {
 		if (alloc->gpu_va <= gpu_va && gpu_va < alloc->gpu_va + alloc->size) {
@@ -690,12 +692,14 @@ int gsp_rpc_alloc_emul(struct gsp_client *client,
 			/* Contiguous allocation succeeded - use it */
 			for (int i = 0; i < alloc->mapping->page_count; i++) {
 				struct page *p = pfn_to_page(page_to_pfn(contig_page) + i);
+
 				alloc->mapping->pages[i] = p;
 			}
 		} else {
 			/* Fall back to individual pages (non-contiguous) */
 			for (int i = 0; i < alloc->mapping->page_count; i++) {
 				struct page *page = alloc_page(GFP_KERNEL | GFP_DMA32);
+
 				if (!page) {
 					for (int j = 0; j < i; j++)
 						__free_page(alloc->mapping->pages[j]);
@@ -710,6 +714,7 @@ int gsp_rpc_alloc_emul(struct gsp_client *client,
 	} else {
 		for (int i = 0; i < alloc->mapping->page_count; i++) {
 			struct page *page = alloc_page(GFP_KERNEL | GFP_DMA32);
+
 			if (!page) {
 				for (int j = 0; j < i; j++)
 					__free_page(alloc->mapping->pages[j]);
@@ -895,6 +900,7 @@ int gsp_rpc_schedule(struct gsp_client *client,
 
 	if (gsp_rpc_emulation_is_enabled()) {
 		struct gsp_sched_work *sched = kzalloc(sizeof(*sched), GFP_KERNEL);
+
 		if (!sched)
 			return -ENOMEM;
 
@@ -960,7 +966,8 @@ int gsp_rpc_yield(struct gsp_client *client)
 struct gsp_notify_cb {
 	struct list_head list;
 	u32 type;
-	void (*callback)(struct gsp_client *, struct gsp_rpc_response *, void *);
+	void (*callback)(struct gsp_client *client,
+			 struct gsp_rpc_response *rsp, void *ctx);
 	void *ctx;
 };
 
@@ -974,6 +981,7 @@ int gsp_rpc_notify_register(struct gsp_client *client,
 											  void *),
 							 void *ctx)
 {
+
 	struct gsp_notify_cb *nc = kzalloc(sizeof(*nc), GFP_KERNEL);
 	if (!nc)
 		return -ENOMEM;
@@ -1012,6 +1020,7 @@ void gsp_handle_notification(struct gsp_client *client, struct gsp_rpc_msg *msg)
 	list_for_each_entry(nc, &gsp_notify_callbacks, list) {
 		if (nc->type == msg->type || nc->type == 0) {
 			/* Copy message to response format for callback */
+
 			struct gsp_rpc_response rsp = {0};
 			rsp.status = 0;
 			rsp.type = msg->type;

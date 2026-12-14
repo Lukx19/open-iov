@@ -108,6 +108,7 @@ int nv_vgpu_memory_pin(struct nv_vgpu_device *vgpu, u64 gpa, u64 size)
 	for (i = 0; i < page_count; i++) {
 		u64 pfn = start_pfn + i;
 		struct page *page = pfn_to_page(pfn);
+
 		if (!page) {
 			ret = -EFAULT;
 			goto err_unlock;

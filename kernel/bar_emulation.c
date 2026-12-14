@@ -156,6 +156,7 @@ static u64 nv_vgpu_msix_read_table(struct nv_vgpu_bar_emul_ctx *ctx,
 static u64 nv_vgpu_msix_read_pba(struct nv_vgpu_bar_emul_ctx *ctx, u32 size)
 {
 	u64 val;
+
 	spin_lock(&ctx->msix_lock);
 	val = ctx->msix_pba;
 	spin_unlock(&ctx->msix_lock);
@@ -572,6 +573,7 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 	 */
 	if (nv_vgpu_display_fuse >= 0) {
 		u32 v = *(u32 *)((u8 *)ctx->bar0_shadow + 0x21c04);
+
 		v = (v & ~1u) | ((u32)nv_vgpu_display_fuse & 1u);
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x21c04) = v;
 		nv_vgpu_info(vgpu, "display fuse override: BAR0+0x21c04 = 0x%08x", v);
@@ -970,6 +972,7 @@ int nv_vgpu_bar_emul_read(struct nv_vgpu_device *vgpu, int bar_idx,
 						memcpy(&d, ctx->sec2_emem + emem_off, 4);
 					if (ctx->sec2_ememc & BIT(25)) { /* AINCR */
 						u32 next = (emem_off + 4u) & 0xfffcu;
+
 						ctx->sec2_ememc = (ctx->sec2_ememc & ~0xfffcu) | next;
 					}
 					*val32 = d;
@@ -1021,6 +1024,7 @@ int nv_vgpu_bar_emul_read(struct nv_vgpu_device *vgpu, int bar_idx,
 					memcpy(&d, ctx->sec2_emem + emem_off, 4);
 				if (ctx->sec2_ememc & BIT(25)) { /* AINCR */
 					u32 next = (emem_off + 4u) & 0xfffcu;
+
 					ctx->sec2_ememc = (ctx->sec2_ememc & ~0xfffcu) | next;
 				}
 				*val32 = d;
@@ -1348,6 +1352,7 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 					memcpy(ctx->sec2_emem + emem_off, &w, 4);
 				if (ctx->sec2_ememc & BIT(24)) { /* AINCW */
 					u32 next = (emem_off + 4u) & 0xfffcu;
+
 					ctx->sec2_ememc = (ctx->sec2_ememc & ~0xfffcu) | next;
 				}
 			}
@@ -1417,6 +1422,7 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 	if (vgpu->is_gb10b && size == 4) {
 		static u32 gb10b_wr_log;
 		u32 w = *val32;
+
 		if (offset == 0xB81640ULL) {
 			u32 vec = w & 0xfffu;
 
@@ -1482,6 +1488,7 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 					memcpy(ctx->sec2_emem + emem_off, &w, 4);
 				if (ctx->sec2_ememc & BIT(24)) { /* AINCW */
 					u32 next = (emem_off + 4u) & 0xfffcu;
+
 					ctx->sec2_ememc = (ctx->sec2_ememc & ~0xfffcu) | next;
 				}
 			}
