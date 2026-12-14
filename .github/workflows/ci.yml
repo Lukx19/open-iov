@@ -250,6 +250,58 @@ jobs:
           # Expected to fail without driver, but should run
 
   # ============================================================
+  # EL10 DKMS RPM (build, lint, DKMS build against the EL10 kernel)
+  # ============================================================
+  el10-dkms-rpm:
+    name: EL10 DKMS RPM (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - almalinux:10
+          - rockylinux/rockylinux:10
+          - quay.io/centos/centos:stream10
+    timeout-minutes: 30
+
+    steps:
+      - name: Install build tools and EPEL
+        run: |
+          dnf -y install epel-release
+          dnf -y install git make tar gzip rpm-build rpmlint
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build RPM and SRPM
+        run: make dkms-rpm
+
+      - name: Lint RPMs and spec
+        run: rpmlint dist/*.rpm packaging/dkms/vgsp-dkms.spec
+
+      - name: Install package, then a kernel (DKMS kernel-install hook builds vgsp.ko)
+        run: |
+          dnf -y install ./dist/vgsp-dkms-*.noarch.rpm
+          dnf -y --setopt=install_weak_deps=False install kernel-core kernel-devel
+          KV=$(ls /usr/src/kernels | sort -V | tail -1)
+          VER=$(rpm -q --qf '%{VERSION}' vgsp-dkms)
+          dkms status vgsp
+          if ! dkms status vgsp | grep -q "^vgsp/${VER}, ${KV}, $(uname -m): installed"; then
+            cat /var/lib/dkms/vgsp/"${VER}"/build/make.log || true
+            exit 1
+          fi
+          MOD=$(find /lib/modules/"${KV}" -name 'vgsp.ko*')
+          modinfo "${MOD}"
+          test "$(modinfo -F version "${MOD}")" = "${VER}"
+
+      - name: Remove package and check DKMS cleanup
+        run: |
+          dnf -y remove vgsp-dkms
+          test -z "$(find /lib/modules -name 'vgsp.ko*')"
+          test -z "$(ls -d /usr/src/vgsp-* /var/lib/dkms/vgsp 2>/dev/null)"
+
+  # ============================================================
   # Integration Test (requires hardware - manual trigger)
   # ============================================================
   integration-test:

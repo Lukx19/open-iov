@@ -45,7 +45,7 @@ for the complete support ladder (including the community Rust RTX 3090 fork at
 
 ---
 
-## 2. Install via DKMS (Debian / Ubuntu `.deb`) or Build From Source
+## 2. Install via DKMS (Debian / Ubuntu `.deb`, EL10 `.rpm`) or Build From Source
 
 ### Option A: Out-of-tree DKMS `.deb` package (Debian / Ubuntu)
 
@@ -59,6 +59,44 @@ dkms status vgsp
 
 DKMS installs the release sources (`VGSP_DEBUG=0`) to `/usr/src/vgsp-<version>/`
 and automatically rebuilds `vgsp.ko` across kernel upgrades.
+
+### Option A2: Out-of-tree DKMS `.rpm` package (Enterprise Linux 10)
+
+For RHEL 10 and its rebuilds (AlmaLinux 10, Rocky Linux 10, CentOS Stream 10,
+Oracle Linux 10). DKMS comes from
+[EPEL 10](https://docs.fedoraproject.org/en-US/epel/getting-started/): on
+AlmaLinux, Rocky Linux and CentOS Stream, `sudo dnf install epel-release`
+enables it; on RHEL and Oracle Linux, follow the EPEL guide. Build
+`vgsp-dkms-<version>-1.el10.noarch.rpm` locally with
+`make dkms-rpm VERSION=1.0.4` (needs `rpm-build` on EL/Fedora, or `rpm` on
+Debian/Ubuntu), then install:
+
+```bash
+sudo dnf install epel-release
+sudo dnf install ./vgsp-dkms-1.0.4-1.el10.noarch.rpm
+dkms status vgsp
+```
+
+EPEL's `dkms` pulls in `gcc`, `make` and the `kernel-devel` matching each
+installed kernel. The package builds `vgsp.ko` for the running kernel at
+install time, and DKMS rebuilds it when new kernels are installed and at boot
+(`dkms.service`).
+
+* **Secure Boot:** DKMS signs `vgsp.ko` with its own key. Enroll that key once
+  with `sudo mokutil --import /var/lib/dkms/mok.pub`, reboot, and confirm the
+  enrollment in the MOK manager.
+* **No automatic loading:** `vgsp.ko` declares PCI aliases for the GPUs it
+  drives, so udev (and DKMS on EL10, which modprobes newly installed modules)
+  would otherwise load it with default parameters, and a later
+  `modprobe vgsp gsp_phys_gpu=1 ...` would then silently do nothing. The
+  package ships `/usr/lib/modprobe.d/vgsp-dkms.conf` (`blacklist vgsp`);
+  explicit `modprobe`/`insmod` and `scripts/stack_manager.sh` still load the
+  module. Create an empty `/etc/modprobe.d/vgsp-dkms.conf` to allow automatic
+  loading again.
+* **Validation status:** the package is tested in AlmaLinux 10.3, Rocky Linux
+  10.3 and CentOS Stream 10 containers on `x86_64` (DKMS build against the EL10
+  `6.12` kernel with GCC 14, module signing, the kernel-install hook, upgrades
+  and removal). It has not yet been run on EL10 GPU hosts or on `aarch64`.
 
 ### Option B: Clone, Build & Verify From Source (Rootless Fast Gate)
 
@@ -239,6 +277,8 @@ nvidia-smi   # confirms host GPU is back under stock host nvidia.ko
 | Symptom | Where to Look |
 |---|---|
 | `vgsp.ko` refuses to load on Linux 7.0 Secure Boot | Sign `kernel/vgsp.ko` with your enrolled MOK key (`mokutil --list-enrolled`) |
+| `vgsp-dkms` installed on EL10 but `vgsp` is not loaded | Expected: automatic loading is blacklisted (Option A2); load it explicitly with `modprobe vgsp ...` |
+| DKMS package installed but no `vgsp.ko` for a kernel | `dkms status vgsp`; install that kernel's headers (`kernel-devel-<kver>` / `linux-headers-<kver>`), then `sudo dkms install -m vgsp -v <version> -k <kver>` |
 | `echo 1 > .../remove` returns `-EBUSY` | QEMU still holds an open VFIO device fd; stop the VM first |
 | Guest sees wrong PCIe link speed/width | Attach `vfio-pci` behind a `pcie-root-port`, not directly on `pcie.0` |
 | Guest `nvidia.ko` probe fails | Capture host `dmesg`, guest `dmesg`, guest `lspci -vvv` → [`../03-architecture/07-driver-lifecycle-field-guide.md`](../03-architecture/07-driver-lifecycle-field-guide.md) |
