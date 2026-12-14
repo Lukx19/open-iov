@@ -423,25 +423,7 @@ const struct fw_addresses *dynamic_dispatcher_get_fw_addresses(void)
 	return iface ? &iface->fw_addrs : NULL;
 }
 
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_init);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_fini);
 // EXPORT_SYMBOL_GPL(dynamic_dispatcher_get_interface); // Internal function, not exported
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_use_emulation);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_alloc);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_free);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_map);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_unmap);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_pin);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_unpin);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_schedule);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_yield);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_bar_trap);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_migrate_save);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_migrate_restore);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_notify_register);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_notify_unregister);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_get_version);
-EXPORT_SYMBOL_GPL(dynamic_dispatcher_get_fw_addresses);
 
 MODULE_DESCRIPTION("Dynamic RPC Dispatcher");
 MODULE_LICENSE("GPL");

@@ -361,16 +361,22 @@ int gsp_phys_rmcall_gr_pcas_two_step_value(void);
  */
 int gsp_phys_rmcall_gr_qmdwin_value(void);
 
-/* m64 discriminant: force the forwarded GR QMD release0 to the module
- * semaphore so engine completion is always observable (default 0). */
+/*
+ * m64 discriminant: force the forwarded GR QMD release0 to the module
+ * semaphore so engine completion is always observable (default 0).
+ */
 int gsp_phys_rmcall_gr_rel_mod_value(void);
 
-/* m66: register the mode-35 TSG fault buffers as host sysmem so engine fault
- * entries are host-readable (default 0 = server FBMEM first). */
+/*
+ * m66: register the mode-35 TSG fault buffers as host sysmem so engine fault
+ * entries are host-readable (default 0 = server FBMEM first).
+ */
 int gsp_phys_rmcall_faultbuf_sys_value(void);
 
-/* m69: copy forwarded GR program/param pages into the window-0 shadow pool
- * (proven small-PT line) instead of the window-1 scratch range (default 0). */
+/*
+ * m69: copy forwarded GR program/param pages into the window-0 shadow pool
+ * (proven small-PT line) instead of the window-1 scratch range (default 0).
+ */
 int gsp_phys_rmcall_gr_shadow_win0_value(void);
 
 /*
@@ -446,9 +452,11 @@ void gsp_phys_gr_vp_state_get(int *mode, u32 *words, u32 *n);
 /* m91: keep the forwarded QMD pointer pairs at the guest VAs (default 0). */
 int gsp_phys_rmcall_gr_ptr_guest_value(void);
 
-/* r1625: relocate a CODESRC-SUSPECT program page to an engine-mapped
+/*
+ * r1625: relocate a CODESRC-SUSPECT program page to an engine-mapped
  * shadow page and rewrite the QMD pointer pair (default 1; 0 = the old
- * guest-VA behaviour). */
+ * guest-VA behaviour).
+ */
 int gsp_phys_gr_codesrc_reloc_value(void);
 
 /* m95: program GPC MMU_CTRL from PFB MMU_CTRL before a forwarded launch. */
@@ -463,16 +471,20 @@ int gsp_phys_rmcall_gr_mail_patch_value(void);
 /* m106: pre-install the data PT window pool in stage 3. */
 int gsp_phys_rmcall_gr_data_prewin_value(void);
 
-/* B-2: use the grown 64 MiB boot-fixed data-bounce region (default 1; 0 =
- * legacy 205-page window). Read by the stage-3 plant and the SVC fill. */
+/*
+ * B-2: use the grown 64 MiB boot-fixed data-bounce region (default 1; 0 =
+ * legacy 205-page window). Read by the stage-3 plant and the SVC fill.
+ */
 int gsp_phys_gr_data_region_value(void);
 
 /* m113: re-register the VAS page directory after planting data. */
 int gsp_phys_rmcall_gr_recommit_value(void);
 
-/* m72: append the vendor local-memory context block to the GR prelude so
+/*
+ * m72: append the vendor local-memory context block to the GR prelude so
  * SKEDCHECK05 LOCAL_MEMORY_TOTAL_SIZE passes (default 0); base VA and
- * per-TPC size are overridable for A/B runs. */
+ * per-TPC size are overridable for A/B runs.
+ */
 int gsp_phys_rmcall_gr_lmem_en_value(void);
 unsigned int gsp_phys_rmcall_gr_lmem_base_value(void);
 unsigned int gsp_phys_rmcall_gr_lmem_tpc_size_value(void);
@@ -480,85 +492,117 @@ unsigned int gsp_phys_rmcall_gr_lmem_tpc_size_value(void);
 /* m72: log SKED CWD/HWW register transitions during the launch poll. */
 int gsp_phys_rmcall_gr_skedrec_value(void);
 
-/* m153: re-execute a forwarded launch whose retirement wait saw zero or
- * wrong-place engine writes (default 1 = enabled). */
+/*
+ * m153: re-execute a forwarded launch whose retirement wait saw zero or
+ * wrong-place engine writes (default 1 = enabled).
+ */
 int gsp_phys_rmcall_gr_nowrite_retry_value(void);
 
-/* F2: on the first GR launch timeout, run the extended re-arm + a fresh ring
- * entry immediately and re-poll briefly (default 1; 0 = legacy ladder). */
+/*
+ * F2: on the first GR launch timeout, run the extended re-arm + a fresh ring
+ * entry immediately and re-poll briefly (default 1; 0 = legacy ladder).
+ */
 int gsp_phys_gr_retry_fast_value(void);
 
-/* F2: first GR launch poll window in ms, clamped [1000,30000], read while
- * gsp_phys_gr_retry_fast=1 (default 2500). */
+/*
+ * F2: first GR launch poll window in ms, clamped [1000,30000], read while
+ * gsp_phys_gr_retry_fast=1 (default 2500).
+ */
 unsigned int gsp_phys_gr_first_poll_ms_value(void);
 
-/* M91: set QMDV02_03 INVALIDATE_INSTRUCTION_CACHE (word5 bit30) on forwarded
+/*
+ * M91: set QMDV02_03 INVALIDATE_INSTRUCTION_CACHE (word5 bit30) on forwarded
  * GR launches whose QMD carries the driver cache-control signature
- * (default 1; 0 = pre-m91 QMD words). */
+ * (default 1; 0 = pre-m91 QMD words).
+ */
 int gsp_phys_gr_icache_inv_value(void);
 
-/* r433: force QMD RELEASE_MEMBAR_TYPE=FE_SYSMEMBAR (QMDV00_06 word11 bit14)
+/*
+ * r433: force QMD RELEASE_MEMBAR_TYPE=FE_SYSMEMBAR (QMDV00_06 word11 bit14)
  * on forwarded GR launches so the engine flushes pending sysmem stores
- * before writing the release semaphore (default 0 = guest's FE_NONE). */
+ * before writing the release semaphore (default 0 = guest's FE_NONE).
+ */
 int gsp_phys_gr_rel_membar_value(void);
 
-/* r434: enable the CWD slot count PRI (SKED_DEBUG_1 bit11) and emit
+/*
+ * r434: enable the CWD slot count PRI (SKED_DEBUG_1 bit11) and emit
  * SET_CWD_SLOT_COUNT with this value in the GR init preamble
- * (-1 = off, default). */
+ * (-1 = off, default).
+ */
 int gsp_phys_rmcall_gr_cwd_slot_value(void);
 
-/* m179: dedicated re-execution budget for a data-bearing GR launch whose
+/*
+ * m179: dedicated re-execution budget for a data-bearing GR launch whose
  * retirement wait saw zero engine writes, independent of the timeout ladder's
- * attempt counter (default 3, clamped [0,4]). */
+ * attempt counter (default 3, clamped [0,4]).
+ */
 int gsp_phys_gr_nowrite_retries_value(void);
 int gsp_phys_gr_wedge_rearm_value(void);
 unsigned int gsp_phys_gr_ccache_inv_value(void);
 
-/* STALLFREE: absolute per-launch GR submit wall-clock budget in ms, clamped
+/*
+ * STALLFREE: absolute per-launch GR submit wall-clock budget in ms, clamped
  * [10000,600000]; 0 = only the built-in per-ladder bounds (default 60000).
  * On expiry the submit fails out immediately with a GR-STALL-wait-max line
- * and the sema service authors the QMD completion release in software. */
+ * and the sema service authors the QMD completion release in software.
+ */
 unsigned int gsp_phys_gr_wait_max_ms_value(void);
 
-/* r410 wedge quiet window: when a launch's zero-write outcome follows a
+/*
+ * r410 wedge quiet window: when a launch's zero-write outcome follows a
  * previous accepted zero-write launch (the sticky per-lane no-execute wedge),
  * hold the retry for this many ms with NO submissions to the engine before
  * re-publishing. The wedge is proven to clear when the lane stays quiet for
  * tens of seconds (r409 ~37 s, r416 ~52 s); immediate retries keep it alive.
  * Base value for the first quiet retry, doubled per further attempt, clamped
  * [0,120000]; 0 disables the quiet path (retries run back-to-back as before).
- * Default 20000. */
+ * Default 20000.
+ */
 unsigned int gsp_phys_gr_wedge_quiet_ms_value(void);
 
 /* m73: use host-visible sysmem chunks for V7 instance/RAMFC (m62 shape). */
 int gsp_phys_rmcall_gr_inst_sys_value(void);
 
-/* m74: send the R1 VA booking before F2's mapped-MAIN promote (image-init
- * ordering; default 0 = legacy R1-after-F2). */
+/*
+ * m74: send the R1 VA booking before F2's mapped-MAIN promote (image-init
+ * ordering; default 0 = legacy R1-after-F2).
+ */
 int gsp_phys_rmcall_gr_r1_first_value(void);
 
-/* r76o: mode-35 V7 GR class-object construct order (default 0 = compute then
- * 3D; 1 = 3D then compute; 2 = 3D only; 3 = compute only). */
+/*
+ * r76o: mode-35 V7 GR class-object construct order (default 0 = compute then
+ * 3D; 1 = 3D then compute; 2 = 3D only; 3 = compute only).
+ */
 int gsp_phys_rmcall_gr_lane_class_value(void);
 
-/* m76: send the R2 #1073/#1075/#1077 lane tail after the mode-35 lane
- * enable (TSG preempt bWait, device-sched off, perf boost; default 0). */
+/*
+ * m76: send the R2 #1073/#1075/#1077 lane tail after the mode-35 lane
+ * enable (TSG preempt bWait, device-sched off, perf boost; default 0).
+ */
 int gsp_phys_rmcall_gr_lane_tail_value(void);
 
-/* m78: skip lane-enable controls by bit (1=#1059 CILP, 2=#1061 timeslice,
- * 4=#1063 device-sched); default 0 = send all. */
+/*
+ * m78: skip lane-enable controls by bit (1=#1059 CILP, 2=#1061 timeslice,
+ * 4=#1063 device-sched); default 0 = send all.
+ */
 int gsp_phys_rmcall_gr_lane_skip_value(void);
 
-/* m83: mode-35 error notifier as host sysmem so the RM's channel-error
- * records are readable (default 0 = server FBMEM). */
+/*
+ * m83: mode-35 error notifier as host sysmem so the RM's channel-error
+ * records are readable (default 0 = server FBMEM).
+ */
 int gsp_phys_rmcall_gr_notifier_sys_value(void);
 
-/* m84: stage-4 CE read-back of the GR context image header + subctx header
- * (default 0). */
+/*
+ * m84: stage-4 CE read-back of the GR context image header + subctx header
+ * (default 0).
+ */
 int gsp_phys_rmcall_gr_img_probe_value(void);
 
-/* m86: hex bytes applied to the forwarded launch's program page at the QMD
- * program offset (default empty). */
+/*
+ * m86: hex bytes applied to the forwarded launch's program page at the QMD
+ * program offset (default empty).
+ */
 const char *gsp_phys_rmcall_gr_override_hex_value(void);
 
 /*

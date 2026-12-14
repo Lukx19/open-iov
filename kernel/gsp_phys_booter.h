@@ -458,9 +458,11 @@ void gsp_phys_backend_relay_counters(u64 *requested, u64 *ok, u64 *verify_fail,
  * is returned by no other path on this interface.
  */
 #define GSP_PHYS_GR_RC_MISSABORT	(-ENOMSG)
-/* vid112: the DDX lane request was deliberately not submitted and must not
+/*
+ * vid112: the DDX lane request was deliberately not submitted and must not
  * be completed in software either (the client keeps waiting, the service slot
- * stays free for the GL lane). */
+ * stays free for the GL lane).
+ */
 #define GSP_PHYS_GR_RC_SILENT_DROP	(-4097)
 /*
  * r929: grown 256 -> 512 dwords so a whole GL 3D section push (the observed
@@ -551,7 +553,8 @@ struct gsp_phys_gr_submit {
 	u32 rel_payload;
 	u64 rel_va;		/* r378: device VA rel_hpa was resolved from,
 				 * for write-target re-validation before the
-				 * release word is zeroed/restored */
+				 * release word is zeroed/restored
+				 */
 	u64 sem_hpa;		/* guest-visible channel release page, or 0 */
 	u32 sem_off;
 	u32 sem_payload;
@@ -573,7 +576,8 @@ struct gsp_phys_gr_submit {
 	 */
 	const u32 *stream;
 	u32 stream_n;		/* dwords */
-	/* Stream-relative dword offset of this window inside the client's
+	/*
+	 * Stream-relative dword offset of this window inside the client's
 	 * 3D section (0 = the section's first chunk). Used to detect that an
 	 * earlier chunk of the same push was dropped by a LOAD-ONLY carrier
 	 * or the r1447 window hold: the remaining chunks must then elide
@@ -639,8 +643,10 @@ struct gsp_phys_gr_submit {
 	u32 prog_bind_slot[8];
 };
 
-/* True when gsp_phys_gr_forward is set and the ladder is a live GR channel
- * whose boot submission proved out (rmcall_gr_exec_ok). */
+/*
+ * True when gsp_phys_gr_forward is set and the ladder is a live GR channel
+ * whose boot submission proved out (rmcall_gr_exec_ok).
+ */
 bool gsp_phys_backend_gr_ready(void);
 
 /*
@@ -879,9 +885,11 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0);
 int gsp_phys_boot_debugfs_init(void);
 void gsp_phys_boot_debugfs_fini(void);
 
-/* eng40: invalidate the per-channel MME pack-completion state on a channel
+/*
+ * eng40: invalidate the per-channel MME pack-completion state on a channel
  * registration (fresh engine context); no-op unless the pack_keep_gen +
- * golden_force A/B knobs are on. */
+ * golden_force A/B knobs are on.
+ */
 void gsp_phys_gr_mme_chan_ctx_reset(u32 h);
 
 /*

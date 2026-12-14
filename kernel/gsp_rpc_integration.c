@@ -33,9 +33,11 @@ struct gsp_rpc_integration {
 /* Global integration instance (per vGPU) */
 static struct gsp_rpc_integration *g_integration;
 
-/* ============================================================
+/*
+ * ============================================================
  * RPC Message Building Helpers
- * ============================================================ */
+ * ============================================================
+ */
 
 static void gsp_build_alloc_msg(struct gsp_alloc_req *req,
 								 u64 size, u64 alignment, u32 mem_type,
@@ -116,9 +118,11 @@ static void gsp_build_migrate_msg(struct gsp_migrate_req *req,
 	req->reserved = 0;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Integration API
- * ============================================================ */
+ * ============================================================
+ */
 
 int nv_vgpu_gsp_rpc_integration_init(struct nv_vgpu_device *vgpu,
 									  struct nv_vgpu_gsp_comm_ctx *comm_ctx)
@@ -193,9 +197,11 @@ void nv_vgpu_gsp_rpc_integration_cleanup(struct nv_vgpu_device *vgpu)
 		nv_vgpu_info(vgpu, "GSP RPC integration cleaned up");
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Enhanced RPC Operations (using firmware-decompiled addresses)
- * ============================================================ */
+ * ============================================================
+ */
 
 int nv_vgpu_gsp_rpc_alloc_fw(struct nv_vgpu_device *vgpu,
 							  u64 size, u64 alignment, u32 mem_type,
@@ -419,9 +425,11 @@ int nv_vgpu_gsp_rpc_migrate_restore_fw(struct nv_vgpu_device *vgpu,
 	return ret;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * WPR Management (from firmware strings)
- * ============================================================ */
+ * ============================================================
+ */
 
 int nv_vgpu_gsp_wpr_write_mutex_acquire(struct nv_vgpu_device *vgpu, u32 wpr_id)
 {
@@ -471,9 +479,11 @@ int nv_vgpu_gsp_wpr_scratch_mutex_release(struct nv_vgpu_device *vgpu, u32 wpr_i
 	return gsp_wpr_scratch_mutex_release(integ->rpc_client, wpr_id);
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Firmware Address Accessors (for debugging/validation)
- * ============================================================ */
+ * ============================================================
+ */
 
 u64 nv_vgpu_gsp_get_primary_dispatcher(void)
 {
@@ -510,27 +520,3 @@ u64 nv_vgpu_gsp_get_entry_point(void)
 	return GSP_ENTRY_POINT;
 }
 
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_integration_init);
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_integration_cleanup);
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_alloc_fw);
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_free_fw);
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_map_fw);
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_unmap_fw);
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_pin_fw);
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_unpin_fw);
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_schedule_fw);
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_yield_fw);
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_bar_trap_fw);
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_migrate_save_fw);
-EXPORT_SYMBOL(nv_vgpu_gsp_rpc_migrate_restore_fw);
-EXPORT_SYMBOL(nv_vgpu_gsp_wpr_write_mutex_acquire);
-EXPORT_SYMBOL(nv_vgpu_gsp_wpr_write_mutex_release);
-EXPORT_SYMBOL(nv_vgpu_gsp_wpr_scratch_mutex_acquire);
-EXPORT_SYMBOL(nv_vgpu_gsp_wpr_scratch_mutex_release);
-EXPORT_SYMBOL(nv_vgpu_gsp_get_primary_dispatcher);
-EXPORT_SYMBOL(nv_vgpu_gsp_get_secondary_dispatcher);
-EXPORT_SYMBOL(nv_vgpu_gsp_get_alloc_main);
-EXPORT_SYMBOL(nv_vgpu_gsp_get_schedule_main);
-EXPORT_SYMBOL(nv_vgpu_gsp_get_bar_trap_handler_jt);
-EXPORT_SYMBOL(nv_vgpu_gsp_get_bar_trap_handler_primary);
-EXPORT_SYMBOL(nv_vgpu_gsp_get_entry_point);

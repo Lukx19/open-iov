@@ -15,9 +15,11 @@
 
 #include <linux/types.h>
 
-/* ============================================================
+/*
+ * ============================================================
  * Wire structures (from 570.144 reference, ABI-checked)
- * ============================================================ */
+ * ============================================================
+ */
 
 /* NV2080_CTRL_FIFO_DEVICE_ENTRY (ctrl2080fifo.h) - 100 bytes */
 struct tu104_fifo_device_entry {
@@ -114,9 +116,11 @@ struct tu104_get_constructed_falcon_info_params {
 	struct tu104_constructed_falcon_info constructedFalconsTable[TU104_MAX_CONSTRUCTED_FALCONS];
 };
 
-/* ============================================================
+/*
+ * ============================================================
  * ENGINE_INFO_TYPE indices (engine_info.h) - frozen vGPU ABI
- * ============================================================ */
+ * ============================================================
+ */
 #define EI_ENG_DESC			0
 #define EI_FIFO_TAG			1
 #define EI_RM_ENGINE_TYPE		2
@@ -134,9 +138,11 @@ struct tu104_get_constructed_falcon_info_params {
 #define EI_CHRAM_PRI_BASE		14
 #define EI_KERNEL_RM_MAX		15
 
-/* ============================================================
+/*
+ * ============================================================
  * ENG_DESC values (MKENGDESC = classId << 8 | instance)
- * ============================================================ */
+ * ============================================================
+ */
 #define TU104_ENG_GR0		0xd334df00	/* classId(Graphics)=0xd334df, inst 0 */
 #define TU104_ENG_CE0		0x793ceb00	/* classId(OBJCE)=0x793ceb, inst 0 */
 #define TU104_ENG_CE1		0x793ceb01
@@ -152,9 +158,11 @@ struct tu104_get_constructed_falcon_info_params {
 #define TU104_ENG_SW		0x95a6f500	/* classId(OBJSWENG)=0x95a6f5, inst 0 */
 #define TU104_ENG_FBFLCN	0x8a20bf00	/* classId(OBJFBFLCN)=0x8a20bf, inst 0 */
 
-/* ============================================================
+/*
+ * ============================================================
  * RM_ENGINE_TYPE values (gpu_engine_type.h)
- * ============================================================ */
+ * ============================================================
+ */
 #define TU104_RM_ENGINE_GR0		0x01
 #define TU104_RM_ENGINE_CE0		0x09
 #define TU104_RM_ENGINE_CE1		0x0a
@@ -172,9 +180,11 @@ struct tu104_get_constructed_falcon_info_params {
 #define TU104_RM_ENGINE_FBFLCN		0x35
 #define TU104_RM_ENGINE_NVJPG0		0x36
 
-/* ============================================================
+/*
+ * ============================================================
  * MC_ENGINE_IDX values (engine_idx.h)
- * ============================================================ */
+ * ============================================================
+ */
 #define TU104_MC_ENGINE_GR		84
 #define TU104_MC_ENGINE_CE0		15
 #define TU104_MC_ENGINE_CE1		16
@@ -188,9 +198,11 @@ struct tu104_get_constructed_falcon_info_params {
 #define TU104_MC_ENGINE_SEC2		47
 #define TU104_MC_ENGINE_NVJPG		51
 
-/* ============================================================
+/*
+ * ============================================================
  * NV_PFAULT_MMU_ENG_ID values (tu104/dev_fault.h)
- * ============================================================ */
+ * ============================================================
+ */
 #define TU104_FAULT_ID_GR		64
 #define TU104_FAULT_ID_CE0		15
 #define TU104_FAULT_ID_CE1		16
@@ -210,9 +222,11 @@ struct tu104_get_constructed_falcon_info_params {
 #define TU104_PBDMA_FAULT_ID_BASE	32
 #define TU104_NUM_PBDMAS		12
 
-/* ============================================================
+/*
+ * ============================================================
  * ROBUST_CHANNEL values (rc.h)
- * ============================================================ */
+ * ============================================================
+ */
 #define TU104_RC_GRAPHICS		40
 #define TU104_RC_CE0			22
 #define TU104_RC_CE1			23
@@ -225,9 +239,11 @@ struct tu104_get_constructed_falcon_info_params {
 #define TU104_RC_SEC2			2
 #define TU104_RC_NVJPG0			32
 
-/* ============================================================
+/*
+ * ============================================================
  * NV_PTOP_DEVICE_INFO_TYPE_ENUM (tu104/dev_top.h)
- * ============================================================ */
+ * ============================================================
+ */
 #define TU104_PTOP_TYPE_GRAPHICS	0
 #define TU104_PTOP_TYPE_LCE		19
 #define TU104_PTOP_TYPE_NVDEC		16
@@ -237,9 +253,11 @@ struct tu104_get_constructed_falcon_info_params {
 #define TU104_PTOP_TYPE_GSP		20
 #define TU104_PTOP_TYPE_IOCTRL		18
 
-/* ============================================================
+/*
+ * ============================================================
  * FIFO_TAG values (hardware engine enum, 4 bits)
- * ============================================================ */
+ * ============================================================
+ */
 #define TU104_TAG_GR			0
 #define TU104_TAG_CE0			1
 #define TU104_TAG_CE1			2
@@ -253,14 +271,16 @@ struct tu104_get_constructed_falcon_info_params {
 #define TU104_TAG_NVJPG			14
 #define TU104_TAG_SEC2			15
 
-/* ============================================================
+/*
+ * ============================================================
  * TU104 FIFO Engine Table (11 hardware engines + 1 SW)
  *
  * Runlist assignment: each engine gets its own runlist.
  * Runlist 0=GR, 1-5=CE0-CE4, 6-7=NVDEC0-1, 8=NVENC0, 9=SEC2, 10=NVJPG
  * PBDMA assignment: 1:1 with runlists (PBDMA N services runlist N).
  * SW engine shares NVJPG's runlist/PBDMA (per fifoConstructSwEngine).
- * ============================================================ */
+ * ============================================================
+ */
 
 #ifdef GSP_RM_TU104_DEFINE_TABLES
 static const struct tu104_fifo_device_entry tu104_engine_table[] = {
@@ -414,11 +434,13 @@ static const struct tu104_fifo_device_entry tu104_engine_table[] = {
 		.numPbdmas     = 1,
 		.engineName    = "CE4",
 	},
-	/* [6] CES - async copy engine (RM COPY14 / OBJCE instance 14).
+	/*
+	 * [6] CES - async copy engine (RM COPY14 / OBJCE instance 14).
 	 * Clients (libcuda) refuse to finish context creation without it: the
 	 * async/secondary engine record stays empty and the engine-context RM
 	 * alloc is issued with class 0. Not on a runlist of its own; shares the
-	 * CE runlist. */
+	 * CE runlist.
+	 */
 	{
 		.engineData = {
 			[EI_ENG_DESC]       = TU104_ENG_CES,
@@ -597,13 +619,15 @@ static const struct tu104_fifo_device_entry tu104_engine_table[] = {
 
 #define TU104_ENGINE_TABLE_SIZE	13
 
-/* ============================================================
+/*
+ * ============================================================
  * TU104 Interrupt Table (from intr_phys_tu102.c, kernel table)
  *
  * These are the CPU-RM (guest) visible interrupts.
  * NV_PMC_INTR_INVALID_MASK = 0 (no PMC mask for these).
  * NV_INTR_VECTOR_INVALID = 0xFFFFFFFF.
- * ============================================================ */
+ * ============================================================
+ */
 
 #define TU104_NV_INTR_VECTOR_INVALID	0xFFFFFFFF
 
@@ -640,9 +664,11 @@ static const struct tu104_intr_table_entry tu104_intr_kernel_table[] = {
 	{ .engineIdx = 2, .pmcIntrMask = 0,
 	  .vectorStall = 154,   /* PDISP_VECTOR */
 	  .vectorNonStall = TU104_NV_INTR_VECTOR_INVALID },
-	/* Non-stall engine notification vectors (subtree 0, LEAF[0] bits 0..5)
+	/*
+	 * Non-stall engine notification vectors (subtree 0, LEAF[0] bits 0..5)
 	 * matching EI_INTR in tu104_engine_table[]. Required by WDDM KMD to
-	 * deliver DXGK_INTERRUPT_DMA_COMPLETED on semaphore release. */
+	 * deliver DXGK_INTERRUPT_DMA_COMPLETED on semaphore release.
+	 */
 	/* MC_ENGINE_IDX_GR0 = 84 */
 	{ .engineIdx = 84, .pmcIntrMask = 0,
 	  .vectorStall = TU104_NV_INTR_VECTOR_INVALID,
@@ -667,12 +693,14 @@ static const struct tu104_intr_table_entry tu104_intr_kernel_table[] = {
 
 #define TU104_INTR_KERNEL_TABLE_SIZE	14
 
-/* ============================================================
+/*
+ * ============================================================
  * TU104 Constructed Falcon Table
  *
  * Only FBFLCN (framebuffer falcon) is a "constructed falcon" on Turing
  * (SEC2, GSP, PMU are skipped as they have their own kernel objects).
- * ============================================================ */
+ * ============================================================
+ */
 
 static const struct tu104_constructed_falcon_info tu104_falcon_table[] = {
 	{
@@ -686,12 +714,14 @@ static const struct tu104_constructed_falcon_info tu104_falcon_table[] = {
 
 #define TU104_FALCON_TABLE_SIZE	1
 
-/* ============================================================
+/*
+ * ============================================================
  * TU104 Internal Device Info Table
  *
  * Engines + key non-engine devices. The guest driver queries this
  * by typeEnum to find device register bases and fault IDs.
- * ============================================================ */
+ * ============================================================
+ */
 
 static const struct tu104_internal_device_info tu104_internal_device_table[] = {
 	/* Engines (isEngine=1) */
@@ -711,9 +741,11 @@ static const struct tu104_internal_device_info tu104_internal_device_table[] = {
 
 #define TU104_INTERNAL_DEVICE_TABLE_SIZE	11
 
-/* ============================================================
+/*
+ * ============================================================
  * GspStaticConfigInfo field offsets (ABI-verified, 1656 bytes total)
- * ============================================================ */
+ * ============================================================
+ */
 #define TU104_GSCI_OFF_grCapsBits		0	/* 23 bytes */
 #define TU104_GSCI_OFF_gidInfo			24	/* 268 bytes */
 #define TU104_GSCI_OFF_SKUInfo			292	/* 48 bytes */
@@ -798,12 +830,14 @@ static const struct tu104_internal_device_info tu104_internal_device_table[] = {
 /* ENGINE_TYPE_COPY0 = 0x9, COPY(i) = COPY0 + i (cl2080_notification.h) */
 #define TU104_ENGINE_TYPE_COPY0	0x00000009
 #define TU104_NUM_CES		5
-/* The GR-synchronous CEs (GRCEs): the client picks the last GRCE as its
+/*
+ * The GR-synchronous CEs (GRCEs): the client picks the last GRCE as its
  * compute companion ("ceForCompute") and every non-GRCE CE becomes an
  * asynchronous CE. Measured on the same silicon: the host TU104 advertises
  * ASYNC_ENGINE_COUNT=3 out of 5 CEs, i.e. exactly two GRCEs (CE0, CE1).
  * With only one GRCE the client's context walk ends with an empty
- * secondary-engine record and the engine RM alloc is issued with class 0. */
+ * secondary-engine record and the engine RM alloc is issued with class 0.
+ */
 #define TU104_GRCE_MASK		((1u << 0) | (1u << 1))
 #define TU104_IS_GRCE(idx)	(!!(TU104_GRCE_MASK & (1u << (idx))))
 #define TU104_CTRL_INTERNAL_GMMU_GET_STATIC_INFO	0x20800a59
@@ -811,7 +845,8 @@ static const struct tu104_internal_device_info tu104_internal_device_table[] = {
 #define TU104_CTRL_STATIC_KGR_GET_INFO		0x20800a2a
 #define TU104_CTRL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO	0x20800a32
 
-/* NV2080_CTRL_INTERNAL_ENGINE_CONTEXT_BUFFER_INFO (engine context buffer info)
+/*
+ * NV2080_CTRL_INTERNAL_ENGINE_CONTEXT_BUFFER_INFO (engine context buffer info)
  * NV2080_CTRL_INTERNAL_STATIC_GR_CONTEXT_BUFFERS_INFO: engine[ENGINE_ID_COUNT]
  * NV2080_CTRL_INTERNAL_STATIC_GR_GET_CONTEXT_BUFFERS_INFO_PARAMS:
  *     engineContextBuffersInfo[GR_MAX_ENGINES]
@@ -825,7 +860,8 @@ static const struct tu104_internal_device_info tu104_internal_device_table[] = {
  * (grSetupInitialCtxState -> grDiscoverCtxBufferSize) and reports
  * NV_U32_MAX for engine IDs the chip does not support. The values below are
  * the emulated TU104 layout (own buffers, no real GR engine behind them):
- * sizes are page-aligned scratch regions, NV_U32_MAX = "not supported". */
+ * sizes are page-aligned scratch regions, NV_U32_MAX = "not supported".
+ */
 #define TU104_CTX_ENGINE_ID_COUNT	26	/* _ENGINE_ID_COUNT (0x1a) */
 #define TU104_CTX_GPU_MAX_ENGINES	8	/* INTERNAL_GR_MAX_ENGINES */
 
@@ -887,11 +923,13 @@ struct tu104_gr_get_context_buffers_info_params {
 		engineContextBuffersInfo[TU104_CTX_GPU_MAX_ENGINES];
 };
 
-/* FB_GET_INFO_V2 (ctrl2080fb.h): the client sends a list of requested FB info
+/*
+ * FB_GET_INFO_V2 (ctrl2080fb.h): the client sends a list of requested FB info
  * indices; the physical RM must echo each index back with its data.
  * _fbGetFbInfos() asserts pFbInfos[i].index == returned index, so a zeroed
  * reply fires kern_mem_sys_ctrl.c:911 asserts and leaves all FB info zero
- * (CUDA/UVMLite read total/usable memory, BAR1 size, ECC/LTC info from here). */
+ * (CUDA/UVMLite read total/usable memory, BAR1 size, ECC/LTC info from here).
+ */
 #define TU104_CTRL_FB_GET_INFO_V2	0x20801303
 #define TU104_FB_INFO_MAX_LIST_SIZE	0x80
 
@@ -943,10 +981,12 @@ struct tu104_fb_get_info_v2_params {
 #define TU104_LTC_COUNT					8
 #define TU104_LTS_COUNT					16
 
-/* BUS_GET_INFO_V2 (ctrl2080bus.h) - same flat index/data list pattern as FB.
+/*
+ * BUS_GET_INFO_V2 (ctrl2080bus.h) - same flat index/data list pattern as FB.
  * UVM's gpuGetSysmemLinkInfo() reads SYSMEM_CONNECTION_TYPE (PCIE) and then
  * PCIE_GPU_LINK_CAPS for the link bandwidth; a zeroed reply makes
- * getPCIELinkRateMBps() fail with NV_ERR_INVALID_STATE. */
+ * getPCIELinkRateMBps() fail with NV_ERR_INVALID_STATE.
+ */
 #define TU104_CTRL_BUS_GET_INFO_V2	0x20801823
 #define TU104_BUS_INFO_MAX_LIST_SIZE	0x34
 
@@ -987,14 +1027,18 @@ struct tu104_bus_get_info_v2_params {
 
 #define TU104_BUS_INFO_TYPE_PCI_EXPRESS			0x03
 #define TU104_BUS_INFO_SYSMEM_CONN_PCIE			0x00
-/* PCIE link caps / GEN info layout: MAX_SPEED 3:0 (8000MBPS=3), MAX_WIDTH
+/*
+ * PCIE link caps / GEN info layout: MAX_SPEED 3:0 (8000MBPS=3), MAX_WIDTH
  * 9:4 (lanes), ASPM 11:10, GEN 15:12, CURR_LEVEL 19:16, GPU_GEN 23:20
- * (all GENx = 2 for Gen3), SPEED_CHANGES 24. */
+ * (all GENx = 2 for Gen3), SPEED_CHANGES 24.
+ */
 #define TU104_PCIE_LINK_CAP_GEN3_X16	(0x3u | (16u << 4) | \
 					 (2u << 12) | (2u << 16) | \
 					 (2u << 20))
-/* LINK_CTRL_STATUS: ASPM 1:0 (0=disabled), LINK_SPEED 19:16,
- * LINK_WIDTH 25:20 (LINK_WIDTH_X16=0x10). */
+/*
+ * LINK_CTRL_STATUS: ASPM 1:0 (0=disabled), LINK_SPEED 19:16,
+ * LINK_WIDTH 25:20 (LINK_WIDTH_X16=0x10).
+ */
 #define TU104_PCIE_LINK_CTRL_STATUS_GEN3_X16	((0x3u << 16) | (0x10u << 20))
 
 
@@ -1027,12 +1071,14 @@ struct tu104_gr_static_info {
 #define TU104_GR_INFO_IDX_MAX_LEGACY_SUBCONTEXT_COUNT	0x2d
 #define TU104_GR_INFO_IDX_MAX_PER_ENGINE_SUBCONTEXT_COUNT	0x2e
 
-/* Values libcuda fetches through NV2080_CTRL_CMD_GR_GET_INFO (0x20801201)
+/*
+ * Values libcuda fetches through NV2080_CTRL_CMD_GR_GET_INFO (0x20801201)
  * by info index (host-oracle observed on TU104): index 9 feeds the
  * ucode-image clock table (devstate+0xe94 == TPC count 24); index 0x17
  * feeds the same table (devstate+0xb0 TPC / +0xb4 SM count); 7 and 0x22
  * feed the SM/RT caps. Zero here makes FUN_003e35f0 reject the clock
- * table with NV_ERR_INVALID_ARGUMENT (cuCtxCreate rc=999). */
+ * table with NV_ERR_INVALID_ARGUMENT (cuCtxCreate rc=999).
+ */
 #define TU104_GR_INFO_SHADER_PIPE_COUNT			6
 #define TU104_GR_INFO_SHADER_PIPE_SUB_COUNT		24
 #define TU104_GR_INFO_LITTER_NUM_TPC_PER_GPC		6
@@ -1051,28 +1097,34 @@ struct tu104_gr_static_info {
  * rax=0x0, hs_hs3d_fail_block).  Warps/threads are the TU104 limits.
  */
 #define TU104_GR_INFO_SM_VERSION_7_5		0x00000705
-/* Turing (sm_75) supports 32 resident warps/SM (1024 threads/SM), not Volta's 64.
+/*
+ * Turing (sm_75) supports 32 resident warps/SM (1024 threads/SM), not Volta's 64.
  * Reporting 64 makes R620+ D3D11 UMDs compute NVC597_SET_PS_WARP_WATERMARKS
- * HIGH=128 (0x00800008), triggering HW Class Error 0x0004 on 0x1450. */
+ * HIGH=128 (0x00800008), triggering HW Class Error 0x0004 on 0x1450.
+ */
 #define TU104_MAX_WARPS_PER_SM			32
 #define TU104_MAX_THREADS_PER_WARP		32
 #define TU104_THREAD_STACK_SCALING_FACTOR	TU104_NUM_SM
 
-/* NV2080_CTRL_INTERNAL_STATIC_GR_FLOORSWEEPING_MASKS (ctrl2080internal.h)
+/*
+ * NV2080_CTRL_INTERNAL_STATIC_GR_FLOORSWEEPING_MASKS (ctrl2080internal.h)
  * + STATIC_KGR_GET_FLOORSWEEPING_MASKS cmd = 0x20800a26.
  * Driver computes numGpcs from floorsweepingMasks.gpcMask - zero kills
- * krcWatchdogInit ("numGpcs > 0" assert -> RmInitAdapter bails). */
+ * krcWatchdogInit ("numGpcs > 0" assert -> RmInitAdapter bails).
+ */
 #define TU104_CTRL_STATIC_KGR_GET_FLOORSWEEPING_MASKS	0x20800a26
 
 /* Missing RM_CONTROL commands observed in guest driver (570.144) */
 #define TU104_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG	0x20800a1c
 
-/* TU104 memory-system static config (NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG,
+/*
+ * TU104 memory-system static config (NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG,
  * 40-byte NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG_PARAMS). The guest's
  * memmgrAllocDetermineAlignment reads comprPageSize for every compressed 4KB
  * surface; an all-zero generic reply makes comprPageSize-1 == 0xFFFFFFFF and
  * rounds a 48 KB client surface up to exactly 4 GiB (the V_Init sysmem wave).
- * 128 KiB is the Turing comptag page covering one compression page. */
+ * 128 KiB is the Turing comptag page covering one compression page.
+ */
 #define TU104_MEMSYS_COMPR_PAGE_SIZE	0x20000u
 #define TU104_MEMSYS_COMPR_PAGE_SHIFT	17u
 #define TU104_MEMSYS_L2_CACHE_SIZE	0x400000ull
@@ -1127,24 +1179,30 @@ struct tu104_gr_global_sm_order {
 	u16 numTpc;
 };
 
-/* CE fault method buffer size (ceGetFaultMethodBufferSize_GV100 formula,
- * Turing inherits: 135 * (13*totalCes + 2), page-aligned; TU104 has 5 PCEs) */
+/*
+ * CE fault method buffer size (ceGetFaultMethodBufferSize_GV100 formula,
+ * Turing inherits: 135 * (13*totalCes + 2), page-aligned; TU104 has 5 PCEs)
+ */
 #define TU104_CE_FAULT_METHOD_BUFFER_SIZE		12288
 
-/* GMMU static info (kgmmuSetAndGetDefaultFaultBufferSize_TU102 semantics):
+/*
+ * GMMU static info (kgmmuSetAndGetDefaultFaultBufferSize_TU102 semantics):
  * the hardware default is reported in NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_
  * BUFFER_SIZE_VAL units of NVC369_BUF_SIZE (32B). UVM's faultbufConstruct
  * allocates replayableFaultBufferSize and fails with NV_ERR_NO_MEMORY when
  * it reads back 0. Turing defaults are 64KB replayable / 4KB legacy; both
- * must stay within NV2080_CTRL_INTERNAL_GMMU_FAULT_BUFFER_MAX_PAGES (256). */
+ * must stay within NV2080_CTRL_INTERNAL_GMMU_FAULT_BUFFER_MAX_PAGES (256).
+ */
 #define TU104_GMMU_REPLAYABLE_FAULT_BUFFER_SIZE		0x10000
 #define TU104_GMMU_NONREPLAYABLE_FAULT_BUFFER_SIZE	0x1000
 
 /* Turing display IP version (DISP v04.00 per DispIpHal halspec) */
 #define TU104_DISPLAY_IP_VERSION				0x04000000
 
-/* Channels per runlist reported to the guest (consumer Turing supports up to 2048;
- * 512 avoids WDDM multi-process + CUDA channel exhaustion at ChID 63). */
+/*
+ * Channels per runlist reported to the guest (consumer Turing supports up to 2048;
+ * 512 avoids WDDM multi-process + CUDA channel exhaustion at ChID 63).
+ */
 #define TU104_FIFO_NUM_CHANNELS_PER_RUNLIST	512
 
 /* FB region info params: numFBRegions(4) + 16 × 48B entries = 772 → aligned 776 */

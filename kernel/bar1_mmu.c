@@ -88,9 +88,11 @@ struct bar1_probe_diag {
 	u32 bad;
 };
 
-/* ============================================================
+/*
+ * ============================================================
  * Turing VER2 GMMU bitfield helpers
- * ============================================================ */
+ * ============================================================
+ */
 
 static inline int gmmu_v2_pde_ap(u64 e)
 {
@@ -145,9 +147,11 @@ static inline u64 gmmu_v2_dual_pde_big_addr_v(const struct nv_vgpu_device *vgpu,
 #define gmmu_v2_addr_4k(e, vid) gmmu_v2_addr_4k_v(vgpu, (e), (vid))
 #define gmmu_v2_dual_pde_big_addr(e, vid) gmmu_v2_dual_pde_big_addr_v(vgpu, (e), (vid))
 
-/* ============================================================
+/*
+ * ============================================================
  * Memory access & pin-list helpers
- * ============================================================ */
+ * ============================================================
+ */
 
 static int bar1_read_mem(struct nv_vgpu_device *vgpu, u64 pa, u32 ap,
 			 void *buf, size_t len, bool allow_vfio_rw)
@@ -241,9 +245,11 @@ static void bar1_zap_vmas(struct nv_vgpu_device *vgpu)
 	mutex_unlock(&vgpu->bar1_mapping_lock);
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * BAR1 root discovery (4-level structural validation)
- * ============================================================ */
+ * ============================================================
+ */
 
 static bool bar1_validate_pd3(struct nv_vgpu_device *vgpu, const u64 pd3[4],
 			      struct bar1_probe_scratch *sc,
@@ -548,6 +554,7 @@ static bool nv_vgpu_bar1_latch_root(struct nv_vgpu_device *vgpu, u64 pdb_gpa)
 			    bar1_base + sizeof(pd3) <= fb_size)
 				memcpy((u8 *)vgpu->bars[1].vaddr + bar1_base,
 				       pd3, sizeof(pd3));
+			/* Publish preceding stores before advancing shared index/flag */
 			smp_wmb();
 			WRITE_ONCE(vgpu->bar1_pd2_valid, true);
 			installed = true;
@@ -580,9 +587,11 @@ static bool nv_vgpu_bar1_latch_root(struct nv_vgpu_device *vgpu, u64 pdb_gpa)
 	return false;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * BAR1 page-table walker and snapshot builder
- * ============================================================ */
+ * ============================================================
+ */
 
 static void bar1_walk_pd2(struct nv_vgpu_device *vgpu, u64 pd2_pa, u32 pd2_ap,
 			  u64 bar1_off, bool allow_vfio_rw,
@@ -819,7 +828,7 @@ static u64 *bar1_build_snap(struct nv_vgpu_device *vgpu, u64 pd2_pa, u32 pd2_ap,
 	if (!n_pages || !bar1_pa_valid(pd2_pa, (int)pd2_ap))
 		return NULL;
 
-	snap = kvzalloc((size_t)n_pages * sizeof(u64), GFP_KERNEL);
+	snap = kvcalloc(n_pages, sizeof(u64), GFP_KERNEL);
 	if (!snap)
 		return NULL;
 
@@ -1005,9 +1014,11 @@ out:
 	return snap;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * BAR1 demand-paged VMA operations
- * ============================================================ */
+ * ============================================================
+ */
 
 static void nv_vgpu_bar1_vma_open(struct vm_area_struct *vma)
 {
@@ -1134,9 +1145,11 @@ static const struct vm_operations_struct nv_vgpu_bar1_vm_ops = {
 	.fault = nv_vgpu_bar1_vma_fault,
 };
 
-/* ============================================================
+/*
+ * ============================================================
  * Public BAR1 MMU interface
- * ============================================================ */
+ * ============================================================
+ */
 
 bool nv_vgpu_bar1_mmu_active(const struct nv_vgpu_device *vgpu)
 {

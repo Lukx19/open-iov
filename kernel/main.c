@@ -73,9 +73,11 @@ MODULE_PARM_DESC(vdisp_pci_subdev,
 		 "Override guest-visible PCI subsystem ID (0 = use the mdev type's pdev_id)");
 
 
-/* ============================================================
+/*
+ * ============================================================
  * Forward declarations
- * ============================================================ */
+ * ============================================================
+ */
 
 static int nv_vgpu_mdev_create(struct mdev_device *mdev);
 static void nv_vgpu_mdev_remove(struct mdev_device *mdev);
@@ -98,10 +100,6 @@ static void nv_vgpu_vfio_dev_dma_unmap(struct vfio_device *vdev, u64 iova, u64 l
 static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev *pdev);
 static ssize_t nv_vgpu_config_read(struct nv_vgpu_device *vgpu, char __user *buf, size_t count, loff_t *ppos);
 static ssize_t nv_vgpu_config_write(struct nv_vgpu_device *vgpu, const char __user *buf, size_t count, loff_t *ppos);
-
-/* vGPU type management */
-int nv_vgpu_register_type_info(struct nv_vgpu_type_info *info);
-struct nv_vgpu_type_info *nv_vgpu_find_type_info(const char *name);
 
 #define NV_VGPU_MAX_TYPES 32
 struct mdev_type *nv_vgpu_mdev_types[NV_VGPU_MAX_TYPES];
@@ -201,8 +199,8 @@ static ssize_t nv_vgpu_show_description(struct mdev_type *mtype, char *buf)
 		if (info->max_instances)
 			max_inst = info->max_instances;
 	}
-	return sysfs_emit(buf, "num_heads=1, frl_config=60, framebuffer=%uM, "
-			       "max_resolution=5120x2880, max_instance=%u\n",
+	return sysfs_emit(buf,
+			  "num_heads=1, frl_config=60, framebuffer=%uM, max_resolution=5120x2880, max_instance=%u\n",
 			  vram_mb, max_inst);
 }
 
@@ -246,9 +244,11 @@ static const struct vfio_device_ops nv_vgpu_vfio_dev_ops = {
 	.detach_ioas	= vfio_iommufd_emulated_detach_ioas,
 };
 
-/* ============================================================
+/*
+ * ============================================================
  * Symbols we provide to nvidia.ko
- * ============================================================ */
+ * ============================================================
+ */
 
 static vgpu_vfio_ops_t *g_vgpu_vfio_ops;
 static rm_vgpu_vfio_ops_t g_rm_vgpu_vfio_ops;
@@ -321,19 +321,19 @@ static NV_STATUS nv_vgpu_get_name_callback(struct pci_dev *pdev, NvU32 type_id, 
 	if (buf) {
 		switch (type_id) {
 		case 0: /* Ampere */
-			strcpy(buf, "NVIDIA A100");
+			strscpy(buf, "NVIDIA A100", 64);
 			break;
 		case 1: /* Hopper */
-			strcpy(buf, "NVIDIA H100");
+			strscpy(buf, "NVIDIA H100", 64);
 			break;
 		case 2: /* Turing */
-			strcpy(buf, "NVIDIA T4");
+			strscpy(buf, "NVIDIA T4", 64);
 			break;
 		case 3: /* Pascal */
-			strcpy(buf, "NVIDIA P4");
+			strscpy(buf, "NVIDIA P4", 64);
 			break;
 		default:
-			strcpy(buf, "NVIDIA vGPU");
+			strscpy(buf, "NVIDIA vGPU", 64);
 			break;
 		}
 	}
@@ -346,19 +346,19 @@ static NV_STATUS nv_vgpu_get_description_callback(struct pci_dev *pdev, NvU32 ty
 	if (buf) {
 		switch (type_id) {
 		case 0:
-			strcpy(buf, "NVIDIA Ampere Architecture vGPU");
+			strscpy(buf, "NVIDIA Ampere Architecture vGPU", 128);
 			break;
 		case 1:
-			strcpy(buf, "NVIDIA Hopper Architecture vGPU");
+			strscpy(buf, "NVIDIA Hopper Architecture vGPU", 128);
 			break;
 		case 2:
-			strcpy(buf, "NVIDIA Turing Architecture vGPU");
+			strscpy(buf, "NVIDIA Turing Architecture vGPU", 128);
 			break;
 		case 3:
-			strcpy(buf, "NVIDIA Pascal Architecture vGPU");
+			strscpy(buf, "NVIDIA Pascal Architecture vGPU", 128);
 			break;
 		default:
-			strcpy(buf, "NVIDIA vGPU Description");
+			strscpy(buf, "NVIDIA vGPU Description", 128);
 			break;
 		}
 	}
@@ -369,7 +369,7 @@ static NV_STATUS nv_vgpu_get_instances_callback(struct pci_dev *pdev, NvU32 type
 {
 	pr_info("vgsp: get_instances callback: type_id=%u\n", type_id);
 	if (buf)
-		strcpy(buf, "1");
+		strscpy(buf, "1", 16);
 	return NV_OK;
 }
 
@@ -414,9 +414,11 @@ static void populate_rm_ops(void)
 	g_rm_vgpu_vfio_ops.update_request = nv_vgpu_update_request_callback;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * vGPU Type Management (userspace provides info via ioctl)
- * ============================================================ */
+ * ============================================================
+ */
 
 int nv_vgpu_register_type_info(struct nv_vgpu_type_info *info)
 {
@@ -449,7 +451,6 @@ int nv_vgpu_register_type_info(struct nv_vgpu_type_info *info)
 			info->name, info->vdev_id, info->pdev_id, info->max_instances);
 	return 0;
 }
-EXPORT_SYMBOL(nv_vgpu_register_type_info);
 
 struct nv_vgpu_type_info *nv_vgpu_find_type_info(const char *name)
 {
@@ -465,7 +466,6 @@ struct nv_vgpu_type_info *nv_vgpu_find_type_info(const char *name)
 	mutex_unlock(&g_vgpu_type_lock);
 	return NULL;
 }
-EXPORT_SYMBOL(nv_vgpu_find_type_info);
 
 static struct pci_dev *nv_vgpu_find_parent_gpu(void)
 {
@@ -589,7 +589,6 @@ err_types:
 	}
 	return ret;
 }
-EXPORT_SYMBOL(nv_vgpu_create_mdev_types);
 
 void nv_vgpu_free_type_info(void)
 {
@@ -604,7 +603,6 @@ void nv_vgpu_free_type_info(void)
 	}
 	g_num_vgpu_types = 0;
 }
-EXPORT_SYMBOL(nv_vgpu_free_type_info);
 
 /* get_ops: called by nvidia-vgpu-vfio to get RM ops */
 NV_STATUS nvidia_vgpu_vfio_get_ops(rm_vgpu_vfio_ops_t *ops)
@@ -617,7 +615,7 @@ NV_STATUS nvidia_vgpu_vfio_get_ops(rm_vgpu_vfio_ops_t *ops)
 	pr_info("vgsp: get_ops provided RM ops\n");
 	return NV_OK;
 }
-EXPORT_SYMBOL(nvidia_vgpu_vfio_get_ops);
+EXPORT_SYMBOL_GPL(nvidia_vgpu_vfio_get_ops);
 
 /* set_ops: called by nvidia-vgpu-vfio to provide VFIO ops */
 NV_STATUS nvidia_vgpu_vfio_set_ops(vgpu_vfio_ops_t *ops)
@@ -629,7 +627,7 @@ NV_STATUS nvidia_vgpu_vfio_set_ops(vgpu_vfio_ops_t *ops)
 	pr_info("vgsp: set_ops received VFIO ops\n");
 	return NV_OK;
 }
-EXPORT_SYMBOL(nvidia_vgpu_vfio_set_ops);
+EXPORT_SYMBOL_GPL(nvidia_vgpu_vfio_set_ops);
 
 /* mdev driver registration - called by nvidia.ko */
 int nv_vgpu_mdev_driver_register(void)
@@ -637,14 +635,14 @@ int nv_vgpu_mdev_driver_register(void)
 	pr_info("vgsp: mdev driver register\n");
 	return mdev_register_driver(&nv_vgpu_mdev_driver);
 }
-EXPORT_SYMBOL(nv_vgpu_mdev_driver_register);
+EXPORT_SYMBOL_GPL(nv_vgpu_mdev_driver_register);
 
 void nv_vgpu_mdev_driver_unregister(void)
 {
 	pr_info("vgsp: mdev driver unregister\n");
 	mdev_unregister_driver(&nv_vgpu_mdev_driver);
 }
-EXPORT_SYMBOL(nv_vgpu_mdev_driver_unregister);
+EXPORT_SYMBOL_GPL(nv_vgpu_mdev_driver_unregister);
 
 /* mdev parent device registration - called by nvidia.ko */
 
@@ -678,7 +676,7 @@ int nv_vgpu_mdev_register_parent(struct pci_dev *pdev)
 	pr_info("vgsp: mdev parent registered successfully with %d types\n", g_num_vgpu_types);
 	return 0;
 }
-EXPORT_SYMBOL(nv_vgpu_mdev_register_parent);
+EXPORT_SYMBOL_GPL(nv_vgpu_mdev_register_parent);
 
 void nv_vgpu_mdev_unregister_parent(struct pci_dev *pdev)
 {
@@ -692,12 +690,14 @@ void nv_vgpu_mdev_unregister_parent(struct pci_dev *pdev)
 		g_mdev_parent = NULL;
 	}
 }
-EXPORT_SYMBOL(nv_vgpu_mdev_unregister_parent);
+EXPORT_SYMBOL_GPL(nv_vgpu_mdev_unregister_parent);
 
-/* NOTE: No MODULE_SOFTDEP on nvidia - this module is fully standalone.
+/*
+ * NOTE: No MODULE_SOFTDEP on nvidia - this module is fully standalone.
  * It exports the nvidia_vgpu_vfio_* interface (nvidia.ko imports it when
  * present) and registers the mdev parent on the physical GPU directly.
- * Load order for the matched stack: vgsp.ko BEFORE nvidia.ko. */
+ * Load order for the matched stack: vgsp.ko BEFORE nvidia.ko.
+ */
 
 MODULE_AUTHOR("Open-IOV Project");
 MODULE_DESCRIPTION("Open-IOV vGPU VFIO Mediated Device Driver");
@@ -811,10 +811,12 @@ vgpu->pdev = pci_dev_get(pdev);
 	nv_vgpu_driver.device_count++;
 	mutex_unlock(&nv_vgpu_driver.lock);
 
-	/* Register VFIO device (required for VFIO_DEVICE_API_PCI_STRING).
+	/*
+	 * Register VFIO device (required for VFIO_DEVICE_API_PCI_STRING).
 	 * This creates a new IOMMU group for the emulated device.
 	 * Do NOT add mdev to parent's IOMMU group first - vfio_register_emulated_iommu_dev
-	 * creates its own IOMMU group for the emulated device. */
+	 * creates its own IOMMU group for the emulated device.
+	 */
 	ret = vfio_register_emulated_iommu_dev(&vgpu->vfio_dev);
 	if (ret) {
 		nv_vgpu_err(vgpu, "Failed to register VFIO device: %d", ret);
@@ -826,14 +828,14 @@ vgpu->pdev = pci_dev_get(pdev);
 
 	return 0;
 
- err_list_del:
+err_list_del:
 	mutex_lock(&nv_vgpu_driver.lock);
 	list_del(&vgpu->list);
 	nv_vgpu_driver.device_count--;
 	mutex_unlock(&nv_vgpu_driver.lock);
- err_put:
+err_put:
 	pci_dev_put(vgpu->pdev);
- err_put_vdev:
+err_put_vdev:
 	vfio_put_device(&vgpu->vfio_dev);
 	return ret;
 }
@@ -844,7 +846,7 @@ static void nv_vgpu_mdev_remove(struct mdev_device *mdev)
 	long timeout;
 
 	if (!vgpu) {
-		printk(KERN_ERR "vgsp: No vGPU device data found for mdev %s\n",
+		pr_err("vgsp: No vGPU device data found for mdev %s\n",
 		       dev_name(&mdev->dev));
 		return;
 	}
@@ -854,11 +856,13 @@ static void nv_vgpu_mdev_remove(struct mdev_device *mdev)
 	/* Cancel pending/running init work first */
 	cancel_work_sync(&vgpu->init_work);
 
-	/* Wait for any open file descriptors to close before proceeding.
+	/*
+	 * Wait for any open file descriptors to close before proceeding.
 	 * The VFIO device must not be unregistered while userspace has it open,
 	 * otherwise vfio_device_group_unregister can crash with NULL pointer deref.
 	 * vfio_unregister_group_dev() itself blocks until fds drain, so this
-	 * pre-wait exists to surface a clear warning if userspace is stuck. */
+	 * pre-wait exists to surface a clear warning if userspace is stuck.
+	 */
 	pr_info("vgsp: waiting for vfio_dev_open_count to reach 0 (current: %d)\n",
 		atomic_read(&vgpu->vfio_dev_open_count));
 
@@ -872,17 +876,21 @@ static void nv_vgpu_mdev_remove(struct mdev_device *mdev)
 		pr_info("vgsp: all vfio device file descriptors closed\n");
 	}
 
-	/* Unregister the VFIO device. This removes it from its IOMMU group,
+	/*
+	 * Unregister the VFIO device. This removes it from its IOMMU group,
 	 * deletes the cdev, and waits for any remaining userspace fds to
-	 * close. After this returns, no userspace can access the device. */
+	 * close. After this returns, no userspace can access the device.
+	 */
 	if (vgpu->vfio_dev_registered) {
 		vfio_unregister_group_dev(&vgpu->vfio_dev);
 		vgpu->vfio_dev_registered = false;
 	}
 
-	/* Now that no userspace can touch the device, release all per-device
+	/*
+	 * Now that no userspace can touch the device, release all per-device
 	 * resources (GSP emulation thread, memory, IRQs, BARs, migration).
-	 * cleanup_work is never scheduled elsewhere, so invoke it directly. */
+	 * cleanup_work is never scheduled elsewhere, so invoke it directly.
+	 */
 	nv_vgpu_device_cleanup_work(&vgpu->cleanup_work);
 
 	/* Remove from driver device list (get_available accounts per-type) */
@@ -894,8 +902,10 @@ static void nv_vgpu_mdev_remove(struct mdev_device *mdev)
 	pci_dev_put(vgpu->pdev);
 	vgpu->pdev = NULL;
 
-	/* Balance vfio_alloc_device() in create; frees the vgpu struct once
-	 * the vfio_device refcount drops to zero (ops->release fires first). */
+	/*
+	 * Balance vfio_alloc_device() in create; frees the vgpu struct once
+	 * the vfio_device refcount drops to zero (ops->release fires first).
+	 */
 	vfio_put_device(&vgpu->vfio_dev);
 
 	pr_info("vgsp: mdev remove callback completed for %s\n", dev_name(&mdev->dev));
@@ -917,8 +927,10 @@ static int nv_vgpu_vfio_dev_open(struct vfio_device *vdev)
 {
 	struct nv_vgpu_device *vgpu = container_of(vdev, struct nv_vgpu_device, vfio_dev);
 
-	/* Ensure asynchronous BAR/emulation init completes before QEMU queries
-	 * or mmaps BAR0/BAR1/BAR3 immediately after mdev creation. */
+	/*
+	 * Ensure asynchronous BAR/emulation init completes before QEMU queries
+	 * or mmaps BAR0/BAR1/BAR3 immediately after mdev creation.
+	 */
 	flush_work(&vgpu->init_work);
 	pr_info("vgsp: VFIO device open\n");
 	vgpu->stall_vec_gsp = U32_MAX;
@@ -960,8 +972,10 @@ static void nv_vgpu_vfio_dev_close(struct vfio_device *vdev)
 	gsp_sema_service_vgpu_cleanup(vgpu);
 	gsp_phys_guest_ram_vgpu_clear(vgpu);
 
-	/* Release eventfd trigger references wired via SET_IRQS; the next
-	 * opener re-wires its own. Prevents fd/ctx leaks across VM restarts. */
+	/*
+	 * Release eventfd trigger references wired via SET_IRQS; the next
+	 * opener re-wires its own. Prevents fd/ctx leaks across VM restarts.
+	 */
 	for (i = 0; i < NV_VGPU_MAX_IRQS; i++) {
 		if (vgpu->irqs[i].trigger) {
 			eventfd_ctx_put(vgpu->irqs[i].trigger);
@@ -992,10 +1006,12 @@ static ssize_t nv_vgpu_vfio_dev_read(struct vfio_device *vdev, char __user *buf,
 		return to_read;
 	}
 
-	/* BAR0 region (register space). Most guest accesses hit the mmap'd shadow
+	/*
+	 * BAR0 region (register space). Most guest accesses hit the mmap'd shadow
 	 * directly, but region reads also arrive here. They must be served from
 	 * the shadow (and the trap table) - refusing them makes the guest driver
-	 * poll a register forever. */
+	 * poll a register forever.
+	 */
 	if (pos >= 0 && (u64)pos < vgpu->bars[0].size && count <= 8) {
 		u8 tmp[8] = { 0 };
 		int ret;
@@ -1066,9 +1082,11 @@ static ssize_t nv_vgpu_vfio_dev_write(struct vfio_device *vdev, const char __use
 		pr_info_ratelimited("vgsp: VFIO device write count=%zu pos=%lld (0x%llx)\n",
 				    count, pos, pos);
 
-	/* Config space region - route through the per-register filter so the
+	/*
+	 * Config space region - route through the per-register filter so the
 	 * guest can only modify writable registers (not vendor/device IDs,
-	 * BAR addresses, capabilities structures, etc.) */
+	 * BAR addresses, capabilities structures, etc.)
+	 */
 	if (pos >= 0x70000000000ULL && pos < 0x70000000000ULL + 4096) {
 		loff_t cfg_pos = pos - 0x70000000000ULL;
 		ssize_t ret;
@@ -1079,11 +1097,13 @@ static ssize_t nv_vgpu_vfio_dev_write(struct vfio_device *vdev, const char __use
 		return ret;
 	}
 
-	/* BAR0 region (register space). Most guest accesses hit the mmap'd
+	/*
+	 * BAR0 region (register space). Most guest accesses hit the mmap'd
 	 * shadow directly, but region writes also arrive here (e.g. when QEMU
 	 * handles a trapped access). They must be applied to the shadow and to
 	 * the trap table - dropping them makes the guest driver poll a
-	 * register that never changes and spin forever. */
+	 * register that never changes and spin forever.
+	 */
 	if (pos >= 0 && (u64)pos < vgpu->bars[0].size && count <= 8) {
 		u8 tmp[8];
 		ssize_t ret;
@@ -1519,10 +1539,8 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 
 		/* Allocate buffer for full struct including data array */
 		irq_set_ptr = kmalloc(irq_set_hdr.argsz, GFP_KERNEL);
-		if (!irq_set_ptr) {
-			pr_err("vgsp: SET_IRQS kmalloc failed\n");
+		if (!irq_set_ptr)
 			return -ENOMEM;
-		}
 
 		if (copy_from_user(irq_set_ptr, (void __user *)arg, irq_set_hdr.argsz)) {
 			pr_err("vgsp: SET_IRQS copy_from_user full failed\n");
@@ -1577,10 +1595,12 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 				return -EFAULT;
 			}
 
-			/* Wire each eventfd to its interrupt vector trigger.
+			/*
+			 * Wire each eventfd to its interrupt vector trigger.
 			 * fd >= 0: take a reference and store; fd == -1: clear.
 			 * The GSP emulation engine fires vector 0 via
-			 * gsp_emu_inject_completion_interrupt(). */
+			 * gsp_emu_inject_completion_interrupt().
+			 */
 			for (i = 0; i < irq_set_ptr->count; i++) {
 				idx = irq_set_ptr->start + i;
 
@@ -1647,12 +1667,14 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 	return -ENOTTY;
 }
 
-/* Convert any kernel virtual address (lowmem or vmalloc) to a PFN for mmap.
+/*
+ * Convert any kernel virtual address (lowmem or vmalloc) to a PFN for mmap.
  * virt_to_phys() is only valid for direct-mapped lowmem; vmalloc/vmap
  * addresses (vzalloc, ioremap, kvzalloc fallback) must go through
  * vmalloc_to_pfn(). Using virt_to_phys() on a vmalloc address produces a
  * garbage PFN, which KVM then refuses to map (EPT reserved-bit WARN) and
- * the guest faults/hangs touching the BAR. */
+ * the guest faults/hangs touching the BAR.
+ */
 static unsigned long nv_vgpu_mmap_virt_to_pfn(const void *vaddr)
 {
 	if (is_vmalloc_addr(vaddr))
@@ -1699,8 +1721,10 @@ static int nv_vgpu_vfio_dev_mmap(struct vfio_device *vdev, struct vm_area_struct
 		if (!vgpu->is_gb10b && shadow_off == 0x700000UL &&
 		    size == 0x100000UL)
 			return nv_vgpu_pramin_mmap(vgpu, vma);
-		/* bar0_shadow is vzalloc'd: physically non-contiguous pages, so
-		 * map one page at a time via vmalloc_to_pfn(). */
+		/*
+		 * bar0_shadow is vzalloc'd: physically non-contiguous pages, so
+		 * map one page at a time via vmalloc_to_pfn().
+		 */
 		vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 		vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
 		for (pos = 0; pos < size; pos += PAGE_SIZE) {
@@ -1735,8 +1759,10 @@ static int nv_vgpu_vfio_dev_mmap(struct vfio_device *vdev, struct vm_area_struct
 		if (offset + size > region_base + region_size)
 			return -EINVAL;
 		if (vgpu->bars[2].emulated) {
-			/* Emulation-only: map the private shadow's own pages,
-			 * never the physical GPU's BAR2 PFNs. */
+			/*
+			 * Emulation-only: map the private shadow's own pages,
+			 * never the physical GPU's BAR2 PFNs.
+			 */
 			vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 			vma->vm_page_prot =
 				pgprot_writecombine(vma->vm_page_prot);
@@ -1766,9 +1792,11 @@ static int nv_vgpu_vfio_dev_mmap(struct vfio_device *vdev, struct vm_area_struct
 			return -ENODEV;
 		if (offset + size > region_base + region_size)
 			return -EINVAL;
-		/* BAR3 shadow is vzalloc'd: per-page vmalloc_to_pfn like BAR0 shadow.
+		/*
+		 * BAR3 shadow is vzalloc'd: per-page vmalloc_to_pfn like BAR0 shadow.
 		 * Guest BAR3 accesses hit our clean host-RAM backing, not the
-		 * host GPU's real instance memory aperture. */
+		 * host GPU's real instance memory aperture.
+		 */
 		vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 		for (pos = 0; pos < size; pos += PAGE_SIZE) {
 			pfn = vmalloc_to_pfn(vgpu->bars[3].vaddr + bar3_off + pos);
@@ -1933,17 +1961,21 @@ static int __init nv_vgpu_init(void)
 	pci_dev_put(pdev);
 	pdev = NULL;
 
-	/* Test-enabling trigger for the GSP-RM unload RPC plus the read-only
+	/*
+	 * Test-enabling trigger for the GSP-RM unload RPC plus the read-only
 	 * state snapshot; inert unless a stage-3d boot ran on a live claim
 	 * (gsp_phys_boot=1). Removed on module exit. Creation failure is
-	 * non-fatal. */
+	 * non-fatal.
+	 */
 	if (gsp_phys_boot_debugfs_init())
 		pr_warn("vgsp: gsp-phys debugfs files unavailable\n");
 
 	pr_info("vgsp: NVIDIA vGPU VFIO driver loaded (version %s)\n", NVIDIA_VGPU_VFIO_VERSION);
-	/* Start the emulated-GPU progress service: it discovers the guest's
+	/*
+	 * Start the emulated-GPU progress service: it discovers the guest's
 	 * GPU-VA -> guest-PA map and applies copy-engine semaphore releases so
-	 * the guest's UVM waits complete. Idle until a VM opens a device. */
+	 * the guest's UVM waits complete. Idle until a VM opens a device.
+	 */
 	ret = gsp_sema_service_start();
 	if (ret)
 		pr_warn("vgsp: sema service start failed: %d\n", ret);
@@ -1974,12 +2006,15 @@ static void __exit nv_vgpu_exit(void)
 	struct pci_dev *pdev = NULL;
 	bool mdev_owned = gsp_phys_mdev_owned_enabled();
 
-	pr_info("vgsp: nv_vgpu_exit: starting cleanup\n");
+	pr_info("vgsp: %s: starting cleanup\n", __func__);
 
-	/* Break circular dependency with nvidia.ko FIRST
+	/*
+	 * Break circular dependency with nvidia.ko FIRST
 	 * by clearing the VFIO ops pointer. This signals nvidia.ko
-	 * to release its references to our module. */
-	pr_info("vgsp: nv_vgpu_exit: clearing VFIO ops to break circular dependency\n");
+	 * to release its references to our module.
+	 */
+	pr_info("vgsp: %s: clearing VFIO ops to break circular dependency\n",
+		__func__);
 	g_vgpu_vfio_ops = NULL;
 
 	gsp_phys_boot_debugfs_fini();
@@ -2008,6 +2043,7 @@ static void __exit nv_vgpu_exit(void)
 
 	if (nv_vgpu_driver.device_count > 0) {
 		struct nv_vgpu_device *vgpu;
+
 		mutex_lock(&nv_vgpu_driver.lock);
 		list_for_each_entry(vgpu, &nv_vgpu_driver.devices, list) {
 			if (vgpu->pdev) {
@@ -2024,42 +2060,45 @@ static void __exit nv_vgpu_exit(void)
 		mutex_unlock(&nv_vgpu_driver.lock);
 	}
 
-	if (!pdev) {
+	if (!pdev)
 		pdev = nv_vgpu_find_parent_gpu();
-	}
 
-	pr_info("vgsp: nv_vgpu_exit: stopping sema service\n");
+	pr_info("vgsp: %s: stopping sema service\n", __func__);
 	gsp_sema_service_stop();
-	pr_info("vgsp: nv_vgpu_exit: sema service stopped\n");
+	pr_info("vgsp: %s: sema service stopped\n", __func__);
 
-	pr_info("vgsp: nv_vgpu_exit: unregistering mdev driver\n");
-	/* Unregister mdev driver FIRST, then mdev parent. This drains the
-	 * mdev remove callbacks, hence the emulation threads. */
+	pr_info("vgsp: %s: unregistering mdev driver\n", __func__);
+	/*
+	 * Unregister mdev driver FIRST, then mdev parent. This drains the
+	 * mdev remove callbacks, hence the emulation threads.
+	 */
 	mdev_unregister_driver(&nv_vgpu_mdev_driver);
-	pr_info("vgsp: nv_vgpu_exit: mdev driver unregistered\n");
+	pr_info("vgsp: %s: mdev driver unregistered\n", __func__);
 
 	if (mdev_owned) {
-		/* Drain complete: release the mdev-owned claim (no-op when
-		 * the mdev remove path already released it). */
+		/*
+		 * Drain complete: release the mdev-owned claim (no-op when
+		 * the mdev remove path already released it).
+		 */
 		gsp_phys_backend_end_stop();
 	}
 
 	/* Unregister mdev parent via nvidia.ko */
 	if (pdev) {
-		pr_info("vgsp: nv_vgpu_exit: unregistering mdev parent\n");
+		pr_info("vgsp: %s: unregistering mdev parent\n", __func__);
 		nv_vgpu_mdev_unregister_parent(pdev);
 		pr_info("vgsp: mdev parent unregistered for %s\n", dev_name(&pdev->dev));
 		pci_dev_put(pdev);
 		pdev = NULL;
 	}
 
-	pr_info("vgsp: nv_vgpu_exit: destroying class\n");
+	pr_info("vgsp: %s: destroying class\n", __func__);
 	class_destroy(nv_vgpu_driver.class);
-	pr_info("vgsp: nv_vgpu_exit: class destroyed\n");
+	pr_info("vgsp: %s: class destroyed\n", __func__);
 
-	pr_info("vgsp: nv_vgpu_exit: freeing type info\n");
+	pr_info("vgsp: %s: freeing type info\n", __func__);
 	nv_vgpu_free_type_info();
-	pr_info("vgsp: nv_vgpu_exit: type info freed\n");
+	pr_info("vgsp: %s: type info freed\n", __func__);
 
 	vgsp_mdev_compat_exit();
 
@@ -2203,9 +2242,11 @@ static NV_STATUS nv_vgpu_vfio_inject_interrupt(void *vgpu_dev)
 	return NV_OK;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * PCI Config Space for VFIO mdev
- * ============================================================ */
+ * ============================================================
+ */
 
 static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev *pdev)
 {
@@ -2502,7 +2543,8 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 	cfg[0x54] = 0x01;  /* Message Data - set by guest */
 	cfg[0x55] = 0x00;
 
-	/* MSI-X Capability (0x68) - real TU104 puts the PCIe capability at
+	/*
+	 * MSI-X Capability (0x68) - real TU104 puts the PCIe capability at
 	 * 0x78, so the MSI-X cap lives at 0x68 (0x68-0x73). This matters:
 	 * the driver's NV_PCFG mirror (BAR0+0x88000, mirror size 0x1000)
 	 * is intercepted by vgpuDevReadReg032, which forwards a BAR0 read
@@ -2510,7 +2552,8 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 	 * (kbifGetPciConfigSpacePriMirror_GM107 = NV_PCFG = 0x88000). The
 	 * driver reads NV_XVE_LINK_CAPABILITIES = 0x84 expecting the PCIe
 	 * Link Capabilities register there, which is only true when the
-	 * PCIe capability base is 0x78 (cap+0x0C = 0x84). */
+	 * PCIe capability base is 0x78 (cap+0x0C = 0x84).
+	 */
 	cfg[0x68] = 0x11;  /* Capability ID: MSI-X */
 	cfg[0x69] = 0x78;  /* Next capability: PCI Express at 0x78 */
 	cfg[0x6a] = 0x1f;  /* Table size = 31 (32 vectors), 64-bit */
@@ -2526,13 +2569,15 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 	cfg[0x72] = 0x00;
 	cfg[0x73] = 0x00;
 
-	/* PCI Express Capability (0x78) - matches the real TU104 layout:
+	/*
+	 * PCI Express Capability (0x78) - matches the real TU104 layout:
 	 *   cap+0x00 0x78 cap header, cap+0x04 0x7C Device Capabilities,
 	 *   cap+0x08 0x80 Device Control/Status,
 	 *   cap+0x0C 0x84 Link Capabilities  <- NV_XVE_LINK_CAPABILITIES
 	 *   cap+0x10 0x88 Link Control/Status <- NV_XVE_LINK_CONTROL_STATUS
 	 * Gen3 x16 (MAX_SPEED 3 = 8 GT/s, MAX_WIDTH 0x10 = x16), so UVM's
-	 * getPCIELinkRateMBps -> calculatePCIELinkRateMBps succeeds. */
+	 * getPCIELinkRateMBps -> calculatePCIELinkRateMBps succeeds.
+	 */
 	cfg[0x78] = 0x10;  /* Capability ID: PCI Express */
 	cfg[0x79] = 0x00;  /* Next capability: None (end of list) */
 	cfg[0x7a] = 0x02;  /* Device type: PCIe Endpoint, version 2 */
@@ -2666,9 +2711,11 @@ static ssize_t nv_vgpu_config_write(struct nv_vgpu_device *vgpu, const char __us
 			vgpu->pci_config[pos] = val;
 			break;
 		case 0x100 ... 0xfff:
-			/* Extended capability space: accept and store. The guest
+			/*
+			 * Extended capability space: accept and store. The guest
 			 * driver programs registers here (e.g. 0x704) and retries
-			 * forever if the write is refused. */
+			 * forever if the write is refused.
+			 */
 			vgpu->pci_config[pos] = val;
 			break;
 		default:
@@ -2684,23 +2731,25 @@ static ssize_t nv_vgpu_config_write(struct nv_vgpu_device *vgpu, const char __us
 	return written;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Exported symbols for nvidia.ko (vGPU VFIO interface)
- * ============================================================ */
+ * ============================================================
+ */
 
 NV_STATUS nvidia_vgpu_vfio_probe(struct pci_dev *pdev)
 {
-	pr_info("vgsp: nvidia_vgpu_vfio_probe called for %s\n", pci_name(pdev));
+	pr_info("vgsp: %s called for %s\n", __func__, pci_name(pdev));
 	return NV_OK;
 }
-EXPORT_SYMBOL(nvidia_vgpu_vfio_probe);
+EXPORT_SYMBOL_GPL(nvidia_vgpu_vfio_probe);
 
 void nvidia_vgpu_vfio_remove(struct pci_dev *pdev, NvBool remove_device)
 {
-	pr_info("vgsp: nvidia_vgpu_vfio_remove called for %s, remove_device=%d\n",
-		pci_name(pdev), remove_device);
+	pr_info("vgsp: %s called for %s, remove_device=%d\n",
+		__func__, pci_name(pdev), remove_device);
 }
-EXPORT_SYMBOL(nvidia_vgpu_vfio_remove);
+EXPORT_SYMBOL_GPL(nvidia_vgpu_vfio_remove);
 
 #if VGSP_DEBUG
 /*
@@ -3252,8 +3301,10 @@ MODULE_PARM_DESC(chan_dump, "Dump the sema service channel table (any value)");
 module_param_named(gsp_phys_gpu, gsp_phys_gpu_param, bool, 0644);
 MODULE_PARM_DESC(gsp_phys_gpu, "Claim the physical GPU for the real-GSP backend (default 0)");
 
-/* Read by the backend session (gsp_phys_gpu.c) to enforce the mdev-owned
- * start gate; the parameter itself stays owned here. */
+/*
+ * Read by the backend session (gsp_phys_gpu.c) to enforce the mdev-owned
+ * start gate; the parameter itself stays owned here.
+ */
 bool gsp_phys_gpu_enabled(void)
 {
 	return gsp_phys_gpu_param;

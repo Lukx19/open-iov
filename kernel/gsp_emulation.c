@@ -29,9 +29,11 @@
 #include "irq.h"
 #include "memory.h"
 
-/* ============================================================
+/*
+ * ============================================================
  * Constants
- * ============================================================ */
+ * ============================================================
+ */
 
 #define GSP_EMU_DOORBELL_OFFSET     0x110C00
 #define GSP_EMU_SHARED_MEM_OFFSET   0x1000
@@ -42,9 +44,11 @@
 #define GSP_EMU_POLL_SLEEP_MIN_US   50
 #define GSP_EMU_POLL_SLEEP_MAX_US   100
 
-/* ============================================================
+/*
+ * ============================================================
  * Helper Functions
- * ============================================================ */
+ * ============================================================
+ */
 
 static inline u32 gsp_emu_read_doorbell(struct gsp_emu_context *ctx)
 {
@@ -68,9 +72,11 @@ static inline void gsp_emu_copy_response_to_shared(struct gsp_emu_context *ctx,
 	memcpy(ctx->shared_mem_virt + 0x80, rsp, sizeof(*rsp));
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * GSP Falcon Boot-Watch (observability for physical GSP boot)
- * ============================================================ */
+ * ============================================================
+ */
 
 /*
  * The guest's physical GSP boot (FWSEC -> Booter -> RISCV) pokes the GSP
@@ -126,12 +132,16 @@ static void gsp_emu_poll_falcon_watch(struct gsp_emu_context *ctx)
 	ctx->falcon_watch_valid = true;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Physical GSP Boot Emulation (FWSEC / Booter falcon auto-complete)
- * ============================================================ */
+ * ============================================================
+ */
 
-/* Register offsets + CPUCTL bits live in gsp_emulation.h (shared with
- * gsp_rm_emulation.c), as are gsp_emu_shadow_read32/write32. */
+/*
+ * Register offsets + CPUCTL bits live in gsp_emulation.h (shared with
+ * gsp_rm_emulation.c), as are gsp_emu_shadow_read32/write32.
+ */
 
 enum gsp_emu_boot_stage {
 	GSP_BOOT_STAGE_IDLE = 0,	/* waiting for first kick (FWSEC) */
@@ -181,9 +191,11 @@ void gsp_emu_clear_boot_state(struct gsp_emu_context *ctx, const char *reason)
 	ctx->boot_stage = GSP_BOOT_STAGE_IDLE;
 	ctx->flcn_kick_count = 0;
 
-	/* Do NOT reset the GSP-RM queue state here - the driver is still
+	/*
+	 * Do NOT reset the GSP-RM queue state here - the driver is still
 	 * sending cleanup frees on it. Only reset on genuine queue death
-	 * (garbage elements, insane writePtr) or ENGINE reset. */
+	 * (garbage elements, insane writePtr) or ENGINE reset.
+	 */
 }
 
 /*
@@ -203,12 +215,14 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	u32 engine = gsp_emu_shadow_read32(ctx, GSP_EMU_REG_GSP_ENGINE);
 	u32 sw_vector;
 
-	/* Software-interrupt trigger: the driver writes a vector to
+	/*
+	 * Software-interrupt trigger: the driver writes a vector to
 	 * CPU_INTR_LEAF_TRIGGER to fire it (the osVerifyInterrupts sanity
 	 * test uses the doorbell vector). Set the pending bits in the LEAF
 	 * and TOP interrupt-tree registers and inject MSI-X so the guest's
 	 * ISR runs - without this the sanity test times out and
-	 * osVerifySystemEnvironment fails, bailing RmInitAdapter. */
+	 * osVerifySystemEnvironment fails, bailing RmInitAdapter.
+	 */
 	sw_vector = gsp_emu_shadow_read32(ctx, GSP_EMU_REG_CPU_INTR_LEAF_TRIGGER);
 	if (sw_vector) {
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_CPU_INTR_LEAF_TRIGGER, 0);
@@ -237,12 +251,14 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		}
 	}
 
-	/* TLB invalidate auto-complete: the driver sets TRIGGER then spins
+	/*
+	 * TLB invalidate auto-complete: the driver sets TRIGGER then spins
 	 * polling for it to clear (kgmmuCheckPendingInvalidates_TU102 reads
 	 * GPU_VREG_RD32(NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE) =
 	 * BAR0 + 0xB80000 + 0x30B0; the physical path uses the plain alias).
 	 * Report instant completion or the driver soft-locks spinning inside
-	 * osDevReadReg032. */
+	 * osDevReadReg032.
+	 */
 	{
 		static const u32 tlb_inv_regs[] = {
 			GSP_EMU_REG_MMU_INVALIDATE,
@@ -288,14 +304,16 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		}
 	}
 
-	/* L2 cache-op auto-complete: kmemsysDoCacheOp_GM107 writes PENDING
+	/*
+	 * L2 cache-op auto-complete: kmemsysDoCacheOp_GM107 writes PENDING
 	 * (bit 0) into the NV_UFLUSH_* / VF L2 invalidate registers and spins
 	 * until the polled bits read back 0 (FB flush, L2 sysmem/peermem
 	 * invalidate, L2 clean, L2 flush-dirty, L2 wait-for-sys-reads). On
 	 * Turing the sysmem/peermem invalidate registers go through the
 	 * GPU_VREG_* window (BAR0 + 0xB80000 + NV_VIRTUAL_FUNCTION_PRIV_L2_*),
 	 * so cover both the plain and windowed aliases. The emulated L2 has
-	 * nothing to do, so clear them as soon as they are observed. */
+	 * nothing to do, so clear them as soon as they are observed.
+	 */
 	{
 		static const u32 uflush_regs[] = {
 			GSP_EMU_REG_UFLUSH_FB_FLUSH,
@@ -324,12 +342,14 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		}
 	}
 
-	/* CrashCat wayfinder suppression: if the GSP falcon's DEBUGINFO
+	/*
+	 * CrashCat wayfinder suppression: if the GSP falcon's DEBUGINFO
 	 * register holds a valid wayfinder-L0 signature (0xdead), the driver's
 	 * kgspHealthCheck (run on every RPC drain) reads "reports" from
 	 * garbage and loops forever in nv_open_q, which then can't poll RPCs
 	 * (fn-10 FREE timeouts). Force it invalid - our emulated GSP has no
-	 * crashcat reports to offer. */
+	 * crashcat reports to offer.
+	 */
 	{
 		u32 wfl0 = gsp_emu_shadow_read32(ctx, GSP_EMU_REG_FALCON_DEBUGINFO);
 
@@ -373,8 +393,10 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 */
 	if ((engine & 0x1) && ctx->boot_stage >= GSP_BOOT_STAGE_BOOTER_DONE) {
 		nv_vgpu_info(ctx->vgpu, "GSP-BOOT: falcon reset, back to IDLE");
-		/* ENGINE reset is a full GPU reset: the GSP-RM queue state is
-		 * stale, reset it too. */
+		/*
+		 * ENGINE reset is a full GPU reset: the GSP-RM queue state is
+		 * stale, reset it too.
+		 */
 		gsp_emu_clear_boot_state(ctx, "ENGINE reset");
 		gsp_rm_emu_reset(ctx);
 		return;
@@ -497,7 +519,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		}
 	}
 
-	/* FWSEC kick on the GSP falcon (FRTS setup). Complete it:
+	/*
+	 * FWSEC kick on the GSP falcon (FRTS setup). Complete it:
 	 * - CPUCTL: clear STARTCPU, set HALTED
 	 * - VBIOS_SCRATCH[0x0E] FRTS_ERR_CODE = NONE (0)
 	 * - WPR2_ADDR_HI != 0, WPR2_ADDR_LO = frtsOffset >> 0xc (in _VAL bits31:4)
@@ -505,12 +528,14 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	if ((gsp_cpuctl & GSP_EMU_CPUCTL_STARTCPU) &&
 	    (ctx->boot_stage == GSP_BOOT_STAGE_IDLE ||
 	     ctx->boot_stage == GSP_BOOT_STAGE_FWSEC_DONE)) {
-		/* A fresh FWSEC kick means a new GSP boot: drop any GSP-RM
+		/*
+		 * A fresh FWSEC kick means a new GSP boot: drop any GSP-RM
 		 * queue state left from the previous probe (the driver has
 		 * already torn down its old queue). Without this the next
 		 * Booter completion would skip the chain re-parse
 		 * (rm->parsed still set) and GspStatusQueueInit would time
-		 * out on re-probe. */
+		 * out on re-probe.
+		 */
 		gsp_rm_emu_reset(ctx);
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_VBIOS_SCRATCH_0E, 0);
 		{
@@ -528,8 +553,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 				       GSP_EMU_CPUCTL_HALTED);
 		ctx->boot_stage = GSP_BOOT_STAGE_FWSEC_DONE;
 		ctx->flcn_kick_count++;
-		nv_vgpu_info(ctx->vgpu, "GSP-BOOT: FWSEC kick completed "
-			     "(WPR2_LO=0x%x)", ctx->wpr2_addr_lo);
+		nv_vgpu_info(ctx->vgpu, "GSP-BOOT: FWSEC kick completed (WPR2_LO=0x%x)", ctx->wpr2_addr_lo);
 		return;
 	}
 
@@ -556,16 +580,18 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 				       GSP_EMU_CPUCTL_HALTED);
 		ctx->boot_stage = GSP_BOOT_STAGE_BOOTER_DONE;
 		ctx->flcn_kick_count++;
-		nv_vgpu_info(ctx->vgpu, "GSP-BOOT: Booter kick completed, "
-			     "RISCV active");
-		/* The driver has programmed the libos init args address into
+		nv_vgpu_info(ctx->vgpu, "GSP-BOOT: Booter kick completed, RISCV active");
+		/*
+		 * The driver has programmed the libos init args address into
 		 * GSP MAILBOX0/1 by now; parse the queue chain, link the
-		 * status queue and emit GSP_INIT_DONE. */
+		 * status queue and emit GSP_INIT_DONE.
+		 */
 		gsp_rm_emu_on_booter_done(ctx);
 		return;
 	}
 
-	/* Any other STARTCPU kick (resume/unload/etc.): complete it.
+	/*
+	 * Any other STARTCPU kick (resume/unload/etc.): complete it.
 	 * SEC2 kicks report their ucode result in SEC2_MAILBOX0 (0=success) -
 	 * e.g. Booter Unload during GPU shutdown. Without clearing it the
 	 * driver reads a stale/garbage error code (0xff) and the unload
@@ -574,7 +600,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 * drop the boot state (GSP no longer active, queue dead). Clear boot
 	 * state FIRST so WPR2 is already down when the driver sees
 	 * CPUCTL=HALTED and checks kgspIsWpr2Up (avoids "Booter Unload:
-	 * WPR2 is still up"). */
+	 * WPR2 is still up").
+	 */
 	if (gsp_cpuctl & GSP_EMU_CPUCTL_STARTCPU)
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_CPUCTL,
 				       GSP_EMU_CPUCTL_HALTED);
@@ -587,9 +614,11 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	}
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * RPC Processing
- * ============================================================ */
+ * ============================================================
+ */
 
 static int gsp_emu_dispatch_rpc(struct gsp_emu_context *ctx,
 								 struct gsp_rpc_msg *req,
@@ -755,9 +784,11 @@ static int gsp_emu_dispatch_rpc(struct gsp_emu_context *ctx,
 	return ret;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * MSI-X Interrupt Injection
- * ============================================================ */
+ * ============================================================
+ */
 
 void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id)
 {
@@ -771,9 +802,11 @@ void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id
 		writel(1, pba); /* Set pending bit for vector 0 */
 	}
 
-	/* Look up the vector-0 trigger LIVE: QEMU wires eventfds via
+	/*
+	 * Look up the vector-0 trigger LIVE: QEMU wires eventfds via
 	 * VFIO_DEVICE_SET_IRQS after gsp_emu_init runs, so an init-time copy
-	 * would be stale (NULL). */
+	 * would be stale (NULL).
+	 */
 	if (ctx->vgpu)
 		trigger = ctx->vgpu->irqs[0].trigger;
 
@@ -937,11 +970,14 @@ void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector)
 	}
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Emulation Thread
- * ============================================================ */
+ * ============================================================
+ */
 
-/* Advance the emulated GPU PTIMER (NV_PTIMER_TIME_0/1 at BAR0 0x9400/0x9410).
+/*
+ * Advance the emulated GPU PTIMER (NV_PTIMER_TIME_0/1 at BAR0 0x9400/0x9410).
  *
  * The guest's nvidia.ko RM uses this register as its time source for timed
  * waits (e.g. _nv015102rm -> _nv018147rm -> _nv018351rm). BAR0 is a plain
@@ -987,8 +1023,10 @@ static int gsp_emu_thread_fn(void *data)
 		/* Keep the guest-visible GPU timer advancing (RM timed waits) */
 		gsp_emu_tick_ptimer(ctx);
 
-		/* Read doorbell (skip legacy PV doorbell on Blackwell and whenever the
-		 * GSP-RM msgq is active, since 0x110c00 is NV_PGSP_QUEUE_HEAD(0) in MSGQ v2.0). */
+		/*
+		 * Read doorbell (skip legacy PV doorbell on Blackwell and whenever the
+		 * GSP-RM msgq is active, since 0x110c00 is NV_PGSP_QUEUE_HEAD(0) in MSGQ v2.0).
+		 */
 		doorbell_val = ((ctx->vgpu && vgsp_arch_is_blackwell(ctx->vgpu->arch)) ||
 						(ctx->rm_emu && ctx->rm_emu->parsed)) ? 0 :
 					   gsp_emu_read_doorbell(ctx);
@@ -1055,9 +1093,11 @@ static int gsp_emu_thread_fn(void *data)
 	return 0;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Initialization & Cleanup
- * ============================================================ */
+ * ============================================================
+ */
 
 int gsp_emu_init(struct nv_vgpu_device *vgpu)
 {
@@ -1078,25 +1118,29 @@ int gsp_emu_init(struct nv_vgpu_device *vgpu)
 	init_completion(&ctx->thread_stopped);
 	spin_lock_init(&ctx->lock);
 
-	/* Physical GSP boot emulation state. wpr2_addr_lo matches what the
+	/*
+	 * Physical GSP boot emulation state. wpr2_addr_lo matches what the
 	 * guest driver expects WPR2_ADDR_LO to read after FWSEC FRTS:
 	 * frtsOffset = fbSize - reservedFromEnd. With fbSize = 512MB
 	 * (LOCAL_MEMORY_RANGE / GSCI fb_length) and the 570.144 image's 2MB
 	 * reservation, frtsOffset = 0x20000000 - 0x200000 = 0x1fe00000; the
 	 * register's _VAL field (bits31:4) must equal frtsOffset >> 12 =
 	 * 0x1fe00, so the raw register value is 0x1fe000. Kept in lockstep
-	 * with GSCI fb_length/frtsOffset and NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE. */
+	 * with GSCI fb_length/frtsOffset and NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE.
+	 */
 	ctx->boot_stage = 0;    /* GSP_BOOT_STAGE_IDLE */
 	ctx->flcn_kick_count = 0;
 	ctx->wpr2_addr_lo = (u32)(((nv_vgpu_fb_emul_size(vgpu) - 0x200000) >> 12) << 4);
 
-	/* The guest's BAR0 is the emulation shadow (vzalloc'd by
+	/*
+	 * The guest's BAR0 is the emulation shadow (vzalloc'd by
 	 * nv_vgpu_bar_emul_init, mapped to the guest via VFIO mmap) - NOT the
 	 * host physical BAR0 (vgpu->bars[0].vaddr, which belongs to the real GPU
 	 * and the host nvidia driver). All guest doorbell writes, RPC messages,
 	 * MSI-X table writes and PBA reads land in the shadow, so the emulation
 	 * engine must operate on the shadow exclusively. Polling the physical
-	 * BAR0 would never see guest traffic and would corrupt host GPU state. */
+	 * BAR0 would never see guest traffic and would corrupt host GPU state.
+	 */
 	bar_ctx = (struct nv_vgpu_bar_emul_ctx *)vgpu->bar_emul_ctx;
 	if (!bar_ctx || !bar_ctx->bar0_shadow) {
 		nv_vgpu_err(vgpu, "BAR0 emulation shadow not available");
@@ -1110,9 +1154,11 @@ int gsp_emu_init(struct nv_vgpu_device *vgpu)
 	/* Doorbell register at BAR0+0x110C00 (guest-visible shadow) */
 	ctx->doorbell_reg = ctx->bar0_vaddr + GSP_EMU_DOORBELL_OFFSET;
 
-	/* RPC shared memory at BAR0+0x1000. This ALIASES the guest-visible
+	/*
+	 * RPC shared memory at BAR0+0x1000. This ALIASES the guest-visible
 	 * shadow - it is NOT a separate allocation. shared_mem_dma stays 0 to
-	 * mark it as aliased so cleanup does not dma_free it. */
+	 * mark it as aliased so cleanup does not dma_free it.
+	 */
 	ctx->shared_mem_size = GSP_EMU_SHARED_MEM_SIZE;
 	ctx->shared_mem = ctx->bar0_vaddr + GSP_EMU_SHARED_MEM_OFFSET;
 	ctx->shared_mem_virt = (void *)ctx->shared_mem;
@@ -1136,9 +1182,11 @@ int gsp_emu_init(struct nv_vgpu_device *vgpu)
 		goto err_fini_client;
 	}
 
-	/* NOTE: MSI-X eventfd triggers are NOT copied here - QEMU wires them
+	/*
+	 * NOTE: MSI-X eventfd triggers are NOT copied here - QEMU wires them
 	 * via VFIO_DEVICE_SET_IRQS later, so gsp_emu_inject_completion_interrupt
-	 * looks them up live from vgpu->irqs[]. */
+	 * looks them up live from vgpu->irqs[].
+	 */
 
 	/* Start emulation thread */
 	ctx->thread = kthread_run(gsp_emu_thread_fn, ctx, "gsp_emu_%u", vgpu->vgpu_id);
@@ -1147,9 +1195,11 @@ int gsp_emu_init(struct nv_vgpu_device *vgpu)
 		nv_vgpu_err(vgpu, "Failed to start GSP emulation thread: %d", ret);
 		goto err_fini_client;
 	}
-	/* Hold a reference on the thread's task_struct so it stays valid
+	/*
+	 * Hold a reference on the thread's task_struct so it stays valid
 	 * even if the thread crashes (e.g. fortify_panic). Without this,
-	 * cleanup could dereference a freed task_struct. */
+	 * cleanup could dereference a freed task_struct.
+	 */
 	get_task_struct(ctx->thread);
 
 	ctx->running = true;
@@ -1162,8 +1212,10 @@ int gsp_emu_init(struct nv_vgpu_device *vgpu)
 err_fini_client:
 	gsp_client_fini(ctx->rpc_client);
 err_free_ctx:
-	/* shared_mem_virt aliases the BAR0 shadow (owned by bar_emulation),
-	 * nothing to free here */
+	/*
+	 * shared_mem_virt aliases the BAR0 shadow (owned by bar_emulation),
+	 * nothing to free here
+	 */
 	kfree(ctx);
 	return ret;
 }
@@ -1180,10 +1232,12 @@ void gsp_emu_cleanup(struct nv_vgpu_device *vgpu)
 	/* Stop emulation thread with timeout */
 	if (ctx->thread) {
 		ctx->stopping = true;
-		/* Only call kthread_stop() if the thread is still alive.
+		/*
+		 * Only call kthread_stop() if the thread is still alive.
 		 * If the thread crashed (e.g. fortify_panic), the kernel already
 		 * killed it and kthread_stop() would hit a refcount saturation
-		 * warning on the dead task_struct. */
+		 * warning on the dead task_struct.
+		 */
 		if (pid_alive(ctx->thread)) {
 			kthread_stop(ctx->thread);
 			/* Wait for thread to actually stop with timeout (5 seconds) */
@@ -1210,8 +1264,10 @@ void gsp_emu_cleanup(struct nv_vgpu_device *vgpu)
 		ctx->rpc_client = NULL;
 	}
 
-	/* Shared memory aliases the BAR0 shadow (owned by bar_emulation) -
-	 * only free it if it was a standalone DMA allocation (dma != 0) */
+	/*
+	 * Shared memory aliases the BAR0 shadow (owned by bar_emulation) -
+	 * only free it if it was a standalone DMA allocation (dma != 0)
+	 */
 	if (ctx->shared_mem_virt && ctx->shared_mem_dma) {
 		dma_free_wc(&vgpu->pdev->dev, ctx->shared_mem_size,
 					ctx->shared_mem_virt, ctx->shared_mem_dma);
@@ -1227,9 +1283,11 @@ void gsp_emu_cleanup(struct nv_vgpu_device *vgpu)
 	nv_vgpu_info(vgpu, "GSP emulation engine cleaned up");
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Public RPC Processing (for external callers)
- * ============================================================ */
+ * ============================================================
+ */
 
 int gsp_emu_process_rpc(struct gsp_emu_context *ctx)
 {
@@ -1253,9 +1311,11 @@ int gsp_emu_process_rpc(struct gsp_emu_context *ctx)
 	return ret;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Statistics
- * ============================================================ */
+ * ============================================================
+ */
 
 void gsp_emu_get_stats(struct gsp_emu_context *ctx,
 					   u64 *processed, u64 *failed, u64 *total_latency_ns)
@@ -1270,9 +1330,7 @@ void gsp_emu_get_stats(struct gsp_emu_context *ctx,
 	if (total_latency_ns)
 	    *total_latency_ns = ctx->total_latency_ns;
 }
-
-EXPORT_SYMBOL(gsp_emu_process_rpc);
-EXPORT_SYMBOL(gsp_emu_get_stats);
+EXPORT_SYMBOL_GPL(gsp_emu_process_rpc);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Open-IOV Project");

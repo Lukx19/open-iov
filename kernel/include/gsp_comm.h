@@ -102,9 +102,11 @@ int nv_vgpu_gsp_load_firmware(struct nv_vgpu_device *vgpu);
 void nv_vgpu_gsp_release_firmware(struct nv_vgpu_device *vgpu);
 int nv_vgpu_gsp_boot(struct nv_vgpu_device *vgpu);
 
-/* ============================================================
+/*
+ * ============================================================
  * New Firmware-Decompiled RPC Operations (enhanced APIs)
- * ============================================================ */
+ * ============================================================
+ */
 
 int nv_vgpu_gsp_rpc_alloc(struct nv_vgpu_device *vgpu,
 						   u64 size, u64 alignment, u32 mem_type,

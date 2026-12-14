@@ -113,24 +113,9 @@ static_assert(offsetof(struct cubb2_job, prog_va) == 0x60,
 static_assert(offsetof(struct cubb2_done, host_ns) == 0x70,
 	      "cubb2_done natural layout changed");
 
-/* Entry points are declared in gsp_cuda_bridge.h. */
+#include "gsp_sema_service.h"
 
-/* Helpers exported by gsp_sema_service.c (declared here, not in the header,
- * so the bridge stays a leaf of the sema service). */
-int gsp_sema_service_va_read(struct nv_vgpu_device *vgpu, u64 va, void *buf,
-			     size_t len);
-int gsp_sema_service_va_write(struct nv_vgpu_device *vgpu, u64 va,
-			      const void *buf, size_t len);
-int gsp_sema_service_va_resolve(struct nv_vgpu_device *vgpu, u64 va, u64 *pa,
-				u32 *ap);
-int gsp_sema_service_va_translate(struct nv_vgpu_device *vgpu, u64 va,
-				  u64 *pa, u32 *ap);
-void gsp_sema_service_va_explain(struct nv_vgpu_device *vgpu, u64 va);
-void gsp_sema_service_trace_window(u32 ms);
-int gsp_sema_service_sem_read(struct nv_vgpu_device *vgpu, u64 va, u32 *val);
-int gsp_sema_service_sem_write(struct nv_vgpu_device *vgpu, u32 h, u64 va,
-			       u32 val);
-extern bool gsp_sema_dbg;
+/* Entry points are declared in gsp_cuda_bridge.h. */
 
 static bool cubb_enable = true;
 module_param_named(cuda_bridge, cubb_enable, bool, 0644);
@@ -144,7 +129,8 @@ MODULE_PARM_DESC(cuda_bridge,
 struct cubb_req {
 	struct nv_vgpu_device *vgpu;	/* owning mdev (guest session); the
 					 * queue is FIFO, so only the owner's
-					 * service pass may marshal this job */
+					 * service pass may marshal this job
+					 */
 	u32 h_object;
 	u64 qmd_dev_va;
 	u64 push_va;
@@ -184,7 +170,8 @@ struct cubb_pend {
 	bool valid;
 	struct nv_vgpu_device *vgpu;	/* owning mdev: the completion write-back
 					 * must run through this guest's
-					 * address space, never another's */
+					 * address space, never another's
+					 */
 	u64 seq;
 	u32 h_object;
 	u32 opcode;
@@ -588,8 +575,10 @@ void gsp_cuda_bridge_launch(struct nv_vgpu_device *vgpu, u32 h_object,
 		hash ^= qmd[i];
 		hash *= 1099511628211ULL;
 	}
-	/* The owner is part of the identity: two guests' identical launches
-	 * must never dedup against each other. */
+	/*
+	 * The owner is part of the identity: two guests' identical launches
+	 * must never dedup against each other.
+	 */
 	hash ^= (u64)(unsigned long)vgpu;
 	hash *= 1099511628211ULL;
 	hash ^= (u64)h_object << 32;
@@ -1046,14 +1035,18 @@ static bool cubb_done_pop(struct cubb2_done *out)
 	return have;
 }
 
-/* How long a staged done record waits for its destination translation (and a
+/*
+ * How long a staged done record waits for its destination translation (and a
  * consistent read-back) before the job is declared failed. The service thread
- * passes frequently, so a 300 s bound is tens of thousands of attempts. */
+ * passes frequently, so a 300 s bound is tens of thousands of attempts.
+ */
 #define CUBB2_FINISH_RETRY_MS	300000
 
-/* How long completion waits for a VA translation to appear (the guest's
+/*
+ * How long completion waits for a VA translation to appear (the guest's
  * sysmem-backed device buffers are published asynchronously by the pin
- * stream) before falling back to shadow-only delivery. */
+ * stream) before falling back to shadow-only delivery.
+ */
 #define CUBB2_XLATE_GRACE_MS	5000
 
 /* Release a pending slot and compact the younger entries down one slot. */
@@ -1272,8 +1265,10 @@ static bool cubb_finish_try(struct nv_vgpu_device *vgpu, struct cubb_pend *p,
 	if (rc && retryable &&
 	    time_before(jiffies,
 			p->done_at + msecs_to_jiffies(CUBB2_FINISH_RETRY_MS))) {
-		/* Periodic resolve diagnostic: proves whether the
-		 * translation ever becomes available while we retry. */
+		/*
+		 * Periodic resolve diagnostic: proves whether the
+		 * translation ever becomes available while we retry.
+		 */
 		if ((p->done_tries & 0x7f) == 1) {
 			u64 dpa = 0;
 			u32 dap = 0;

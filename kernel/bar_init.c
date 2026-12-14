@@ -103,17 +103,16 @@ int nv_vgpu_bar_init(struct nv_vgpu_device *vgpu)
 		vgpu->bars[1].size = nv_vgpu_bar1_full ?
 				     nv_vgpu_fb_emul_size(vgpu) :
 				     min_t(u64, bar_size, 256ULL * 1024 * 1024);
-		/* Emulated vidmem: a dedicated host-RAM buffer backing the guest's
+		/*
+		 * Emulated vidmem: a dedicated host-RAM buffer backing the guest's
 		 * VRAM aperture. Do NOT map the host GPU's real BAR1 - guest VRAM
 		 * accesses must hit our own clean buffer, not the (broken) host
 		 * GPU's VRAM. Allocated lazily on first use to keep mdev create
-		 * cheap; sized by the mdev type (512M/1G/2G). */
+		 * cheap; sized by the mdev type (512M/1G/2G).
+		 */
 		vgpu->bars[1].vaddr = vzalloc(nv_vgpu_fb_emul_size(vgpu));
-		if (!vgpu->bars[1].vaddr) {
-			nv_vgpu_err(vgpu, "Failed to allocate emulated vidmem (%llu MiB)",
-				    (unsigned long long)(nv_vgpu_fb_emul_size(vgpu) >> 20));
+		if (!vgpu->bars[1].vaddr)
 			return -ENOMEM;
-		}
 		nv_vgpu_info(vgpu, "BAR1: gpa=0x%llx, size=0x%llx (emulated, %llu MiB), emulated vidmem=%p",
 			     bar_addr, vgpu->bars[1].size,
 			     (unsigned long long)(nv_vgpu_fb_emul_size(vgpu) >> 20),
@@ -145,11 +144,8 @@ int nv_vgpu_bar_init(struct nv_vgpu_device *vgpu)
 		} else {
 			vgpu->bars[2].vaddr = vzalloc(bar_size);
 			vgpu->bars[2].emulated = true;
-			if (!vgpu->bars[2].vaddr) {
-				nv_vgpu_err(vgpu, "Failed to allocate emulated BAR2 (%llu bytes)",
-					    (unsigned long long)bar_size);
+			if (!vgpu->bars[2].vaddr)
 				return -ENOMEM;
-			}
 			nv_vgpu_info(vgpu, "BAR2: gpa=0x%llx, size=0x%llx, emulated shadow=%p",
 				     bar_addr, bar_size, vgpu->bars[2].vaddr);
 		}
@@ -160,16 +156,15 @@ int nv_vgpu_bar_init(struct nv_vgpu_device *vgpu)
 	if (bar_addr && bar_size) {
 		vgpu->bars[3].gpa = bar_addr;
 		vgpu->bars[3].size = bar_size;
-		/* Emulated BAR3: dedicated host-RAM shadow. Do NOT ioremap the
+		/*
+		 * Emulated BAR3: dedicated host-RAM shadow. Do NOT ioremap the
 		 * host GPU's real BAR3 - guest writes through this region must
 		 * hit our own clean buffer, not the (running) host GPU's
-		 * instance memory window. 32MB to match the GSCI-reported BAR3. */
+		 * instance memory window. 32MB to match the GSCI-reported BAR3.
+		 */
 		vgpu->bars[3].vaddr = vzalloc(bar_size);
-		if (!vgpu->bars[3].vaddr) {
-			nv_vgpu_err(vgpu, "Failed to allocate emulated BAR3 (%llu bytes)",
-				    (unsigned long long)bar_size);
+		if (!vgpu->bars[3].vaddr)
 			return -ENOMEM;
-		}
 		nv_vgpu_info(vgpu, "BAR3: gpa=0x%llx, size=0x%llx, emulated shadow=%p",
 			     bar_addr, bar_size, vgpu->bars[3].vaddr);
 	}

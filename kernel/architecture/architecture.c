@@ -162,16 +162,6 @@ const char *arch_get_gsp_version(struct hw_architecture *arch)
 	return arch ? arch->gsp_version : "unknown";
 }
 
-EXPORT_SYMBOL_GPL(arch_get_by_name);
-EXPORT_SYMBOL_GPL(arch_get_by_pci_id);
-EXPORT_SYMBOL_GPL(arch_get_default);
-EXPORT_SYMBOL_GPL(arch_get_bar_config);
-EXPORT_SYMBOL_GPL(arch_get_doorbell_offset);
-EXPORT_SYMBOL_GPL(arch_get_shared_mem_offset);
-EXPORT_SYMBOL_GPL(arch_get_msix_vectors);
-EXPORT_SYMBOL_GPL(arch_supports_mig);
-EXPORT_SYMBOL_GPL(arch_supports_sriov);
-EXPORT_SYMBOL_GPL(arch_get_gsp_version);
 
 MODULE_DESCRIPTION("Hardware Architecture Abstraction");
 MODULE_LICENSE("GPL");

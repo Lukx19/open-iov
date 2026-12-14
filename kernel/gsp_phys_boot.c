@@ -238,8 +238,8 @@ static u64 gsp_phys_fw_heap_size(u64 fb_size, u64 anterior, u64 posterior)
 				 GSP_PHYS_MB);
 
 	heap = max(heap, (u64)GSP_PHYS_FW_HEAP_MIN_MB * GSP_PHYS_MB);
-	heap = min(heap, min((u64)GSP_PHYS_FW_HEAP_MAX_MB,
-			     max_scrubbed_mb) * GSP_PHYS_MB);
+	heap = min(heap, min_t(u64, GSP_PHYS_FW_HEAP_MAX_MB,
+			       max_scrubbed_mb) * GSP_PHYS_MB);
 	return heap;
 }
 
@@ -339,7 +339,6 @@ int gsp_phys_boot_layout_init(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 	boot->wpr_meta_va = dma_alloc_coherent(&pdev->dev, boot->wpr_meta_size,
 					       &boot->wpr_meta_dma, GFP_KERNEL);
 	if (!boot->wpr_meta_va) {
-		pr_err("vgsp-boot: WPR meta page allocation failed\n");
 		ret = -ENOMEM;
 		goto err;
 	}
@@ -347,7 +346,6 @@ int gsp_phys_boot_layout_init(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 	boot->libos_args_va = dma_alloc_coherent(&pdev->dev, boot->libos_args_size,
 						 &boot->libos_args_dma, GFP_KERNEL);
 	if (!boot->libos_args_va) {
-		pr_err("vgsp-boot: libos init arguments allocation failed\n");
 		ret = -ENOMEM;
 		goto err;
 	}
@@ -355,7 +353,6 @@ int gsp_phys_boot_layout_init(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 	boot->gsp_args_va = dma_alloc_coherent(&pdev->dev, boot->gsp_args_size,
 					       &boot->gsp_args_dma, GFP_KERNEL);
 	if (!boot->gsp_args_va) {
-		pr_err("vgsp-boot: GSP/bootloader arguments allocation failed\n");
 		ret = -ENOMEM;
 		goto err;
 	}

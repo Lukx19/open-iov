@@ -218,8 +218,10 @@ module_param_named(vdisp_boot1, nv_vgpu_boot1, int, 0644);
 MODULE_PARM_DESC(vdisp_boot1,
 	"Override NV_PMC_BOOT_1 (BAR0+0x004; VGPU field bits 17:16: 0=REAL, 1=PV, 2=VF; -1=legacy)");
 
-/* Single active emulated device for the development debugfs knobs (the
- * campaign runs one mdev at a time).  Set in bar init, cleared in cleanup. */
+/*
+ * Single active emulated device for the development debugfs knobs (the
+ * campaign runs one mdev at a time).  Set in bar init, cleared in cleanup.
+ */
 static struct nv_vgpu_bar_emul_ctx *nv_vgpu_vdisp_dbg_ctx;
 static struct dentry *nv_vgpu_vdisp_dbg_dir;
 
@@ -697,8 +699,10 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 	*(u32 *)((u8 *)ctx->bar0_shadow + 0x88088) = 0x01030000;
 	*(u32 *)((u8 *)ctx->bar0_shadow + 0x00084) = 0x00000103;
 	*(u32 *)((u8 *)ctx->bar0_shadow + 0x00088) = 0x01030000;
-	/* Same values under the VF register window aliases, in case this
-	 * driver reaches the config mirror through virtualRegPhysOffset. */
+	/*
+	 * Same values under the VF register window aliases, in case this
+	 * driver reaches the config mirror through virtualRegPhysOffset.
+	 */
 	*(u32 *)((u8 *)ctx->bar0_shadow + 0xB80084) = 0x00000103;
 	*(u32 *)((u8 *)ctx->bar0_shadow + 0xB80088) = 0x01030000;
 	*(u32 *)((u8 *)ctx->bar0_shadow + 0xB88084) = 0x00000103;
@@ -991,8 +995,10 @@ int nv_vgpu_bar_emul_read(struct nv_vgpu_device *vgpu, int bar_idx,
 	if (vgpu->is_gb10b && size == 4) {
 		static u32 gb10b_rd_log;
 
-		/* Live monotonic PTIMER (NV_PTIMER_TIME_0/1 @ 0x9400/0x9410 and NV_USERMODE_TIME_0/1 @ 0xbb0080/0xbb0084).
-		 * tmrGetTimeEx_GH100 requires TIME_0 low 5 bits == 0 (NSEC_SHIFT_MASK). */
+		/*
+		 * Live monotonic PTIMER (NV_PTIMER_TIME_0/1 @ 0x9400/0x9410 and NV_USERMODE_TIME_0/1 @ 0xbb0080/0xbb0084).
+		 * tmrGetTimeEx_GH100 requires TIME_0 low 5 bits == 0 (NSEC_SHIFT_MASK).
+		 */
 		if (offset == 0x9400 || offset == 0x9410 ||
 		    offset == 0xbb0080 || offset == 0xbb0084) {
 			u64 ns = ktime_get_ns();
@@ -1608,14 +1614,16 @@ int nv_vgpu_bar_emul_handle_fault(struct nv_vgpu_device *vgpu,
 	return ret;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Demand-paged BAR0 PRAMIN ([0x700000..0x800000)) VMA
  *
  * Maps the 1 MiB PRAMIN window directly to the guest VIDMEM pages selected by
  * NV_PBUS_BAR0_WINDOW (0x1700), zapping the 1 MiB VMA on every window switch.
  * Gives PRAMIN native memory bandwidth (no per-dword VM exits on bulk clears)
  * while preserving strict byte-for-byte coherence with BAR1 and physical GDDR6.
- * ============================================================ */
+ * ============================================================
+ */
 
 void nv_vgpu_pramin_zap_vmas(struct nv_vgpu_device *vgpu)
 {

@@ -57,9 +57,11 @@
 #include "gsp_rm_emulation.h"
 #include "gsp_sema_service.h"
 
-/* ============================================================
+/*
+ * ============================================================
  * Module parameters (ALL default OFF / safe)
- * ============================================================ */
+ * ============================================================
+ */
 
 uint gsp_phys_verbatim_gl;
 module_param_named(gsp_phys_verbatim_gl, gsp_phys_verbatim_gl, uint, 0644);
@@ -236,9 +238,11 @@ vgsp_dbg_param_named(gsp_phys_verb_mirror_debounce_ms,
 vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
 	"Optional A/B debounce (ms) for pre-submit PDB mirror re-walks (default 0 = always walk; guest may write new PTEs without MMU_INVALIDATE)");
 
-/* ============================================================
+/*
+ * ============================================================
  * Constants & Data Structures
- * ============================================================ */
+ * ============================================================
+ */
 
 #define GSP_VERBATIM_WIN_HASH_BITS	14	/* 16384 buckets (O(1) at 128 GiB) */
 #define GSP_VERBATIM_WIN_MAX		4096u	/* up to 8 GiB mapped VA/VAS (Turing) */
@@ -663,9 +667,11 @@ struct gsp_verbatim_unpin_vec {
 	u32 cap;
 };
 
-/* ============================================================
+/*
+ * ============================================================
  * Global State & Locks
- * ============================================================ */
+ * ============================================================
+ */
 
 static DEFINE_MUTEX(verbatim_lock);			/* L1 */
 static LIST_HEAD(verbatim_vas_list);			/* under L1 */
@@ -745,6 +751,7 @@ static int verbatim_gddr6_vgpu_ensure_l2b(struct nv_vgpu_device *vgpu,
 			return -ENOMEM;
 		}
 		vgpu->gddr6_blk_count = blk_count;
+		/* Publish preceding stores before advancing shared index/flag */
 		smp_wmb();
 		WRITE_ONCE(vgpu->gddr6_bar1_epoch, epoch);
 		WRITE_ONCE(vgpu->gddr6_blk, blk);
@@ -757,6 +764,7 @@ static int verbatim_gddr6_vgpu_ensure_l2b(struct nv_vgpu_device *vgpu,
 			return ret;
 		vgpu->gddr6_slice_off = slice_off;
 		vgpu->gddr6_slice_bytes = slice_bytes;
+		/* Publish preceding stores before advancing shared index/flag */
 		smp_wmb();
 		WRITE_ONCE(vgpu->gddr6_slice_valid, true);
 	}
@@ -954,6 +962,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	ggen = (u64)atomic64_read(&vgpu->gddr6_state_gen);
 	if (vas->synced_gddr6_gen == ggen)
 		return;
+	/* Pair with producer write barrier before reading shared payload */
 	smp_rmb();
 
 	blk = READ_ONCE(vgpu->gddr6_blk);
@@ -1155,6 +1164,7 @@ static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 			return false;
 		}
 		vgpu->gddr6_blk_count = cnt;
+		/* Publish preceding stores before advancing shared index/flag */
 		smp_wmb();
 		WRITE_ONCE(vgpu->gddr6_bar1_epoch, epoch);
 		WRITE_ONCE(vgpu->gddr6_blk, blk);
@@ -1203,6 +1213,7 @@ static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 			if (blk[b] == GDDR6_BLK_GDDR6)
 				WRITE_ONCE(blk[b], min_state);
 		}
+		/* Publish preceding stores before advancing shared index/flag */
 		smp_wmb();
 		atomic64_inc(&vgpu->gddr6_state_gen);
 		gsp_phys_verbatim_note_pte_dirty();
@@ -1503,6 +1514,7 @@ flush_run:
 		}
 	}
 	if (promoted) {
+		/* Publish preceding stores before advancing shared index/flag */
 		smp_wmb();
 		atomic64_inc(&vgpu->gddr6_state_gen);
 		gsp_phys_verbatim_note_pte_dirty();
@@ -1724,9 +1736,11 @@ static int verbatim_guest_read_locked(struct nv_vgpu_device *vgpu,
 	return gsp_sema_service_guest_read(vgpu, pa, ap, buf, len);
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Leaf-Locked Exemption & Page-Ownership Helpers (L6)
- * ============================================================ */
+ * ============================================================
+ */
 
 static inline u32 verbatim_page_hash_key(struct nv_vgpu_device *vgpu,
 					 u64 page_base, u32 ap)
@@ -2129,13 +2143,16 @@ void gsp_phys_verbatim_note_pte_dirty(void)
 	 * observe the bumped gen while reading stale pre-write guest bytes.
 	 */
 	WRITE_ONCE(verbatim_pte_dirty_ns, ktime_get_ns());
+	/* Publish preceding stores before advancing shared index/flag */
 	smp_wmb();
 	atomic64_inc(&verbatim_pte_gen);
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Guest GMMU v2 Decode & Single-VA Walk (Authoritative per-VAS)
- * ============================================================ */
+ * ============================================================
+ */
 
 static inline int verbatim_pde_ap(u64 e)
 {
@@ -2975,9 +2992,11 @@ static int verbatim_guest_walk_va(struct nv_vgpu_device *vgpu,
 	return -ENOENT;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Deferred Unpin Vector (Phase 3 post-0x80180c page release)
- * ============================================================ */
+ * ============================================================
+ */
 
 static void verbatim_unpin_flush(struct nv_vgpu_device *vgpu,
 				 struct gsp_verbatim_unpin_vec *vec)
@@ -3056,9 +3075,11 @@ static void verbatim_unpin_push(struct gsp_verbatim_vas *vas,
 	vec->n++;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * VAS Mirror Lifecycle & Full GMMU v2 -> 4K Host Sync
- * ============================================================ */
+ * ============================================================
+ */
 
 static void verbatim_scratch_free(struct gsp_verbatim_vas *vas)
 {
@@ -3295,6 +3316,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 	if (!vas->hw_vas.active || !vas->guest_pdb_pa || !sc)
 		return -EAGAIN;
+	/* Pair with producer write barrier before reading shared payload */
 	smp_rmb();
 	if (!is_gb10b && allow_promote && vas->promote_pending) {
 		struct gsp_verbatim_win *pw;
@@ -4600,9 +4622,11 @@ static int verbatim_full_mirror_locked(struct gsp_verbatim_vas *vas,
 	return ret;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * VAS & Candidate Registry Helpers (under L1 verbatim_lock)
- * ============================================================ */
+ * ============================================================
+ */
 
 static struct gsp_verbatim_vas *
 verbatim_vas_find_direct_locked(struct nv_vgpu_device *vgpu, u32 h_client,
@@ -5062,9 +5086,11 @@ static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 	atomic_dec(&verbatim_state_refs);
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Guest RM Hooks (called on gsp_emu_%u thread, zero locks held)
- * ============================================================ */
+ * ============================================================
+ */
 
 void gsp_phys_verbatim_vas_note(struct nv_vgpu_device *vgpu, u32 h_client,
 				u32 h_vaspace, u64 pdb_pa, u32 num_entries,
@@ -5861,9 +5887,11 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 	mutex_unlock(&verbatim_lock);
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Synchronous Guest MMU_INVALIDATE Hook (before TRIGGER clear)
- * ============================================================ */
+ * ============================================================
+ */
 
 void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 					 u64 pdb_gpa, bool pdb_sys,
@@ -5970,9 +5998,11 @@ void gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 	}
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Guest Ring Reader & PDB-Scoped BAR1 USERD Latch
- * ============================================================ */
+ * ============================================================
+ */
 
 static int verbatim_read_guest_ring(struct gsp_verbatim_lane *lane,
 				    u32 start_idx, u32 count,
@@ -6650,8 +6680,10 @@ verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
 	if (!lane->vgpu || !lane->vgpu->is_wddm_guest || !in_n ||
 	    lane->pb_run_left)
 		return NULL;
-	/* Subch 5/6 SW methods only appear on KMD VAS (0xff000870) channels and
-	 * user-channel init preambles; skip scanning steady-state 3D app draws. */
+	/*
+	 * Subch 5/6 SW methods only appear on KMD VAS (0xff000870) channels and
+	 * user-channel init preambles; skip scanning steady-state 3D app draws.
+	 */
 	if (lane->vas && lane->vas->h_vaspace != 0xff000870u &&
 	    lane->batches_submitted >= 4u)
 		return NULL;
@@ -7372,6 +7404,7 @@ verbatim_patch_2d_zeta_clear(struct gsp_verbatim_lane *lane,
 							sp[1] = 1u;
 							sp[2] = GSP_VERBATIM_NV902D_ZETA_HDR;
 							sp[3] = 0u;
+							/* Ensure preceding writes complete before device MMIO/doorbell */
 							wmb();
 							snippets_ready = true;
 						}
@@ -7945,6 +7978,7 @@ bool gsp_phys_verbatim_userd_lookup(struct nv_vgpu_device *vgpu,
 			continue;
 		if (!READ_ONCE(lane->guest_userd_latched))
 			continue;
+		/* Pair with producer write barrier before reading shared payload */
 		smp_rmb();
 		*pa = READ_ONCE(lane->guest_userd_pa);
 		*as = READ_ONCE(lane->guest_userd_as);
@@ -7972,6 +8006,7 @@ bool gsp_phys_verbatim_fb_userd_owned(struct nv_vgpu_device *vgpu,
 			continue;
 		if (!READ_ONCE(lane->guest_userd_latched))
 			continue;
+		/* Pair with producer write barrier before reading shared payload */
 		smp_rmb();
 		if (READ_ONCE(lane->guest_userd_as) != GSP_VERBATIM_AP_FB)
 			continue;
@@ -8035,6 +8070,7 @@ bool gsp_phys_verbatim_userd_alias_lookup(struct nv_vgpu_device *vgpu,
 			continue;
 		if (!READ_ONCE(lane->guest_userd_latched))
 			continue;
+		/* Pair with producer write barrier before reading shared payload */
 		smp_rmb();
 		if (READ_ONCE(lane->guest_userd_as) != GSP_VERBATIM_AP_FB)
 			continue;
@@ -8057,6 +8093,7 @@ bool gsp_phys_verbatim_userd_alias_lookup(struct nv_vgpu_device *vgpu,
 				continue;
 			if (!READ_ONCE(o->guest_userd_latched))
 				continue;
+			/* Pair with producer write barrier before reading shared payload */
 			smp_rmb();
 			if (READ_ONCE(o->guest_userd_as) !=
 			    GSP_VERBATIM_AP_FB)
@@ -8332,6 +8369,7 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 				verbatim_fb_ensure_sysmem_locked(
 					vgpu, lane->guest_userd_pa, PAGE_SIZE,
 					GDDR6_BLK_PT_PIN, 0, NULL);
+			/* Publish preceding stores before advancing shared index/flag */
 			smp_wmb();
 			WRITE_ONCE(lane->guest_userd_latched, true);
 			if (!upgraded) {
@@ -8429,6 +8467,7 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 	upgraded = lane->ring_frontier_active;
 	lane->guest_userd_pa = best_off;
 	lane->guest_userd_as = GSP_VERBATIM_AP_FB;
+	/* Publish preceding stores before advancing shared index/flag */
 	smp_wmb();
 	WRITE_ONCE(lane->guest_userd_latched, true);
 	if (!upgraded) {
@@ -8455,9 +8494,11 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 	return true;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Lazy Host VAS + Host Lane Bring-Up (under L1 verbatim_lock)
- * ============================================================ */
+ * ============================================================
+ */
 
 static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 {
@@ -8810,9 +8851,11 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 	return 0;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Pump Tick (called from svc_pump_channels on gsp-sema-svc)
- * ============================================================ */
+ * ============================================================
+ */
 
 /*
  * PERF: one wall-clock breakdown per tail-bearing batch at DONE or at
@@ -10411,9 +10454,11 @@ bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
 	return any;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Dedicated Low-Latency Verbatim Polling Kthread
- * ============================================================ */
+ * ============================================================
+ */
 
 static int verbatim_kthread_fn(void *data)
 {
@@ -10569,9 +10614,11 @@ static void verbatim_thread_stop(void)
 	}
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Teardown & Quiesce (Mdev Close / Physical Release)
- * ============================================================ */
+ * ============================================================
+ */
 
 /*
  * VFIO dma_unmap callback (called by iommufd when QEMU unmaps a guest IOVA

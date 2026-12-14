@@ -68,7 +68,7 @@ static const u8 pattern_alloc[] = {
 
 static int compute_firmware_crc32(const u8 *data, size_t len, u32 *crc_out)
 {
-    *crc_out = crc32_le(0, data, len);
+	*crc_out = crc32_le(0, data, len);
 	return 0;
 }
 
@@ -219,9 +219,6 @@ void fw_analyzer_print_result(const struct fw_analysis_result *result)
 	pr_info("  Migration Table 2: 0x%llx\n", result->addresses.migration_table2);
 	pr_info("  Entry Point: 0x%llx\n", result->addresses.entry_point);
 }
-EXPORT_SYMBOL_GPL(fw_analyzer_analyze);
-EXPORT_SYMBOL_GPL(fw_analyzer_load_and_analyze);
-EXPORT_SYMBOL_GPL(fw_analyzer_print_result);
 
 MODULE_DESCRIPTION("GSP Firmware Analyzer");
 MODULE_LICENSE("GPL");

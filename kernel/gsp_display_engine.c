@@ -107,10 +107,12 @@
 #define GSP_DISP_NOTIFIER_CTRL_NOTIFY	BIT(12)
 /* The CONTROL offset field is in 16-byte units; expose it in bytes. */
 #define GSP_DISP_NOTIFIER_CTRL_OFFSET(c) ((((c) >> 4) & 0xff) * 16)
-/* Coalesce a refused completion wake-up, then re-post it.  Must be at least
+/*
+ * Coalesce a refused completion wake-up, then re-post it.  Must be at least
  * the RM event hint dedup window (HZ / 4 = 250 ms) so the retry is not
  * coalesced into the same post that starved it; at most four attempts/s per
- * waiting channel. */
+ * waiting channel.
+ */
 #define GSP_DISP_EVENT_RETRY_MS		250
 
 /* Display instance memory (v03_00 layout). */
@@ -222,23 +224,23 @@ static struct {
  * is a no-op, the pump does nothing), so the previous behaviour is one module
  * load away.
  */
-static unsigned gsp_disp_engine = 1;
+static unsigned int gsp_disp_engine = 1;
 module_param_named(disp_engine, gsp_disp_engine, uint, 0644);
 MODULE_PARM_DESC(disp_engine, "Emulate the display engine (PUT/GET, push-buffer parser, notifier, events; default 1)");
 
-static unsigned gsp_disp_dbg;
+static unsigned int gsp_disp_dbg;
 vgsp_dbg_param_named(disp_dbg, gsp_disp_dbg, uint, 0644);
 vgsp_dbg_param_desc(disp_dbg, "Verbose display-engine diagnostics (default 0)");
 
-static unsigned gsp_disp_finish = 1;
+static unsigned int gsp_disp_finish = 1;
 vgsp_dbg_param_named(disp_finish, gsp_disp_finish, uint, 0644);
 vgsp_dbg_param_desc(disp_finish, "Write FINISHED to the notifier on UPDATE (default 1)");
 
-static unsigned gsp_disp_vblank = 1;
+static unsigned int gsp_disp_vblank = 1;
 vgsp_dbg_param_named(disp_vblank, gsp_disp_vblank, uint, 0644);
 vgsp_dbg_param_desc(disp_vblank, "Emulate the NVC57E_GET_LINE raster counter (default 1)");
 
-static unsigned gsp_disp_events = 1;
+static unsigned int gsp_disp_events = 1;
 module_param_named(disp_events, gsp_disp_events, uint, 0644);
 MODULE_PARM_DESC(disp_events, "Post the channel completion event on an armed UPDATE (default 1)");
 
@@ -258,7 +260,7 @@ MODULE_PARM_DESC(disp_events, "Post the channel completion event on an armed UPD
  * -ENOENT and the pump's retry re-posts.  Still runtime-writable for A/B:
  * echo 0 > /sys/module/vgsp/parameters/disp_events_strict.
  */
-static unsigned gsp_disp_events_strict = 1;
+static unsigned int gsp_disp_events_strict = 1;
 module_param_named(disp_events_strict, gsp_disp_events_strict, uint, 0644);
 MODULE_PARM_DESC(disp_events_strict,
 		 "Deliver a display UPDATE completion only to events registered on that channel, no all-events fallback (default 1 = r1780; 0 = legacy)");
@@ -267,7 +269,7 @@ static unsigned long long gsp_disp_notifier_pa;
 vgsp_dbg_param_named(disp_notifier_pa, gsp_disp_notifier_pa, ullong, 0644);
 vgsp_dbg_param_desc(disp_notifier_pa, "Explicit notifier surface guest PA override (0 = resolve from the display instance table)");
 
-static unsigned gsp_disp_dump;
+static unsigned int gsp_disp_dump;
 vgsp_dbg_param_named(disp_dump, gsp_disp_dump, uint, 0644);
 vgsp_dbg_param_desc(disp_dump, "Write 1 to dump the display-engine channel table to dmesg (self-clearing)");
 
@@ -282,7 +284,7 @@ vgsp_dbg_param_desc(disp_dump, "Write 1 to dump the display-engine channel table
  * putOffset=0xcd0).  Default 1 = fixed; 0 reproduces the legacy behaviour for
  * A/B (the stale-kick guard below then refuses to consume the snapshot PUT).
  */
-static unsigned gsp_disp_ctl_reset = 1;
+static unsigned int gsp_disp_ctl_reset = 1;
 vgsp_dbg_param_named(disp_ctl_reset, gsp_disp_ctl_reset, uint, 0644);
 vgsp_dbg_param_desc(disp_ctl_reset,
 		 "Reset the channel control page (PUT=GET=0) when the RM reprograms a push buffer (default 1; 0 = legacy A/B)");
@@ -297,12 +299,12 @@ vgsp_dbg_param_desc(disp_ctl_reset,
  * disp_vgpu_surf_gpa overrides the resolved base for evidence runs when the
  * guest allocation is kernel-local (0 = use the RM memory-object table).
  */
-static unsigned gsp_disp_vgpu = 1;
+static unsigned int gsp_disp_vgpu = 1;
 vgsp_dbg_param_named(disp_vgpu, gsp_disp_vgpu, uint, 0644);
 vgsp_dbg_param_desc(disp_vgpu,
 		 "Handle the NVA080/NVA083 virtual-display controls (default 1; 0 = legacy generic-SUCCESS)");
 
-static unsigned gsp_disp_vgpu_present = 1;
+static unsigned int gsp_disp_vgpu_present = 1;
 vgsp_dbg_param_named(disp_vgpu_present, gsp_disp_vgpu_present, uint, 0644);
 vgsp_dbg_param_desc(disp_vgpu_present,
 		 "Present a resolvable vGPU surface into the emulated BAR1 scanout window (default 1)");
@@ -401,11 +403,8 @@ static void gsp_disp_surf_present(struct nv_vgpu_device *vgpu,
 	}
 
 	row = kmalloc(spitch, GFP_KERNEL);
-	if (!row) {
-		pr_info_ratelimited("surface present: no row buffer (pitch=%u)\n",
-				    spitch);
+	if (!row)
 		return;
-	}
 	for (y = 0; y < s->height; y++) {
 		if (s->from_fb) {
 			memcpy(row, fb + s->fb_offset + (u64)y * spitch, spitch);
@@ -547,8 +546,10 @@ static int gsp_disp_notifier_write(struct nv_vgpu_device *vgpu, u64 pa,
 	return gsp_disp_write(vgpu, pa, buf, len);
 }
 
-/* BAR0 shadow access.  The guest mmap writes it without our lock, so the
- * register words are read with READ_ONCE; writes are single u32 stores. */
+/*
+ * BAR0 shadow access.  The guest mmap writes it without our lock, so the
+ * register words are read with READ_ONCE; writes are single u32 stores.
+ */
 static u32 gsp_disp_bar0_read(struct nv_vgpu_device *vgpu, u32 off)
 {
 	struct nv_vgpu_bar_emul_ctx *bctx = vgpu->bar_emul_ctx;
@@ -1382,7 +1383,6 @@ bool gsp_disp_engine_owns_object(struct nv_vgpu_device *vgpu, u32 h_object)
 	spin_unlock_irqrestore(&disp.lock, flags);
 	return owned;
 }
-EXPORT_SYMBOL_GPL(gsp_disp_engine_owns_object);
 
 /*
  * Apply one parsed method.  Only the completion-notifier programming and the
@@ -1427,8 +1427,10 @@ static void gsp_disp_method(struct nv_vgpu_device *vgpu,
 
 	if (addr == notifier_dma) {
 		ch->notifier_handle = value;
-		/* Resolve the surface now: the handle is the instance-table
-		 * key and the surface is bound before any notifier wait. */
+		/*
+		 * Resolve the surface now: the handle is the instance-table
+		 * key and the surface is bound before any notifier wait.
+		 */
 		if (value && gsp_disp_finish) {
 			u64 pa = 0, lim = 0;
 			u32 target = 0;
@@ -1584,20 +1586,26 @@ static void gsp_disp_run(struct nv_vgpu_device *vgpu, struct gsp_disp_chan *ch,
 	if (gsp_disp_dbg && disp.push_dumps < 4 && put > start) {
 		u32 dwords = put - start;
 		u32 d, shown = min_t(u32, dwords, 16);
+		char line[512];
+		int pos;
 
 		disp.push_dumps++;
-		pr_info("h=0x%x push@0x%x len=%u dwords head:",
-			ch->hclass, start, dwords);
+		pos = scnprintf(line, sizeof(line),
+				"h=0x%x push@0x%x len=%u dwords head:",
+				ch->hclass, start, dwords);
 		for (d = 0; d < shown; d++)
-			pr_cont(" %08x",
-				*(u32 *)(disp.pbuf + start + 4 * d));
+			pos += scnprintf(line + pos, sizeof(line) - pos,
+					 " %08x",
+					 *(u32 *)(disp.pbuf + start + 4 * d));
 		if (dwords > 48) {
-			pr_cont(" ... tail:");
+			pos += scnprintf(line + pos, sizeof(line) - pos,
+					 " ... tail:");
 			for (d = dwords - 32; d < dwords; d++)
-				pr_cont(" %08x",
-					*(u32 *)(disp.pbuf + start + 4 * d));
+				pos += scnprintf(line + pos, sizeof(line) - pos,
+						 " %08x",
+						 *(u32 *)(disp.pbuf + start + 4 * d));
 		}
-		pr_cont("\n");
+		pr_info("%s\n", line);
 	}
 
 	while (off != put && steps++ < 8192) {
@@ -1686,16 +1694,20 @@ static void gsp_disp_run(struct nv_vgpu_device *vgpu, struct gsp_disp_chan *ch,
 	if (off != put) {
 		if (gsp_disp_dbg && disp.push_dumps < 8) {
 			u32 d, shown = 16;
+			char line[256];
+			int pos;
 
 			disp.push_dumps++;
-			pr_info("h=0x%x push-noparse 0x%x..0x%x (consumed stays 0x%x) head:",
-				ch->hclass, start, put, ch->consumed);
+			pos = scnprintf(line, sizeof(line),
+					"h=0x%x push-noparse 0x%x..0x%x (consumed stays 0x%x) head:",
+					ch->hclass, start, put, ch->consumed);
 			if (put > start && put - start < shown)
 				shown = put - start;
 			for (d = 0; d < shown; d++)
-				pr_cont(" %08x",
-					*(u32 *)(disp.pbuf + start + 4 * d));
-			pr_cont("\n");
+				pos += scnprintf(line + pos, sizeof(line) - pos,
+						 " %08x",
+						 *(u32 *)(disp.pbuf + start + 4 * d));
+			pr_info("%s\n", line);
 		}
 		return;
 	}
@@ -1893,8 +1905,10 @@ void gsp_disp_engine_pump(struct nv_vgpu_device *vgpu)
 		 */
 		if (s->event_pending && s->h_object && gsp_disp_events &&
 		    time_after_eq(jiffies, s->event_retry_at)) {
-			/* r1765: retry with the same strict/legacy entry
-			 * point the UPDATE post used. */
+			/*
+			 * r1765: retry with the same strict/legacy entry
+			 * point the UPDATE post used.
+			 */
 			if (!(gsp_disp_events_strict ?
 			      gsp_rm_post_channel_event_force_strict :
 			      gsp_rm_post_channel_event_force)(vgpu,
@@ -1910,9 +1924,11 @@ void gsp_disp_engine_pump(struct nv_vgpu_device *vgpu)
 		}
 
 bookkeeping:
-		/* Write the bookkeeping back only into the same control-page
+		/*
+		 * Write the bookkeeping back only into the same control-page
 		 * generation (registration may have replaced the channel while
-		 * we processed the snapshot). */
+		 * we processed the snapshot).
+		 */
 		spin_lock_irqsave(&disp.lock, flags);
 		{
 			struct gsp_disp_chan *c =
@@ -2054,10 +2070,8 @@ int gsp_disp_engine_init(void)
 
 void gsp_disp_engine_fini(void)
 {
-	if (gsp_disp_dbg_dir) {
-		debugfs_remove_recursive(gsp_disp_dbg_dir);
-		gsp_disp_dbg_dir = NULL;
-	}
+	debugfs_remove_recursive(gsp_disp_dbg_dir);
+	gsp_disp_dbg_dir = NULL;
 	kfree(disp.pbuf);
 	disp.pbuf = NULL;
 	kfree(disp.ibuf);

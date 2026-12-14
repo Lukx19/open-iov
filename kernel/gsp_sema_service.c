@@ -198,8 +198,10 @@ struct sema_map_entry {
  */
 #define SVC_GR_COUNTER_TOTAL	20
 #define SVC_GPFIFO_ENTRY_SIZE	8
-/* GPFIFO slots tracked for the increment-release one-shot bitmap. The rings
- * are 1024 entries in practice; the cap only bounds the per-channel state. */
+/*
+ * GPFIFO slots tracked for the increment-release one-shot bitmap. The rings
+ * are 1024 entries in practice; the cap only bounds the per-channel state.
+ */
 #define SVC_GPFIFO_MAX_BITS	1024
 #define SVC_ENTRY_NONE		0xFFFFFFFFu
 #define SVC_PUSH_MAX		(256 * 1024)
@@ -380,11 +382,13 @@ struct svc_channel {
 				 * release_pa) is only inherited on a re-
 				 * registration within the same generation, so
 				 * a recycled handle from a previous client can
-				 * never keep the dead session's write targets */
+				 * never keep the dead session's write targets
+				 */
 	struct nv_vgpu_device *vgpu;	/* owning mdev (guest session); the
 					 * table is keyed by (vgpu, h_object)
 					 * because two guests' stock allocators
-					 * choose identical handles */
+					 * choose identical handles
+					 */
 	u32	h_object;
 	u32	h_client;	/* owning RM client handle (0 if unspecified) */
 	bool	verbatim_gl;	/* M0.1: driven verbatim on a host USER GR lane */
@@ -401,19 +405,23 @@ struct svc_channel {
 				 * tables (walk-probe vas h=0xcaf00005
 				 * answered 0x120090000) and its push stream
 				 * decoded as zero pages, wedging X the same
-				 * way the RC watchdog's ring was starved. */
+				 * way the RC watchdog's ring was starved.
+				 */
 	u8	ce_index;	/* rank among the live CE channels (creation order) */
 	u8	gr_index;	/* rank among the live GR channels (creation order) */
-	/* SESSION 154 r1509: the beef GL client's ring head carries its
+	/*
+	 * SESSION 154 r1509: the beef GL client's ring head carries its
 	 * one-shot init uploads (LOAD_INLINE_DATA code/data images). The
 	 * first observed GP_PUT can already be far ahead of those entries
 	 * (r1508: put=8982 at registration), so the continuation sweep
 	 * never sees them and the fetch pages stay zero. Sweep the head
-	 * once per channel registration in inline-only mode. */
+	 * once per channel registration in inline-only mode.
+	 */
 	bool	head_inline_done;
 	u8	head_inline_tries;	/* r87: retry the head sweep while it
 					 * reads nothing (the ring VAS can
-					 * resolve after registration) */
+					 * resolve after registration)
+					 */
 	u64	gpfifo_va;
 	u32	gpfifo_entries;
 	u64	userd_pa;
@@ -431,7 +439,8 @@ struct svc_channel {
 	bool	userd_decl_sys;	/* declared SYSMEM userdMem >= 0x10000000 */
 	bool	userd_ok;	/* userd_pa reads a plausible put/get */
 	bool	userd_wait_fresh;
-				/* ISSUE-0002 r48: the layout USERD was accepted
+				/*
+				 * ISSUE-0002 r48: the layout USERD was accepted
 				 * with a PUT >= 2, i.e. with entries visible at
 				 * discovery that can only be the PREVIOUS
 				 * session's residual state (a fresh channel's
@@ -441,7 +450,8 @@ struct svc_channel {
 				 * residual entries; the guest's own counter
 				 * reset (PUT dropping below put_prev) resyncs
 				 * last_get to slot 0 so the live first push is
-				 * processed instead of skipped. */
+				 * processed instead of skipped.
+				 */
 	bool	gr_pub_armed;	/* mm2 (r207/r208 second-client hang): a GR
 				 * channel's completion word may only receive a
 				 * GP_PUT publish after the channel has been
@@ -463,7 +473,8 @@ struct svc_channel {
 				 * put <= 1 (pristine ring) or when the fresh-
 				 * put-drop rewind proves a session switch; the
 				 * rewind also voids any publish state the
-				 * stale pass advanced. */
+				 * stale pass advanced.
+				 */
 	bool	logged;		/* one state log per channel */
 	bool	pool_rel_seen;	/* ISSUE-0002 r70: a pool release word for
 				 * this channel has been read through a
@@ -476,7 +487,8 @@ struct svc_channel {
 				 * pool pin lands, the pin batch then rewinds
 				 * last_get, and the re-decode is no longer a
 				 * fresh channel by submissions - but it still
-				 * is by this flag. */
+				 * is by this flag.
+				 */
 	u64	instance_pa;
 	u64	notifier_pa;	/* error notifier: NvNotification slots */
 	u64	notify_cand_pa[4];	/* r82: RM class-0x3e notifier pages */
@@ -497,10 +509,12 @@ struct svc_channel {
 	u32	last_get;	/* next GPFIFO entry we have still to run */
 	u64	submissions;	/* GPFIFO entries executed */
 	DECLARE_BITMAP(rel_done, SVC_GPFIFO_MAX_BITS);
-				/* GPFIFO slots whose increment release was
+				/*
+				 * GPFIFO slots whose increment release was
 				 * already applied: a pin-batch rewind replays
 				 * entries, and an INC release must not advance
-				 * the tracking semaphore twice for one push */
+				 * the tracking semaphore twice for one push
+				 */
 	u32	expected_sem_payload;	/* next semaphore payload we expect for this channel's tracking sem */
 	u32	entry_want;	/* expected_sem_payload when the pending GPFIFO
 				 * entry was first examined: if the pool has
@@ -509,13 +523,17 @@ struct svc_channel {
 				 * content sweep) and the entry can be consumed
 				 * immediately instead of waiting out the grace
 				 * window (observed: one 8 s grace per push,
-				 * serializing the runtime init) */
+				 * serializing the runtime init)
+				 */
 	DECLARE_BITMAP(slot_done_epoch, SVC_GPFIFO_MAX_BITS);
 	u8	slot_pend_tries[SVC_GPFIFO_MAX_BITS];	/* fail4 r308: bounded
-				* re-holds of a denied device-dst copy slot */
+				 * re-holds of a denied device-dst copy slot
+				 */
 	u32	counter_gen;	/* r311: session generation that authored the
-				* completion word (guards the residue zero) */
-				/* GPFIFO slots already consumed in the current
+				 * completion word (guards the residue zero)
+				 */
+				/*
+				 * GPFIFO slots already consumed in the current
 				 * put epoch (the client's put value since it
 				 * last wrapped). A pin-batch rewind replays
 				 * consumed entries; re-processing an old one
@@ -524,9 +542,11 @@ struct svc_channel {
 				 * the first push re-skipped twice, 38 s
 				 * apart, gating every later entry). Cleared
 				 * when put wraps, so a recycled slot in the
-				 * next epoch is processed normally. */
+				 * next epoch is processed normally.
+				 */
 	u64	slot_ops_ident[SVC_GPFIFO_MAX_BITS];
-				/* Raw GPFIFO entry words (e0 | e1<<32) whose
+				/*
+				 * Raw GPFIFO entry words (e0 | e1<<32) whose
 				 * operations were last executed from this
 				 * slot. A rewind replay of the same entry
 				 * (same words) must NOT re-run its ops: CE
@@ -537,9 +557,11 @@ struct svc_channel {
 				 * staging buffer moved on, corrupting the
 				 * vadd input). Releases still re-apply; only
 				 * op execution is once per entry identity.
-				 * 0 = no entry executed from this slot yet. */
+				 * 0 = no entry executed from this slot yet.
+				 */
 	u64	slot_ops_done[SVC_GPFIFO_MAX_BITS];
-				/* Bitmap (operations 0..63) of decoded ops
+				/*
+				 * Bitmap (operations 0..63) of decoded ops
 				 * whose work already ran for the identity in
 				 * slot_ops_ident. An entry held because one
 				 * operand's targeted scan was still running
@@ -547,12 +569,15 @@ struct svc_channel {
 				 * the successful ops re-run against a
 				 * since-refilled staging buffer (observed:
 				 * the second vadd input half written into
-				 * the first via a retried HtoD copy). */
+				 * the first via a retried HtoD copy).
+				 */
 	u8	slot_ops_complete[SVC_GPFIFO_MAX_BITS];
-				/* The pass that recorded the identity ran to
+				/*
+				 * The pass that recorded the identity ran to
 				 * the end with no operand left pending, so a
 				 * replay suppresses every op. When clear, the
-				 * done bitmap decides per op (retry path). */
+				 * done bitmap decides per op (retry path).
+				 */
 	bool	ever_ops;	/* r611: this channel has decoded at least one
 				 * transfer op (copy/fill), i.e. it carries the
 				 * client's stream-ordered memory work. The r607
@@ -567,9 +592,11 @@ struct svc_channel {
 				 * r610c stream class red). Measured r606/r609/
 				 * r610c: op-decoding channels are exactly the
 				 * copy ranks (0x5c000059 family) and the CE
-				 * ranks; launch channels decode no ops. */
+				 * ranks; launch channels decode no ops.
+				 */
 	u64	slot_ops_hash[SVC_GPFIFO_MAX_BITS];
-				/* Content witness for slot_ops_ident: the
+				/*
+				 * Content witness for slot_ops_ident: the
 				 * FNV-1a hash of the push bytes the identity
 				 * was recorded from. Entry words alone are
 				 * not enough - a client that rewrites its
@@ -579,51 +606,61 @@ struct svc_channel {
 				 * suppressed rewritten push left a staged
 				 * chunk overwritten and the vadd input
 				 * shifted by one chunk). Suppression requires
-				 * the content to match too. */
+				 * the content to match too.
+				 */
 	u32	put_prev;	/* put value at the previous pass (wrap detect) */
 	u64	last_rel_va;	/* last tracking-sem VA seen in a readable push */
 	u32	logged_expected;	/* last pool value logged (rate limit) */
 	bool	pool_rank_rel_log;	/* one line when the pool-slot fallback
 					 * authors a release without a decoded
-					 * VA (sema_pool_rank_rel) */
+					 * VA (sema_pool_rank_rel)
+					 */
 	bool	ce_walk_seeded;		/* one-shot fresh CE walk seed */
 	unsigned long rescue_last;	/* rate limit for the full-RAM rescue scan */
 	u32	rescue_fail;	/* consecutive failed rescues for the entry */
 	unsigned long push_hold_until;	/* absolute deadline of the bounded
 					 * work-before-release hold for an
-					 * unreadable CE entry (0 = none) */
+					 * unreadable CE entry (0 = none)
+					 */
 	unsigned long gr_setup_hold_until;	/* SESSION 153-CONTINUED-54: absolute
 					 * deadline of the GR setup-push hold:
 					 * an unreadable/all-zero MME-setup
 					 * (or >= 12 KB) GR push stays pending
 					 * past the 1-failed-rescue consume
 					 * until the demanded guest pin lands
-					 * (0 = none) */
+					 * (0 = none)
+					 */
 	u64	gr_setup_hold_va;	/* entry VA the setup hold was armed for */
 	u32	gr_setup_hold_idx;	/* GPFIFO slot the setup hold was armed for */
 	unsigned long defer_since;	/* first failure of the pending GR entry
 					 * (0 = none): the entry is left pending
 					 * for the GR grace window so a late
-					 * window pin can still make it readable */
+					 * window pin can still make it readable
+					 */
 	u64	counter_pa;	/* guest PA of the u32 GPU completion counter
 				 * (registered via the sema_counter debug param);
-				 * 0 = not registered */
+				 * 0 = not registered
+				 */
 	u32	counter_ap;	/* aperture of counter_pa: SVC_APERTURE_SYS
 				 * (guest RAM) or SVC_APERTURE_FB (emulated
 				 * vidmem - the X DDX/kick channels' progress
-				 * semaphores live there); 0 = SYS */
+				 * semaphores live there); 0 = SYS
+				 */
 	u64	release_pa;	/* guest PA the push's REPORT_SEM release
 				 * writes (learned from the release VA); the
 				 * publish targets counter_pa instead, so both
 				 * families of the counter page get written
-				 * (SA-COUNTER FORENSICS-grv7-counter F1) */
+				 * (SA-COUNTER FORENSICS-grv7-counter F1)
+				 */
 	u64	release_va;	/* r378: the release VA release_pa was learned
 				 * from, kept so a late write (stale-recover
 				 * zero) can re-validate the target through
-				 * gsp_sema_write_guard before it lands */
+				 * gsp_sema_write_guard before it lands
+				 */
 	u32	counter_last;	/* last value published to counter_pa */
 	u64	pushpg_va;	/* last push page logged as pin-vs-window
-				 * divergent (rate limit: one line per page) */
+				 * divergent (rate limit: one line per page)
+				 */
 	u8	pushpg_n;	/* pushpg lines emitted for this channel (cap) */
 	u64	unread_va;	/* entry VA inside its expensive-wait window
 				 * (read + rescue + hold were already paid
@@ -633,41 +670,49 @@ struct svc_channel {
 				 * entry in 9 s, starving the other
 				 * channels). A fresh injected/validated
 				 * pin, a new put, or window expiry releases
-				 * the wait. 0 = none */
+				 * the wait. 0 = none
+				 */
 	u32	unread_idx;	/* GPFIFO slot of unread_va: identity for the
 				 * cheap-wait guard (the ring put advances
 				 * while the entry is pending, so the put is
-				 * not a stable identity) */
+				 * not a stable identity)
+				 */
 	unsigned long unread_until;	/* expiry of the cheap-wait window */
 	unsigned long put_log_at;	/* next per-channel put snapshot (diag) */
 	u64	unread_ipin_pa;	/* injected-pin PA when the cheap-wait window
 				 * opened: a replay waits cheaply while the same
 				 * (possibly wrong) injection is all there is,
 				 * and re-runs the rescue only when a different
-				 * translation appears (0 = none seen) */
+				 * translation appears (0 = none seen)
+				 */
 	u32	content_max;	/* highest release payload the content scans
 				 * have seen for this channel's slot: the
 				 * real push watermark, used to re-sync a
 				 * drifted expectation instead of demanding
-				 * content that does not exist yet */
+				 * content that does not exist yet
+				 */
 	u32	pending_rel_pay;	/* release payload decoded while counter_pa
 				 * was still unknown (the injected pin for the
 				 * counter page can land a moment after the
 				 * first push decode); flushed as soon as the
-				 * slot is registered. 0 = none */
+				 * slot is registered. 0 = none
+				 */
 	u32	pending_rel_inc;	/* 1 = the queued release is an increment
-				 * (add payload to the slot), 0 = absolute */
+				 * (add payload to the slot), 0 = absolute
+				 */
 	u32	relearn_n;	/* counter-slot re-registrations seen for this
 				 * channel: a healthy GR setup re-learns each
 				 * slot a bounded number of times, while a
 				 * clobbered slot loops forever (storm
-				 * detector) */
+				 * detector)
+				 */
 	unsigned long gr_hold_until;	/* m150: GR data-arg retry window expiry */
 	u32	gr_hold_idx;	/* GPFIFO slot the window was armed for (identity:
 				 * an entry holds at most once, then is consumed
 				 * even if still unresolved - bounded zeros, never
 				 * a hang); m156: re-held while the window is
-				 * live so a busy forward gets its real retry */
+				 * live so a busy forward gets its real retry
+				 */
 	/*
 	 * r509: one-shot verdict of the absolute bound. The expiry call
 	 * pushes the deadline (so the hold window restarts) and latches this
@@ -691,13 +736,15 @@ struct svc_channel {
 				 * different slot indices (r213:
 				 * entry 107 -> 107 -> 99), which
 				 * re-armed a slot-keyed deadline on
-				 * every pass. */
+				 * every pass.
+				 */
 	u64	gr_hold_dead_va;	/* launch push VA the bound belongs to */
 	unsigned long gr_hold_dead_since;	/* first-hold stamp (waited_ms) */
 	bool	gr_hold_exp_logged;	/* one GRFILL-EXPIRED line per launch */
 	u64	opdef_hold_dead_va;	/* r361: launch push VA the opdef bound
 					 * belongs to (slot-keyed `since` is
-					 * defeated by rewind replays) */
+					 * defeated by rewind replays)
+					 */
 	unsigned long opdef_hold_deadline;	/* absolute opdef hold expiry */
 	bool	opdef_hold_exp_logged;	/* one OPDEF-EXPIRED line per launch */
 	u32	gr_rehold_idx;	/* m156: slot whose next decode must force a
@@ -705,10 +752,12 @@ struct svc_channel {
 				 * re-decoded as a replay, which suppresses
 				 * the capture; forcing it lets a deferred
 				 * launch be forwarded once the engine's
-				 * in-flight work completes) */
+				 * in-flight work completes)
+				 */
 	u32	gr_nocap_idx;	/* m164 CLASS-2: slot in the no-capture hold
 				 * (a readable launch push whose decode saw
-				 * QMD words but built no candidate) */
+				 * QMD words but built no candidate)
+				 */
 	u32	gr_nocap_replay;/* 1 = window opened on a replay decode */
 	u64	gr_nocap_va;	/* push VA the window was opened for */
 	unsigned long gr_nocap_since;	/* absolute first-seen stamp */
@@ -1033,12 +1082,16 @@ struct svc_channel {
 	u32	ddx_get_log;
 	u32	ddx_get_applied;
 	u32	ddx_get_pending;
-	/* r829: bounded count of zero-entry (bad-translation) holds; see the
-	 * zero-entry hold in svc_pump_channels. Persists via the write-back. */
+	/*
+	 * r829: bounded count of zero-entry (bad-translation) holds; see the
+	 * zero-entry hold in svc_pump_channels. Persists via the write-back.
+	 */
 	u32	zero_held;
-	/* r831: the registered userd value is a real guest PA (the driver's
+	/*
+	 * r831: the registered userd value is a real guest PA (the driver's
 	 * own declaration; e.g. the RC watchdog channel). The ring auto-pin's
-	 * ring+0x2000 convention must not overwrite it. */
+	 * ring+0x2000 convention must not overwrite it.
+	 */
 	bool	userd_reg;
 	/*
 	 * X/DDX declared-USERD adoption (r1780 round-3): the control page
@@ -1157,7 +1210,8 @@ struct svc_pin {
 	u8 win;		/* linear push-window guess (svc_pb_pair): the page
 			 * was NOT read back, only its window base was. Push
 			 * reads skip these and resolve each page themselves;
-			 * every other path still uses them as before. */
+			 * every other path still uses them as before.
+			 */
 };
 
 struct svc_vaspace {
@@ -1190,7 +1244,8 @@ struct svc_vaspace {
 				 * a dead client otherwise blocks every new
 				 * client after the 8th registration: the
 				 * mid-boot walk failure that made the 10th+
-				 * client's copies fail rc=-2) */
+				 * client's copies fail rc=-2)
+				 */
 };
 
 /*
@@ -1292,10 +1347,12 @@ static u8 svc_sess_flush;
 static u8 svc_guest_reset_req;	/* m177: guest RM reload; wiped on svc thread */
 static u8 svc_sess_flush_forced;	/* execute the next flush past the live-channel skip
 					 * (ISSUE-0002 client-session boundary aid; see
-					 * gsp_sema_service_sess_flush_force) */
+					 * gsp_sema_service_sess_flush_force)
+					 */
 static u8 svc_sess_flush_work;		/* execute flush when only persistent desktop/bg
 					 * channels remain live after all CUDA/UVM work
-					 * channels close */
+					 * channels close
+					 */
 /*
  * SESSION 148 perf tracing: sema_trace_h selects one channel handle; the
  * pump then logs a compact state line for it once a second, and
@@ -1311,7 +1368,8 @@ static unsigned long svc_perf_last;
 static u8 svc_sess_active;	/* a channel of a session has registered (until flush) */
 static u32 svc_sess_gen;	/* m176: bumped by every executed session flush;
 				 * stamps channels/scrubbers so per-session learned
-				 * state is never inherited by a recycled handle */
+				 * state is never inherited by a recycled handle
+				 */
 static struct completion svc_sess_flush_done;	/* a pending flush has executed */
 static DECLARE_BITMAP(svc_ring_done, SVC_MAX_CHANNELS);	/* CE ranks whose ring is pinned (session state) */
 /*
@@ -1352,7 +1410,8 @@ struct svc_guest_sess {
 	struct nv_vgpu_device	*vgpu;		/* NULL = free slot */
 	bool			active;		/* a channel of this guest is
 						 * registered until this guest's
-						 * last channel closes */
+						 * last channel closes
+						 */
 	u64			last_build;	/* per-guest svc_rebuild freshness */
 	u64			direct_base;	/* per-guest Linux direct-map base */
 	u32			pcfg_snap[SVC_BAR0_PCFG_WORDS];
@@ -1640,8 +1699,10 @@ static DECLARE_BITMAP(svc_gr_ring_scan_done, SVC_MAX_CHANNELS);
  * its idle timeout. Per-rank keeps the same bound per channel.
  */
 static unsigned long svc_gr_ring_scan_last[SVC_MAX_CHANNELS];	/* per-rank scan rate limit */
-/* SESSION 138: bounded witness for the GR request builder's page list and
- * the fill's candidate set (one launch's wiring printed per budget slice). */
+/*
+ * SESSION 138: bounded witness for the GR request builder's page list and
+ * the fill's candidate set (one launch's wiring printed per budget slice).
+ */
 static u32 svc_gr_pages_log;
 
 static bool svc_pb_first_push(const u8 *buf)
@@ -1653,8 +1714,10 @@ static bool svc_pb_first_push(const u8 *buf)
 	if (((h0 >> 29) & 0x7) != 1 || ((h0 >> 16) & 0xfff) != 1 ||
 	    ((h0 >> 13) & 0x7) != 0 || (h0 & 0x1fff))
 		return false;
-	/* The second group is the compute class' SET_OBJECT: one method word
-	 * to offset 0 of a non-zero subchannel. */
+	/*
+	 * The second group is the compute class' SET_OBJECT: one method word
+	 * to offset 0 of a non-zero subchannel.
+	 */
 	if (((h1 >> 29) & 0x7) != 1 || ((h1 >> 16) & 0xfff) != 1 ||
 	    ((h1 >> 13) & 0x7) == 0 || (h1 & 0x1fff))
 		return false;
@@ -1776,13 +1839,16 @@ struct sema_svc {
 						 * client's GRCE H2D was denied
 						 * while untrusted, capped, then
 						 * replay-suppressed forever and
-						 * the copy never executed) */
+						 * the copy never executed)
+						 */
 	u64			op_owed_log;		/* r540: bounded owe witness */
 	u64			copy_watch_log;		/* sema_copy_watch log budget */
 	u64			copy_dst_hold;		/* m169: device-dst copies held for
-						 * want of a pin (stale-table guard) */
+						 * want of a pin (stale-table guard)
+						 */
 	u64			copy_dst_relaxed;	/* m169b: guards released without
-						 * a pin after the bounded wait */
+						 * a pin after the bounded wait
+						 */
 	u64			copy_pat_log;		/* sema_copy_pat log budget */
 	u64			copy_dst_log;		/* sema_copy_dst log budget */
 	u32			op_tr_src;		/* provenance of last svc_op_translate */
@@ -1793,7 +1859,8 @@ struct sema_svc {
 	u64			xfer_raw_log;		/* operandless transfer raw-dump budget */
 	u64			fill_ram_log;		/* r361 physical-RAM fill build budget */
 	u64			pushtrace_all;		/* fail4: de-windowed push decode
-						 * trace (every push, bounded) */
+						 * trace (every push, bounded)
+						 */
 	u64			opadd_log;		/* fail4: every op appended */
 	u64			op2d_raw_log;		/* r458: raw 2D-shaped copy pushes */
 	u64			dmatrace_log;		/* fail4: denied-transfer trace */
@@ -1823,16 +1890,20 @@ struct sema_svc {
 	u64			kick_badpg;		/* r977: kick-family push reads
 						 * that lacked the canonical
 						 * submit-record prefix (wrong
-						 * page; forced the rescue) */
+						 * page; forced the rescue)
+						 */
 	u64			rescue_map_ok;		/* SESSION 148: content-verified
-						 * map-rescue successes (GR + CE) */
+						 * map-rescue successes (GR + CE)
+						 */
 	u64			sem_write_reresolve;	/* writes re-resolved after read-back */
 	u64			pool_alt_applied;	/* pool releases fanned to a
-						 * displaced pin (ISSUE-0002) */
+						 * displaced pin (ISSUE-0002)
+						 */
 	u64			pool_dual_applied;	/* r539: pool releases fanned
 						 * to the secondary candidate page
 						 * (pin/walk disagreement; the
-						 * r538 init-stall class) */
+						 * r538 init-stall class)
+						 */
 	u64			pool_dual_log;		/* r539 fan-out log budget */
 	u64			pool_tracker_log;	/* r1642 tracker-slot budget */
 	u64			pool_vas_log;		/* r1648 all-VAS fan-out budget */
@@ -1842,16 +1913,20 @@ struct sema_svc {
 						 * value in a reused pool page);
 						 * re-seeded from the payload and
 						 * applied instead of skipped as
-						 * stale (ISSUE-0002 r63/r64) */
+						 * stale (ISSUE-0002 r63/r64)
+						 */
 	u64			pool_residue_log;	/* residue diagnostic budget */
 	u64			pushpg_fallback;	/* injected pin rejected by content */
 	u64			gpfifo_skipped;		/* stale entries consumed */
 	u64			gpfifo_rescued;		/* unreadable push made readable
-						 * by the content rescue */
+						 * by the content rescue
+						 */
 	u64			resc_run;		/* pushes pinned by the multi-page
-						 * content rescue run */
+						 * content rescue run
+						 */
 	u64			resc_resync;		/* expectation re-synced down to
-						 * the content watermark */
+						 * the content watermark
+						 */
 	u64			releases_seen;
 	u64			releases_applied;
 	u64			releases_recovered;	/* expected-value fallback */
@@ -1862,25 +1937,32 @@ struct sema_svc {
 	u64			releases_jumped;	/* applied with gap > 1 */
 	u64			releases_faked;		/* skipped-entry fallback */
 	u64			releases_forwarded;	/* exact slot known, not translatable:
-						 * expectation advanced, write queued */
+						 * expectation advanced, write queued
+						 */
 	u64			gpfifo_held;		/* passes an entry was left pending
-						 * for a translation/grace window */
+						 * for a translation/grace window
+						 */
 	u64			gr_nocap_held;		/* m164: GR holds opened for a
 						 * launch push whose decode saw QMD
-						 * words but built no candidate */
+						 * words but built no candidate
+						 */
 	u64			gr_nocap_consumed;	/* m164: no-capture windows that
-						 * expired and consumed the entry */
+						 * expired and consumed the entry
+						 */
 	u64			gr_owed_resolved;	/* r548: unwound deferred launches
 						 * software-completed at hold expiry
-						 * instead of consumed silently */
+						 * instead of consumed silently
+						 */
 	u64			gpfifo_starved;		/* entries consumed without a
-						 * deliverable exact slot */
+						 * deliverable exact slot
+						 */
 	u64			counter_rel_applied;	/* releases to registered counters */
 	u64			counter_rel_dbg;	/* rel-apply diagnostic budget */
 	u64			crel_entry_dbg;	/* C1: rel-apply entry budget, 512/session */
 	u64			counter_noslot_dbg;	/* "no slot registered" budget,
 						 * separate so it cannot hide the
-						 * written/skip lines */
+						 * written/skip lines
+						 */
 	u64			counter_pub_dbg;	/* counter-publish diagnostic budget */
 	u64			counter_pub_calls;	/* publishes that found a registered counter */
 	u64			gr_rel_applied;	/* release writes into the GR counter page */
@@ -2010,43 +2092,56 @@ struct sema_svc {
 	u64			fwd_gr_refused;
 	u32			fwd_gr_nocand_log;	/* SESSION 127: first-N
 						 * request-without-candidate
-						 * witnesses */
+						 * witnesses
+						 */
 	u64			fwd_gr_nordy;	/* SESSION 127: backend-not-
-						 * ready request refusals */
+						 * ready request refusals
+						 */
 	u64			fwd_gr_holdbusy;/* SESSION 127: hold-active
-						 * request busy verdicts */
+						 * request busy verdicts
+						 */
 	u64			fwd_gr_inflight;/* SESSION 127: inflight-bit
-						 * request busy verdicts */
+						 * request busy verdicts
+						 */
 	u32			fwd_gr_enoe_log;/* SESSION 127: first-N fill
-						 * ENOENT page witnesses */
+						 * ENOENT page witnesses
+						 */
 	u64			fwd_gr_enoe_defer;	/* r63: unresolved fill
 						 * page kept under the bounded
-						 * defer cap (launch lottery) */
+						 * defer cap (launch lottery)
+						 */
 	u64			fwd_gr_defer;	/* m150: held for data-arg retry */
 	u64			fwd_gr_dstpend;	/* r541: held for an unexecuted
-						 * device write on a data page */
+						 * device write on a data page
+						 */
 	u32			fwd_gr_dstpend_log;
 	u64			fwd_gr_closed;	/* r583: fail-closed at the defer
-						 * cap (dstpend still live) */
+						 * cap (dstpend still live)
+						 */
 	u32			fwd_gr_closed_log;
 	u64			fwd_gr_argdefer;	/* r543: held for a partial
-						 * argument set (unresolved arg) */
+						 * argument set (unresolved arg)
+						 */
 	u32			fwd_gr_argdefer_log;
 	u64			fwd_gr_argfw;	/* r612: non-degenerate fill
 						 * forwarded at the cap (stalled
-						 * candidates are decoys) */
+						 * candidates are decoys)
+						 */
 	u32			fwd_gr_argfw_log;
 	u64			fwd_gr_cewm;	/* r590: held on the CE ring's
-						 * live submission watermark */
+						 * live submission watermark
+						 */
 	u64			fwd_gr_cewm_cap;	/* r590: watermark still
-						 * backlogged at the defer cap */
+						 * backlogged at the defer cap
+						 */
 	u32			fwd_gr_cewm_log;
 	u64			ce_mutual_skips;	/* r638: watermark
 						 * skipped a channel whose
 						 * head entry is wait-gate
 						 * held (a consumer-side
 						 * mutual citation, not a
-						 * producer backlog) */
+						 * producer backlog)
+						 */
 	u32			ce_mutual_log;
 	u64			fwd_gr_timeout;
 	u64			fwd_gr_fault;
@@ -2073,7 +2168,8 @@ struct sema_svc {
 						 * that reached the hard bound and
 						 * were consumed with the software
 						 * release (proof the bound fires
-						 * instead of a stall) */
+						 * instead of a stall)
+						 */
 
 	/* Distinct stalled VA tracking for rate-limited logging. */
 #define SVC_STALLED_MAX		256
@@ -2182,6 +2278,7 @@ static void svc_setup_demand_record_ex(u64 va, u32 off, u32 len)
 			 */
 			if (len && !svc.setup_demand_len[i]) {
 				svc.setup_demand_off[i] = (u8)off;
+				/* Publish preceding stores before advancing shared index/flag */
 				smp_wmb();
 				svc.setup_demand_len[i] = len;
 			}
@@ -2191,6 +2288,7 @@ static void svc_setup_demand_record_ex(u64 va, u32 off, u32 len)
 		svc.setup_demand_vas[n] = va;
 		svc.setup_demand_off[n] = (u8)off;
 		svc.setup_demand_len[n] = len;
+		/* Publish preceding stores before advancing shared index/flag */
 		smp_wmb();
 		svc.setup_demand_count = n + 1;
 	} else {
@@ -2256,7 +2354,7 @@ static int svc_setup_demand_show(struct seq_file *m, void *v)
 			seq_printf(m, "0x%llx 0x%x %u\n",
 				   (unsigned long long)svc.setup_demand_vas[i] +
 				   svc.setup_demand_off[i],
-				   (unsigned)svc.setup_demand_off[i], dl);
+				   (unsigned int)svc.setup_demand_off[i], dl);
 		else
 			seq_printf(m, "0x%llx\n",
 				   (unsigned long long)svc.setup_demand_vas[i]);
@@ -2384,9 +2482,11 @@ static int svc_read(struct nv_vgpu_device *vgpu, u64 gpa, void *buf, size_t len)
 {
 	int ret;
 
-	/* Fast direct shmem read when guest RAM backing is registered (avoids
+	/*
+	 * Fast direct shmem read when guest RAM backing is registered (avoids
 	 * vfio_dma_rw kthread_use_mm / CR3 TLB flush overhead and QEMU mm lock
-	 * contention). Falls back to vfio_dma_rw otherwise. */
+	 * contention). Falls back to vfio_dma_rw otherwise.
+	 */
 	if (WARN_ON_ONCE(in_atomic()))
 		return -EINVAL;
 	if (!vgpu || atomic_read(&vgpu->vfio_closing) ||
@@ -2773,7 +2873,7 @@ static u32 svc_scrub_ring_cum(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		return s->ring_cum;
 	s->ring_at = jiffies;
 	if (!snap) {
-		snap = kzalloc(SVC_SCRUB_RING_ENTRIES * sizeof(u64), GFP_KERNEL);
+		snap = kcalloc(SVC_SCRUB_RING_ENTRIES, sizeof(u64), GFP_KERNEL);
 		if (!snap)
 			return s->ring_cum;
 		svc_scrub_ring_snap[s - svc_scrubs] = snap;
@@ -3165,7 +3265,7 @@ bool gsp_sema_pool_rank_rel = true;
  * while the host is still holding the page-tree push). 0 restores
  * sema_ce_grace_ms for this class too.
  */
-unsigned gsp_sema_pool_grace_ms = 2000;
+unsigned int gsp_sema_pool_grace_ms = 2000;
 
 /*
  * r27 (CUDA open problem 2): bound for the fresh-CE-channel pool-page
@@ -3179,7 +3279,7 @@ unsigned gsp_sema_pool_grace_ms = 2000;
  * a boot shows the r26a `src=bootcache cur=90 -> val=1` class again.
  */
 bool gsp_sema_pool_firstrel_walk;
-unsigned gsp_sema_pool_firstrel_ms = 8000;
+unsigned int gsp_sema_pool_firstrel_ms = 8000;
 
 /*
  * UVM semaphore-pool slot assignment for a CE channel (sema_pool_slot_model).
@@ -3437,13 +3537,15 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		DECLARE_BITMAP(keep_rel_done, SVC_GPFIFO_MAX_BITS);
 		bool same = ch->valid && ch->vgpu == desc->vgpu &&
 			    ch->h_object == desc->h_object;
-		/* m176: only a same-generation re-registration may inherit the
+		/*
+		 * m176: only a same-generation re-registration may inherit the
 		 * learned write targets. After a session flush the same numeric
 		 * handle belongs to a fresh client whose counter/release slots
 		 * live in a brand-new page; inheriting the dead session's PAs
 		 * made every release land on the old page (and be skipped
 		 * against its stale contents) while the new client polled its
-		 * own slot forever. */
+		 * own slot forever.
+		 */
 		bool same_gen = same && ch->session_gen == svc_sess_gen;
 
 		/*
@@ -3761,14 +3863,16 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 
 			if (!s)
 				goto scrub_done;	/* table full: max guests */
-			pr_info("sema-svc: scrub stash bind vgpu=%px slot=%d h=0x%x entries=%u\n",
+			pr_info("sema-svc: scrub stash bind vgpu=%p slot=%d h=0x%x entries=%u\n",
 				(void *)desc->vgpu, (int)(s - svc_scrubs),
 				desc->h_object, desc->gpfifo_entries);
-			/* Re-seed the counting on a fresh scrubber object or a
+			/*
+			 * Re-seed the counting on a fresh scrubber object or a
 			 * new client session (m176: the counter/submitted state
 			 * is per-session; a recycled scrubber handle after a
 			 * flush must start from the new channel's GPPut, not
-			 * carry the dead session's counts). */
+			 * carry the dead session's counts).
+			 */
 			if (!s->userd_ok ||
 			    s->session_gen != svc_sess_gen ||
 			    s->h_object != desc->h_object ||
@@ -3798,11 +3902,13 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 				s->userd_as);
 		} else if (desc->gpfifo_entries >= 4096 &&
 			   desc->gpfifo_entries != 32768) {
-			/* m112b: a non-32768 channel with >=4096 entries that
+			/*
+			 * m112b: a non-32768 channel with >=4096 entries that
 			 * fails the stash condition (missing VA or USERD PA)
 			 * is a scrubber candidate the service cannot author
 			 * for - log it so a silent no-authoring boot is
-			 * diagnosable. */
+			 * diagnosable.
+			 */
 			pr_info_ratelimited("sema-svc: scrubber-stash MISS h=0x%x entries=%u va=0x%llx userd_pa=0x%llx\n",
 				desc->h_object, desc->gpfifo_entries,
 				desc->gpfifo_va, desc->userd_pa);
@@ -3880,7 +3986,8 @@ static u32 svc_busy_defer_log;	/* C8: GR busy-defer timeout witness */
 static u32 svc_hold_fb_log;	/* C7: hold failure/timeout fallback witness */
 static u32 svc_cand_ovw_log;	/* C9: candidate overwrite witness */
 static u32 svc_gr_push_dump;	/* SESSION 127: bounded capture tail dump
-				 * (sema_dbg only, 4 per boot) */
+				 * (sema_dbg only, 4 per boot)
+				 */
 static u32 svc_inline_recs_log;	/* C10: inline-recs digest witness */
 static u32 svc_gr_await_log __maybe_unused;	/* r351: launch-held-for-trust witness */
 static u32 svc_gr_retry_log;	/* r351: retry-forward/proceed witness */
@@ -4067,7 +4174,7 @@ int gsp_sema_fb_shadow_page_vgpu(struct nv_vgpu_device *vgpu, u64 fb_off,
 	base = vgpu->bars[1].vaddr;
 	shadow_size = svc_fb_shadow_size(vgpu);
 	if (!base || fb_off > shadow_size ||
-	    SEMA_PAGE_SIZE > shadow_size - fb_off)
+	    shadow_size - fb_off < SEMA_PAGE_SIZE)
 		return -ERANGE;
 	pg = vmalloc_to_page(base + fb_off);
 	if (!pg || !pfn_valid(page_to_pfn(pg)))
@@ -4916,7 +5023,8 @@ void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace)
 #define SVC_VIDMEM_VA_BASE	0x200080000ULL
 #define SVC_VIDMEM_VA_LO	0x200000000ULL	/* anything in the window below
 						 * the base is still vidmem, but
-						 * never maps into the buffer */
+						 * never maps into the buffer
+						 */
 
 static int svc_map_lookup(u64 gpu_va, u64 *pa);
 static int svc_op_translate(struct nv_vgpu_device *vgpu, u64 va, u64 *addr,
@@ -5230,8 +5338,10 @@ static int svc_gmmu_walk(struct nv_vgpu_device *vgpu, u64 pdb, u32 entries,
 		if (trace)
 			pr_info("sema-walk:   L%u e=0x%016llx idx=%u\n",
 				level, e, idx);
-		/* A page at a directory level would cover at least 2^38 bytes;
-		 * the driver never maps those, so treat it as a false chain. */
+		/*
+		 * A page at a directory level would cover at least 2^38 bytes;
+		 * the driver never maps those, so treat it as a false chain.
+		 */
 		if (e & 1)
 			return -ENOENT;
 		eap = svc_pde_aperture((e >> 1) & 0x3);
@@ -5353,9 +5463,11 @@ int gsp_sema_service_pdb_scan(u64 va, u64 pa, u32 h_vas, u64 ram_lim)
 			if (ap_in == SVC_APERTURE_FB) {
 				if (!vgpu->bars[1].vaddr)
 					continue;
-				/* full per-type shadow (512 MiB), not the
+				/*
+				 * full per-type shadow (512 MiB), not the
 				 * old 64 MiB cap: the client's vidmem
-				 * allocations reach the top of it. */
+				 * allocations reach the top of it.
+				 */
 				lim = svc_fb_shadow_size(vgpu);
 			} else {
 				if (!ram_lim)
@@ -5402,10 +5514,11 @@ int gsp_sema_service_pdb_scan(u64 va, u64 pa, u32 h_vas, u64 ram_lim)
 			"scanned", ram_lim);
 	return hits ? 0 : -ENOENT;
 }
-EXPORT_SYMBOL_GPL(gsp_sema_service_pdb_scan);
 
-/* r1780 (V34): direct VAS registration for a directory found out-of-band
- * (e.g. by the pdb scan above or an offline walk). "h,pdb,entries,vidmem". */
+/*
+ * r1780 (V34): direct VAS registration for a directory found out-of-band
+ * (e.g. by the pdb scan above or an offline walk). "h,pdb,entries,vidmem".
+ */
 void gsp_sema_service_vas_force(u32 h_vas, u64 pdb, u32 entries, bool vid)
 {
 	struct sema_vaspace_desc d = {
@@ -5420,7 +5533,6 @@ void gsp_sema_service_vas_force(u32 h_vas, u64 pdb, u32 entries, bool vid)
 	pr_info("sema-svc: vas-force h=0x%x pdb=0x%llx entries=%u ap=%d\n",
 		h_vas, pdb, entries ? entries : 4, vid ? 2 : 1);
 }
-EXPORT_SYMBOL_GPL(gsp_sema_service_vas_force);
 
 /*
  * Page directories the driver published (SET_PAGE_DIRECTORY).
@@ -5808,9 +5920,11 @@ static void svc_pd_discover(struct nv_vgpu_device *vgpu)
 	}
 	svc_pd_attempts++;
 
-	/* Guest RAM first, then the emulated vidmem. Page directories are page
+	/*
+	 * Guest RAM first, then the emulated vidmem. Page directories are page
 	 * aligned, and every VA here is below 2^47, so the root entry that
-	 * matters is the first one of the page. */
+	 * matters is the first one of the page.
+	 */
 	for (pass = 0; pass < 2 && !svc_pd_found; pass++) {
 		int ap = pass == 0 ? SVC_APERTURE_SYS : SVC_APERTURE_FB;
 		u64 limit = pass == 0 ? svc_pa_max() : svc_fb_shadow_size(vgpu);
@@ -5979,9 +6093,11 @@ static int svc_walk_discovered(struct nv_vgpu_device *vgpu, u64 va,
 	return rc;
 }
 
-/* Learned translations: a walk costs a handful of guest reads, so cache the
+/*
+ * Learned translations: a walk costs a handful of guest reads, so cache the
  * successes and answer repeats without touching the page tables again. A cache
- * line covers a whole page, so arrays of semaphores in one page all resolve. */
+ * line covers a whole page, so arrays of semaphores in one page all resolve.
+ */
 static inline u32 svc_lat_idx(u64 va, const struct nv_vgpu_device *vgpu)
 {
 	return (u32)(((va >> SEMA_PAGE_SHIFT) ^ ((uintptr_t)vgpu >> 6)) %
@@ -6769,14 +6885,18 @@ static u64 svc_pushalt_hits;	/* push reads served by a displaced pair */
 static u32 svc_pushalt_log;
 /* r707x: per-client push-read attempt witness (pump read site). */
 static u32 svc_rdw_log;
-/* r820: bounded per-session USERD-scan decision witness (svc_chan_userd).
+/*
+ * r820: bounded per-session USERD-scan decision witness (svc_chan_userd).
  * GR channels only and capped: a hot CE channel re-running this every
  * ~16 ms burned the whole budget before the channel under diagnosis ever
  * appeared. Each scan reports its decision, a scan that found nothing
- * reportable logs a sweep summary. */
+ * reportable logs a sweep summary.
+ */
 static u32 svc_userdp_log;
-/* SESSION 153-CONTINUED-44 (r1026): bounded witness for zero-put USERD
- * candidate skips (svc_chan_userd; the screen-pattern false block). */
+/*
+ * SESSION 153-CONTINUED-44 (r1026): bounded witness for zero-put USERD
+ * candidate skips (svc_chan_userd; the screen-pattern false block).
+ */
 static u32 svc_zero_put_skip_log;
 /* r829: bounded witness for the zero-entry holds (bad ring translations). */
 static u32 svc_zero_entry_log;
@@ -7111,8 +7231,10 @@ static int svc_targeted_resolve(struct nv_vgpu_device *vgpu, u64 gpu_va,
 		tr_va = 0;
 		return -ENOENT;
 	}
-	/* Not found yet; the caller treats it as a miss and the next call
-	 * continues the scan from tr_cursor. */
+	/*
+	 * Not found yet; the caller treats it as a miss and the next call
+	 * continues the scan from tr_cursor.
+	 */
 	return -EAGAIN;
 }
 
@@ -7850,8 +7972,10 @@ static void svc_pool_pa_store(struct nv_vgpu_device *vgpu, u64 va, u64 pa,
 	u64 page = va & ~(u64)(SEMA_PAGE_SIZE - 1);
 	u32 i;
 
-	/* UVM tracking-semaphore pool (0x121000000) is always SYSMEM; never
-	 * cache a foreign VIDMEM mapping (e.g. Xorg's display FB). */
+	/*
+	 * UVM tracking-semaphore pool (0x121000000) is always SYSMEM; never
+	 * cache a foreign VIDMEM mapping (e.g. Xorg's display FB).
+	 */
 	if (svc_ap_of(ap) != SVC_APERTURE_SYS)
 		return;
 	/* Never cache an identity translation (see svc_pool_pa_identity). */
@@ -7941,11 +8065,13 @@ static u32 svc_pool_boot_n;
 static u32 svc_pool_boot_next;
 static u32 svc_pool_boot_conflicts;
 static u32 svc_pool_boot_hits;
-/* r539: fresh-secondary window; the flapping sources (the watcher's ~2 s
+/*
+ * r539: fresh-secondary window; the flapping sources (the watcher's ~2 s
  * pool re-inject, the per-resolve walk) re-prove both candidates well inside
  * this, while a page the guest has since freed and reused stops being
  * re-proven and ages out before any write can land on it (the r372
- * stale-page corruption rule). */
+ * stale-page corruption rule).
+ */
 #define SVC_POOL_DUAL_TTL_MS	10000u
 
 static int svc_pool_boot_lookup(u64 va, u64 *pa, int *ap)
@@ -8036,11 +8162,13 @@ static void svc_pool_boot_store(struct nv_vgpu_device *vgpu, u64 va, u64 pa,
 				return;
 			}
 			if (svc_pool_boot[i].pa2_page == pa_page) {
-				/* The previously-secondary page is the
+				/*
+				 * The previously-secondary page is the
 				 * freshest proof: promote it, demote the
 				 * old primary. No conflict line: both
 				 * candidates stay live and both receive
-				 * the fan-out. */
+				 * the fan-out.
+				 */
 				u64 op = svc_pool_boot[i].pa_page;
 				int oap = svc_pool_boot[i].ap;
 				unsigned long oseen = svc_pool_boot[i].seen;
@@ -9045,8 +9173,10 @@ out:
 }
 
 static void svc_pending_add(u64 va, u32 payload, u32 op);
-/* r34x: defined with the pending ring / opdef slots (later in the file);
- * the acquire gate drains/appraises withheld releases before it holds. */
+/*
+ * r34x: defined with the pending ring / opdef slots (later in the file);
+ * the acquire gate drains/appraises withheld releases before it holds.
+ */
 static void svc_apply_pending(struct nv_vgpu_device *vgpu);
 static bool svc_wait_pend_release(u64 va);
 
@@ -9106,10 +9236,12 @@ static void svc_pool_tracker_apply(struct nv_vgpu_device *vgpu, u32 h,
 	if (svc_read_ap(vgpu, addr, svc_ap_of(ap), &back, sizeof(back)) ||
 	    back != val)
 		return;
-	/* The pool page can flap between the RM memdesc and the VAS walk
+	/*
+	 * The pool page can flap between the RM memdesc and the VAS walk
 	 * (r1645: the guest polled the walk page while the boot cache named
 	 * a stale, reused page). Fan the tracker value out to the secondary
-	 * candidate as well, exactly like the decoded release path. */
+	 * candidate as well, exactly like the decoded release path.
+	 */
 	svc_pool_boot_fanout(vgpu, h, tva, val);
 	svc_pool_write_all_vas(vgpu, h, tva, val);
 	if (svc.pool_tracker_log < 64) {
@@ -9816,7 +9948,7 @@ static u32 svc_d2hmap_log;		/* D2H-MAP per-page destination budget */
  * unsatisfiable acquire fails open late, after the dependency's own work
  * would have landed - late-but-correct instead of early-and-wrong).
  */
-unsigned gsp_sema_wait_hold_ms = 4000;
+unsigned int gsp_sema_wait_hold_ms = 4000;
 struct svc_wait_op {
 	u64	va;
 	u32	payload;
@@ -9847,7 +9979,8 @@ static u64 svc_wait_held;
 static u64 svc_wait_pass;
 static u64 svc_wait_giveup;
 static u64 svc_wait_extended;		/* r613: give-up deferred while a
-					 * GR forward is owed */
+					 * GR forward is owed
+					 */
 static u32 svc_wait_ext_log;
 /*
  * r613: episode extension bound while a GR forward is owed. Comfortably
@@ -9891,7 +10024,8 @@ struct svc_wait_hold {
 	u32		idx;	/* r638: GPFIFO entry index this hold owns
 			 * (0xffffffff when unset); the CE stream-order
 			 * watermark uses it to detect a mutual citation
-			 * (a held consumer entry, not a producer backlog) */
+			 * (a held consumer entry, not a producer backlog)
+			 */
 	unsigned long	since;
 };
 #define SVC_WAIT_HOLD_MAX 16
@@ -10203,12 +10337,12 @@ static void svc_rebuild(struct nv_vgpu_device *vgpu)
  * the software CE path (see svc_ce_detile_copy). Default off: with the
  * parameter at 0 the historical linear copy is byte-for-byte unchanged.
  */
-unsigned gsp_phys_verb_detile;
+unsigned int gsp_phys_verb_detile;
 vgsp_dbg_param_named(gsp_phys_verb_detile, gsp_phys_verb_detile, uint, 0644);
 vgsp_dbg_param_desc(gsp_phys_verb_detile,
 	"M1: de-tile guest BL->PITCH CE readback copies in the software CE path (default 0 = historical linear copy)");
 
-unsigned gsp_phys_verb_detile_witness = 1u;
+unsigned int gsp_phys_verb_detile_witness = 1u;
 vgsp_dbg_param_named(gsp_phys_verb_detile_witness, gsp_phys_verb_detile_witness,
 		   uint, 0644);
 vgsp_dbg_param_desc(gsp_phys_verb_detile_witness,
@@ -10221,7 +10355,7 @@ vgsp_dbg_param_desc(gsp_phys_verb_detile_witness,
  * readback copies, then use the smoothest mapping for every later copy.
  * Only meaningful when gsp_phys_verb_detile=1; default 1.
  */
-unsigned gsp_phys_verb_detile_autopick = 1u;
+unsigned int gsp_phys_verb_detile_autopick = 1u;
 vgsp_dbg_param_named(gsp_phys_verb_detile_autopick,
 		   gsp_phys_verb_detile_autopick, uint, 0644);
 vgsp_dbg_param_desc(gsp_phys_verb_detile_autopick,
@@ -10506,23 +10640,10 @@ static void svc_ce_saved_store(const struct svc_push_state *st, u64 h)
 		s->have_remap = 1;
 }
 
-/* Host CUDA bridge (gsp_cuda_bridge.c): launch transport + service hook
- * (prototypes in gsp_cuda_bridge.h; helpers exported to it below). */
-
-/* VA/semaphore helpers exported to gsp_cuda_bridge.c. */
-int gsp_sema_service_va_read(struct nv_vgpu_device *vgpu, u64 va, void *buf,
-			     size_t len);
-int gsp_sema_service_va_write(struct nv_vgpu_device *vgpu, u64 va,
-			      const void *buf, size_t len);
-int gsp_sema_service_va_resolve(struct nv_vgpu_device *vgpu, u64 va, u64 *pa,
-				u32 *ap);
-int gsp_sema_service_va_translate(struct nv_vgpu_device *vgpu, u64 va,
-				  u64 *pa, u32 *ap);
-void gsp_sema_service_va_explain(struct nv_vgpu_device *vgpu, u64 va);
-void gsp_sema_service_trace_window(u32 ms);
-int gsp_sema_service_sem_read(struct nv_vgpu_device *vgpu, u64 va, u32 *val);
-int gsp_sema_service_sem_write(struct nv_vgpu_device *vgpu, u32 h, u64 va,
-			       u32 val);
+/*
+ * Host CUDA bridge (gsp_cuda_bridge.c): launch transport + service hook
+ * (prototypes in gsp_cuda_bridge.h; VA/semaphore helpers in gsp_sema_service.h).
+ */
 
 /* ------------------------------------------------------------------ */
 /* CE execution                                                       */
@@ -10692,9 +10813,11 @@ static bool svc_dst_watched(u64 dst)
 static u64 svc_copy_audit_n;
 static u64 svc_ceaudit_n;
 
-/* COPYAUDIT for a finished fill: log want/done and check the first 16
+/*
+ * COPYAUDIT for a finished fill: log want/done and check the first 16
  * destination bytes against the repeated pattern. The readback uses the
- * accessor matching the aperture the fill wrote through. */
+ * accessor matching the aperture the fill wrote through.
+ */
 static void svc_fill_audit(struct nv_vgpu_device *vgpu, u64 va0, u64 addr,
 			   u32 aperture, size_t total, const u8 *pat, u32 elem)
 {
@@ -10766,7 +10889,7 @@ static void svc_ledger_clear(void);	/* STALLFREE: cap-and-degrade reset */
  *     the target. Pin-backed resolutions are exempt (the guest's own
  *     pagemap is truth - if it says the VA maps the page, obey it).
  */
-unsigned gsp_sema_fill_guard_ms = 800;
+unsigned int gsp_sema_fill_guard_ms = 800;
 bool gsp_sema_fill_guard = true;
 #define SVC_FILL_GUARD_SLOTS	16
 static struct {
@@ -11034,13 +11157,15 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 	}
 
 	if (!phys) {
-		/* Virtual destination: the VA shadow first (its pages stay
+		/*
+		 * Virtual destination: the VA shadow first (its pages stay
 		 * authoritative), then a live pin (the guest's newest
 		 * statement - r372: a re-pinned VA must not be written
 		 * through a stale landing), then the unified landing table
 		 * (the page a previous write of this VA landed on - always
 		 * the authoritative location of the content), then the
-		 * pinned map and the VA->PA map. */
+		 * pinned map and the VA->PA map.
+		 */
 		u64 pa;
 		u32 aper;
 		u32 prov = 0;	/* r384: 1 pin, 2 ledger, 3 walk/scan */
@@ -11065,8 +11190,10 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 		    va0 - SVC_VIDMEM_VA_BASE + total <=
 			    svc_fb_shadow_size(vgpu)) {
 			addr = va0 - SVC_VIDMEM_VA_BASE;
-			/* aperture stays CE_APERTURE_VID: the whole-range
-			 * contiguity block below writes it into the shadow */
+			/*
+			 * aperture stays CE_APERTURE_VID: the whole-range
+			 * contiguity block below writes it into the shadow
+			 */
 			prov = 4;	/* structural window convention */
 			if (svc_lowfill_log < 64) {
 				svc_lowfill_log++;
@@ -11641,8 +11768,10 @@ struct svc_gr_data_win {
 	u64 reloc_base;		/* relocated window base */
 };
 
-/* CONT-87: max program binds carried from a captured window (mirrors
- * SVC_GL_PROG_MAX; defined here because the candidate struct precedes it). */
+/*
+ * CONT-87: max program binds carried from a captured window (mirrors
+ * SVC_GL_PROG_MAX; defined here because the candidate struct precedes it).
+ */
 #define SVC_GR_CAND_PROG_BINDS	8
 struct svc_gr_cand_rec {
 	bool valid;
@@ -11655,7 +11784,8 @@ struct svc_gr_cand_rec {
 	 */
 	bool rel_done;
 	unsigned long captured_jiffies;	/* STALLFREE: capture stamp for the
-					 * GR-STALL waited_ms accounting */
+					 * GR-STALL waited_ms accounting
+					 */
 	u32 h_object;
 	u64 push_va;
 	u32 push_len;
@@ -11686,7 +11816,8 @@ struct svc_gr_cand_rec {
 	u32 stream_rel;		/* stream-relative dword offset of this
 				 * window (0 = the section's first chunk); the
 				 * backend uses it to detect a dropped earlier
-				 * chunk of the same push */
+				 * chunk of the same push
+				 */
 	/*
 	 * eng89n (chunk pump): a multi-chunk admitted window is queued as
 	 * records that must be forwarded in ring order. stream_chunked marks
@@ -11767,8 +11898,10 @@ struct svc_gr_cand_rec {
 static struct svc_gr_cand_rec svc_gr_cand_ring[SVC_GR_CAND_RING];
 static u32 svc_gr_cand_pos;
 #define svc_gr_cand (svc_gr_cand_ring[svc_gr_cand_pos])
-/* eng89n: monotonic FIFO stamp for the chunk pump (never reset; wrap is
- * harmless because only relative order within the live ring matters). */
+/*
+ * eng89n: monotonic FIFO stamp for the chunk pump (never reset; wrap is
+ * harmless because only relative order within the live ring matters).
+ */
 static u64 svc_gr_cand_order;
 
 /*
@@ -12032,8 +12165,10 @@ static void svc_inline_once_store(u64 push_va, u64 hash, u64 dst, u32 bytes);
  */
 static bool svc_grce_dst_newest(u64 dst_va, u32 min_len, u32 *len, u8 *buf,
 				u32 buf_sz);
-/* r1476: newest captured upload whose first word is the given SPH magic
- * (used when a window's own bind-VA upload was never captured). */
+/*
+ * r1476: newest captured upload whose first word is the given SPH magic
+ * (used when a window's own bind-VA upload was never captured).
+ */
 static bool svc_grce_dst_sph(u32 sph_w0, u32 min_len, u32 *len, u8 *buf,
 			     u32 buf_sz);
 
@@ -12121,8 +12256,10 @@ static void svc_gr_cand_capture(struct svc_channel *ch,
 	memset(&svc_gr_cand, 0, sizeof(svc_gr_cand));
 	svc_gr_cand.valid = true;
 	svc_gr_cand.captured_jiffies = jiffies;
-	/* eng89n: a same-launch re-capture keeps its FIFO place and chunk
-	 * admission; a new launch takes the next order stamp. */
+	/*
+	 * eng89n: a same-launch re-capture keeps its FIFO place and chunk
+	 * admission; a new launch takes the next order stamp.
+	 */
 	svc_gr_cand.order = (refresh && keep_order) ?
 		keep_order : ++svc_gr_cand_order;
 	svc_gr_cand.stream_chunked = refresh && keep_chunked;
@@ -12133,8 +12270,10 @@ static void svc_gr_cand_capture(struct svc_channel *ch,
 	svc_gr_cap_hist[svc_gr_cap_hist_pos % SVC_GR_CAP_HIST] = push_va;
 	svc_gr_cap_hist_pos++;
 	svc_gr_cand.push_hash = push_hash;
-	/* r401: the session-wide exactly-once memory (survives ring rotation;
-	 * see svc_gr_seen_lookup). */
+	/*
+	 * r401: the session-wide exactly-once memory (survives ring rotation;
+	 * see svc_gr_seen_lookup).
+	 */
 	svc_gr_seen_store(push_va, svc_gr_cand.push_hash);
 	if (push && push_len >= 4) {
 		u32 total = push_len / 4;
@@ -12344,7 +12483,8 @@ struct svc_gl_sec {
 			 * section - the 3D replay window starts here (r929:
 			 * the prelude before it carries the channel's own
 			 * host-sem/2D ops whose VAs are not mapped in the
-			 * replay channel and FAULT the method walk) */
+			 * replay channel and FAULT the method walk)
+			 */
 	u64 prog_va;	/* SET_PIPELINE_PROGRAM_ADDRESS_A/B(j) upper|lower */
 	/*
 	 * SESSION 153-CONTINUED-11: every SET_PIPELINE_PROGRAM_ADDRESS pair
@@ -14077,7 +14217,8 @@ static void svc_gl_field(u32 addr, u32 count, const u8 *data, u32 dlen)
 		}
 		return;
 	}
-	/* SET_PIPELINE_PROGRAM_ADDRESS_A/B(j), A=upper(7:0), B=lower(31:0).
+	/*
+	 * SET_PIPELINE_PROGRAM_ADDRESS_A/B(j), A=upper(7:0), B=lower(31:0).
 	 * Observed: 0x20020815 (j=1) [00000001 21201b00] -> 0x121201b00.
 	 * SESSION 153-CONTINUED-11: EVERY pair is recorded (the engine
 	 * validates each bound program's SPH at draw time) and the program
@@ -14134,8 +14275,10 @@ static void svc_gl_field(u32 addr, u32 count, const u8 *data, u32 dlen)
 		if (count >= 4)
 			svc_gl_add_ptr(((u64)(v[2] & 0xff) << 32) |
 				       (u64)(v[3] & 0xfffffffc));
-		/* R17: this run names the destination the next 0x1b0
-		 * LAUNCH_DMA/LOAD_INLINE_DATA run writes to. */
+		/*
+		 * R17: this run names the destination the next 0x1b0
+		 * LAUNCH_DMA/LOAD_INLINE_DATA run writes to.
+		 */
 		if (count >= 5) {
 			svc_gl.up_dst = ((u64)(v[2] & 0xff) << 32) |
 					(u64)(v[3] & 0xfffffffc);
@@ -14698,11 +14841,8 @@ static void svc_screen_blit_work_fn(struct work_struct *w)
 		return;
 	}
 	row = kmalloc(svc_screen_blit_spitch, GFP_KERNEL);
-	if (!row) {
-		pr_info("sema-screen-blit: no memory for row (pitch=%u)\n",
-			svc_screen_blit_spitch);
+	if (!row)
 		return;
-	}
 	for (y = 0; y < svc_screen_blit_h; y++) {
 		rc = svc_read(vgpu, svc_screen_blit_gpa + (u64)y *
 			      svc_screen_blit_spitch, row,
@@ -14821,7 +14961,7 @@ MODULE_PARM_DESC(sema_screen_blit,
  * live client's window can be cut to 64/128/256 words to find the first
  * length (or starting method) that schedules and retires.
  */
-static unsigned svc_gl_chunk_words_param;
+static unsigned int svc_gl_chunk_words_param;
 vgsp_dbg_param_named(sema_gl_chunk_words, svc_gl_chunk_words_param, uint, 0644);
 vgsp_dbg_param_desc(sema_gl_chunk_words,
 	"3D stream chunk size in words for the chunked verbatim replay (0 = built-in 384)");
@@ -14837,7 +14977,7 @@ vgsp_dbg_param_desc(sema_gl_chunk_words,
  * carrier wedged the FE and starved the single-inflight GP_GET). Runtime
  * settable for the A/B; 448 keeps the historical chunked path.
  */
-static unsigned svc_gl_win_max_words = 448u;
+static unsigned int svc_gl_win_max_words = 448u;
 vgsp_dbg_param_named(sema_gl_win_max_words, svc_gl_win_max_words, uint, 0644);
 vgsp_dbg_param_desc(sema_gl_win_max_words,
 	"Largest 3D window replayed as one verbatim block (words; 448 = historical cap, clamped 8..2048)");
@@ -14866,7 +15006,7 @@ static inline u32 svc_gl_win_max(void)
  * admitted window in its original order.  Kept as a runner-settable knob
  * so the old ordering remains available for A/B sessions.
  */
-static unsigned svc_gl_stream_inorder;
+static unsigned int svc_gl_stream_inorder;
 vgsp_dbg_param_named(sema_gl_stream_inorder, svc_gl_stream_inorder, uint, 0644);
 vgsp_dbg_param_desc(sema_gl_stream_inorder,
 	"Replay a chunked 3D window strictly in window order (1) instead of draw-slice-first (0, default)");
@@ -14883,12 +15023,12 @@ vgsp_dbg_param_desc(sema_gl_stream_inorder,
  * software-completed by the entry hold, so the frame is lost but the lane
  * survives and the next (draw) push is captured on a clean ring.
  */
-static unsigned svc_gl_chunk_pending_max = 32u;
+static unsigned int svc_gl_chunk_pending_max = 32u;
 vgsp_dbg_param_named(sema_gl_chunk_pending_max, svc_gl_chunk_pending_max,
 		   uint, 0644);
 vgsp_dbg_param_desc(sema_gl_chunk_pending_max,
 	"Drop a new chunked window when this channel already has this many unoffered candidates (0 = legacy 128-slot bound)");
-static unsigned svc_gl_chunk_atomic = 1u;
+static unsigned int svc_gl_chunk_atomic = 1u;
 vgsp_dbg_param_named(sema_gl_chunk_atomic, svc_gl_chunk_atomic, uint, 0644);
 vgsp_dbg_param_desc(sema_gl_chunk_atomic,
 	"Refuse a chunked window unless all its slices fit the candidate ring (default 1; 0 = legacy truncation)");
@@ -14948,8 +15088,10 @@ static u32 svc_gl_chunk_boundary(const u8 *buf, u32 len, u32 start,
 		off = nxt;
 	}
 	if (last == start) {
-		/* One method alone overruns the budget: take what fits so the
-		 * window makes progress instead of wedging. */
+		/*
+		 * One method alone overruns the budget: take what fits so the
+		 * window makes progress instead of wedging.
+		 */
 		last = start + max_words * 4u;
 		if (last > at_off)
 			last = at_off;
@@ -15158,8 +15300,10 @@ static u32 svc_gl_draw_walk(const u32 *win, u32 n, u32 base_word,
 				}
 				continue;
 			}
-			/* eng89r: the write word and its data word, bounded
-			 * 16 per push.  `at`/`run` are window words. */
+			/*
+			 * eng89r: the write word and its data word, bounded
+			 * 16 per push.  `at`/`run` are window words.
+			 */
 			if (log_it && svc_gl_draw_write_log < 16u &&
 			    k + 1u < span) {
 				svc_gl_draw_write_log++;
@@ -15198,8 +15342,10 @@ static void svc_gl_draw_scan(struct svc_channel *ch, const u8 *buf, u32 len,
 		*draw_rel = at;
 		*draw_span = span;
 	} else if (push_words) {
-		/* Not in the admitted window: census the whole push so the
-		 * receipt can say "present but outside [start_off, at_off)". */
+		/*
+		 * Not in the admitted window: census the whole push so the
+		 * receipt can say "present but outside [start_off, at_off)".
+		 */
 		found = svc_gl_draw_walk((const u32 *)buf, push_words, 0,
 					 &at2, &span2, &runs2, log_it, ch,
 					 push_va);
@@ -15478,10 +15624,12 @@ static void svc_gl_stream_chunks(struct svc_channel *ch, const u8 *buf,
 				}
 			}
 			if (have) {
-				/* eng89o: a re-decode must keep the draw slice's
+				/*
+				 * eng89o: a re-decode must keep the draw slice's
 				 * forced-first identity, not just its bytes.
 				 * sema_gl_stream_inorder drops that identity so
-				 * the replay stays in window order. */
+				 * the replay stays in window order.
+				 */
 				if (is_draw) {
 					svc_gr_cand_ring[ri].draw_slice = true;
 					if (!READ_ONCE(svc_gl_stream_inorder))
@@ -15508,13 +15656,17 @@ static void svc_gl_stream_chunks(struct svc_channel *ch, const u8 *buf,
 			}
 			svc_gr_cand_ring[found] = svc_gr_cand;
 			c = &svc_gr_cand_ring[found];
-			/* eng89n: every slice gets the next FIFO stamp so the
-			 * pump replays the window in ring order. */
+			/*
+			 * eng89n: every slice gets the next FIFO stamp so the
+			 * pump replays the window in ring order.
+			 */
 			c->order = ++svc_gr_cand_order;
 			c->stream_chunked = true;
 		} else {
-			/* The base is chunk 0 of the admitted window. Keep the
-			 * capture's order stamp; it is the oldest slice. */
+			/*
+			 * The base is chunk 0 of the admitted window. Keep the
+			 * capture's order stamp; it is the oldest slice.
+			 */
 			c->stream_chunked = true;
 			if (!c->order)
 				c->order = ++svc_gr_cand_order;
@@ -15543,8 +15695,10 @@ static void svc_gl_stream_chunks(struct svc_channel *ch, const u8 *buf,
 		cur = end;
 	}
 	if (n) {
-		/* eng89n: remember the window so the entry-consume tail can
-		 * free a base the request path left unoffered. */
+		/*
+		 * eng89n: remember the window so the entry-consume tail can
+		 * free a base the request path left unoffered.
+		 */
 		svc_gr_chunk_win_note(svc_gr_cand.push_va, ch->h_object);
 		pr_info("sema-gl: 3D stream chunked h=0x%x push=0x%llx window=%u words -> %u chunk(s) (verbatim replay in ring order; method-aligned)\n",
 			ch->h_object, svc_gr_cand.push_va,
@@ -15620,9 +15774,11 @@ static bool svc_gl_chunk_has_draw_ia(const u32 *win, u32 n)
 
 		if ((op <= 3u || op == 5u) && cnt && r + 1u + cnt <= n)
 			span = 1u + cnt;
-		/* eng89r: interior methods again (see svc_gl_draw_walk).
+		/*
+		 * eng89r: interior methods again (see svc_gl_draw_walk).
 		 * eng89s: the real draw is CALL(0) (0x3800, op 4 IMMD) with
-		 * 0x3960/0x39c8/0x39d0 as the slot 44/57/58 secondaries. */
+		 * 0x3960/0x39c8/0x39d0 as the slot 44/57/58 secondaries.
+		 */
 		for (k = 0; k < span; k++) {
 			if (k && !incr)
 				break;
@@ -15653,8 +15809,10 @@ static void svc_gl_chunk_launch_note(const struct svc_gr_cand_rec *c)
 	n = c->stream_n;
 	total = c->push_len / 4u;
 	base = total > c->push_n ? total - c->push_n : 0;
-	/* eng89o: the chunker's forced draw slice is authoritative; the scan
-	 * remains the fallback for captures that were not re-sliced. */
+	/*
+	 * eng89o: the chunker's forced draw slice is authoritative; the scan
+	 * remains the fallback for captures that were not re-sliced.
+	 */
 	if (c->draw_slice)
 		draw = 1;
 	else if (n && off >= base && off - base + n <= c->push_n &&
@@ -16729,6 +16887,7 @@ static void svc_gl_rt_note(const u8 *buf, u32 len, u64 h, u64 push)
 	if (nval) {
 		WRITE_ONCE(svc_gl_rtp_push, push);
 		WRITE_ONCE(svc_gl_rtp_chan, h);
+		/* Publish preceding stores before advancing shared index/flag */
 		smp_wmb();
 		WRITE_ONCE(svc_gl_rtp_mask, READ_ONCE(svc_gl_rtp_mask) | 1u);
 		if (gsp_sema_dbg) {
@@ -17553,18 +17712,22 @@ static void svc_gl_flush(struct nv_vgpu_device *vgpu,
 				kick_va = svc_gl.kick_notify_va;
 				if (!kick_va && svc_kick_family(ch))
 					kick_va = ch->notify2d_va;
-				/* CONT.411 (task 3): a NOTIFY with no per-push
+				/*
+				 * CONT.411 (task 3): a NOTIFY with no per-push
 				 * target falls back to the completion slot this
 				 * channel proved earlier, so the poll target is
 				 * never left unwritten just because SET_NOTIFY
-				 * was carried by an earlier push. */
+				 * was carried by an earlier push.
+				 */
 				if (!kick_va && svc_gl.kick_notify_seen)
 					kick_va = svc_compl_slot_va_of(
 						ch->h_object);
-				/* CONT.411 (task 3): name the completion slot
+				/*
+				 * CONT.411 (task 3): name the completion slot
 				 * this section resolves to before the exec so
 				 * the witness distinguishes "no slot" from
-				 * "slot write failed". */
+				 * "slot write failed".
+				 */
 				svc_gl_watch_note(ch, kick_va ?
 						  "kick-try" : "kick-noslot",
 						  push_va, len, at_off,
@@ -17574,8 +17737,10 @@ static void svc_gl_flush(struct nv_vgpu_device *vgpu,
 				    svc_kick_notify_exec(vgpu, ch, kick_va,
 							 svc_gl.kick_notify_val,
 							 push_va)) {
-					/* authored once; a replay pass must not
-					 * re-author an unchanged member. */
+					/*
+					 * authored once; a replay pass must not
+					 * re-author an unchanged member.
+					 */
 					svc_gl.kick_notify_seen = false;
 					svc_gl.kick_notify_va = 0;
 					svc_gl_watch_note(ch, "kick-done",
@@ -17810,8 +17975,10 @@ static void svc_gl_flush(struct nv_vgpu_device *vgpu,
 		memcpy(blob, svc_gl_prog, blob_n);
 		blob_src = "prog-hex";
 	} else if (svc_gl.prog_va) {
-		/* r165: a pure clear (clear_admit) binds no program; never
-		 * read VA 0. The verbatim 3D replay bypasses this blob. */
+		/*
+		 * r165: a pure clear (clear_admit) binds no program; never
+		 * read VA 0. The verbatim 3D replay bypasses this blob.
+		 */
 		blob_rc = svc_read_va_trusted(vgpu, svc_gl.prog_va, blob,
 					      sizeof(blob));
 		if (!blob_rc) {
@@ -18267,8 +18434,10 @@ static void svc_gl_flush(struct nv_vgpu_device *vgpu,
 		svc_gl_hold_store(ch->h_object, svc_gl.prog_va,
 				  svc_gl.param_va, svc_gl.param_size,
 				  svc_gl.rel_va, svc_gl.rel_payload);
-	/* R16 bounded witness: what the synthesized QMD now schedules and
-	 * where the code bytes came from. */
+	/*
+	 * R16 bounded witness: what the synthesized QMD now schedules and
+	 * where the code bytes came from.
+	 */
 	if (gsp_sema_dbg && svc_gl_prog_log < 8) {
 		svc_gl_prog_log++;
 		pr_info("sema-gl: M3 sched w12=%u w13=%u w14=%u w18=0x%08x w19=0x%08x w20=0x%08x w29=0x%08x w31=0x%08x w5=0x%08x\n",
@@ -18519,9 +18688,11 @@ static void svc_gl_flush(struct nv_vgpu_device *vgpu,
 		 * bound to size).
 		 */
 		if (op_src[0] == 'd' && !gl_draw_admit) {
-			/* eng25: bounded witness when a beef draw-synth
+			/*
+			 * eng25: bounded witness when a beef draw-synth
 			 * window is refused - its last colour-target bind
-			 * is not a usable C597 RT (see the clause above). */
+			 * is not a usable C597 RT (see the clause above).
+			 */
 			if (svc_gl_mark_log < 64) {
 				svc_gl_mark_log++;
 				/*
@@ -18692,10 +18863,12 @@ static void svc_gl_flush(struct nv_vgpu_device *vgpu,
 			 */
 			if (op == 5u && ad == 0x3810u && cnt >= 5u && !w1 &&
 			    !w2) {
-				/* r154: remember the base per macro stream so
+				/*
+				 * r154: remember the base per macro stream so
 				 * the coverage receipt reads the position
 				 * attribute's own stream, not the first
-				 * candidate (end/base) in payload order. */
+				 * candidate (end/base) in payload order.
+				 */
 				u32 vs = w0 & 7u;
 
 				vbase_stream[vs] = ((u64)(w3 & 0xffu) << 32) |
@@ -19552,7 +19725,7 @@ static u64 svc_surf_store_gen;
 static unsigned long svc_surf_hold_at;
 static u32 svc_surf_hold_log;
 static bool svc_surf_store_hold;   /* r21: opt-in experimental ordering hold (see receipt note) */
-static unsigned svc_surf_store_hold_ms = 20000;
+static unsigned int svc_surf_store_hold_ms = 20000;
 vgsp_dbg_param_named(sema_gl_readback_hold, svc_surf_store_hold, bool, 0644);
 vgsp_dbg_param_desc(sema_gl_readback_hold,
 	"r21: opt-in experimental hold of a captured-surface CE readback (and its release) until a launch targeting the surface has retired with a changed page, bounded by sema_gl_readback_hold_ms (default 0; enabled for the ordering A/B)");
@@ -19587,10 +19760,12 @@ vgsp_dbg_param_desc(sema_gl_readback_hold_ms,
  */
 #define SVC_RB_SNAP_MAX_PAGES	1024u
 #define SVC_RB_COPIES		8u
-/* The readback fence pair lives in the driver's low semaphore arena
+/*
+ * The readback fence pair lives in the driver's low semaphore arena
  * (measured 0x4180440/0x4180460 and 0x41a0440/0x41a0460). Unrelated
  * low releases (0x4238xxx kernel trackers) must not re-write the
- * staging pages (one resolved a stale low VA to vidmem 0xa00000). */
+ * staging pages (one resolved a stale low VA to vidmem 0xa00000).
+ */
 #define SVC_RB_REL_LO		0x4100000ULL
 #define SVC_RB_REL_HI		0x4200000ULL
 struct svc_rb_copy {
@@ -19650,7 +19825,7 @@ static DEFINE_MUTEX(svc_rb_mtx);
 static unsigned long svc_rb_next_store;
 static u32 svc_rb_log;
 static u32 svc_rb_replay_log;
-static unsigned svc_rb_win_ms = 12000;
+static unsigned int svc_rb_win_ms = 12000;
 static bool svc_rb_on;
 vgsp_dbg_param_named(sema_gl_readback_pin, svc_rb_on, bool, 0644);
 vgsp_dbg_param_desc(sema_gl_readback_pin,
@@ -21050,7 +21225,7 @@ static int svc_copy_1d(struct nv_vgpu_device *vgpu, u64 dst, u64 src, size_t tot
 		} else {
 			svc_read(vgpu, dst, db, sizeof(db));
 		}
-		pr_info("sema-bigcopy: dst_va=0x%llx -> pa=0x%llx ap=%u prov=%u shadow=%u | src_va=0x%llx -> pa=0x%llx ap=%u prov=%u shadow=%u | bytes=%zu vbase=%px\n",
+		pr_info("sema-bigcopy: dst_va=0x%llx -> pa=0x%llx ap=%u prov=%u shadow=%u | src_va=0x%llx -> pa=0x%llx ap=%u prov=%u shadow=%u | bytes=%zu vbase=%p\n",
 			dst_orig, dst, dst_aperture, dst_prov, dst_shadow,
 			src_orig, src, src_aperture, src_prov, src_shadow,
 			total, (void *)vgpu->bars[1].vaddr);
@@ -22109,14 +22284,18 @@ write_landing:
 	return 0;
 }
 
-/* defined below (svc_handle_map_add); the CE decode path drains the queued
+/*
+ * defined below (svc_handle_map_add); the CE decode path drains the queued
  * scanner injections before resolving copy operands, exactly like the GR
- * path's m143 drain. */
+ * path's m143 drain.
+ */
 static void svc_handle_map_add(void);
 
-/* Execute a decoded operation list (fills and copies). `ops_done` (may be
+/*
+ * Execute a decoded operation list (fills and copies). `ops_done` (may be
  * NULL) is the per-entry bitmap of ops that already ran for the entry's
- * identity; `ops_base` is the sequence number of ops[0] within the entry. */
+ * identity; `ops_base` is the sequence number of ops[0] within the entry.
+ */
 
 /*
  * r34x: evaluate a C56F SEM_EXECUTE acquire against the semaphore word.
@@ -22573,8 +22752,10 @@ static void svc_run_ops(struct nv_vgpu_device *vgpu, struct svc_memset_op *ops,
 			svc_wait_held++;
 			svc_wait_hold_h = ch_h;
 			svc_wait_hold_idx = entry_idx;
-			/* r638: record the held entry for the CE watermark's
-			 * mutual-cycle check. */
+			/*
+			 * r638: record the held entry for the CE watermark's
+			 * mutual-cycle check.
+			 */
 			if (gh)
 				gh->idx = entry_idx;
 			svc.op_tr_pending = 1;
@@ -22707,8 +22888,10 @@ svc_wait_done:
 			svc.memsets_done++;
 			/* r507a: a success re-arms the failure window. */
 			svc_opfail_clear(m->dst);
-			/* r541: the device page's writer has run; lift the
-			 * launch-ordering guard for it. */
+			/*
+			 * r541: the device page's writer has run; lift the
+			 * launch-ordering guard for it.
+			 */
 			svc_dstpend_clear(m->dst);
 		} else if (rc == -ENOENT) {
 			/*
@@ -23155,10 +23338,12 @@ static bool svc_fb_push_rescue(struct nv_vgpu_device *vgpu, u32 h_object,
 		if (!svc_method_stream_plausible(base + off, pre))
 			continue;
 		if (!svc_fb_push_window_ok(base + off, len)) {
-			/* r20: a prefix-plausible page that fails the
+			/*
+			 * r20: a prefix-plausible page that fails the
 			 * full gate is the signature of a stale/other
 			 * image; count it so a failed serve is
-			 * diagnosable. */
+			 * diagnosable.
+			 */
 			svc_fb_plaus_n++;
 			if (!svc_fb_plaus_first)
 				svc_fb_plaus_first = off;
@@ -23208,11 +23393,13 @@ static bool svc_fb_push_rescue(struct nv_vgpu_device *vgpu, u32 h_object,
 					ok = svc_fb_push_image_ok(base + o,
 								  len);
 				else
-					/* r20: a general push image (the
+					/*
+					 * r20: a general push image (the
 					 * zero-read inline-data/batch
 					 * class) needs the same strict
 					 * method-stream gate, not the
-					 * draw-state lead. */
+					 * draw-state lead.
+					 */
 					ok = gsp_sema_pb_serve &&
 					     len >= 512u &&
 					     svc_method_stream_plausible(base + o,
@@ -23289,10 +23476,12 @@ static unsigned long svc_put_log_at[SVC_MAX_CHANNELS];
  */
 static u32 svc_userd_dbg;
 static u32 svc_userd_dbg_ch[SVC_MAX_CHANNELS];
-/* SESSION 134: per-CE-channel budget of the first-submission ring captures
+/*
+ * SESSION 134: per-CE-channel budget of the first-submission ring captures
  * (see svc_ce_firstsub_capture) and the start of an unlatched CE channel's
  * completion hold (see svc_ce_hold_ms). Session state; reset by
- * svc_session_flush. */
+ * svc_session_flush.
+ */
 static u32 svc_ce_firstsub_n[SVC_MAX_CHANNELS];
 static unsigned long svc_ce_hold_since[SVC_MAX_CHANNELS];
 /*
@@ -23562,10 +23751,12 @@ static int svc_rescue_push_page(struct nv_vgpu_device *vgpu,
 				struct svc_channel *ch, u64 entry_va,
 				u32 entry_len);
 
-/* GR per-channel completion counters: one 16-byte-strided u32 slot per GR
+/*
+ * GR per-channel completion counters: one 16-byte-strided u32 slot per GR
  * channel in a client semaphore page. Releases to this range must be written
  * through the injected-pin-backed exact slot, never through the general
- * content-scanned VA map (which holds stale translations for it). */
+ * content-scanned VA map (which holds stale translations for it).
+ */
 #define SVC_COUNTER_VA_LO	0x204000000ULL
 #define SVC_COUNTER_VA_HI	0x204100000ULL
 
@@ -24267,7 +24458,8 @@ static struct {
 	u64 pa_page;
 	u32 ap;		/* aperture of pa_page: the fb/kick channels'
 			 * counter pages resolve to vidmem (SVC_APERTURE_FB),
-			 * not guest RAM */
+			 * not guest RAM
+			 */
 	/*
 	 * SESSION 153-CONTINUED-38: the VAS the page was derived for. The
 	 * counter VA window (0x20400fXXX) is a fixed per-client layout, so
@@ -24378,8 +24570,10 @@ static int svc_counter_derive(struct nv_vgpu_device *vgpu, u64 va, u64 *pa_out,
 				page, src, pa, ap);
 		}
 	}
-	/* Read the slot before trusting the mapping: an unreadable page is
-	 * not registered, so the caller keeps the "slot pending" fallback. */
+	/*
+	 * Read the slot before trusting the mapping: an unreadable page is
+	 * not registered, so the caller keeps the "slot pending" fallback.
+	 */
 	if (svc_read_ap(vgpu, pa, ap, &probe, sizeof(probe)))
 		return -EIO;
 	if (fresh && svc_cnt_der_n < SVC_CNT_DER_MAX) {
@@ -25515,11 +25709,13 @@ static u64 svc_pass_hash;	/* r391f: this decode pass's push content hash */
  * (VA,len) once-only guard so a re-read of the same push shape does not
  * flood.
  */
-unsigned gsp_sema_push_raw;
-unsigned gsp_sema_push_raw_small;
-/* r21: CE/engine-channel pushes were excluded from the verbatim dump; the
+unsigned int gsp_sema_push_raw;
+unsigned int gsp_sema_push_raw_small;
+/*
+ * r21: CE/engine-channel pushes were excluded from the verbatim dump; the
  * readback copy's release group and operand methods live in exactly those
- * small pushes. Opt-in, bounded by the same small-push budget. */
+ * small pushes. Opt-in, bounded by the same small-push budget.
+ */
 static bool gsp_sema_push_raw_ce;
 vgsp_dbg_param_named(sema_push_raw_ce, gsp_sema_push_raw_ce, bool, 0644);
 vgsp_dbg_param_desc(sema_push_raw_ce,
@@ -26405,9 +26601,11 @@ static void svc_gl_cb_upload_scan(struct nv_vgpu_device *vgpu, u32 h_object,
 					svc_gl_cb_sel_a = w;
 					break;
 				case 0x2384u:
-					/* SELECTOR_B = ADDRESS_UPPER: high
+					/*
+					 * SELECTOR_B = ADDRESS_UPPER: high
 					 * dword of the cb address (see the
-					 * IMMD branch above). */
+					 * IMMD branch above).
+					 */
 					svc_gl_cb_sel_bc =
 						(svc_gl_cb_sel_bc &
 						 0xffffffffULL) |
@@ -26673,9 +26871,11 @@ static bool svc_gl_cb_read_page(struct nv_vgpu_device *vgpu, u64 va, u8 *buf,
 
 static void svc_gl_cb_copy(struct nv_vgpu_device *vgpu, u32 h_object)
 {
-	/* Static: 4 KB is too much for the kernel stack; this runs on the
+	/*
+	 * Static: 4 KB is too much for the kernel stack; this runs on the
 	 * single service thread (same reason as the static arrays in
-	 * svc_gl_flush and svc_decode_stream). */
+	 * svc_gl_flush and svc_decode_stream).
+	 */
 	static u8 buf[SEMA_PAGE_SIZE];
 	u64 src_va = 0, pa = 0, hpa = 0;
 	u32 ap = 0, val, hash;
@@ -26847,8 +27047,10 @@ static void svc_gl_cb_copy(struct nv_vgpu_device *vgpu, u32 h_object)
 		goto have;
 	}
 	if (!rc) {
-		/* An FB resolution is only valid for content the guest CPU
-		 * writes through the aperture; use it but flag it. */
+		/*
+		 * An FB resolution is only valid for content the guest CPU
+		 * writes through the aperture; use it but flag it.
+		 */
 		if (!svc_read_ap(vgpu, pa, ap, buf, sizeof(buf))) {
 			ssrc = 4;
 			src = "resolve-fb";
@@ -27811,8 +28013,10 @@ vgsp_dbg_param_desc(sema_mme_prelude_from_sweep,
  */
 static u64 svc_mme_sa_present;
 static u32 svc_mme_sa_entry[64];
-/* r121 SA-LOCKOUT: the client's own last-wins entries (host rewrites do not
- * touch these; see gsp_sema_mme_sa_client_get). */
+/*
+ * r121 SA-LOCKOUT: the client's own last-wins entries (host rewrites do not
+ * touch these; see gsp_sema_mme_sa_client_get).
+ */
 static u64 svc_mme_sa_client_present;
 static u32 svc_mme_sa_client_entry[64];
 static u32 svc_mme_sa_log;
@@ -28094,13 +28298,17 @@ static void svc_mme_prelude_capture(const u8 *buf, u32 len, u64 push_va,
 				memcpy(&sv, buf + off + 4u + 4u * k, 4);
 				memcpy(&ev, buf + off + 8u + 4u * k, 4);
 				svc_mme_sa_record(sv, ev);
-				/* the pointer follows the pair (see the
-				 * 0x120 data-port case below). */
+				/*
+				 * the pointer follows the pair (see the
+				 * 0x120 data-port case below).
+				 */
 				svc_mme_sa_ptr = sv + 1u;
 			}
 		} else if (addr == 0x11cu && cnt == 1u && span > 1u) {
-			/* pointer-only write (LOAD_MME_START_ADDRESS_RAM_
-			 * POINTER <- slot) */
+			/*
+			 * pointer-only write (LOAD_MME_START_ADDRESS_RAM_
+			 * POINTER <- slot)
+			 */
 			u32 sv;
 
 			memcpy(&sv, buf + off + 4u, 4);
@@ -28786,9 +28994,11 @@ int gsp_sema_surf_clean_restore(u64 va, u64 npages)
 			((const u32 *)before)[0], ((const u32 *)before)[1],
 			((const u32 *)cur)[0], ((const u32 *)cur)[1]);
 	}
-	/* Keep the baseline armed: a later client context can upload the
+	/*
+	 * Keep the baseline armed: a later client context can upload the
 	 * code heap again; the content gate only fires on the code
-	 * signature, never on raster pixels. */
+	 * signature, never on raster pixels.
+	 */
 	mutex_unlock(&svc_surf_clean_mtx);
 	return (int)changed;
 }
@@ -28955,9 +29165,11 @@ static void svc_surf_prelude_capture(struct nv_vgpu_device *vgpu,
 		svc_surf_pre_sig = sig;
 		svc_surf_pre_va = va;
 		WRITE_ONCE(svc_surf_pre_npages, (u32)npages);
-		/* r1483/r1506: remember which client VAS this bind's surface
+		/*
+		 * r1483/r1506: remember which client VAS this bind's surface
 		 * belongs to (see svc_surf_pre_hvas): its page tables are the
-		 * only authority for the surface's pages. */
+		 * only authority for the surface's pages.
+		 */
 		WRITE_ONCE(svc_surf_pre_hvas, h_vaspace);
 		WRITE_ONCE(svc_surf_pre_gen, svc_surf_pre_gen + 1);
 		if (svc_surf_pre_log < 8) {
@@ -29246,7 +29458,7 @@ struct svc_twod_state {
 #define SVC_TWOD_STATES	4
 static struct svc_twod_state svc_twod_tab[SVC_TWOD_STATES];
 
-unsigned gsp_sema_twod = 1;
+unsigned int gsp_sema_twod = 1;
 vgsp_dbg_param_named(sema_twod, gsp_sema_twod, uint, 0644);
 vgsp_dbg_param_desc(sema_twod,
 	"Execute FERMI_TWOD (0x902d) fills on subchannel 3 (default 1)");
@@ -29865,9 +30077,11 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 {
 	struct svc_push_state st;
 	u32 ce_src_blk_size = 0, ce_src_width = 0, ce_src_height = 0;
-	/* r166 Phase F: did THIS push open a GL section? Used to gate the
+	/*
+	 * r166 Phase F: did THIS push open a GL section? Used to gate the
 	 * zero-head release-push census (a push that never opened a section
-	 * and carries a release is the glburn clear candidate). */
+	 * and carries a release is the glburn clear candidate).
+	 */
 	bool gl_opened = false;
 
 	/* r391f: the inline-write once-only key needs the push's identity. */
@@ -29875,8 +30089,10 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 	/* r169 GB: decode identity for the engine-ordered release stash. */
 	svc_ro_dec_seq++;
 	svc_ro_ctx = SVC_RO_VIA_NONE;
-	/* SESSION 149 R17 (M4): per-pass reset of the standalone 0x180/0x1b0
-	 * upload pair (the tracker pairs one run with its successor). */
+	/*
+	 * SESSION 149 R17 (M4): per-pass reset of the standalone 0x180/0x1b0
+	 * upload pair (the tracker pairs one run with its successor).
+	 */
 	svc_gl_spot_dst = 0;
 	svc_gl_spot_bytes = 0;
 
@@ -29917,10 +30133,12 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 	u32 ops_runs = 0;
 	u32 ops_seq = 0;	/* ops appended this pass (sequence numbers) */
 	u32 off = 0;
-	/* SESSION 153-CONTINUED-10: draw-window tracker. First method of
+	/*
+	 * SESSION 153-CONTINUED-10: draw-window tracker. First method of
 	 * the current C597 run on the attached subchannel after the last
 	 * foreign-subchannel (2D/present) run; see the BEGIN recognizer
-	 * below. Per pass, like the rest of the decode state. */
+	 * below. Per pass, like the rest of the decode state.
+	 */
 	u32 gl_win_start = 0;
 
 	/* m164: fresh CLASS-2 QMD witness for this decode pass. */
@@ -29975,13 +30193,17 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 	if (ch)
 		svc_scratch18_watch(buf, len, push_va, ch->h_object);
 
-	/* r1515: apply the client's C597 constant-buffer upload (0x2390
-	 * runs) into the fixed-CB image before this pass's launch. */
+	/*
+	 * r1515: apply the client's C597 constant-buffer upload (0x2390
+	 * runs) into the fixed-CB image before this pass's launch.
+	 */
 	if (ch)
 		svc_gl_cb_upload_scan(vgpu, ch->h_object, buf, len, push_va);
 
-	/* r1475: feed the client's real fixed-CB page into the forced MME
-	 * seed page before this pass's launch (beef GL channels only). */
+	/*
+	 * r1475: feed the client's real fixed-CB page into the forced MME
+	 * seed page before this pass's launch (beef GL channels only).
+	 */
 	if (ch)
 		svc_gl_cb_copy(vgpu, ch->h_object);
 
@@ -30656,8 +30878,10 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 					allow_ops || trusted, push_va);
 
 		if (op == 4 || op == 7) {
-			/* Header-only methods (immediate data in the header
-			 * for op 4; end-of-push segment for op 7). */
+			/*
+			 * Header-only methods (immediate data in the header
+			 * for op 4; end-of-push segment for op 7).
+			 */
 			off += 4;
 			continue;
 		}
@@ -30770,14 +30994,16 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 							    READ_ONCE(
 							    svc_gl_vs_base[vk]));
 				}
-				/* SESSION 153-CONTINUED-10: the bind is sticky -
+				/*
+				 * SESSION 153-CONTINUED-10: the bind is sticky -
 				 * remember it so the class-space recognizer
 				 * (BEGIN 0x1618, below) accepts this channel's
 				 * later per-push-CONTENT pushes that carry no
 				 * SET_OBJECT of their own.
 				 * SESSION 153-CONTINUED-13: per-channel table -
 				 * a foreign channel's periodic C597 bind must
-				 * not steal this channel's attachment. */
+				 * not steal this channel's attachment.
+				 */
 				svc_gl_att_note(ch->h_object, subch);
 				/*
 				 * SESSION 153: witness every C597 section open
@@ -30797,12 +31023,14 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 					svc_gl_flush(vgpu, ch, &st, buf,
 						     len, push_va, trusted,
 						     replay, off);
-				/* A different class bound over the attached
+				/*
+				 * A different class bound over the attached
 				 * subchannel replaces the C597 bind: drop the
 				 * attachment so the class-space recognizer
 				 * cannot misread methods of the new class.
 				 * SESSION 153-CONTINUED-13: clears only this
-				 * channel's entry. */
+				 * channel's entry.
+				 */
 				svc_gl_att_clear(ch->h_object, subch);
 			}
 		} else if (gsp_sema_gl_xlate && svc_gl.seen &&
@@ -31181,7 +31409,8 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				ch->ddx_cache_va = va;
 				ch->ddx_cache_payload = payload;
 				ch->ddx_cache_valid = true;
-				/* SESSION 149 R14: keep the last VALID release
+				/*
+				 * SESSION 149 R14: keep the last VALID release
 				 * decoded on this channel for the GL section
 				 * synthesizer (the 24 B release pushes bracket
 				 * the large GL launch push in ring order).
@@ -31197,8 +31426,10 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				st.have_rel = 1;
 				svc_rel_va_seen = va;
 				svc_rel_count++;
-				/* The push's work always runs; see the
-				 * REPORT_SEM comment below. */
+				/*
+				 * The push's work always runs; see the
+				 * REPORT_SEM comment below.
+				 */
 				if (allow_ops && n_ops && !gsp_sema_skip_ops) {
 					svc_run_ops(vgpu, ops, n_ops, ch->h_object,
 						    ops_done, ops_seq - n_ops,
@@ -31206,8 +31437,10 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 					svc.ring_ops++;
 					ops_runs++;
 				}
-				/* r566: a held entry's unexecuted device-dst
-				 * copies must be visible to the launch guard. */
+				/*
+				 * r566: a held entry's unexecuted device-dst
+				 * copies must be visible to the launch guard.
+				 */
 				if (svc.op_tr_pending)
 					svc_dstpend_note_ops(ops, n_ops,
 							     ops_seq - n_ops,
@@ -31470,9 +31703,11 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 					svc.pushes_seen++;
 					st.rel_va = va;
 					st.rel_payload = st.rs_payload;
-					/* X-DMA tracker fix: cache the
+					/*
+					 * X-DMA tracker fix: cache the
 					 * validated REPORT_SEM release for the
-					 * head-decode mode-2 diagnostic. */
+					 * head-decode mode-2 diagnostic.
+					 */
 					ch->ddx_cache_va = va;
 					ch->ddx_cache_payload = st.rs_payload;
 					ch->ddx_cache_valid = true;
@@ -31944,9 +32179,11 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 			 * line=0`). Same batched-run fix as r458 did for
 			 * LINE_LENGTH_IN/LINE_COUNT at 0x418.
 			 */
-			/* Preserve full 32-bit signed pitch (e.g. -5120 = 0xffffec00
+			/*
+			 * Preserve full 32-bit signed pitch (e.g. -5120 = 0xffffec00
 			 * for bottom-up GL readbacks); masking to 24 bits turned
-			 * negative pitches into +16 MiB strides. */
+			 * negative pitches into +16 MiB strides.
+			 */
 			st.pitch_in = v0;
 			st.have_pitch_in = 1;
 			if (count >= 2) {
@@ -32152,8 +32389,10 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 					st.line_length, st.have_out, st.have_in,
 					st.have_remap, st.have_sem, n_ops);
 			}
-			/* Diagnostic: full operand state in the post-completion
-			 * window (or for high device VAs), bounded. */
+			/*
+			 * Diagnostic: full operand state in the post-completion
+			 * window (or for high device VAs), bounded.
+			 */
 			if (svc.op_trace_log < (gsp_sema_dbg ? 32768 : 2048) && ch->h_object &&
 			    (time_before(jiffies, svc.op_trace_until) ||
 			     st.offset_out >= SVC_VAS_FLOOR ||
@@ -32305,8 +32544,10 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 					m->inline_src = NULL;
 					m->type = 0;
 					m->dst = st.offset_out;
-					/* SESSION 153 CONT.25: blocklinear
-					 * destination strip position. */
+					/*
+					 * SESSION 153 CONT.25: blocklinear
+					 * destination strip position.
+					 */
 					if (st.have_dst_origin) {
 						s32 dp = (st.have_pitch_out &&
 							  st.pitch_out) ?
@@ -32396,8 +32637,10 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 						m->count = st.line_length;
 					} else if (m->elem > 1 &&
 						   st.line_length % m->elem) {
-						/* not pattern-divisible: exact
-						 * byte count wins */
+						/*
+						 * not pattern-divisible: exact
+						 * byte count wins
+						 */
 						m->elem = 1;
 						m->count = st.line_length;
 					} else {
@@ -32576,9 +32819,11 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 							st.pitch_in,
 							m->dst, m->src,
 							(u32)m->bytes, dma);
-						/* %*phN caps at 64 bytes;
+						/*
+						 * %*phN caps at 64 bytes;
 						 * print the push whole in
-						 * 64-byte halves. */
+						 * 64-byte halves.
+						 */
 						pr_info("sema-op2d-raw: raw[0] %*phN\n",
 							dl > 64 ? 64 : dl,
 							buf);
@@ -32960,9 +33205,11 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 			if (n_ops != n_ops_before) {
 				struct svc_memset_op *lm = &ops[n_ops - 1];
 
-				/* r611: this channel carries transfer work
+				/*
+				 * r611: this channel carries transfer work
 				 * (see ever_ops) - the stream-order
-				 * watermark's scope. */
+				 * watermark's scope.
+				 */
 				ch->ever_ops = true;
 
 				/*
@@ -33095,7 +33342,7 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 						DMA_DST_TYPE_PHYSICAL(dma),
 						DMA_SRC_TYPE_PHYSICAL(dma),
 						st.line_length, st.offset_out,
-						st.have_out, 						st.offset_in,
+						st.have_out, st.offset_in,
 						st.have_in, st.have_remap);
 				}
 			}
@@ -33156,10 +33403,12 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				      sem_va < SEMA_VA_LO))) {
 					int rrc2;
 
-					/* X-DMA tracker fix: cache only the
+					/*
+					 * X-DMA tracker fix: cache only the
 					 * validated release (a missing
 					 * semaphore word would cache a
-					 * fabricated target). */
+					 * fabricated target).
+					 */
 					ch->ddx_cache_va = sem_va;
 					ch->ddx_cache_payload = st.sem_payload;
 					ch->ddx_cache_valid = true;
@@ -33810,12 +34059,14 @@ struct svc_pending_release {
 			 * never matches its per-channel entries (matmul
 			 * r322: pool-rel cand resolved at decode (rrc=0,
 			 * h=channel) while svc_apply_pending with h=0
-			 * starved forever and hung the client). */
+			 * starved forever and hung the client).
+			 */
 	u32 vas;	/* r22: the live decoding VAS at add time; a
 			 * low-aperture copy fence is mapped only by the
 			 * channel's own page tables (the shared chain
 			 * learns it seconds late - measured after the
-			 * driver's wait expired). */
+			 * driver's wait expired).
+			 */
 	/*
 	 * Resolution attempts that found no translation for this VA.
 	 * Telemetry for ISSUE-0001: a pending release that keeps failing to
@@ -33908,8 +34159,10 @@ static void svc_pending_add(u64 va, u32 payload, u32 op)
  * exist; drop them instead of resolving them against the next session.
  */
 static void svc_gr_diag_reset(void);	/* m150: defined with the fill diag */
-/* r604: defined next to the per-VA defer tables; clears both on session end
- * (they are keyed by push VA alone and the UVM pool reuses those VAs). */
+/*
+ * r604: defined next to the per-VA defer tables; clears both on session end
+ * (they are keyed by push VA alone and the UVM pool reuses those VAs).
+ */
 static void svc_gr_defer_reset(void);
 
 static void svc_session_flush(void)
@@ -34214,8 +34467,7 @@ static void svc_session_flush(void)
 	svc_inline_once_next = 0;
 	memset(svc_grce_dst_ring, 0, sizeof(svc_grce_dst_ring));
 	for (i = 0; i < SVC_VAS_SLOTS; i++) {
-		if (svc_vas[i].data)
-			kfree(svc_vas[i].data);
+		kfree(svc_vas[i].data);
 		svc_vas[i].data = NULL;
 		svc_vas[i].va_page = 0;
 	}
@@ -34266,8 +34518,10 @@ static void svc_session_flush(void)
 	 */
 	WRITE_ONCE(svc_gl_rtp_mask, 0u);
 	WRITE_ONCE(svc_gl_rtp_chan, 0u);
-	/* m176: re-arm the opdef diagnostic budget (it was never per-session,
-	 * so a late client's strand could be silent). */
+	/*
+	 * m176: re-arm the opdef diagnostic budget (it was never per-session,
+	 * so a late client's strand could be silent).
+	 */
 	svc_opdef_log = 0;
 	/* One-cycle diag budgets (C2/C3/C7/C8/C9/C10) are per-session too. */
 	svc_relx_log = 0;
@@ -34285,8 +34539,10 @@ static void svc_session_flush(void)
 	 */
 	memset(svc_gr_seen, 0, sizeof(svc_gr_seen));
 	svc_gr_seen_stale = 0;
-	/* m176: new session generation - channels and scrubbers re-stamp on
-	 * registration and never inherit per-session learned state. */
+	/*
+	 * m176: new session generation - channels and scrubbers re-stamp on
+	 * registration and never inherit per-session learned state.
+	 */
 	svc_sess_gen++;
 	pr_info("sema-svc: session flush (all channels closed): discovery state reset for the next client (gen %u)\n",
 		svc_sess_gen);
@@ -35137,8 +35393,10 @@ static void svc_apply_mapped(struct nv_vgpu_device *vgpu)
 	if (scanned)
 		return;
 
-	/* Bootstrap: walk the map in bounded windows until push pages are
-	 * learned. */
+	/*
+	 * Bootstrap: walk the map in bounded windows until push pages are
+	 * learned.
+	 */
 	map_n = READ_ONCE(svc.map_n);
 	if (!map_n)
 		return;
@@ -35593,10 +35851,12 @@ static int svc_push_page_heal(struct nv_vgpu_device *vgpu,
 	int wap = SVC_APERTURE_SYS;
 	static u32 heal_log;
 
-	/* 1. The ledger: the launch-page chain's landing authority. A page a
+	/*
+	 * 1. The ledger: the launch-page chain's landing authority. A page a
 	 *    host write or an earlier launch resolution landed on is the
 	 *    page the client's own chain agreed about - the read chain does
-	 *    not consult it at all. */
+	 * not consult it at all.
+	 */
 	if (!svc_ledger_lookup(page_va, &lpa, &lap) &&
 	    (lpa & ~(u64)(SEMA_PAGE_SIZE - 1)) != cur_page) {
 		u32 map_ap = svc_ap_of((int)lap);
@@ -35622,8 +35882,10 @@ static int svc_push_page_heal(struct nv_vgpu_device *vgpu,
 		}
 	}
 
-	/* 2. A FRESH walk, bypassing the learned cache: the guest may have
-	 *    remapped the VA after the lat entry was written. */
+	/*
+	 * 2. A FRESH walk, bypassing the learned cache: the guest may have
+	 * remapped the VA after the lat entry was written.
+	 */
 	if (svc_walk_vaspaces(vgpu, page_va, &wpa, &wap) == 0 &&
 	    wpa != 0 && (wpa & ~(u64)(SEMA_PAGE_SIZE - 1)) != cur_page) {
 		u32 map_ap = svc_ap_of(wap);
@@ -35772,8 +36034,10 @@ static int svc_push_page_heal(struct nv_vgpu_device *vgpu,
 			return 0;
 		}
 	}
-	/* Nothing better: restore the zero state exactly (the caller's read
-	 * filled p with zeros and must see zeros back). */
+	/*
+	 * Nothing better: restore the zero state exactly (the caller's read
+	 * filled p with zeros and must see zeros back).
+	 */
 	memset(p, 0, chunk);
 	return -ENOENT;
 }
@@ -36077,8 +36341,10 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 				untrusted = true;
 				break;
 			default:
-				/* learned cache / discovered map / page
-				 * directories / targeted rm_mem resolve */
+				/*
+				 * learned cache / discovered map / page
+				 * directories / targeted rm_mem resolve
+				 */
 				trusted_rc = svc_lookup_trusted(vgpu, va,
 								&pa, &ap);
 				if (trusted_rc)
@@ -36229,21 +36495,23 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 							pr_info("sema-pushzero: h=0x%x va=0x%llx len=%u src=%u pa=0x%llx promo pa=0x%llx rescued=1\n",
 								ch->h_object,
 								(unsigned long long)va,
-								(unsigned)len,
+								(unsigned int)len,
 								src,
 								(unsigned long long)pa,
 								(unsigned long long)ppa);
 						}
 					} else {
-						/* promo page unusable: put the
-						 * zero state back exactly. */
+						/*
+						 * promo page unusable: put the
+						 * zero state back exactly.
+						 */
 						memset(p, 0, chunk);
 						if (!rrc && pushzero_log < 1024) {
 							pushzero_log++;
 							pr_info("sema-pushzero: h=0x%x va=0x%llx len=%u src=%u pa=0x%llx promo pa=0x%llx rescued=0 (promo content zero)\n",
 								ch->h_object,
 								(unsigned long long)va,
-								(unsigned)len,
+								(unsigned int)len,
 								src,
 								(unsigned long long)pa,
 								(unsigned long long)ppa);
@@ -36254,7 +36522,7 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 					pr_info("sema-pushzero: h=0x%x va=0x%llx len=%u src=%u pa=0x%llx rescued=0 (no distinct promo booking)\n",
 						ch->h_object,
 						(unsigned long long)va,
-						(unsigned)len, src,
+						(unsigned int)len, src,
 						(unsigned long long)pa);
 				}
 			}
@@ -36285,8 +36553,10 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 					svc_read_last_src = 10;
 					svc_read_last_pa = hpa;
 				}
-				/* Not healed: the original (zero) source and
-				 * its label stay; nothing was adopted. */
+				/*
+				 * Not healed: the original (zero) source and
+				 * its label stay; nothing was adopted.
+				 */
 			}
 			/*
 			 * r20: the client's own bytes, served from the
@@ -36468,8 +36738,8 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 			pr_info("sema-putail: h=0x%x va=0x%llx len=%zu tail%s all-zero src=%u sub=%u -> retry (partial %s CE push)\n",
 				ch->h_object, start_va, total_len,
 				total_len >= 4100u ? "64" : "24",
-				(unsigned)svc_read_last_src,
-				(unsigned)svc_trust_src,
+				(unsigned int)svc_read_last_src,
+				(unsigned int)svc_trust_src,
 				pool_multi && total_len < 4100u ?
 				"page-crossing" : "multi-page");
 		}
@@ -36515,8 +36785,10 @@ static int svc_userd_override_set(const char *val, const struct kernel_param *kp
 		return -EINVAL;
 	}
 	*comma = '\0';
-	h = (u32)simple_strtoul(buf, NULL, 0);
-	pa = simple_strtoull(comma + 1, NULL, 0);
+	if (kstrtou32(buf, 0, &h) || kstrtou64(comma + 1, 0, &pa)) {
+		kfree(buf);
+		return -EINVAL;
+	}
 	kfree(buf);
 	if (!h || !pa)
 		return -EINVAL;
@@ -36940,8 +37212,10 @@ static bool svc_fb_userd_pristine_scan(struct nv_vgpu_device *vgpu,
 		if (!hp || hp > ch->gpfifo_entries)
 			continue;
 		memcpy(&hg, base + off + SVC_USERD_GP_GET, 4);
-		/* Only a posed kick (get < put) - an idle/stale block stays
-		 * with its owner. */
+		/*
+		 * Only a posed kick (get < put) - an idle/stale block stays
+		 * with its owner.
+		 */
 		if (hg >= hp)
 			continue;
 		if (memchr_inv(base + off, 0, SVC_USERD_GP_GET) ||
@@ -40314,8 +40588,8 @@ static int svc_chan_userd(struct nv_vgpu_device *vgpu, struct svc_channel *ch,
 	    (ch->gr_ram_userd_passes < svc_gr_ram_pass_budget() ||
 	     ch->gr_ram_userd_watch_n ||
 	     ((ch->h_object >= 0xbfef0000u &&
-       ch->h_object <= 0xbfef00ffu) &&
-      ch->gr_ram_userd_kick_sweeps < 64) ||
+ch->h_object <= 0xbfef00ffu) &&
+ch->gr_ram_userd_kick_sweeps < 64) ||
 	     /*
 	      * CONT.462: the DDX family re-probe is ALWAYS allowed (clause
 	      * iii): its generations churn blocks every 11-24 s, so a
@@ -40339,8 +40613,10 @@ static int svc_chan_userd(struct nv_vgpu_device *vgpu, struct svc_channel *ch,
 			ch->userd_as = parked ? ch->gr_ram_userd_park_as :
 					SVC_APERTURE_SYS;
 			ch->userd_ok = true;
-			/* r1653: decode the skipped first entries for the
-			 * class2d kick arm before the walk seed below. */
+			/*
+			 * r1653: decode the skipped first entries for the
+			 * class2d kick arm before the walk seed below.
+			 */
 			svc_kick_capture_arm(vgpu, ch, ring_pa, ring_ap,
 					     uput);
 			/*
@@ -40537,12 +40813,14 @@ ce_fb_scan:
 
 				memcpy(&hp, base + off + SVC_USERD_GP_PUT, 4);
 				memcpy(&hg, base + off + SVC_USERD_GP_GET, 4);
-				/* CONT-38: large GR kernel rings may carry an
+				/*
+				 * CONT-38: large GR kernel rings may carry an
 				 * uninitialised GPU-owned GP_GET; the PUT alone
 				 * gates there (see svc_userd_probe_ex). r1659:
 				 * CE control pages also carry a GPU-owned GET,
 				 * but bound it to one ring so a garbage pair
-				 * (r1660: put=2880 get=188746560) cannot pass. */
+				 * (r1660: put=2880 get=188746560) cannot pass.
+				 */
 				if (!hp || hp > ch->gpfifo_entries)
 					continue;
 				/*
@@ -40604,8 +40882,10 @@ ce_fb_scan:
 					}
 					continue;
 				}
-				/* Validate: every claimed entry decodes to a
-				 * pushbuffer VA in the ring's window. */
+				/*
+				 * Validate: every claimed entry decodes to a
+				 * pushbuffer VA in the ring's window.
+				 */
 				for (k = 0; k < hp && k < 64; k++) {
 					u8 e[8];
 					u64 eva;
@@ -40647,8 +40927,10 @@ ce_fb_scan:
 					if (rdrc) {
 						ok = false;
 						rck = (int)k;
-						/* -1: read failure rc; else the
-						 * window check below. */
+						/*
+						 * -1: read failure rc; else the
+						 * window check below.
+						 */
 						rkva = (u64)rdrc;
 						break;
 					}
@@ -40716,8 +40998,10 @@ ce_fb_scan:
 						       ch->gpfifo_entries))
 						newest_ok = true;
 				}
-				/* r1659: a CE control page must account
-				 * for the slot the client is waiting on. */
+				/*
+				 * r1659: a CE control page must account
+				 * for the slot the client is waiting on.
+				 */
 				/*
 				 * r77 (RING-EMPTY): so must a GR page. The
 				 * loop above only samples the first 64 slots,
@@ -40952,8 +41236,10 @@ ce_fb_scan:
 #define SVC_NOTIFY_TOKEN_SLOT	1	/* NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN */
 /* P6c C3: the status the RC notifier carries for a channel error. */
 #define SVC_NOTIFY_ERROR_STATUS	0xffffu
-/* Hard cap on how long a delivered fault notifier is protected from the
- * pump's completion clear before the normal path resumes. */
+/*
+ * Hard cap on how long a delivered fault notifier is protected from the
+ * pump's completion clear before the normal path resumes.
+ */
 #define SVC_NOTIFIER_ERR_HOLD	(2 * HZ)
 
 /*
@@ -41737,7 +42023,7 @@ static noinline bool svc_ro_slot_hold(struct nv_vgpu_device *vgpu, u64 page)
 		s->armed_at = jiffies;
 		return true;
 	}
-	if (jiffies == s->armed_at)
+	if (time_before_eq(jiffies, s->armed_at))
 		return true;
 	owed = svc_ro_page_busy(vgpu, page);
 	lag = svc_ro_page_lag(vgpu, page);
@@ -41838,8 +42124,10 @@ static void svc_notify_complete(struct nv_vgpu_device *vgpu,
 		}
 	}
 
-	/* Both the error slot (0) and the work-submit-token slot (1) must read
-	 * as completed; the client polls one of them per submission. */
+	/*
+	 * Both the error slot (0) and the work-submit-token slot (1) must read
+	 * as completed; the client polls one of them per submission.
+	 */
 	for (slot = 0; slot <= SVC_NOTIFY_TOKEN_SLOT && !busy; slot++) {
 		u64 pa = base + slot * SVC_NOTIFY_SIZE;
 
@@ -41932,8 +42220,10 @@ static void svc_notify_complete(struct nv_vgpu_device *vgpu,
 		 */
 		gsp_rm_post_channel_event(vgpu, ch->h_object);
 
-		/* Keep the completion visible to clients that start waiting
-		 * after the event fired. */
+		/*
+		 * Keep the completion visible to clients that start waiting
+		 * after the event fired.
+		 */
 		svc.post_hint_until = jiffies + msecs_to_jiffies(SVC_POST_HINT_MS);
 	}
 }
@@ -42580,8 +42870,10 @@ static bool svc_gr_content_pin(struct nv_vgpu_device *vgpu, u32 rank,
 	svc_pin_store(push_va, push_pa, SVC_APERTURE_SYS);
 	svc_lat_store(push_va, push_pa, SVC_APERTURE_SYS);
 	svc_mark_hot(push_pa);
-	/* m177c: a content-verified UVM-space pair - feed the ring-space
-	 * directory discovery (counter pages resolve through it). */
+	/*
+	 * m177c: a content-verified UVM-space pair - feed the ring-space
+	 * directory discovery (counter pages resolve through it).
+	 */
 	svc_pd_ring_note(push_va, push_pa);
 	if (ring_ap == SVC_APERTURE_FB)
 		pr_info("sema-chan: content-discovered GR ring rank=%u va=0x%llx -> fb 0x%llx (entry0 va=0x%llx len=%u; push pa=0x%llx; userd rc=%d put=%u get=%u)\n",
@@ -42738,7 +43030,7 @@ static void svc_gr_content_discover(struct nv_vgpu_device *vgpu)
 		svc_gr_content_passes = 0;
 		svc_gr_content_cooldown = jiffies + SVC_GR_CONTENT_COOLDOWN;
 		pr_info_ratelimited("sema-chan: GR content discovery epoch full (%u passes); cooling down %lus, then re-arming while rings are missing\n",
-				    (unsigned)SVC_GR_CONTENT_PASS_MAX,
+				    (unsigned int)SVC_GR_CONTENT_PASS_MAX,
 				    (unsigned long)(SVC_GR_CONTENT_COOLDOWN / HZ));
 		return;
 	}
@@ -42921,7 +43213,7 @@ bool gsp_sema_counter_derive = true;
  * channels appear; without the grace the first entries are consumed before
  * the pin lands and the releases they carry are lost.
  */
-unsigned gsp_sema_gr_grace_ms = 8000;
+unsigned int gsp_sema_gr_grace_ms = 8000;
 
 /*
  * GRFIX FIX1b (r213): absolute per-LAUNCH bound (ms) for the data-stalled
@@ -42934,7 +43226,7 @@ unsigned gsp_sema_gr_grace_ms = 8000;
  * passes, svc_gr_request proceeds with the launch exactly as the
  * pre-8b058884 path did (forward best-effort - never block the guest).
  */
-unsigned gsp_phys_gr_hold_max_ms = 3000;
+unsigned int gsp_phys_gr_hold_max_ms = 3000;
 
 /*
  * GRFIX FIX1e (r215): master gate for the GR fill hold on dropped operand
@@ -42948,7 +43240,7 @@ unsigned gsp_phys_gr_hold_max_ms = 3000;
  * When set to 1 the page-count hold + absolute bound apply on the fill
  * path too.
  */
-unsigned gsp_phys_gr_fill_hold;	/* default 0: log-only, never hold */
+unsigned int gsp_phys_gr_fill_hold;	/* default 0: log-only, never hold */
 
 /*
  * r346: trace GMMU walks for unresolved high-VA operands (the arg-miss
@@ -42956,7 +43248,7 @@ unsigned gsp_phys_gr_fill_hold;	/* default 0: log-only, never hold */
  * nonzero, those walks print the per-level entries (L0..L2, PD0 halves)
  * so a failing VA shows exactly where the walk dies.
  */
-unsigned gsp_sema_walk_trace;
+unsigned int gsp_sema_walk_trace;
 
 /*
  * F1-b: GR release-word authorship gate (default 1). While a forwarded GR
@@ -42980,7 +43272,7 @@ bool gsp_sema_gr_swrel_gate = true;
  * silently and the client's launch never ran (streams2 second vadd: 56
  * consumes / 2 captures on one channel; the client read zeros).
  */
-unsigned gsp_sema_gr_nocap_hold_ms = 6000;
+unsigned int gsp_sema_gr_nocap_hold_ms = 6000;
 
 /*
  * m165 (D-F2a): when set (default), a pool release is only deferred by the
@@ -43033,7 +43325,7 @@ bool gsp_sema_wait_gate = 1;
  * with the walk translation (the historical behavior; the walk of a
  * just-built client table is fresh), logged loudly.
  */
-unsigned gsp_sema_copy_dst_guard_ms = 3000;
+unsigned int gsp_sema_copy_dst_guard_ms = 3000;
 
 /*
  * r609: the m169 first-touch window is per PAGE, but the stale-table risk it
@@ -43059,7 +43351,7 @@ unsigned gsp_sema_copy_dst_guard_ms = 3000;
  * so a recycled handle can never inherit the previous client's ageing
  * (the r604 lifetime lesson). 0 disables (= per-page windows, pre-r609).
  */
-unsigned gsp_sema_copy_dst_age_ms = 3000;
+unsigned int gsp_sema_copy_dst_age_ms = 3000;
 #define SVC_DST_AGE_SLOTS	16
 static u32 svc_dst_age_ch[SVC_DST_AGE_SLOTS];
 static unsigned long svc_dst_age_j[SVC_DST_AGE_SLOTS];
@@ -43141,7 +43433,7 @@ bool gsp_sema_read_order_guard;
  * each D2H's resolved source PA with the booter's OUT-PAGE-WIT copy-out PA
  * for the same device VA. 0 disables the lines.
  */
-unsigned gsp_sema_bigcopy_log_max = 24;
+unsigned int gsp_sema_bigcopy_log_max = 24;
 #define SVC_DST_GUARD_SLOTS	16
 struct svc_dst_guard {
 	u64		va_page;
@@ -43281,10 +43573,10 @@ bool gsp_sema_winfill;
 bool gsp_sema_skip_ops;
 
 /* Executed-op log cap (see header). */
-unsigned gsp_sema_ops_log = 8;
+unsigned int gsp_sema_ops_log = 8;
 
 /* Data-path watch: copy size whose first bytes are logged (0 = off). */
-unsigned gsp_sema_copy_watch;
+unsigned int gsp_sema_copy_watch;
 
 /*
  * Data-path watch: 8-byte value matched against a copy's first source and
@@ -43312,7 +43604,7 @@ u64 gsp_sema_copy_dst2;
  * write the next chunk's data over a finished one), so the hold is the only
  * chance the work has.
  */
-unsigned gsp_sema_ce_grace_ms = 25000;
+unsigned int gsp_sema_ce_grace_ms = 25000;
 
 /*
  * Bounded work-before-release hold (ms) for an unreadable CE entry. The
@@ -43323,7 +43615,7 @@ unsigned gsp_sema_ce_grace_ms = 25000;
  * reset by replay/rescue paths (the noclaim9 livelock lesson); when it
  * passes the entry is consumed exactly as before. 0 disables the hold.
  */
-unsigned gsp_sema_push_hold_ms = 2500;
+unsigned int gsp_sema_push_hold_ms = 2500;
 
 /*
  * SESSION 153-CONTINUED-54: GR setup-push hold.
@@ -43350,7 +43642,7 @@ unsigned gsp_sema_push_hold_ms = 2500;
  * (e.g. sema_gr_setup_hold_ms=20000) once the guest content resolver covers
  * those VA families.
  */
-unsigned gsp_sema_gr_setup_hold_ms;
+unsigned int gsp_sema_gr_setup_hold_ms;
 
 /*
  * SESSION 155 CONT 8: per-boot draw-window hold deadline for the same
@@ -43499,7 +43791,7 @@ static void svc_gr_setup_hold_arm(struct svc_channel *ch, u64 va, u32 idx,
 		 * the client; 0 still disables the hold (demand rows remain).
 		 */
 		if (gsp_sema_gr_setup_hold_ms) {
-			unsigned hold_ms = min_t(unsigned,
+			unsigned int hold_ms = min_t(unsigned int,
 						 READ_ONCE(gsp_sema_gr_setup_hold_ms),
 						 2000u);
 
@@ -45466,9 +45758,11 @@ static void svc_chan_vas_candidate_promote(struct nv_vgpu_device *vgpu,
 							   : SVC_APERTURE_SYS,
 				    &wpa, &wap, false);
 		if (wrc) {
-			/* CONT.400 diag: why the beef ring walk misses.
+			/*
+			 * CONT.400 diag: why the beef ring walk misses.
 			 * r1773: budgeted (2 s) - unbudgeted this printed
-			 * 100+/s during the GZDoom V_Init stall. */
+			 * 100+/s during the GZDoom V_Init stall.
+			 */
 			if ((ch->h_object & 0xfffff000u) == 0xbeef0000u &&
 			    time_after(jiffies, svc_vaspromote_diag_at)) {
 				svc_vaspromote_diag_at = jiffies +
@@ -45512,7 +45806,7 @@ static void svc_chan_vas_candidate_promote(struct nv_vgpu_device *vgpu,
 		 * stored directory differs (avoid clearing svc.lat/log spam).
 		 */
 		if (beef) {
-			unsigned nsame = 0;
+			unsigned int nsame = 0;
 			bool reg_log = false;
 			int j;
 
@@ -46082,8 +46376,10 @@ static void svc_gr_ring_autopin(struct nv_vgpu_device *vgpu,
 					ch->userd_as = svc_ap_of(pin_ap);
 					ch->userd_ok = true;
 				}
-				/* V38: large ring needs the generic resolver
-				 * (declared USERD or RAM scan), not slot data. */
+				/*
+				 * V38: large ring needs the generic resolver
+				 * (declared USERD or RAM scan), not slot data.
+				 */
 				svc_gr_ring_base = base;
 				if (svc_ap_of(pin_ap) == SVC_APERTURE_FB)
 					svc_fb_claim_add(ch->h_object, pin_pa,
@@ -46373,8 +46669,10 @@ static void svc_gr_ring_autopin(struct nv_vgpu_device *vgpu,
 				hva = ((u64)(h1 & 0xff) << 32) |
 				      (u64)(h0 & 0xfffffffc);
 				hlen = ((h1 >> 10) & 0x1fffff) << 2;
-				/* r1780 (V33): accept the low-aperture
-				 * direct-GL family too (see pass 1). */
+				/*
+				 * r1780 (V33): accept the low-aperture
+				 * direct-GL family too (see pass 1).
+				 */
 				if (!hva || hlen < 4 || hlen > 0x100000)
 					continue;
 				if (!((hva >= SEMA_VA_LO &&
@@ -46518,10 +46816,12 @@ static void svc_gr_ring_autopin(struct nv_vgpu_device *vgpu,
 			ch->h_object, ch->gr_index, pa, e0, e1, va, len,
 			ch->userd_pa, cap, w1, w2, prc, p2, g2);
 
-		/* One-shot content scan of the emulated VRAM for a GPFIFO
+		/*
+		 * One-shot content scan of the emulated VRAM for a GPFIFO
 		 * entry0-shaped word (1 MB aligned push VA, sane length). The
 		 * client's ring allocation offset varies per boot; the scan
-		 * names the real location for the fix. */
+		 * names the real location for the fix.
+		 */
 		if (gsp_sema_dbg && vgpu->bars[1].vaddr && svc_fb_shadow_size(vgpu) &&
 		    !svc_fbs_scan_done) {
 			u64 lim = min_t(u64, svc_fb_shadow_size(vgpu), 0x20000000ULL);
@@ -46678,8 +46978,10 @@ skip_shadow_scan:
 			svc_vas_candidates_verify(vgpu, ch->gpfifo_va,
 						  hit_pa);
 			svc_xvas_pdb_discover(vgpu, ch->gpfifo_va, hit_pa);
-			/* r1780 (V37): pin the pushes NOW, while the
-			 * verified directory incarnation is still live. */
+			/*
+			 * r1780 (V37): pin the pushes NOW, while the
+			 * verified directory incarnation is still live.
+			 */
 			svc_pin_ring_pushes(vgpu, ch, hit_pa,
 					    SVC_APERTURE_SYS);
 			/*
@@ -47024,8 +47326,10 @@ static void svc_pb_pair(struct nv_vgpu_device *vgpu, struct svc_channel *ch)
 	}
 	svc_pb[hit_i].va = va;
 	set_bit(ch->ce_index, svc_pb_done);
-	/* m177c: the base page was content-read (svc_chan_entry0) - a
-	 * verified UVM-space sample for the ring-space directory. */
+	/*
+	 * m177c: the base page was content-read (svc_chan_entry0) - a
+	 * verified UVM-space sample for the ring-space directory.
+	 */
 	svc_pd_ring_note(va, hit_pa);
 
 	/*
@@ -47977,7 +48281,7 @@ static void svc_init_expected_payload(struct nv_vgpu_device *vgpu,
  * hold would only park the guest past its own init deadline. Every other
  * entry keeps the historical CE grace (its decode or work can still land).
  */
-static unsigned svc_ce_grace_ms_eff(const struct svc_channel *ch)
+static unsigned int svc_ce_grace_ms_eff(const struct svc_channel *ch)
 {
 	if (ch && ch->vgpu && ch->vgpu->is_wddm_guest)
 		return 200;
@@ -48255,8 +48559,10 @@ static bool svc_fake_release(struct nv_vgpu_device *vgpu, struct svc_channel *ch
 				if (svc_pool_sem_va(pool_va)) {
 					svc_pool_pa_store(vgpu, pool_va, spa,
 							  svc_ap_of(sap));
-					/* r539: reach the secondary candidate
-					 * page too (pin/walk disagreement). */
+					/*
+					 * r539: reach the secondary candidate
+					 * page too (pin/walk disagreement).
+					 */
 					svc_pool_boot_fanout(vgpu,
 							     ch->h_object,
 							     pool_va, nv);
@@ -48894,7 +49200,8 @@ struct svc_fwd_req {
 	u32 gr_h_object;
 	u32 gr_dropped;		/* GRFIX: pages the fill's last pass could not
 				 * resolve (0 = launch fully resolved); read
-				 * by the absolute-bound expiry log */
+				 * by the absolute-bound expiry log
+				 */
 	bool gr_arg_partial;	/* r543: an ARGUMENT pointer resolved 0
 				 * pages while other arguments resolved - the
 				 * launch would run with a stale/zero operand
@@ -48902,7 +49209,8 @@ struct svc_fwd_req {
 				 * 0x80000000, engine fetch OK, wrote 0,
 				 * client read zeros). The request path holds
 				 * such a launch once per push VA through the
-				 * bounded busy-defer retry. */
+				 * bounded busy-defer retry.
+				 */
 	u64 gr_push_va;
 	u32 gr_push_len;
 	u32 gr_push_n;
@@ -48917,9 +49225,12 @@ struct svc_fwd_req {
 	u32 gr_stream_off;
 	u32 gr_stream_n;
 	u32 gr_stream_rel;	/* stream-relative dword offset of this
-				 * window (0 = the section's first chunk) */
-	/* eng89n: preserve the chunk lane's FIFO identity across a MISS-RETRY
-	 * re-arm (see svc_gr_cand_rec.order / stream_chunked). */
+				 * window (0 = the section's first chunk)
+				 */
+	/*
+	 * eng89n: preserve the chunk lane's FIFO identity across a MISS-RETRY
+	 * re-arm (see svc_gr_cand_rec.order / stream_chunked).
+	 */
 	bool gr_stream_chunked;
 	/* r169 GB: the window's client release is engine-owned (rel_order). */
 	bool gr_rel_order;
@@ -49419,8 +49730,10 @@ static bool svc_gr_missre_arm(const struct svc_fwd_rel *rel, u8 nrel)
 		}
 	}
 	if (!c) {
-		/* No consumed history either: report and clear the episode so
-		 * no later success edge can declare a false convergence. */
+		/*
+		 * No consumed history either: report and clear the episode so
+		 * no later success edge can declare a false convergence.
+		 */
 		svc_gr_missre_exp_n++;
 		if (svc_gr_missre_log < 96) {
 			svc_gr_missre_log++;
@@ -49473,7 +49786,7 @@ static bool svc_gr_missre_arm(const struct svc_fwd_rel *rel, u8 nrel)
 		svc_gr_missre_log++;
 		pr_info("vgsp-gr: MISS-RETRY re-arm push=0x%llx h=0x%x slot=%u window=%u nrel=%u arm=%llu (candidate kept unoffered; retry tick re-offers after the pins)\n",
 			c->push_va, c->h_object, slot, c->stream_n,
-			(unsigned)nrel, svc_gr_missre_arm_n);
+			(unsigned int)nrel, svc_gr_missre_arm_n);
 	}
 	/*
 	 * r169 LOAD-CARRY: the backend carried this window to the next entry
@@ -49598,6 +49911,7 @@ static bool svc_gr_rel_inflight(u64 va, u32 *payload)
 		return false;
 	if (!test_bit(SVC_FWD_INFLIGHT, &svc_fwd_state))
 		return false;
+	/* Pairs with smp_store_release(&svc_fwd_req.done) */
 	return !smp_load_acquire(&svc_fwd_req.done);
 }
 
@@ -49643,7 +49957,7 @@ static int svc_fwd_operand_hpa(struct nv_vgpu_device *vgpu, u8 kind,
 			svc_fbhpa_log++;
 			memcpy(&at_base, base + page, sizeof(at_base));
 			memcpy(&at_va, (u8 *)__va(*hpa), sizeof(at_va));
-			pr_info("sema-fbhpa: pa=0x%llx base=%px pg=%px hpa=0x%llx shadow=0x%llx at_base=%016llx at___va=%016llx %s\n",
+			pr_info("sema-fbhpa: pa=0x%llx base=%p pg=%p hpa=0x%llx shadow=0x%llx at_base=%016llx at___va=%016llx %s\n",
 				page, base, pg, *hpa,
 				(unsigned long long)svc_fb_shadow_size(vgpu),
 				at_base, at_va,
@@ -49921,8 +50235,8 @@ static void svc_fwd_rel_apply_launch_deferred(struct nv_vgpu_device *vgpu,
 	if (gsp_sema_dbg && svc_relx_log < 128) {
 		svc_relx_log++;
 		pr_info("sema-diag: relx kind=%u op=%u inc_claim=%u va=0x%llx pay=%u rd=%d\n",
-			(unsigned)r->kind, (unsigned)r->op,
-			(unsigned)r->inc_claimed, r->va, r->payload, rd);
+			(unsigned int)r->kind, (unsigned int)r->op,
+			(unsigned int)r->inc_claimed, r->va, r->payload, rd);
 	}
 	if (rd) {
 		svc_pending_add(r->va, r->payload, inc ? 1 : 0);
@@ -50092,8 +50406,8 @@ static void svc_opdef_clear(struct svc_opdef_ent *e, u32 caller)
 	if (gsp_sema_dbg && e->active && svc_opdef_clr_log < 128) {
 		svc_opdef_clr_log++;
 		pr_info("sema-diag: opdef-clear caller=%u h=0x%x entry=%u n=%u kind0=%u va0=0x%llx pay0=%u\n",
-			caller, e->h_object, e->entry_idx, (unsigned)e->n,
-			e->n ? (unsigned)e->rel[0].kind : 0u,
+			caller, e->h_object, e->entry_idx, (unsigned int)e->n,
+			e->n ? (unsigned int)e->rel[0].kind : 0u,
 			e->n ? e->rel[0].va : 0ull,
 			e->n ? e->rel[0].payload : 0u);
 	}
@@ -50542,9 +50856,11 @@ static void svc_opdef_drop_stale(struct nv_vgpu_device *vgpu,
 	}
 }
 
-/* A slot of THIS pump's guest whose channel is gone from the pass snapshot:
+/*
+ * A slot of THIS pump's guest whose channel is gone from the pass snapshot:
  * drop it. Slots of other guests are never touched (their channels are not in
- * this snapshot by construction). */
+ * this snapshot by construction).
+ */
 static void svc_opdef_drop_counted(struct svc_opdef_ent *e)
 {
 	if (e->n) {
@@ -51350,6 +51666,7 @@ static void svc_fwd_outcome_check(struct nv_vgpu_device *vgpu)
 		return;
 	}
 
+	/* Pairs with smp_store_release(&svc_fwd_req.done) */
 	bool done = smp_load_acquire(&svc_fwd_req.done);
 	unsigned long waited;
 
@@ -51400,7 +51717,8 @@ static void svc_fwd_outcome_check(struct nv_vgpu_device *vgpu)
 		static struct svc_fwd_rel parked[SVC_FWD_REL_MAX];
 		static struct svc_channel shim;	/* single-threaded service
 						 * path; BSS keeps the kernel
-						 * stack safe */
+						 * stack safe
+						 */
 		u8 pn = 0;
 
 		if (svc_grpark_get(vgpu, svc_fwd_req.gr_h_object,
@@ -51415,7 +51733,7 @@ static void svc_fwd_outcome_check(struct nv_vgpu_device *vgpu)
 			svc.fwd_rel_applied++;
 			pr_info("vgsp-gr: MISS-RETRY records delivered h=0x%x push=0x%llx nrel=%u (no-entry retry completion)\n",
 				svc_fwd_req.gr_h_object,
-				svc_fwd_req.gr_push_va, (unsigned)pn);
+				svc_fwd_req.gr_push_va, (unsigned int)pn);
 		}
 	}
 	/*
@@ -51581,6 +51899,7 @@ static void svc_fwd_outcome_check(struct nv_vgpu_device *vgpu)
 
 static bool svc_fwd_hold_expired(void)
 {
+	/* Pairs with smp_store_release(&svc_fwd_req.done) */
 	if (svc_fwd_req.gr && !smp_load_acquire(&svc_fwd_req.done)) {
 		/*
 		 * r420: while the backend deliberately holds the in-flight
@@ -51823,7 +52142,8 @@ static void svc_fwd_hold_expire_check(struct nv_vgpu_device *vgpu,
 	struct nv_vgpu_device *hv;
 	static struct svc_channel shim; /* single-threaded service path; BSS to
 					  * keep the 16 KB kernel stack safe
-					  * after the channel struct grew */
+					 * after the channel struct grew
+					 */
 	bool done;
 
 	if (!READ_ONCE(svc_fwd_hold.active) ||
@@ -51831,6 +52151,7 @@ static void svc_fwd_hold_expire_check(struct nv_vgpu_device *vgpu,
 		return;
 	if (!svc_fwd_hold_expired())
 		return;
+	/* Pairs with smp_store_release(&svc_fwd_req.done) */
 	done = smp_load_acquire(&svc_fwd_req.done);
 	hv = svc_fwd_hold.vgpu ? svc_fwd_hold.vgpu : vgpu;
 	/*
@@ -51938,6 +52259,7 @@ static bool svc_fwd_hold_poll(struct nv_vgpu_device *vgpu,
 {
 	struct nv_vgpu_device *hv = svc_fwd_hold.vgpu ?
 				    svc_fwd_hold.vgpu : vgpu;
+	/* Pairs with smp_store_release(&svc_fwd_req.done) */
 	bool done = smp_load_acquire(&svc_fwd_req.done);
 	bool expired = svc_fwd_hold_expired();
 	bool aborted = READ_ONCE(svc_fwd_hold.aborted);
@@ -52054,7 +52376,7 @@ static bool svc_fwd_hold_poll(struct nv_vgpu_device *vgpu,
 			pr_info("sema-diag: hold-fallback h=0x%x gr=%d done=%d hw_rc=%d nrel=%u rel0=0x%llx/%u -> sw apply\n",
 				ch->h_object, ch->engine_type == 0 ? 1 : 0,
 				done ? 1 : 0, svc_fwd_req.hw_rc,
-				(unsigned)svc_fwd_hold.nrel,
+				(unsigned int)svc_fwd_hold.nrel,
 				svc_fwd_hold.nrel ?
 					svc_fwd_hold.rel[0].va : 0ull,
 				svc_fwd_hold.nrel ?
@@ -52164,7 +52486,8 @@ static void svc_fwd_hold_gone_finish(struct nv_vgpu_device *vgpu)
 				    svc_fwd_hold.vgpu : vgpu;
 	static struct svc_channel shim; /* single-threaded service path; BSS to
 					  * keep the 16 KB kernel stack safe
-					  * after the channel struct grew */
+					 * after the channel struct grew
+					 */
 	bool done = smp_load_acquire(&svc_fwd_req.done);
 	bool aborted = READ_ONCE(svc_fwd_hold.aborted);
 
@@ -52227,7 +52550,8 @@ static void svc_fwd_hold_stop_flush(struct nv_vgpu_device *vgpu)
 				    svc_fwd_hold.vgpu : vgpu;
 	static struct svc_channel shim; /* single-threaded service path; BSS to
 					  * keep the 16 KB kernel stack safe
-					  * after the channel struct grew */
+					 * after the channel struct grew
+					 */
 	bool done;
 
 	if (!svc_fwd_hold.active)
@@ -52241,6 +52565,7 @@ static void svc_fwd_hold_stop_flush(struct nv_vgpu_device *vgpu)
 		svc_fwd_hold_clear();
 		return;
 	}
+	/* Pairs with smp_store_release(&svc_fwd_req.done) */
 	done = smp_load_acquire(&svc_fwd_req.done);
 	/*
 	 * P6b wave 2: the backend is going away; a skipped candidate whose
@@ -52299,6 +52624,7 @@ static void svc_fwd_gr_release_work(void)
 		gsp_phys_gr_mme_release_cancel("save-lost");
 		svc_fwd_req.hw_rc = -EINVAL;
 		svc_fwd_req.fault = cp.fault;
+		/* Publish fwd result before signaling done; pairs with smp_load_acquire */
 		smp_store_release(&svc_fwd_req.done, true);
 		clear_bit_unlock(SVC_FWD_INFLIGHT, &svc_fwd_state);
 		task = READ_ONCE(svc.task);
@@ -52326,6 +52652,7 @@ static void svc_fwd_gr_release_work(void)
 	}
 	svc_fwd_req.fault = cp.fault;
 	svc_fwd_req.hw_rc = hw_rc;
+	/* Publish fwd result before signaling done; pairs with smp_load_acquire */
 	smp_store_release(&svc_fwd_req.done, true);
 	clear_bit_unlock(SVC_FWD_INFLIGHT, &svc_fwd_state);
 	task = READ_ONCE(svc.task);
@@ -52373,8 +52700,10 @@ static void svc_fwd_gr_work(void)
 	bool keep_client_sem = false;
 	static u32 gl_win_log;
 	u32 off = 0, i;
-	/* GRVAUDIT: aggregated from the data[]-build loop below (first
-	 * problem page in ga_va/ga_used/ga_led; 0 while clean). */
+	/*
+	 * GRVAUDIT: aggregated from the data[]-build loop below (first
+	 * problem page in ga_va/ga_used/ga_led; 0 while clean).
+	 */
 	u32 ga_unlanded = 0, ga_ptebad = 0;
 	u64 ga_va = 0, ga_used = 0, ga_led = 0;
 	int hw_rc;
@@ -52853,8 +53182,10 @@ static void svc_fwd_gr_work(void)
 	if (cp.window_deferred && !svc_fwd_req.gr_synthetic) {
 		static u32 pack_defer_log;
 
-		/* r79d: the held-entry retry re-decodes this push; mark it a
-		 * replay so the retry keeps the client release target. */
+		/*
+		 * r79d: the held-entry retry re-decodes this push; mark it a
+		 * replay so the retry keeps the client release target.
+		 */
 		svc_gr_defer_note(svc_fwd_req.gr_h_object,
 				  svc_fwd_req.gr_push_va);
 		if (pack_defer_log < 64u) {
@@ -52933,7 +53264,7 @@ static void svc_fwd_gr_work(void)
 				took = true;
 				break;
 			}
-			msleep(10);
+			usleep_range(10000, 11000);
 		}
 		if (took) {
 			pr_info("vgsp-gr: MME-CARRY-FIRE mode=release held=%u win=%u h=0x%x push=0x%llx (chained after the pack carrier)\n",
@@ -53142,8 +53473,10 @@ static void svc_fwd_work_fn(struct work_struct *work)
 		pr_info("vgsp-work: REAL CE COPY OK bytes=%u elapsed=%u ms (requests=%llu dropped=%llu)\n",
 			bytes, jiffies_to_msecs(jiffies - start),
 			svc_fwd_requests, svc_fwd_dropped);
-	/* Timeout/refusal counters and their rate-limited logs are in the
-	 * submit; the software release has already run either way. */
+	/*
+	 * Timeout/refusal counters and their rate-limited logs are in the
+	 * submit; the software release has already run either way.
+	 */
 
 	clear_bit_unlock(SVC_FWD_INFLIGHT, &svc_fwd_state);
 }
@@ -53209,9 +53542,6 @@ static void svc_fwd_relay_select(struct svc_fwd_req *req)
  */
 static const char *svc_gr_src_probe(struct nv_vgpu_device *vgpu, u64 va,
 				    u64 *pa_out, u32 *ap_out);
-/* r1497: deliver the sysmem backing of an empty FB fetch page. */
-bool gsp_sema_gr_fetch_sys_into(u64 va, u64 fb_pa, u64 *gpa_out);
-bool gsp_sema_gr_fetch_backing(u64 va);
 static void svc_gr_page_note(struct nv_vgpu_device *vgpu, u64 va, u32 qmd_word,
 			     bool vas_first)
 {
@@ -53945,7 +54275,8 @@ static u64 svc_gr_hold_log;	/* m150: bounded GR-hold proof lines */
 static u64 svc_gr_drop_log_va;	/* GRFIX: launch whose dropped-page detail
 				 * (GRFILL-DROP) was already logged - the
 				 * detail prints once per launch episode,
-				 * not once per ~100 ms re-decode */
+				 * not once per ~100 ms re-decode
+				 */
 
 /* m150: re-arm both fill diagnostics for each client session. */
 static void svc_gr_diag_reset(void)
@@ -54314,8 +54645,10 @@ int gsp_sema_gr_reloc_resolve(u64 va, struct gsp_sema_gr_reloc *out)
 	}
 
 	if (!resolved) {
-		/* C1 fallback: a landing is a page the client already backed
-		 * with content even when every resolver missed (r174). */
+		/*
+		 * C1 fallback: a landing is a page the client already backed
+		 * with content even when every resolver missed (r174).
+		 */
 		rc = svc_ledger_lookup(page, &lpa, &lap);
 		svc_gr_reloc_stage_note(out, "ledger", rc);
 		if (rc) {
@@ -54794,8 +55127,10 @@ bool gsp_sema_gr_va_snap(u64 va, u64 *pa, u32 *ap, u64 *val8)
 	return true;
 }
 
-/* r391 diagnostic: the shadow base this service resolves through (compare
- * against the CE copy path's own vgpu->bars[1].vaddr in the same run). */
+/*
+ * r391 diagnostic: the shadow base this service resolves through (compare
+ * against the CE copy path's own vgpu->bars[1].vaddr in the same run).
+ */
 u8 *gsp_sema_gr_shadow_base(void)
 {
 	return svc_fwd_req.vgpu ? svc_fwd_req.vgpu->bars[1].vaddr : NULL;
@@ -54871,8 +55206,10 @@ static void svc_gr_scan_cand(u64 *wins, u32 *n_cand, const u8 *data, u32 bytes,
 
 		if (v < 0x10000000ULL || v >= (1ULL << 47) || (v & 3))
 			continue;
-		/* SESSION 139: float-shaped words are scalars, not device VAs
-		 * (see svc_gr_word_is_f32_scalar_lane; r789's 480.0f). */
+		/*
+		 * SESSION 139: float-shaped words are scalars, not device VAs
+		 * (see svc_gr_word_is_f32_scalar_lane; r789's 480.0f).
+		 */
 		if (svc_gr_word_is_f32_scalar_lane(v, stream3d))
 			continue;
 		wv = v & ~(u64)(SEMA_PAGE_SIZE - 1);
@@ -55360,7 +55697,8 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 	 */
 	u32 dropped_pages = 0;
 	bool bound_hit = false;	/* GRFIX FIX1c: the absolute bound fired this
-				 * pass - the launch proceeds, no hold */
+				 * pass - the launch proceeds, no hold
+				 */
 	/*
 	 * GRFIX FIX1c (r213): detail for the first (up to 4) dropped pages,
 	 * so the cycle records WHICH VAs and which candidate class dropped.
@@ -55521,9 +55859,11 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 		if (stream3d_lane)
 			svc_gr_scan_inline(wins, &n_cand, pp->va, true);
 	}
-	/* m150: everything collected so far came from the c[0x0] argument
+	/*
+	 * m150: everything collected so far came from the c[0x0] argument
 	 * page (or its inline bytes) - these are the pointers the kernel
-	 * actually dereferences. */
+	 * actually dereferences.
+	 */
 	for (w = 0; w < n_cand; w++)
 		is_arg[w] = true;
 	/*
@@ -55607,10 +55947,12 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 		static u8 pbuf[SEMA_PAGE_SIZE];
 		u32 k;
 
-		/* SESSION 139: include word 48 (see the r788 finding: the
+		/*
+		 * SESSION 139: include word 48 (see the r788 finding: the
 		 * word-34 pointer dedupes into the program's 4K page whose
 		 * entry carries qmd_word=48; the old 32..47-even filter left
-		 * that page unscanned). */
+		 * that page unscanned).
+		 */
 		if (pp->qmd_word < 32 || pp->qmd_word > 48 ||
 		    (pp->qmd_word & 1) || !pp->pa)
 			continue;
@@ -55662,8 +56004,10 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 			if (w == n_cand && n_cand < ARRAY_SIZE(wins))
 				wins[n_cand++] = wv;
 		}
-		/* m144: bank pages carry their own pointers too; scan the fresh
-		 * inline-captured bytes as well (see svc_gr_scan_inline). */
+		/*
+		 * m144: bank pages carry their own pointers too; scan the fresh
+		 * inline-captured bytes as well (see svc_gr_scan_inline).
+		 */
 		svc_gr_scan_inline(wins, &n_cand, pp->va, stream3d_lane);
 	}
 	/*
@@ -55790,11 +56134,13 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 		}
 		launch_arg_content = found;
 	}
-	/* m110/B-2: one contiguous run of pages per candidate pointer,
+	/*
+	 * m110/B-2: one contiguous run of pages per candidate pointer,
 	 * relocated into the active engine-visible data region (grown region
 	 * 0x0a000000+ with gsp_phys_gr_data_region=1 - the default - or the
 	 * legacy 0x110000 window; both are boot-planted, never-rewritten PTE
-	 * ranges the commit-time snapshot preserves). */
+	 * ranges the commit-time snapshot preserves).
+	 */
 	for (w = 0; w < n_cand; w++) {
 		u64 base = wins[w];
 		u32 p;
@@ -55803,11 +56149,13 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 						 * resolved through a trusted
 						 * source (ipin/resolve/ledger);
 						 * the r633 large synthetic
-						 * budgets only apply here */
+						 * budgets only apply here
+						 */
 		bool cand_content = false;	/* r635: >= 1 page of this span
 						 * holds the client's own
 						 * WRITTEN shadow bytes; the
-						 * cross budgets extend it */
+						 * cross budgets extend it
+						 */
 		bool first_unresolved = false;	/* m170: span's first page failed */
 		u64 pba = 0;
 		u32 pba_ap = 0;
@@ -55966,8 +56314,10 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 		if (is_arg[w] && base >= 0x40000000000ULL)
 			n_arg_hi++;
 
-		/* m150: name the source that answers this candidate at fill
-		 * time (read-only probe before the real resolution). */
+		/*
+		 * m150: name the source that answers this candidate at fill
+		 * time (read-only probe before the real resolution).
+		 */
 		if (svc_gr_src_log < 24) {
 			svc_gr_src_log++;
 			pba_src = svc_gr_src_probe(vgpu, base, &pba, &pba_ap);
@@ -56212,11 +56562,13 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 						}
 					}
 				} else {
-					/* r633: the trusted resolver answered
+					/*
+					 * r633: the trusted resolver answered
 					 * this page - the span is anchored
 					 * (the r633 large budgets apply;
 					 * the r635 cross anchor stays
-					 * content-only). */
+					 * content-only).
+					 */
 					cand_anchored = true;
 				}
 			}
@@ -56379,13 +56731,15 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 		if (is_arg[w] && svc_fwd_req.gr_n_data == before &&
 		    svc_gr_src_log < 64) {
 			int vi;
-			/* r614 diag: the r613b red-boot post-mortem could not
+			/*
+			 * r614 diag: the r613b red-boot post-mortem could not
 			 * tell which registered pdb would have answered an
 			 * unresolved arg base (the 240-byte buffer truncated
 			 * the walk list at three entries, and only the red
 			 * boot's misses were ever printed). A larger buffer
 			 * with a clamped append keeps every registered
-			 * VASpace's walk verdict visible. */
+			 * VASpace's walk verdict visible.
+			 */
 			static char vb[512];
 			int o = 0;
 
@@ -56656,10 +57010,12 @@ static void svc_gr_inline_retarget(u64 prog_va, const u64 *binds, u32 n_binds)
 
 		if (!page)
 			continue;
-		/* A page this launch names keeps its client VA verbatim (see
+		/*
+		 * A page this launch names keeps its client VA verbatim (see
 		 * the named-page note above). Keep the crossing chain
 		 * anchored on this (unchanged) record so a split tail that
-		 * continues it is kept as well. */
+		 * continues it is kept as well.
+		 */
 		if (svc_gr_inline_page_named(page)) {
 			prev_page = page;
 			prev_new = inl->dst_va;
@@ -56722,15 +57078,19 @@ static int svc_gr_req_fill(struct nv_vgpu_device *vgpu,
 	svc_fwd_req.gr_synthetic = false;
 	svc_fwd_req.gr_release = false;
 	svc_fwd_req.gr_window_carried = false;	/* r169: set from the result */
-	/* r79d: the candidate knows whether this is a re-offered window; a
+	/*
+	 * r79d: the candidate knows whether this is a re-offered window; a
 	 * fresh re-capture after a deferred window is a replay of the same
-	 * push (the held-entry retry path re-decodes it as a new record). */
+	 * push (the held-entry retry path re-decodes it as a new record).
+	 */
 	svc_fwd_req.gr_replay = svc_gr_cand.replayed ||
 				svc_gr_defer_replayed(ch->h_object,
 						      svc_gr_cand.push_va);
 	svc_fwd_req.gr_bridge_done = false;
-	/* STALLFREE: fresh request - re-arm the software-completion latch and
-	 * stamp the fill time for the GR-STALL waited_ms accounting. */
+	/*
+	 * STALLFREE: fresh request - re-arm the software-completion latch and
+	 * stamp the fill time for the GR-STALL waited_ms accounting.
+	 */
 	svc_fwd_req.gr_swrel_done = false;
 	svc_fwd_req.gr_rel_unobserved = false;
 	svc_fwd_req.gr_ddx_notify = false;
@@ -56813,8 +57173,10 @@ static int svc_gr_req_fill(struct nv_vgpu_device *vgpu,
 				svc_gr_cand.prog_bind_slot[pb];
 		}
 	}
-	/* ENG10: snapshot the decoded operand pointer pairs (words 34..47) so
-	 * the fill's seed loop cannot race the rotating capture ring. */
+	/*
+	 * ENG10: snapshot the decoded operand pointer pairs (words 34..47) so
+	 * the fill's seed loop cannot race the rotating capture ring.
+	 */
 	svc_fwd_req.gr_n_pointer = svc_gr_cand.n_pointer;
 	if (svc_fwd_req.gr_n_pointer > SVC_GR_POINTER_MAX)
 		svc_fwd_req.gr_n_pointer = SVC_GR_POINTER_MAX;
@@ -57163,7 +57525,7 @@ static bool svc_gr_defer_expired(u64 push_va)
  * firing for the boot (fail-open, one loud log) so a client that never
  * uploads a macro program cannot livelock the forward path.
  */
-static unsigned gsp_sema_gr_prelude_gate_ms = 60000u;
+static unsigned int gsp_sema_gr_prelude_gate_ms = 60000u;
 vgsp_dbg_param_named(sema_gr_prelude_gate_ms, gsp_sema_gr_prelude_gate_ms,
 		   uint, 0644);
 vgsp_dbg_param_desc(sema_gr_prelude_gate_ms,
@@ -57186,7 +57548,7 @@ static u64 svc_gr_prelude_gate_exp;
  * capture matures and the launches proceed normally. Default 1; A/B with
  * 0 (the historical fail-open forward).
  */
-static unsigned gsp_sema_mme_immature_skip = 1u;
+static unsigned int gsp_sema_mme_immature_skip = 1u;
 vgsp_dbg_param_named(sema_mme_immature_skip, gsp_sema_mme_immature_skip,
 		   uint, 0644);
 vgsp_dbg_param_desc(sema_mme_immature_skip,
@@ -57206,7 +57568,7 @@ vgsp_dbg_param_desc(sema_mme_immature_skip,
  * gate window as the prelude gate), giving the pins time; the busy-defer
  * keeps the candidate so the launch goes out once settled.
  */
-static unsigned gsp_sema_attr_settle_ms = 8000u;
+static unsigned int gsp_sema_attr_settle_ms = 8000u;
 vgsp_dbg_param_named(sema_attr_settle_ms, gsp_sema_attr_settle_ms, uint, 0644);
 vgsp_dbg_param_desc(sema_attr_settle_ms,
 	"Withhold beef GR forwards for this long after the attr prelude program-VA set last grew, so window pair pages resolve before the first launch (default 8000, 0 = off)");
@@ -57642,8 +58004,8 @@ static void svc_gr_peek_lookahead(struct nv_vgpu_device *vgpu,
  * will read; a wrong-but-valid PA here (vs the page the client's H2D wrote
  * for the same VA) is the failure mechanism the readback lottery draws.
  */
-unsigned gsp_phys_gr_dec_log_max;
-static unsigned svc_gr_dec_log;
+unsigned int gsp_phys_gr_dec_log_max;
+static unsigned int svc_gr_dec_log;
 
 static void svc_gr_dec_dump(const struct svc_channel *ch)
 {
@@ -57845,8 +58207,10 @@ static bool svc_gr_request(struct nv_vgpu_device *vgpu,
 						 ch->h_object)))
 		return false;
 
-	/* m156: never let a previous call's busy verdict leak into an early
-	 * (candidate-mismatch) return; only the busy paths below set it. */
+	/*
+	 * m156: never let a previous call's busy verdict leak into an early
+	 * (candidate-mismatch) return; only the busy paths below set it.
+	 */
 	svc_gr_busy_defer = false;
 	/* r67: same for the cross-channel fairness verdict. */
 	svc_gr_fair_yield = false;
@@ -57927,7 +58291,8 @@ static bool svc_gr_request(struct nv_vgpu_device *vgpu,
 	}
 	svc_gr_data_stalled = false;	/* m150: clear before early return so a
 					 * stalled launch cannot poison non-launch
-					 * pushes or later clients */
+					 * pushes or later clients
+					 */
 	if (!gsp_phys_gr_forward_enabled() || !svc_gr_cand.valid ||
 	    svc_gr_cand.h_object != ch->h_object) {
 		if (svc.fwd_gr_nocand_log < 8) {
@@ -58096,8 +58461,8 @@ static bool svc_gr_request(struct nv_vgpu_device *vgpu,
 	    READ_ONCE(svc_mme_prelude_flag) &&
 	    !gsp_sema_mme_prelude_mature() &&
 	    !gsp_phys_gr_golden_ready()) {
-		unsigned hold_ms =
-			min_t(unsigned, READ_ONCE(gsp_sema_gr_setup_hold_ms),
+		unsigned int hold_ms =
+			min_t(unsigned int, READ_ONCE(gsp_sema_gr_setup_hold_ms),
 			      2000u);
 
 		/*
@@ -58288,7 +58653,8 @@ static bool svc_gr_request(struct nv_vgpu_device *vgpu,
 		clear_bit_unlock(SVC_FWD_INFLIGHT, &svc_fwd_state);
 		mutex_unlock(&svc_fwd_lock);
 		return false;	/* no busy-defer: the pump consumes; the
-				 * candidate is owned and sw-completed */
+				 * candidate is owned and sw-completed
+				 */
 	}
 	/*
 	 * r590: the CE submission watermark. A launch must not be forwarded
@@ -58461,7 +58827,8 @@ static bool svc_gr_request(struct nv_vgpu_device *vgpu,
 		clear_bit_unlock(SVC_FWD_INFLIGHT, &svc_fwd_state);
 		mutex_unlock(&svc_fwd_lock);
 		return false;	/* no busy-defer: the pump consumes; the
-				 * candidate is owned and sw-completed */
+				 * candidate is owned and sw-completed
+				 */
 	}
 	/*
 	 * r612: see the refusal note above - a non-degenerate fill at the cap
@@ -58972,6 +59339,7 @@ void gsp_sema_service_work_quiesce(void)
 	if (canceled) {
 		clear_bit_unlock(SVC_FWD_INFLIGHT, &svc_fwd_state);
 		svc_fwd_req.hw_rc = -ECANCELED;
+		/* Publish fwd result before signaling done; pairs with smp_load_acquire */
 		smp_store_release(&svc_fwd_req.done, true);
 	}
 	if (READ_ONCE(svc_fwd_hold.active))
@@ -59464,7 +59832,7 @@ static void svc_gr_stale_wedge_check(struct nv_vgpu_device *vgpu,
  * author releases before the session switch is proven.
  * ---------------------------------------------------------------------
  */
-unsigned gsp_sema_gr_ahead_max = 64;
+unsigned int gsp_sema_gr_ahead_max = 64;
 vgsp_dbg_param_named(sema_gr_ahead, gsp_sema_gr_ahead_max, uint, 0644);
 vgsp_dbg_param_desc(sema_gr_ahead,
 	"GR-class channels: max GPFIFO entries beyond GP_PUT whose channel-anchored pushes are swept for semaphore releases (0=off)");
@@ -59782,7 +60150,8 @@ static void svc_detile_block_geom(u32 bs, u32 *w, u32 *h, bool *direct)
 #define SVC_DETILE_SCORE_TOP	4u	/* table entries kept (log prints 3) */
 #define SVC_DETILE_PICK_PASSES	2u	/* copies scored before the pick is frozen */
 
-/* Residual row interleave applied on top of the block geometry. FOLD
+/*
+ * Residual row interleave applied on top of the block geometry. FOLD
  * gathers a phase-major store (all rows of phase 0, then phase 1, ...) back
  * into raster order; UNFOLD is its inverse. Both are permutations only when
  * the interleave stride divides line_count, which the enumerator enforces.
@@ -59803,8 +60172,10 @@ struct svc_detile_mapping {
 	u8	linear;		/* pitch-linear control (no block walk) */
 };
 
-/* A mapping resolved against one descriptor: shifts/multipliers precomputed
- * so the per-pixel walk is shifts, masks and adds only. */
+/*
+ * A mapping resolved against one descriptor: shifts/multipliers precomputed
+ * so the per-pixel walk is shifts, masks and adds only.
+ */
 struct svc_detile_layout {
 	struct svc_detile_mapping m;
 	u32	bwl;		/* log2(block width bytes) */
@@ -59941,8 +60312,10 @@ static u32 svc_detile_row_perm(u8 perm, u8 s, u32 r, u32 rows)
 	return (r % phase) * s + r / phase;
 }
 
-/* Largest source strip-row the scoring window can touch over every valid
- * interleave; used to bound the one-shot source read. */
+/*
+ * Largest source strip-row the scoring window can touch over every valid
+ * interleave; used to bound the one-shot source read.
+ */
 static u32 svc_detile_score_max_sr(u32 rows, u32 window)
 {
 	u32 r, s, best = window ? window - 1u : 0u;
@@ -60043,8 +60416,10 @@ static inline u64 svc_detile_px_off(const struct svc_detile_layout *l,
 	if (l->m.gob) {
 		u32 xin = (u32)(xb & (l->m.bw - 1u));
 
-		/* Legacy Fermi-8 expansion: 64B x 8-row GOBs inside the
-		 * block, GOB columns fastest, factor log2(bw / 64) columns. */
+		/*
+		 * Legacy Fermi-8 expansion: 64B x 8-row GOBs inside the
+		 * block, GOB columns fastest, factor log2(bw / 64) columns.
+		 */
 		off += (u64)((xin >> 6) + ((yin >> 3) << l->gxlog)) * 512u +
 		       (u64)(yin & 7u) * 64u + (xin & 63u);
 	} else {
@@ -60053,7 +60428,8 @@ static inline u64 svc_detile_px_off(const struct svc_detile_layout *l,
 	return off;
 }
 
-/* Reconstruct the first SVC_DETILE_SCORE_ROWS output rows and return the
+/*
+ * Reconstruct the first SVC_DETILE_SCORE_ROWS output rows and return the
  * mean adjacent-pixel luma TV scaled by 1000. A candidate is eligible only
  * when it can be read in full over at least 90% of the window rows; this
  * keeps an under-reading layout from winning on a quiet partial window.
@@ -60149,8 +60525,10 @@ static void svc_detile_src_window(const struct svc_detile_desc *d, u32 bpp,
 static u64 svc_detile_last_score;
 static char svc_detile_last_map[24];
 
-/* Enumerate the candidate family over the already-read source window and
- * either install the first pick or report whether a later pass agrees. */
+/*
+ * Enumerate the candidate family over the already-read source window and
+ * either install the first pick or report whether a later pass agrees.
+ */
 static int svc_detile_pick(u32 ch_h, const struct svc_detile_desc *d,
 			    u32 bpp, const u8 *blk, u64 span, u8 *prev,
 			    const u32 *dst_sel)
@@ -60167,8 +60545,10 @@ static int svc_detile_pick(u32 ch_h, const struct svc_detile_desc *d,
 	bool first = svc_detile_pick_tries == 0u;
 
 	memset(top, 0, sizeof(top));
-	/* Prefer the green destination component: it is the best cheap luma
-	 * and is neither the constant alpha nor the remapped red channel. */
+	/*
+	 * Prefer the green destination component: it is the best cheap luma
+	 * and is neither the constant alpha nor the remapped red channel.
+	 */
 	if (dst_sel[1] < 4u)
 		luma_sel = (u8)dst_sel[1];
 	else if (dst_sel[0] < 4u)
@@ -60224,10 +60604,12 @@ static int svc_detile_pick(u32 ch_h, const struct svc_detile_desc *d,
 								     &l, norm);
 						cands++;
 					}
-					/* pitch-linear control: catches a
+					/*
+					 * pitch-linear control: catches a
 					 * descriptor whose nominal block
 					 * geometry does not describe the
-					 * source at all. */
+					 * source at all.
+					 */
 					{
 						struct svc_detile_mapping m;
 						struct svc_detile_layout l;
@@ -60986,9 +61368,11 @@ static noinline int svc_ce_detile_copy(struct nv_vgpu_device *vgpu, u32 ch_h,
 		goto out;
 	}
 	{
-		/* Historical span: the full strip in the literal descriptor
+		/*
+		 * Historical span: the full strip in the literal descriptor
 		 * geometry. Autopick may read a little further, never more
-		 * than SVC_DETILE_MAX_SPAN. */
+		 * than SVC_DETILE_MAX_SPAN.
+		 */
 		u64 rows = (((u64)d->src_origin_y + d->line_count - 1u) /
 			    block_h) + 1u;
 		u64 per_row = stride_blocks * block_bytes;
@@ -61067,10 +61451,12 @@ static noinline int svc_ce_detile_copy(struct nv_vgpu_device *vgpu, u32 ch_h,
 		if (svc_detile_read_src(vgpu, ch_h, push_va, off_in, blk,
 					alloc_span, d, src_bpp)) {
 			if (alloc_span > span_base) {
-				/* The surface is shorter than the widest
+				/*
+				 * The surface is shorter than the widest
 				 * candidate window: score against the
 				 * historical span and let the coverage
-				 * check drop over-reading candidates. */
+				 * check drop over-reading candidates.
+				 */
 				kvfree(blk);
 				blk = kvzalloc(span_base, GFP_KERNEL);
 				alloc_span = span_base;
@@ -61102,16 +61488,20 @@ static noinline int svc_ce_detile_copy(struct nv_vgpu_device *vgpu, u32 ch_h,
 						 row, dst_sel);
 
 			if (pr < 0) {
-				/* Blank frame (no spatial information): replay
+				/*
+				 * Blank frame (no spatial information): replay
 				 * it with the historical walk and retry the
 				 * autopick on the next copy.  Do not lock a
-				 * geometry and do not disable autopick. */
+				 * geometry and do not disable autopick.
+				 */
 				use = legacy;
 				reason = "blank_skip";
 			} else {
 				if (!pr && !svc_detile_chosen_valid) {
-					/* No usable candidate: keep the
-					 * historical walk. */
+					/*
+					 * No usable candidate: keep the
+					 * historical walk.
+					 */
 					svc_detile_chosen = legacy;
 					svc_detile_chosen_valid = true;
 					svc_detile_autopick_off = 1;
@@ -61141,9 +61531,11 @@ static noinline int svc_ce_detile_copy(struct nv_vgpu_device *vgpu, u32 ch_h,
 					span = need;
 				} else {
 					kvfree(nb);
-					/* The chosen mapping over-reads the
+					/*
+					 * The chosen mapping over-reads the
 					 * source allocation: keep the
-					 * historical walk for the boot. */
+					 * historical walk for the boot.
+					 */
 					svc_detile_autopick_off = 1;
 					svc_detile_chosen = legacy;
 					svc_detile_chosen_valid = true;
@@ -63397,9 +63789,11 @@ static u32 svc_gr_ahead_push(struct nv_vgpu_device *vgpu, struct svc_channel *ch
 									dma,
 									last_remap);
 
-							/* A later failed copy in
+							/*
+							 * A later failed copy in
 							 * the same push must not
-							 * hide an earlier one. */
+							 * hide an earlier one.
+							 */
 							if (cs)
 								svc_swce_copy_state =
 									cs;
@@ -64055,6 +64449,7 @@ static void svc_swce_sem_post_one(struct nv_vgpu_device *vgpu,
 					   &zero, sizeof(zero));
 			(void)svc_write_ap(vgpu, c[i].pa + 8u, c[i].as,
 					   &ts, sizeof(ts));
+			/* Ensure preceding writes complete before device MMIO/doorbell */
 			wmb();
 		}
 		if (svc_write_ap(vgpu, c[i].pa, c[i].as, &pay, sizeof(pay)))
@@ -64420,9 +64815,11 @@ static u32 svc_gr_util_sweep_n(struct nv_vgpu_device *vgpu,
 	static u64 svc_gr_util_writes;
 	static u64 svc_util_tail_alt;	/* SESSION 130: tails re-read through
 					 * the direct walk because the
-					 * channel read was zero-headed */
+					 * channel read was zero-headed
+					 */
 	static u64 svc_util_tail_try;	/* ... and the walk attempts (alt is
-					 * the subset that yielded non-zero) */
+					 * the subset that yielded non-zero)
+					 */
 	/* r87: once-per-distinct-content feed to the MME prelude capture. */
 	static u64 svc_sweep_cap_keys[64];
 	static u32 svc_sweep_cap_n;
@@ -64703,10 +65100,12 @@ static u32 svc_gr_util_sweep_n(struct nv_vgpu_device *vgpu,
 						(i + 1 +
 						 (tail_used ? 1u : 0u)) %
 						ch->gpfifo_entries);
-					/* The copy (or standalone sync op) has
+					/*
+					 * The copy (or standalone sync op) has
 					 * completed; land the copy fence and
 					 * all trailing/standalone semaphores
-					 * in push order. */
+					 * in push order.
+					 */
 					svc_swce_sem_post(vgpu, ch, i);
 				} else {
 					svc_swce_sems_n = 0;
@@ -64788,10 +65187,12 @@ static u32 svc_gr_util_sweep_n(struct nv_vgpu_device *vgpu,
 								       &mg0);
 					(void)gsp_sema_attr_prelude_get(&an0,
 									&ag0);
-					/* r87 diagnostic: name the setup
+					/*
+					 * r87 diagnostic: name the setup
 					 * families this sweep buffer really
 					 * carries (same op/cnt grammar as
-					 * the capture). */
+					 * the capture).
+					 */
 					while (so + 4u <= rlen) {
 						u32 h, op, cnt, ad, sp = 1u;
 
@@ -66254,8 +66655,10 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 		if (!rrc)
 			svc_pb_pair(vgpu, ch);
 		if (!rrc && ring_pa) {
-			/* V38: pin the whole ring while the translation
-			 * is live, then the pushes it references. */
+			/*
+			 * V38: pin the whole ring while the translation
+			 * is live, then the pushes it references.
+			 */
 			svc_pin_gr_range(vgpu, ch, ring_pa, ring_ap);
 			if (time_after(jiffies, svc_push_pin_at)) {
 				svc_push_pin_at = jiffies +
@@ -66939,8 +67342,10 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 		/* Initialize expected semaphore payload from the pool (if mapped). */
 		svc_init_expected_payload(vgpu, ch);
 
-		/* SESSION 153-CONTINUED-20: the family test shared by the
-		 * kick-confirm relaxation and the churn monitor below. */
+		/*
+		 * SESSION 153-CONTINUED-20: the family test shared by the
+		 * kick-confirm relaxation and the churn monitor below.
+		 */
 		bool kfam = svc_kick_family(ch);
 
 		/*
@@ -67438,10 +67843,12 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 				memset(ch->slot_pend_tries, 0,
 				       sizeof(ch->slot_pend_tries));
 			}
-			/* GRFIX FIX1b: a recycled slot in the next put epoch
+			/*
+			 * GRFIX FIX1b: a recycled slot in the next put epoch
 			 * gets a fresh absolute-bound record; without this a
 			 * wrapped slot would inherit a stale expired launch
-			 * record. */
+			 * record.
+			 */
 			ch->gr_hold_dead_va = 0;
 			ch->gr_hold_exp_logged = false;
 			/* r361: same for the opdef absolute bound. */
@@ -67548,12 +67955,16 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 
 		get_before = ch->last_get;
 		applied_before = svc.releases_applied;
-		/* r835: this channel's VAS answers its VAs first (see
+		/*
+		 * r835: this channel's VAS answers its VAs first (see
 		 * svc_chanvas_lookup). Refreshed per channel turn; a channel
-		 * without a known VAS clears it back to the old chain. */
+		 * without a known VAS clears it back to the old chain.
+		 */
 		svc_cur_vas = ch->h_vaspace;
-		/* CONT.395: hVASpace==0 attaches to the TSG VAS - use the
-		 * sibling/owner VAS so releases resolve for the GR client. */
+		/*
+		 * CONT.395: hVASpace==0 attaches to the TSG VAS - use the
+		 * sibling/owner VAS so releases resolve for the GR client.
+		 */
 		if (!svc_cur_vas)
 			svc_cur_vas = svc_channel_owner_vas(vgpu, ch->h_object);
 
@@ -67844,7 +68255,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 						pr_info("sema-rdw: h=0x%x va=0x%llx len=%u rc=%d src=%u\n",
 							ch->h_object, va, len,
 							rd_rc,
-							(unsigned)svc_read_last_src);
+							(unsigned int)svc_read_last_src);
 					}
 					bool injected = false;
 					bool allow_ops = (ch->engine_type != 0);
@@ -67982,7 +68393,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 								svc_pushpg_fb_log++;
 								pr_info("sema-kickpg: h=0x%x va=0x%llx len=%u src=%u pa=0x%llx first8=%08x %08x (non-canonical kick page; rescue chain)\n",
 									ch->h_object, va, len,
-									(unsigned)svc_read_last_src,
+									(unsigned int)svc_read_last_src,
 									svc_read_last_pa,
 									len >= 4 ? *(const u32 *)pb : 0,
 									len >= 8 ? *(const u32 *)(pb + 4) : 0);
@@ -68300,7 +68711,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 						svc_pushdec_log++;
 						pr_info("sema-pushdec: h=0x%x va=0x%llx len=%u src=%u sub=%u pa=0x%llx plausible=%d injected=%d ipin=%d zero_nop=%d displaced=%d unreadable=%d first8=%08x %08x\n",
 							ch->h_object, va, len,
-							(unsigned)svc_read_last_src,
+							(unsigned int)svc_read_last_src,
 							svc_trust_src,
 							svc_read_last_pa,
 							svc_method_stream_plausible(pb, len) ? 1 : 0,
@@ -68852,7 +69263,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 										    smp_load_acquire(
 											    &svc_fwd_req.done))
 											break;
-										msleep(5);
+										usleep_range(5000, 5500);
 									}
 									if (!svc_gr_fair_yield &&
 									    !svc_fwd_hold.active &&
@@ -69074,11 +69485,13 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 								    ch->gr_hold_bound_hit &&
 								    !ch->gr_hold_exp_logged) {
 									ch->gr_hold_exp_logged = true;
-									/* r509: the latch is this pass's only
+									/*
+									 * r509: the latch is this pass's only
 									 * report of the expiry; clear it so the
 									 * NEXT expiry cycle (gr_hold_exp_logged
 									 * now set) falls through to the
-									 * historical consume. */
+									 * historical consume.
+									 */
 									ch->gr_hold_bound_hit = false;
 									svc.fwd_gr_hold_exp++;
 									/*
@@ -69196,9 +69609,11 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 												  ch->h_object,
 												  svc_gr_cand.rel_va,
 												  svc_gr_cand.rel_payload);
-										/* STALLFREE: latch so the
+										/*
+										 * STALLFREE: latch so the
 										 * consume tail cannot author
-										 * the same release twice. */
+										 * the same release twice.
+										 */
 										svc_gr_cand.rel_done = true;
 										/*
 										 * r65/r66 (CONT.636-637): a
@@ -69370,9 +69785,11 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 										msecs_to_jiffies(
 										 nocap_ms)) &&
 								    !svc_hold_bypass()) {
-									/* Force a fresh capture on
+									/*
+									 * Force a fresh capture on
 									 * the retry: a replay decode
-									 * would suppress it. */
+									 * would suppress it.
+									 */
 									ch->gr_rehold_idx =
 										(u32)idx;
 									svc.gpfifo_held++;
@@ -69392,14 +69809,16 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 									kfree(pb);
 									break;
 								}
-								/* Window expired: consume
+								/*
+								 * Window expired: consume
 								 * exactly as the pre-change
 								 * tail does, with a proof
 								 * line. r548: a forward
 								 * still owed at expiry is
 								 * software-completed first so
 								 * the entry is never consumed
-								 * without a completion. */
+								 * without a completion.
+								 */
 								int owed_done =
 									svc_gr_owed_resolve(vgpu, ch, va);
 
@@ -70110,10 +70529,12 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 							ch->last_get = (idx + 1) %
 								       ch->gpfifo_entries;
 							svc.gpfifo_skipped++;
-							/* The entry carried a release we
+							/*
+							 * The entry carried a release we
 							 * could not apply; run the fast
 							 * content sweep so the client's
-							 * wait still clears. */
+							 * wait still clears.
+							 */
 							stalled = true;
 							kfree(pb);
 							continue;
@@ -70186,10 +70607,12 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 							ch->last_get = (idx + 1) %
 								       ch->gpfifo_entries;
 							svc.gpfifo_skipped++;
-							/* The entry carried a release we
+							/*
+							 * The entry carried a release we
 							 * could not apply; run the fast
 							 * content sweep so the client's
-							 * wait still clears. */
+							 * wait still clears.
+							 */
 							stalled = true;
 							kfree(pb);
 							continue;
@@ -70293,20 +70716,24 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 			ch->wddm_acq_idx = ~0u;
 			ch->rescue_fail = 0;
 			ch->defer_since = 0;
-			/* m164: the entry was consumed (or fell through the
+			/*
+			 * m164: the entry was consumed (or fell through the
 			 * no-capture window); clear the hold identity so a
-			 * future push on this slot opens a fresh window. */
+			 * future push on this slot opens a fresh window.
+			 */
 			ch->gr_nocap_idx = ~0u;
 			ch->gr_nocap_since = 0;
 			ch->gr_nocap_va = 0;
 			ch->unread_va = 0;
 			ch->unread_until = 0;
 			svc_gr_setup_hold_clear(ch);
-			/* GRFIX FIX1c (r214): do NOT reset the per-launch
+			/*
+			 * GRFIX FIX1c (r214): do NOT reset the per-launch
 			 * bound record here - a consume of an unrelated entry
 			 * would re-arm the held launch's bound every pass
 			 * (see svc_fwd_hold_poll). Reset happens on channel
-			 * (re)registration and the session diag reset. */
+			 * (re)registration and the session diag reset.
+			 */
 
 			/* Publish progress the way the GPU would. */
 			g = ch->last_get;
@@ -70389,24 +70816,30 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 				svc.chan[k].userd_pa = ch->userd_pa;
 				svc.chan[k].userd_as = ch->userd_as;
 				svc.chan[k].userd_ok = ch->userd_ok;
-				/* r496b: persist the RAM-scan cursor and the
+				/*
+				 * r496b: persist the RAM-scan cursor and the
 				 * one-shot USERD-scan latch so they survive
-				 * the per-pass snapshot copy. */
+				 * the per-pass snapshot copy.
+				 */
 				svc.chan[k].gr_ram_cursor = ch->gr_ram_cursor;
 				svc.chan[k].gr_ram_passes = ch->gr_ram_passes;
 				svc.chan[k].gr_ram_logged = ch->gr_ram_logged;
-				/* r912: the guest-RAM USERD scan cursor (also
+				/*
+				 * r912: the guest-RAM USERD scan cursor (also
 				 * persisted immediately inside the scan - the
-				 * stalled path skips this write-back). */
+				 * stalled path skips this write-back).
+				 */
 				svc.chan[k].gr_ram_userd_cursor =
 					ch->gr_ram_userd_cursor;
 				svc.chan[k].gr_ram_userd_passes =
 					ch->gr_ram_userd_passes;
 				svc.chan[k].gr_ram_userd_logged =
 					ch->gr_ram_userd_logged;
-				/* SESSION 154 (M-GL1.2): liveness watch + the
+				/*
+				 * SESSION 154 (M-GL1.2): liveness watch + the
 				 * free-running-put seed + the push anchor
-				 * cursor all survive the snapshot copy. */
+				 * cursor all survive the snapshot copy.
+				 */
 				{
 					u32 wj;
 
@@ -70442,8 +70875,10 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 					ch->gr_ram_userd_reject_at;
 				svc.chan[k].gr_ram_userd_reprobe_at =
 					ch->gr_ram_userd_reprobe_at;
-				/* r1780 (eng8): adoption grace + parked
-				 * proven-block state survive the snapshot. */
+				/*
+				 * r1780 (eng8): adoption grace + parked
+				 * proven-block state survive the snapshot.
+				 */
 				svc.chan[k].gr_ram_userd_adopt_at =
 					ch->gr_ram_userd_adopt_at;
 				svc.chan[k].gr_ram_userd_park_pa =
@@ -70491,11 +70926,13 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 				svc.chan[k].head_inline_done =
 					ch->head_inline_done;
 				svc.chan[k].notify2d_va = ch->notify2d_va;
-				/* X-DMA tracker fix: head-decode pacing and
+				/*
+				 * X-DMA tracker fix: head-decode pacing and
 				 * the last decoded release are snapshot state
 				 * too (the helper also stores them immediately
 				 * on the stalled path, which skips this
-				 * write-back). */
+				 * write-back).
+				 */
 				svc.chan[k].ddx_head_at = ch->ddx_head_at;
 				svc.chan[k].ddx_anchor_at = ch->ddx_anchor_at;
 				svc.chan[k].ddx_cache_va = ch->ddx_cache_va;
@@ -70557,9 +70994,11 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 				svc.chan[k].push_hold_until = ch->push_hold_until;
 				svc.chan[k].defer_since = ch->defer_since;
 				svc.chan[k].put_prev = ch->put_prev;
-				/* r471: the publish clamp watermark is set
+				/*
+				 * r471: the publish clamp watermark is set
 				 * and cleared on the pump thread; persist it
-				 * so the next pass still clamps. */
+				 * so the next pass still clamps.
+				 */
 				svc.chan[k].gr_bad_put = ch->gr_bad_put;
 				/*
 				 * Persist the cheap-wait window and the content
@@ -70613,25 +71052,31 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 					ch->gr_hold_deadline;
 				svc.chan[k].gr_hold_exp_logged =
 					ch->gr_hold_exp_logged;
-				/* r509: the one-shot expiry latch is snapshot
-				 * state too. */
+				/*
+				 * r509: the one-shot expiry latch is snapshot
+				 * state too.
+				 */
 				svc.chan[k].gr_hold_bound_hit =
 					ch->gr_hold_bound_hit;
-				/* r361: the opdef absolute-bound record is
+				/*
+				 * r361: the opdef absolute-bound record is
 				 * snapshot state too (the GRFIX lesson) -
 				 * without the write-back the deadline would
 				 * be zeroed every pass and the bound could
-				 * never fire. */
+				 * never fire.
+				 */
 				svc.chan[k].opdef_hold_dead_va =
 					ch->opdef_hold_dead_va;
 				svc.chan[k].opdef_hold_deadline =
 					ch->opdef_hold_deadline;
 				svc.chan[k].opdef_hold_exp_logged =
 					ch->opdef_hold_exp_logged;
-				/* m164: the CLASS-2 no-capture window is snapshot
+				/*
+				 * m164: the CLASS-2 no-capture window is snapshot
 				 * state too - without the write-back every pass
 				 * would re-arm it and rehold the entry forever
-				 * (the m150 lesson). */
+				 * (the m150 lesson).
+				 */
 				svc.chan[k].gr_nocap_idx = ch->gr_nocap_idx;
 				svc.chan[k].gr_nocap_replay =
 					ch->gr_nocap_replay;
@@ -71417,7 +71862,7 @@ static int svc_xw_mirror_loop(void *unused)
 			if (!orig_top) {
 				if (!top) {
 					/* not a progress word: write nothing */
-					msleep(3);
+					usleep_range(3000, 3500);
 					continue;
 				}
 				orig_top = top;
@@ -71476,7 +71921,7 @@ static int svc_xw_mirror_loop(void *unused)
 				}
 			}
 		}
-		msleep(3);
+		usleep_range(3000, 3500);
 	}
 	svc_xw_task = NULL;
 	return 0;
@@ -71536,7 +71981,7 @@ static int svc_xw_comp_loop(void *unused)
 						(unsigned long long)n);
 			}
 		}
-		msleep(2);
+		usleep_range(2000, 2500);
 	}
 	svc_xw_comp_task = NULL;
 	return 0;
@@ -71761,7 +72206,6 @@ int gsp_sema_service_vidmem_region(u8 **base_out, u64 *size_out)
 	*size_out = nv_vgpu_fb_emul_size(vgpu);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(gsp_sema_service_vidmem_region);
 
 int gsp_sema_service_vidmem_read(u64 off, void *dst, size_t len)
 {
@@ -71779,7 +72223,6 @@ int gsp_sema_service_vidmem_read(u64 off, void *dst, size_t len)
 	memcpy(dst, base + off, len);
 	return (int)len;
 }
-EXPORT_SYMBOL_GPL(gsp_sema_service_vidmem_read);
 
 /*
  * r166 Phase F: host-side write of the emulated VRAM (BAR1) shadow, the
@@ -71804,7 +72247,6 @@ int gsp_sema_service_vidmem_write(u64 off, const void *src, size_t len)
 	memcpy(base + off, src, len);
 	return (int)len;
 }
-EXPORT_SYMBOL_GPL(gsp_sema_service_vidmem_write);
 
 int gsp_sema_service_vidmem_hash_snapshot(void)
 {
@@ -72326,7 +72768,7 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		/* m112b: silent-return diagnostic (bounded per boot). */
 		if (s->log_budget < 8) {
 			s->log_budget++;
-			pr_info("sema-svc: scrub pass idle vgpu=%px slot=%d userd_ok=%d pa_ok=%d entries=%u gen=%u\n",
+			pr_info("sema-svc: scrub pass idle vgpu=%p slot=%d userd_ok=%d pa_ok=%d entries=%u gen=%u\n",
 				(void *)vgpu, (int)(s - svc_scrubs),
 				s->userd_ok, s->pa_ok, s->entries,
 				s->session_gen);
@@ -72369,9 +72811,11 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 	if (!s->seeded) {
 		s->seeded = true;
 		s->put_last = put;
-		/* GPPut = (lastSubmittedEntry + 1) % entries: the submission
+		/*
+		 * GPPut = (lastSubmittedEntry + 1) % entries: the submission
 		 * count until the ring wraps. Seeding from it adopts any
-		 * pre-host scrub work (the boot session's scrubbers). */
+		 * pre-host scrub work (the boot session's scrubbers).
+		 */
 		s->submitted = put;
 		/*
 		 * CONT.408: the host semaphore is the LAST CONSUMED entry,
@@ -72596,7 +73040,7 @@ static void svc_stall_watch_dump(void)
 		if (!e->active)
 			continue;
 		pr_err("vgsp-sema: STALL-DUMP opdef[%u] h=0x%x entry=%u n=%u age_ms=%u first_va=0x%llx pay=%u\n",
-		       i, e->h_object, e->entry_idx, (unsigned)e->n,
+		       i, e->h_object, e->entry_idx, (unsigned int)e->n,
 		       jiffies_to_msecs(jiffies - e->since),
 		       e->n ? e->rel[0].va : 0ull,
 		       e->n ? e->rel[0].payload : 0u);
@@ -72784,8 +73228,10 @@ static int svc_thread(void *arg)
 
 		/* Host-injection queue drain: once per pass, not per guest. */
 		svc_handle_map_add();
-		/* eng23 (CONT.483): apply RM-record 3D attaches on this
-		 * thread (the only writer of the attachment tables). */
+		/*
+		 * eng23 (CONT.483): apply RM-record 3D attaches on this
+		 * thread (the only writer of the attachment tables).
+		 */
 		svc_gl_att_drain();
 
 		for (g = 0; g < n_vgpus; g++) {
@@ -72834,8 +73280,10 @@ static int svc_thread(void *arg)
 						 (unsigned long)svc.post_hint_until));
 			hold_rebuild = hold_ddx || hold_verb;
 			if (vgpu->is_wddm_guest) {
-				/* Windows WDDM publishes VASes directly via COPY_SERVER_PDES;
-				 * never stall the service thread scanning for Linux direct_base. */
+				/*
+				 * Windows WDDM publishes VASes directly via COPY_SERVER_PDES;
+				 * never stall the service thread scanning for Linux direct_base.
+				 */
 			} else if (svc_sess_flush ||
 				   (!vgpu->is_gb10b && !svc.direct_base) ||
 				   !sess ||
@@ -73019,14 +73467,14 @@ static int svc_thread(void *arg)
 					if (idle_ns < 5000000ULL)
 						usleep_range(50, 100);
 					else if (n_vgpus && vgpus[0]->is_gb10b)
-						msleep(10);
+						usleep_range(10000, 11000);
 					else if (n_vgpus && vgpus[0]->is_wddm_guest) {
 						if (idle_ns < 50000000ULL)
 							usleep_range(300, 600);
 						else
 							usleep_range(1500, 2500);
 					} else
-						msleep(2);
+						usleep_range(2000, 2500);
 					goto pass_put;
 				}
 			} else if (any_inflight) {
@@ -73089,7 +73537,7 @@ static int svc_thread(void *arg)
 			    (vgpus[0]->is_gb10b || vgpus[0]->is_wddm_guest))
 				cond_resched();
 			else
-				msleep(1);
+				usleep_range(1000, 1500);
 			goto pass_put;
 		}
 
@@ -73164,13 +73612,13 @@ static int svc_thread(void *arg)
 		if (n_vgpus && vgpus[0]->is_gb10b) {
 			if (gsp_phys_verbatim_thread_running() &&
 			    gsp_phys_verbatim_active())
-				msleep(10);
+				usleep_range(10000, 11000);
 			else
 				usleep_range(200, 500);
 		} else if (n_vgpus && vgpus[0]->is_wddm_guest) {
 			usleep_range(1500, 2500);
 		} else {
-			msleep(10);
+			usleep_range(10000, 11000);
 		}
 pass_put:
 		WRITE_ONCE(svc_cur_vgpu, NULL);
@@ -73301,6 +73749,7 @@ void gsp_sema_service_stop(void)
 	if (cancel_work_sync(&svc_fwd_work)) {
 		clear_bit_unlock(SVC_FWD_INFLIGHT, &svc_fwd_state);
 		svc_fwd_req.hw_rc = -ECANCELED;
+		/* Publish fwd result before signaling done; pairs with smp_load_acquire */
 		smp_store_release(&svc_fwd_req.done, true);
 	}
 	if (svc_fwd_wq) {
@@ -73621,9 +74070,11 @@ int gsp_sema_service_va_resolve(struct nv_vgpu_device *vgpu, u64 va, u64 *pa,
 	int iap = SVC_APERTURE_SYS;
 
 	if (svc_io_resolve(vgpu, va, &addr, &iap)) {
-		/* A shadowed page is resolvable for the data path even though
+		/*
+		 * A shadowed page is resolvable for the data path even though
 		 * it has no PA: report success with the shadow bit set so the
-		 * bridge's diagnostics do not read as a data-path failure. */
+		 * bridge's diagnostics do not read as a data-path failure.
+		 */
 		if (svc_vas_has(va)) {
 			if (pa)
 				*pa = 0;
@@ -73752,9 +74203,11 @@ int gsp_sema_channel_fault_poke(struct nv_vgpu_device *vgpu, u32 h_object)
 		pa = ch->notifier_pa;
 		as = ch->notifier_as;
 		eng = ch->engine_type;
-		/* Latch exactly like the relayed-fault edge so the pump's
+		/*
+		 * Latch exactly like the relayed-fault edge so the pump's
 		 * completion clear cannot wipe the poke before the guest
-		 * reads it. */
+		 * reads it.
+		 */
 		ch->notifier_err = true;
 		ch->notifier_err_until = jiffies + SVC_NOTIFIER_ERR_HOLD;
 		ch->notifier_err_put = ch->put_prev;

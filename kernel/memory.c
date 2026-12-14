@@ -198,7 +198,7 @@ int nv_vgpu_memory_map(struct nv_vgpu_device *vgpu, u64 gpa, u64 size, u64 *iova
 
 	mapping->iova = map_iova;
 	mapping->mapped = true;
-    *iova = map_iova;
+	*iova = map_iova;
 	mutex_unlock(&simple_lock);
 
 	return ret;

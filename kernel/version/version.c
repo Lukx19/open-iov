@@ -76,9 +76,8 @@ struct driver_interface *version_get_interface(const char *version_str)
 {
 	int major = 0, minor = 0;
 
-	if (version_str) {
-		sscanf(version_str, "%d.%d", &major, &minor);
-	}
+	if (version_str && sscanf(version_str, "%d.%d", &major, &minor) < 1)
+		major = 0;
 
 	for (int i = 0; interfaces[i]; i++) {
 		if (interfaces[i]->major == major)
@@ -121,10 +120,6 @@ const char *version_get_string(struct driver_interface *iface)
 	return iface ? iface->version : "unknown";
 }
 
-EXPORT_SYMBOL_GPL(version_get_interface);
-EXPORT_SYMBOL_GPL(version_get_by_kernel_version);
-EXPORT_SYMBOL_GPL(version_has_feature);
-EXPORT_SYMBOL_GPL(version_get_string);
 
 MODULE_DESCRIPTION("Driver Version Adaptation Layer");
 MODULE_LICENSE("GPL");

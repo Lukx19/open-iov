@@ -558,9 +558,11 @@ int nv_vgpu_gsp_notify_bar_trap(struct nv_vgpu_device *vgpu, u64 offset, u32 siz
 	return nv_vgpu_gsp_send_rpc(vgpu, &msg, sizeof(msg));
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * New Firmware-Decompiled RPC Operations (enhanced APIs)
- * ============================================================ */
+ * ============================================================
+ */
 
 int nv_vgpu_gsp_rpc_alloc(struct nv_vgpu_device *vgpu,
 						   u64 size, u64 alignment, u32 mem_type,

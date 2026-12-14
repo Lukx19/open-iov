@@ -563,7 +563,7 @@ static int gsp_phys_fwsec_wait_gfw_boot(void __iomem *bar0)
 		}
 		if (time_after_eq(jiffies, deadline))
 			break;
-		msleep(1);
+		usleep_range(1000, 1500);
 	}
 
 	pr_err("vgsp-fwsec: GFW boot not complete (CPUCTL=0x%08x PLM=0x%08x progress=0x%x, timeout %ums); not resetting or kicking the falcon\n",
@@ -991,16 +991,11 @@ static int gsp_phys_fwsec_ucode_stage(struct pci_dev *pdev,
 	u->data_size = data_alloc;
 	u->code_va = dma_alloc_coherent(&pdev->dev, code_alloc, &u->code_dma,
 					GFP_KERNEL);
-	if (!u->code_va) {
-		pr_err("vgsp-fwsec: FWSEC code allocation (0x%x) failed\n",
-		       code_alloc);
+	if (!u->code_va)
 		return -ENOMEM;
-	}
 	u->data_va = dma_alloc_coherent(&pdev->dev, data_alloc, &u->data_dma,
 					GFP_KERNEL);
 	if (!u->data_va) {
-		pr_err("vgsp-fwsec: FWSEC data allocation (0x%x) failed\n",
-		       data_alloc);
 		gsp_phys_fwsec_ucode_free(pdev, u);
 		return -ENOMEM;
 	}
@@ -1761,9 +1756,11 @@ int gsp_phys_fwsec_release(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 	return 0;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Ampere GA102 (RTX 3090) BROM RSA3K execution & FWSEC V3
- * ============================================================ */
+ * ============================================================
+ */
 
 #define GA10X_FALCON_ENGINE_OFF		0x03c0u
 #define GA10X_FALCON_HWCFG2_OFF		0x00f4u

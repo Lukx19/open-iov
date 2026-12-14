@@ -12,19 +12,36 @@ struct rpc_interface {
 	struct fw_addresses fw_addrs;
 
 	/* Native firmware handlers */
-	int (*alloc)(struct gsp_client *, u64, u64, u32, u32, u64, u32, u64 *, u64 *, u64 *);
-	int (*free)(struct gsp_client *, u64);
-	int (*map)(struct gsp_client *, u64, u64, u64, u32, u32, u64, u64 *);
-	int (*unmap)(struct gsp_client *, u64, u64, u64);
-	int (*pin)(struct gsp_client *, u64, u64, u64, u32, u64 *, u32 *);
-	int (*unpin)(struct gsp_client *, u64, u64, u64);
-	int (*schedule)(struct gsp_client *, u64, u64, u64, u32, u32);
-	int (*yield)(struct gsp_client *);
-	int (*bar_trap)(struct gsp_client *, u64, u32, u32, u64, u32, u64 *);
-	int (*migrate_save)(struct gsp_client *, u64, u64, u64, u64, u64 *);
-	int (*migrate_restore)(struct gsp_client *, u64, u64, u64, u64, u64);
-	int (*notify_register)(struct gsp_client *, u32, void (*)(struct gsp_client *, struct gsp_rpc_response *, void *), void *);
-	void (*notify_unregister)(struct gsp_client *, u32);
+	int (*alloc)(struct gsp_client *client, u64 size, u64 alignment,
+		     u32 mem_type, u32 flags, u64 addr_hint, u32 pid,
+		     u64 *gpu_va, u64 *handle, u64 *actual_size);
+	int (*free)(struct gsp_client *client, u64 handle);
+	int (*map)(struct gsp_client *client, u64 handle, u64 gpu_va, u64 size,
+		   u32 prot, u32 flags, u64 offset, u64 *mapped_va);
+	int (*unmap)(struct gsp_client *client, u64 handle, u64 gpu_va,
+		     u64 size);
+	int (*pin)(struct gsp_client *client, u64 handle, u64 offset, u64 size,
+		   u32 flags, u64 *dma_addr, u32 *num_pages);
+	int (*unpin)(struct gsp_client *client, u64 handle, u64 offset,
+		     u64 size);
+	int (*schedule)(struct gsp_client *client, u64 work_handle,
+			u64 callback, u64 arg, u32 priority, u32 flags);
+	int (*yield)(struct gsp_client *client);
+	int (*bar_trap)(struct gsp_client *client, u64 bar_addr,
+			u32 access_type, u32 size, u64 value, u32 bar_num,
+			u64 *ret_value);
+	int (*migrate_save)(struct gsp_client *client, u64 src_gpu_id,
+			    u64 dst_gpu_id, u64 memory_bitmap,
+			    u64 page_table_ptr, u64 *checkpoint);
+	int (*migrate_restore)(struct gsp_client *client, u64 src_gpu_id,
+			       u64 dst_gpu_id, u64 memory_bitmap,
+			       u64 page_table_ptr, u64 checkpoint);
+	int (*notify_register)(struct gsp_client *client, u32 type,
+			       void (*callback)(struct gsp_client *client,
+						struct gsp_rpc_response *rsp,
+						void *ctx),
+			       void *ctx);
+	void (*notify_unregister)(struct gsp_client *client, u32 type);
 
 	/* Emulation fallback flags */
 	bool use_emulation[GSP_RPC_MAX_TYPE];
@@ -56,8 +73,10 @@ int dynamic_dispatcher_migrate_save(struct gsp_client *client, u64 src_gpu_id, u
 int dynamic_dispatcher_migrate_restore(struct gsp_client *client, u64 src_gpu_id, u64 dst_gpu_id,
 									   u64 memory_bitmap, u64 page_table_ptr, u64 checkpoint);
 int dynamic_dispatcher_notify_register(struct gsp_client *client, u32 type,
-									   void (*callback)(struct gsp_client *, struct gsp_rpc_response *, void *),
-									   void *ctx);
+				       void (*callback)(struct gsp_client *client,
+							struct gsp_rpc_response *rsp,
+							void *ctx),
+				       void *ctx);
 void dynamic_dispatcher_notify_unregister(struct gsp_client *client, u32 type);
 
 /* Info */

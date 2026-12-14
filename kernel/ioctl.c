@@ -12,12 +12,6 @@
 #include "irq.h"
 #include "migration.h"
 
-/* Forward declarations from main.c */
-extern int nv_vgpu_register_type_info(struct nv_vgpu_type_info *info);
-extern int nv_vgpu_create_mdev_types(void);
-extern void nv_vgpu_free_type_info(void);
-extern struct mdev_driver nv_vgpu_mdev_driver;
-
 int nv_vgpu_ioctl_get_info(struct nv_vgpu_device *vgpu, void __user *arg)
 {
 	struct nv_vgpu_ioctl_get_info info;
@@ -194,8 +188,7 @@ int nv_vgpu_ioctl_gsp_rpc(struct nv_vgpu_device *vgpu, void __user *arg)
 	ret = nv_vgpu_gsp_send_rpc(vgpu, data, params.data_size);
 	params.result = ret;
 
-	if (data)
-		kfree(data);
+	kfree(data);
 
 	if (copy_to_user(arg, &params, sizeof(params)))
 		return -EFAULT;

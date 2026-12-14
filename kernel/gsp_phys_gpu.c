@@ -176,7 +176,6 @@ bool gsp_phys_static_live_enabled(void)
 {
 	return gsp_phys_static_live_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_static_live_enabled);
 
 /*
  * P3 read-only control forwarding (default 0). When set, a whitelist of
@@ -196,7 +195,6 @@ bool gsp_phys_ctrl_forward_enabled(void)
 {
 	return gsp_phys_ctrl_forward_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_ctrl_forward_enabled);
 
 /*
  * Server-managed GR context buffers (default 0). When set, the pre-boot
@@ -216,7 +214,6 @@ bool gsp_phys_srv_ctxbuf_value(void)
 {
 	return gsp_phys_srv_ctxbuf_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_srv_ctxbuf_value);
 
 /*
  * Server-managed GR context client-commit mode. 1 (default): map the
@@ -237,7 +234,6 @@ bool gsp_phys_srv_ctxcommit_value(void)
 {
 	return gsp_phys_srv_ctxcommit_param != 0;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_srv_ctxcommit_value);
 
 /*
  * Force the srv-ctx-commit CLIENT fallback (default 0): when set, a
@@ -256,13 +252,11 @@ bool gsp_phys_srv_main_ignore_value(void)
 {
 	return gsp_phys_srv_main_ignore_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_srv_main_ignore_value);
 
 int gsp_phys_srv_ctxcommit_mode(void)
 {
 	return gsp_phys_srv_ctxcommit_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_srv_ctxcommit_mode);
 
 /*
  * Force one channel-alloc variant id on the GR ladder (default 0 = the
@@ -281,7 +275,6 @@ int gsp_phys_rmcall_channel_value(void)
 {
 	return gsp_phys_rmcall_channel_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_channel_value);
 
 /*
  * FWCLIENT promote entry-selection mask (mode 24 bisection; default 0x3f =
@@ -300,7 +293,6 @@ u32 gsp_phys_rmcall_fwclient_mask_value(void)
 {
 	return gsp_phys_rmcall_fwclient_mask_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_fwclient_mask_value);
 
 /*
  * Mode-28 golden execution channel shape bisection (default 7 = the full
@@ -321,7 +313,6 @@ u32 gsp_phys_rmcall_golden_exec_shape_value(void)
 {
 	return gsp_phys_rmcall_golden_exec_shape_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_golden_exec_shape_value);
 
 /*
  * Golden-image replay (default 0). When set (and gsp_phys_gpu=1), the rm-call
@@ -343,7 +334,6 @@ bool gsp_phys_rmcall_golden_enabled(void)
 {
 	return gsp_phys_rmcall_golden_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_golden_enabled);
 
 /*
  * Mode-31 share probe (default 0): allocate FERMI_CONTEXT_SHARE_A on the
@@ -362,7 +352,6 @@ bool gsp_phys_rmcall_ctxshare_force_value(void)
 {
 	return gsp_phys_rmcall_ctxshare_force_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_ctxshare_force_value);
 
 /*
  * P5 wave-1 shadow work forwarding (default 0). When set, the sema service
@@ -381,7 +370,6 @@ bool gsp_phys_work_forward_enabled(void)
 {
 	return gsp_phys_work_forward_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_work_forward_enabled);
 
 /*
  * P6a guest-memory ladder support (default 0). When set, the debugfs rm-call
@@ -401,7 +389,6 @@ bool gsp_phys_guest_mem_enabled(void)
 {
 	return gsp_phys_guest_mem_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_guest_mem_enabled);
 
 /*
  * P6b wave-1.5 deferred guest release (default 0). When set together with
@@ -423,7 +410,6 @@ bool gsp_phys_work_defer_release_enabled(void)
 {
 	return gsp_phys_work_defer_release_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_work_defer_release_enabled);
 
 /*
  * P6b wave-2 hardware-primary guest copies (default 0). When set together
@@ -448,7 +434,6 @@ bool gsp_phys_work_hw_primary_enabled(void)
 {
 	return gsp_phys_work_hw_primary_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_work_hw_primary_enabled);
 
 /*
  * P6c completion relay (default 0). When set together with
@@ -473,7 +458,6 @@ bool gsp_phys_relay_enabled(void)
 {
 	return gsp_phys_relay_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_relay_enabled);
 
 /*
  * P6c C3 engine-fault relay (default 0). When set together with
@@ -498,7 +482,6 @@ bool gsp_phys_fault_relay_enabled(void)
 {
 	return gsp_phys_fault_relay_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_fault_relay_enabled);
 
 /*
  * P6c C3 fault-injection debug knob (default 0). When set, the source PTE of
@@ -522,7 +505,6 @@ bool gsp_phys_fault_inject_enabled(void)
 	return false;
 #endif
 }
-EXPORT_SYMBOL_GPL(gsp_phys_fault_inject_enabled);
 
 /*
  * H1 rm-call ladder engine selector (default 0). 0 keeps the existing
@@ -548,7 +530,6 @@ int gsp_phys_rmcall_engine_value(void)
 {
 	return gsp_phys_rmcall_engine_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_engine_value);
 
 /*
  * H1 GR context-promote bisection selector (default 0). The p6h1b single
@@ -639,7 +620,6 @@ int gsp_phys_rmcall_gr_promote_value(void)
 {
 	return gsp_phys_rmcall_gr_promote_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_promote_value);
 
 /*
  * GR launch verbatim-prelude gate (default 0). 0 = skip the captured
@@ -657,7 +637,6 @@ int gsp_phys_rmcall_gr_prelude_value(void)
 {
 	return gsp_phys_rmcall_gr_prelude_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_prelude_value);
 
 /*
  * r597: emit the SEM_EXECUTE ACQUIRE groups found in the captured guest
@@ -676,7 +655,6 @@ int gsp_phys_rmcall_gr_acq_value(void)
 {
 	return gsp_phys_rmcall_gr_acq_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_acq_value);
 
 /*
  * QMD virtualization control gate (default 0 after m26 falsified the
@@ -697,7 +675,6 @@ int gsp_phys_rmcall_gr_qmdvirt_value(void)
 {
 	return gsp_phys_rmcall_gr_qmdvirt_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_qmdvirt_value);
 
 /*
  * Explicit-PCAS gate (default 0 since r343 - the double-execution fix).
@@ -723,7 +700,6 @@ int gsp_phys_rmcall_gr_pcas_value(void)
 {
 	return gsp_phys_rmcall_gr_pcas_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_pcas_value);
 
 /*
  * r434 CWD-slot-count path (gsp_phys_rmcall_gr_cwd_slot; default -1 = off).
@@ -746,7 +722,6 @@ int gsp_phys_rmcall_gr_cwd_slot_value(void)
 {
 	return gsp_phys_rmcall_gr_cwd_slot_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_cwd_slot_value);
 
 /*
  * Two-step PCAS gate (default 0). With the explicit PCAS pair on, setting
@@ -764,7 +739,6 @@ int gsp_phys_rmcall_gr_pcas_two_step_value(void)
 {
 	return gsp_phys_rmcall_gr_pcas_two_step_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_pcas_two_step_value);
 
 /*
  * Rank-2 qmdwin diagnostic (gsp_phys_rmcall_gr_qmdwin; default 0). When set,
@@ -793,7 +767,6 @@ int gsp_phys_rmcall_gr_qmdwin_value(void)
 {
 	return gsp_phys_rmcall_gr_qmdwin_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_qmdwin_value);
 
 /*
  * m64 forced module-semaphore release (gsp_phys_rmcall_gr_rel_mod).
@@ -825,7 +798,6 @@ int gsp_phys_rmcall_gr_rel_mod_value(void)
 {
 	return gsp_phys_rmcall_gr_rel_mod_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_rel_mod_value);
 
 /*
  * m66 fault-buffer aperture (gsp_phys_rmcall_faultbuf_sys; default 0). When
@@ -845,7 +817,6 @@ int gsp_phys_rmcall_faultbuf_sys_value(void)
 {
 	return gsp_phys_rmcall_faultbuf_sys_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_faultbuf_sys_value);
 
 /*
  * m72 local-memory context block (gsp_phys_rmcall_gr_lmem_en; default 0).
@@ -871,7 +842,6 @@ int gsp_phys_rmcall_gr_lmem_en_value(void)
 {
 	return gsp_phys_rmcall_gr_lmem_en_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_lmem_en_value);
 
 static unsigned int gsp_phys_rmcall_gr_lmem_base_param = 0x3000000u;
 vgsp_dbg_param_named(gsp_phys_rmcall_gr_lmem_base,
@@ -883,7 +853,6 @@ unsigned int gsp_phys_rmcall_gr_lmem_base_value(void)
 {
 	return gsp_phys_rmcall_gr_lmem_base_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_lmem_base_value);
 
 static unsigned int gsp_phys_rmcall_gr_lmem_tpc_size_param = 0x320000u;
 vgsp_dbg_param_named(gsp_phys_rmcall_gr_lmem_tpc_size,
@@ -898,7 +867,6 @@ unsigned int gsp_phys_rmcall_gr_lmem_tpc_size_value(void)
 		return 0x4b0000u; /* GA102 LMEM per TPC (prevents Xid 13 SKEDCHECK05) */
 	return gsp_phys_rmcall_gr_lmem_tpc_size_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_lmem_tpc_size_value);
 
 /*
  * m86 sticky override (gsp_phys_rmcall_gr_override_hex; default empty): hex
@@ -915,7 +883,6 @@ const char *gsp_phys_rmcall_gr_override_hex_value(void)
 {
 	return gsp_phys_rmcall_gr_override_hex_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_override_hex_value);
 
 /*
  * m84 ctx-image probe (gsp_phys_rmcall_gr_img_probe; default 0). After the
@@ -934,7 +901,6 @@ int gsp_phys_rmcall_gr_img_probe_value(void)
 {
 	return gsp_phys_rmcall_gr_img_probe_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_img_probe_value);
 
 /*
  * m83 sysmem error notifier (gsp_phys_rmcall_gr_notifier_sys; default 0).
@@ -954,7 +920,6 @@ int gsp_phys_rmcall_gr_notifier_sys_value(void)
 {
 	return gsp_phys_rmcall_gr_notifier_sys_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_notifier_sys_value);
 
 /*
  * m78 lane-enable skip mask (gsp_phys_rmcall_gr_lane_skip; default 0). Bit 0
@@ -973,7 +938,6 @@ int gsp_phys_rmcall_gr_lane_skip_value(void)
 {
 	return gsp_phys_rmcall_gr_lane_skip_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_lane_skip_value);
 
 /*
  * m76 lane tail (gsp_phys_rmcall_gr_lane_tail; default 0). When set, the
@@ -994,7 +958,6 @@ int gsp_phys_rmcall_gr_lane_tail_value(void)
 {
 	return gsp_phys_rmcall_gr_lane_tail_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_lane_tail_value);
 
 /*
  * m74 R1/F2 ordering (gsp_phys_rmcall_gr_r1_first; default 0). 1 = send the
@@ -1014,7 +977,6 @@ int gsp_phys_rmcall_gr_r1_first_value(void)
 {
 	return gsp_phys_rmcall_gr_r1_first_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_r1_first_value);
 
 /*
  * r76o class-object order on the mode-35 execution lane V7
@@ -1040,7 +1002,6 @@ int gsp_phys_rmcall_gr_lane_class_value(void)
 		return 0;
 	return v;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_lane_class_value);
 
 /*
  * m73 sysmem instance/RAMFC selector (gsp_phys_rmcall_gr_inst_sys; default 0).
@@ -1059,7 +1020,6 @@ int gsp_phys_rmcall_gr_inst_sys_value(void)
 {
 	return gsp_phys_rmcall_gr_inst_sys_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_inst_sys_value);
 
 /*
  * m72 SKED transition recorder (gsp_phys_rmcall_gr_skedrec; default 0). When
@@ -1077,7 +1037,6 @@ int gsp_phys_rmcall_gr_skedrec_value(void)
 {
 	return gsp_phys_rmcall_gr_skedrec_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_skedrec_value);
 
 /*
  * m153 no-write/wrong-place launch retry (gsp_phys_rmcall_gr_nowrite_retry;
@@ -1102,7 +1061,6 @@ int gsp_phys_rmcall_gr_nowrite_retry_value(void)
 {
 	return gsp_phys_rmcall_gr_nowrite_retry_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_nowrite_retry_value);
 
 /*
  * F2 fast re-arm (gsp_phys_gr_retry_fast; default 1). r198: the first
@@ -1123,7 +1081,6 @@ int gsp_phys_gr_retry_fast_value(void)
 {
 	return gsp_phys_gr_retry_fast_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gr_retry_fast_value);
 
 /*
  * F2 first-poll window (gsp_phys_gr_first_poll_ms; default 2500, clamped to
@@ -1154,7 +1111,6 @@ unsigned int gsp_phys_gr_first_poll_ms_value(void)
 		v = 30000u;
 	return v;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gr_first_poll_ms_value);
 
 /*
  * M91 icache coherence (gsp_phys_gr_icache_inv; default 1). The m91 class is
@@ -1183,7 +1139,6 @@ int gsp_phys_gr_icache_inv_value(void)
 {
 	return gsp_phys_gr_icache_inv_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gr_icache_inv_value);
 
 /*
  * r433 RELEASE_MEMBAR_TYPE A/B (gsp_phys_gr_rel_membar; default 0). The
@@ -1210,7 +1165,6 @@ int gsp_phys_gr_rel_membar_value(void)
 {
 	return gsp_phys_gr_rel_membar_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gr_rel_membar_value);
 
 /*
  * m179 no-write retry budget (gsp_phys_gr_nowrite_retries; default 3, clamped
@@ -1265,7 +1219,6 @@ unsigned int gsp_phys_gr_wait_max_ms_value(void)
 		v = 600000u;
 	return v;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gr_wait_max_ms_value);
 
 int gsp_phys_gr_nowrite_retries_value(void)
 {
@@ -1277,7 +1230,6 @@ int gsp_phys_gr_nowrite_retries_value(void)
 		v = 4;
 	return v;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gr_nowrite_retries_value);
 
 /*
  * r445 wedge hard re-arm (gsp_phys_gr_wedge_rearm; default 0 = off). When the
@@ -1301,7 +1253,6 @@ int gsp_phys_gr_wedge_rearm_value(void)
 {
 	return gsp_phys_gr_wedge_rearm_param ? 1 : 0;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gr_wedge_rearm_value);
 
 /*
  * r449 SHADER-CONSTANT-CACHE invalidate (gsp_phys_gr_ccache_inv; default 0).
@@ -1331,7 +1282,6 @@ unsigned int gsp_phys_gr_ccache_inv_value(void)
 		return 2;
 	return (unsigned int)gsp_phys_gr_ccache_inv_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gr_ccache_inv_value);
 
 /*
  * r410 wedge quiet window (gsp_phys_gr_wedge_quiet_ms; default 40000, clamped
@@ -1362,7 +1312,6 @@ unsigned int gsp_phys_gr_wedge_quiet_ms_value(void)
 		v = 120000u;
 	return v;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gr_wedge_quiet_ms_value);
 
 /*
  * m69 window-0 shadow pool (gsp_phys_rmcall_gr_shadow_win0; default 0). When
@@ -1383,7 +1332,6 @@ int gsp_phys_rmcall_gr_shadow_win0_value(void)
 {
 	return gsp_phys_rmcall_gr_shadow_win0_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_shadow_win0_value);
 
 /*
  * m91: keep the forwarded launch's QMD pointer pairs (param w32/33, program
@@ -1407,7 +1355,6 @@ int gsp_phys_rmcall_gr_ptr_guest_value(void)
 {
 	return gsp_phys_rmcall_gr_ptr_guest_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_ptr_guest_value);
 
 /*
  * r1625: relocate a CODESRC-SUSPECT program page (gsp_phys_gr_codesrc_reloc;
@@ -1433,7 +1380,6 @@ int gsp_phys_gr_codesrc_reloc_value(void)
 {
 	return gsp_phys_gr_codesrc_reloc_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gr_codesrc_reloc_value);
 
 /*
  * m96: KIND (PTE bits 63:56) for the window-0 shadow pool PTEs. On Turing
@@ -1451,7 +1397,6 @@ int gsp_phys_rmcall_gr_pte_kind_value(void)
 {
 	return gsp_phys_rmcall_gr_pte_kind_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_pte_kind_value);
 
 /*
  * m104: when the forwarded launch's bank-4 (c[0x4]) page is empty, inject the
@@ -1469,7 +1414,6 @@ int gsp_phys_rmcall_gr_mail_patch_value(void)
 {
 	return gsp_phys_rmcall_gr_mail_patch_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_mail_patch_value);
 
 /*
  * m106: pre-install the fixed data PT pool (32 windows at
@@ -1489,7 +1433,6 @@ int gsp_phys_rmcall_gr_data_prewin_value(void)
 {
 	return gsp_phys_rmcall_gr_data_prewin_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_data_prewin_value);
 
 /*
  * B-2: grown boot-fixed data-bounce region (gsp_phys_gr_data_region; default
@@ -1511,7 +1454,6 @@ int gsp_phys_gr_data_region_value(void)
 {
 	return gsp_phys_gr_data_region_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gr_data_region_value);
 
 /*
  * m113: after planting the launch's data mappings, re-register the VAS page
@@ -1529,7 +1471,6 @@ int gsp_phys_rmcall_gr_recommit_value(void)
 {
 	return gsp_phys_rmcall_gr_recommit_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_recommit_value);
 
 /*
  * m95: program each GPC's MMU_CTRL from the hub's PFB MMU_CTRL (the real RM's
@@ -1547,7 +1488,6 @@ int gsp_phys_rmcall_gr_gpc_mmu_init_value(void)
 {
 	return gsp_phys_rmcall_gr_gpc_mmu_init_param;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_gr_gpc_mmu_init_value);
 
 /*
  * Ladder VAS ownership selector (gsp_phys_rmcall_vas_shared; default 0).
@@ -1575,7 +1515,6 @@ bool gsp_phys_rmcall_vas_shared_value(void)
 {
 	return gsp_phys_rmcall_vas_shared;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_rmcall_vas_shared_value);
 
 /*
  * One-way power latch (default). Re-enabling runtime PM and D3cold after a
@@ -1675,7 +1614,6 @@ const char *gsp_phys_bdf_filter(void)
 	return (gsp_phys_bdf_param && gsp_phys_bdf_param[0]) ?
 		gsp_phys_bdf_param : NULL;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_bdf_filter);
 
 bool gsp_phys_bdf_matches(const struct pci_dev *pdev)
 {
@@ -1687,7 +1625,6 @@ bool gsp_phys_bdf_matches(const struct pci_dev *pdev)
 		return true;
 	return strcmp(pci_name((struct pci_dev *)pdev), bdf) == 0;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_bdf_matches);
 
 static void gsp_phys_gb10b_clks_boost(struct pci_dev *pdev, void __iomem *bar0)
 {
@@ -1799,13 +1736,11 @@ bool gsp_phys_gpu_claimed(void)
 {
 	return phys.claimed;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gpu_claimed);
 
 void __iomem *gsp_phys_gpu_bar0(void)
 {
 	return phys.bar0;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gpu_bar0);
 
 /*
  * CRC32 of the staged GSP firmware image (0 when no image is loaded). The
@@ -1815,7 +1750,6 @@ u32 gsp_phys_gpu_fw_crc32(void)
 {
 	return phys.fw_crc32;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gpu_fw_crc32);
 
 /*
  * P6 guest-RAM file translation (supersedes the dead VFIO-domain lookup).
@@ -1919,7 +1853,6 @@ int gsp_phys_open_mdev_count(void)
 	mutex_unlock(&nv_vgpu_driver.lock);
 	return n;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_open_mdev_count);
 
 /*
  * Resolve an OPEN mdev by its device name (the mdev UUID, e.g.
@@ -1946,7 +1879,6 @@ struct nv_vgpu_device *gsp_phys_open_mdev_by_name(const char *name)
 	mutex_unlock(&nv_vgpu_driver.lock);
 	return found;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_open_mdev_by_name);
 
 /*
  * Shared configure body for one record: open the record's file (first call)
@@ -2059,7 +1991,6 @@ int gsp_phys_guest_ram_configure(const char *path, u64 gpa_base,
 						gpa_base, file_offset, size,
 						"");
 }
-EXPORT_SYMBOL_GPL(gsp_phys_guest_ram_configure);
 
 /*
  * Configure the guest RAM record bound to one mdev (per-mdev selector on the
@@ -2114,7 +2045,6 @@ int gsp_phys_guest_ram_configure_vgpu(struct nv_vgpu_device *vgpu,
 	}
 	return ret;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_guest_ram_configure_vgpu);
 
 /* Unpin all vfio_pin_pages() cached entries for one record without holding guest_ram_lock. */
 static void gsp_phys_guest_ram_unpin_rec(struct gsp_phys_guest_ram_rec *rec)
@@ -2195,7 +2125,6 @@ void gsp_phys_guest_ram_clear(void)
 	}
 	mutex_unlock(&guest_ram_lock);
 }
-EXPORT_SYMBOL_GPL(gsp_phys_guest_ram_clear);
 
 /*
  * Release the guest RAM record bound to one mdev. Called from the mdev
@@ -2228,7 +2157,6 @@ void gsp_phys_guest_ram_vgpu_clear(struct nv_vgpu_device *vgpu)
 	}
 	mutex_unlock(&guest_ram_lock);
 }
-EXPORT_SYMBOL_GPL(gsp_phys_guest_ram_vgpu_clear);
 
 bool gsp_phys_guest_ram_active(void)
 {
@@ -2244,7 +2172,6 @@ bool gsp_phys_guest_ram_active(void)
 	mutex_unlock(&guest_ram_lock);
 	return active;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_guest_ram_active);
 
 /*
  * Highest GPA any registered guest-RAM range covers. Conservative global
@@ -2279,7 +2206,6 @@ u64 gsp_phys_guest_ram_top(void)
 	mutex_unlock(&guest_ram_lock);
 	return top;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_guest_ram_top);
 
 /*
  * Lock-safe one-line snapshot for the gsp-phys-state dump: active flag,
@@ -2357,7 +2283,6 @@ void gsp_phys_guest_ram_state(char *buf, size_t len)
 	}
 	mutex_unlock(&guest_ram_lock);
 }
-EXPORT_SYMBOL_GPL(gsp_phys_guest_ram_state);
 
 /*
  * P6 guest GPA->HPA translation for the guest-memory CE ladder.
@@ -2560,7 +2485,6 @@ int gsp_phys_gpa_to_hpa_vgpu(struct nv_vgpu_device *vgpu, u64 gpa,
 	*hpa_out = (u64)p;
 	return 0;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gpa_to_hpa_vgpu);
 
 int gsp_phys_gpa_to_hpa_pin_vgpu(struct nv_vgpu_device *vgpu, u64 gpa,
 				 u64 *hpa_out, struct page **page_out)
@@ -2643,7 +2567,6 @@ int gsp_phys_gpa_to_hpa_pin_vgpu(struct nv_vgpu_device *vgpu, u64 gpa,
 	*page_out = pg;
 	return 0;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gpa_to_hpa_pin_vgpu);
 
 /*
  * Resolve a GPA against this vgpu's guest-RAM record (falling back to the
@@ -2702,7 +2625,6 @@ bool gsp_phys_guest_ram_active_vgpu(struct nv_vgpu_device *vgpu)
 	mutex_unlock(&guest_ram_lock);
 	return active;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_guest_ram_active_vgpu);
 
 int gsp_phys_gpa_pin_vgpu_direct(struct nv_vgpu_device *vgpu, u64 gpa,
 				 u64 *hpa_out, struct page **page_out)
@@ -2735,7 +2657,6 @@ int gsp_phys_gpa_pin_vgpu_direct(struct nv_vgpu_device *vgpu, u64 gpa,
 	*page_out = page;
 	return 0;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gpa_pin_vgpu_direct);
 
 int gsp_phys_gpa_read_vgpu_direct(struct nv_vgpu_device *vgpu, u64 gpa,
 				  void *buf, size_t len)
@@ -2786,7 +2707,6 @@ int gsp_phys_gpa_read_vgpu_direct(struct nv_vgpu_device *vgpu, u64 gpa,
 	}
 	return 0;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gpa_read_vgpu_direct);
 
 int gsp_phys_gpa_write_vgpu_direct(struct nv_vgpu_device *vgpu, u64 gpa,
 				   const void *buf, size_t len)
@@ -2839,7 +2759,6 @@ int gsp_phys_gpa_write_vgpu_direct(struct nv_vgpu_device *vgpu, u64 gpa,
 	}
 	return 0;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gpa_write_vgpu_direct);
 
 /*
  * Historical entry point: resolve through the first open mdev (and that
@@ -2851,7 +2770,6 @@ int gsp_phys_gpa_to_hpa(u64 gpa, u64 *hpa_out)
 {
 	return gsp_phys_gpa_to_hpa_vgpu(NULL, gpa, hpa_out);
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gpa_to_hpa);
 
 /*
  * Is the claimed physical device's DMA domain an identity mapping? The P6a
@@ -2872,7 +2790,6 @@ int gsp_phys_dma_domain_identity(void)
 		return -1;
 	return dom->type == IOMMU_DOMAIN_IDENTITY ? 1 : 0;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_dma_domain_identity);
 
 /*
  * Defense in depth for the GPU side of the D0 hold. The distribution
@@ -2946,7 +2863,6 @@ enum vgsp_gpu_arch gsp_phys_gpu_arch(void)
 {
 	return phys.arch;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gpu_arch);
 
 static struct pci_dev *gsp_phys_find_gpu(void)
 {
@@ -3062,8 +2978,7 @@ static int gsp_phys_fw_load(void)
 	phys.fw_crc32 = crc32_le(0, phys.fw->data, phys.fw->size);
 	phys.fw_loaded = true;
 
-	pr_info("vgsp-fw: loaded %s: %zu bytes, ELF64 RISC-V, "
-		"entry=0x%llx shnum=%u crc32=0x%08x\n",
+	pr_info("vgsp-fw: loaded %s: %zu bytes, ELF64 RISC-V, entry=0x%llx shnum=%u crc32=0x%08x\n",
 		fw_name, phys.fw->size, (u64)eh->e_entry,
 		eh->e_shnum, phys.fw_crc32);
 
@@ -3090,19 +3005,16 @@ static int gsp_phys_fw_load(void)
 				phys.fw_sig_offset = sh->sh_offset;
 				phys.fw_sig_size = sh->sh_size;
 			}
-			pr_info("vgsp-fw:   [%02u] %-24s type=%u addr=0x%llx "
-				"off=0x%llx size=0x%llx\n", i, name,
+			pr_info("vgsp-fw:   [%02u] %-24s type=%u addr=0x%llx off=0x%llx size=0x%llx\n", i, name,
 				sh->sh_type, (u64)sh->sh_addr,
 				(u64)sh->sh_offset, (u64)sh->sh_size);
 		}
 
 		if (phys.fw_image_size)
-			pr_info("vgsp-fw: GSP-RM image section .fwimage "
-				"off=0x%llx size=0x%llx (boot-layout input)\n",
+			pr_info("vgsp-fw: GSP-RM image section .fwimage off=0x%llx size=0x%llx (boot-layout input)\n",
 				phys.fw_image_offset, phys.fw_image_size);
 		if (phys.fw_sig_size)
-			pr_info("vgsp-fw: boot signature section %s "
-				"off=0x%llx size=0x%llx (boot input)\n",
+			pr_info("vgsp-fw: boot signature section %s off=0x%llx size=0x%llx (boot input)\n",
 				sig_sec,
 				phys.fw_sig_offset, phys.fw_sig_size);
 	}
@@ -3155,14 +3067,12 @@ static void gsp_phys_dump_falcon(void)
 	pr_info("vgsp: GSP falcon CPUCTL=0x%08x [%s%s]\n", gsp_cpuctl,
 		gsp_cpuctl & GSP_PHYS_CPUCTL_STARTCPU ? "started " : "",
 		gsp_cpuctl & GSP_PHYS_CPUCTL_HALTED ? "halted" : "running");
-	pr_info("vgsp: SEC2 falcon CPUCTL=0x%08x [%s%s] MAILBOX0=0x%08x "
-		"MAILBOX1=0x%08x\n", sec2_cpuctl,
+	pr_info("vgsp: SEC2 falcon CPUCTL=0x%08x [%s%s] MAILBOX0=0x%08x MAILBOX1=0x%08x\n", sec2_cpuctl,
 		sec2_cpuctl & GSP_PHYS_CPUCTL_STARTCPU ? "started " : "",
 		sec2_cpuctl & GSP_PHYS_CPUCTL_HALTED ? "halted" : "running",
 		readl(phys.bar0 + GSP_PHYS_SEC2_MAILBOX0),
 		readl(phys.bar0 + GSP_PHYS_SEC2_MAILBOX1));
-	pr_info("vgsp: RISCV_STATUS=0x%08x [%sactive] WPR2_LO=0x%08x "
-		"WPR2_HI=0x%08x [%s]\n", riscv,
+	pr_info("vgsp: RISCV_STATUS=0x%08x [%sactive] WPR2_LO=0x%08x WPR2_HI=0x%08x [%s]\n", riscv,
 		riscv & GSP_PHYS_RISCV_ACTIVE ? "" : "not ",
 		wpr2_lo, wpr2_hi, wpr2_hi ? "up" : "down");
 }
@@ -3308,8 +3218,7 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			readl(phys.bar0 + 0x001fa828),
 			readl(phys.bar0 + 0x00111388));
 	} else {
-		pr_info("vgsp: GSP_CPUCTL=0x%08x MAILBOX0=0x%08x MAILBOX1=0x%08x "
-			"ENGINE=0x%08x FALCON_OS=0x%08x\n",
+		pr_info("vgsp: GSP_CPUCTL=0x%08x MAILBOX0=0x%08x MAILBOX1=0x%08x ENGINE=0x%08x FALCON_OS=0x%08x\n",
 			readl(phys.bar0 + GSP_PHYS_GSP_CPUCTL),
 			readl(phys.bar0 + GSP_PHYS_GSP_MAILBOX0),
 			readl(phys.bar0 + GSP_PHYS_GSP_MAILBOX1),
@@ -3982,7 +3891,6 @@ err_recover:
 	pci_dev_put(pdev);
 	return ret;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gpu_claim);
 
 void gsp_phys_gpu_release(void)
 {

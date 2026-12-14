@@ -74,10 +74,8 @@ void nv_vgpu_migration_cleanup(struct nv_vgpu_device *vgpu)
 		ctx->restore_thread = NULL;
 	}
 
-	if (ctx->state.data) {
-		kfree(ctx->state.data);
-		ctx->state.data = NULL;
-	}
+	kfree(ctx->state.data);
+	ctx->state.data = NULL;
 
 	kfree(ctx);
 	vgpu->migration.ctx = NULL;

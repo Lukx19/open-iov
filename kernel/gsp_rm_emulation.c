@@ -27,9 +27,11 @@
 #include "gsp_phys_verbatim.h"
 #include "gsp_display_engine.h"
 
-/* ============================================================
+/*
+ * ============================================================
  * Guest-memory access ("virtual DMA" on behalf of the device)
- * ============================================================ */
+ * ============================================================
+ */
 
 static int gsp_rm_read(struct gsp_emu_context *ctx, u64 gpa, void *buf,
 		       size_t len)
@@ -336,9 +338,11 @@ static int gsp_rm_read_buf(struct gsp_emu_context *ctx, u64 off,
 	return 0;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Status queue element construction
- * ============================================================ */
+ * ============================================================
+ */
 
 /* XOR-fold checksum over u64s (message_queue_priv.h _checkSum32) */
 static u32 gsp_rm_checksum32(const void *data, u32 len)
@@ -386,8 +390,10 @@ static u32 gsp_rm_checksum32(const void *data, u32 len)
 #define GSPRM_GMCAPI_FLAG_RESPONSE	0x01000000u
 #define GSPRM_GMCAPI_HDR_SIZE		40u
 
-/* rpc_gsp_rm_alloc_v03_00 fixed header: hClient, hParent, hObject, hClass,
- * status, paramsSize, flags, reserved[4]. */
+/*
+ * rpc_gsp_rm_alloc_v03_00 fixed header: hClient, hParent, hObject, hClass,
+ * status, paramsSize, flags, reserved[4].
+ */
 #define GSPRM_ALLOC_HDR_SIZE	32
 
 /*
@@ -493,8 +499,8 @@ static u32 gsp_rm_build_record(struct gsp_rm_emu *rm, u8 *buf, u32 buf_size,
 		u8 *dst = buf + GSPRM_QUEUE_ELEMENT_SIZE;
 
 		for (i = 1; i < elem_count && remaining > 0; i++) {
-			u32 chunk = min(remaining,
-					(u32)GSPRM_QUEUE_ELEMENT_SIZE);
+			u32 chunk = min_t(u32, remaining,
+					  GSPRM_QUEUE_ELEMENT_SIZE);
 
 			memcpy(dst, src, chunk);
 			src += chunk;
@@ -538,10 +544,12 @@ static u32 gsp_rm_build_record(struct gsp_rm_emu *rm, u8 *buf, u32 buf_size,
  */
 #define GSPRM_STAT_REPLY_RESERVE	24u
 #define GSPRM_STAT_REPLY_RESERVE_CRIT	12u
-/* Strictly shorter than the service's 0.5 s hint cadence: an equal window
+/*
+ * Strictly shorter than the service's 0.5 s hint cadence: an equal window
  * races the boundary and every later hint skips forever (observed r181:
  * 'completion hint rc=-2' forever after one success and the stream client
- * still stalled - the late-waiter wake-up never fired again). */
+ * still stalled - the late-waiter wake-up never fired again).
+ */
 #define GSPRM_EVENT_HINT_DEDUP		(HZ / 4)
 
 static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
@@ -570,9 +578,11 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 	if (!buf)
 		return -ENOMEM;
 
-	/* The status queue is shared: RPC replies run on the GSP emulation
+	/*
+	 * The status queue is shared: RPC replies run on the GSP emulation
 	 * thread, channel-completion events are posted from the progress
-	 * service's thread. */
+	 * service's thread.
+	 */
 	mutex_lock(&rm->stat_lock);
 
 	/*
@@ -586,12 +596,14 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 		u32 cap = critical ? GSPRM_EVENT_BURST_CRIT_MAX
 				   : GSPRM_EVENT_BURST_MAX;
 
-		/* m171: expire the budget by wall time so a long-ago
+		/*
+		 * m171: expire the budget by wall time so a long-ago
 		 * flood can never starve a fresh completion post.  Only an
 		 * admitted record moves the window: a refused attempt that
 		 * retried (the display completion retry runs every 250 ms)
 		 * must not keep the window perpetually fresh, or the budget
-		 * would never expire and the retry would livelock. */
+		 * would never expire and the retry would livelock.
+		 */
 		if (time_after(jiffies, rm->event_burst_at +
 			       GSPRM_EVENT_BURST_WINDOW))
 			rm->event_burst = 0;
@@ -742,7 +754,7 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 			 * elsewhere).
 			 */
 			gsp_sema_service_scrub_pump(ctx->vgpu);
-			msleep(1);
+			usleep_range(1000, 1500);
 			mutex_lock(&rm->stat_lock);
 		}
 		if (have_peer) {
@@ -782,8 +794,10 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 		}
 	}
 
-	/* Write all elements to consecutive queue slots. Page-aware: the
-	 * queue buffer is non-contiguous, so translate per page. */
+	/*
+	 * Write all elements to consecutive queue slots. Page-aware: the
+	 * queue buffer is non-contiguous, so translate per page.
+	 */
 	slot = rm->stat_write % rm->stat_msgcount;
 
 	/* Handle wrap-around: write may span the end of the circular queue */
@@ -839,11 +853,13 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 		return ret;
 	}
 
-	/* Notify the guest. An event must also raise the GSP engine interrupt
+	/*
+	 * Notify the guest. An event must also raise the GSP engine interrupt
 	 * (falcon SWGEN0 + CPU_INTR leaf/top) so the guest's ISR drains the
 	 * status queue and nv_post_event() wakes a client blocked in poll() on
 	 * /dev/nvidia0 (e.g. a GLX swap). Replies only need the MSI-X ping
-	 * because the client polls the queue for them. */
+	 * because the client polls the queue for them.
+	 */
 	if (function == GSPRM_RPC_EVENT_POST_EVENT)
 		gsp_emu_raise_gsp_event_irq(ctx);
 	else
@@ -947,8 +963,8 @@ static int gsp_rm_send_gmcapi(struct gsp_emu_context *ctx, u32 cmd_id,
  * post any of them while none were dedup-skipped - the "client waits, host
  * thinks it posted" anomaly. 0 (default) = off.
  */
-unsigned gsp_rm_ev_log_max;
-static unsigned gsp_rm_ev_log;
+unsigned int gsp_rm_ev_log_max;
+static unsigned int gsp_rm_ev_log;
 
 static void gsp_rm_evlog_post(struct nv_vgpu_device *vgpu,
 			      const struct gsp_rm_emu *rm, u32 idx,
@@ -978,9 +994,9 @@ static void gsp_rm_evlog_post(struct nv_vgpu_device *vgpu,
  *   gsp_rm_ev_cl    - when nonzero, overrides the payload hClient (e.g. to
  *                     the kernel RM client) for the CliGetEventInfo lookup
  */
-unsigned gsp_rm_ev_seq;
-unsigned gsp_rm_ev_nlist;
-unsigned gsp_rm_ev_cl;
+unsigned int gsp_rm_ev_seq;
+unsigned int gsp_rm_ev_nlist;
+unsigned int gsp_rm_ev_cl;
 /*
  * r578: reachability probe for the guest-RM event drop. When nonzero, event
  * records carry this RPC function instead of POST_EVENT (0x1003). Posting a
@@ -993,7 +1009,7 @@ unsigned gsp_rm_ev_cl;
  * _kgspRpcPostEvent; no side effect => the records are consumed without
  * dispatch.
  */
-unsigned gsp_rm_ev_func;
+unsigned int gsp_rm_ev_func;
 /*
  * r1765 flip-event association (hSrcResource == 0 -> alloc-header hParent).
  * Default was 0 (pre-r1766 semantics) pending through r1771 A/B validation;
@@ -1083,8 +1099,10 @@ static int gsp_rm_post_channel_event_common(struct nv_vgpu_device *vgpu,
 	rm = ctx->rm_emu;
 	if (!rm || !h_src)
 		return -ENODEV;
-	/* Never post across a queue reset: the guest has freed the old queue
-	 * and re-parses on the next Booter completion. */
+	/*
+	 * Never post across a queue reset: the guest has freed the old queue
+	 * and re-parses on the next Booter completion.
+	 */
 	if (!rm->parsed)
 		return -EAGAIN;
 
@@ -1451,9 +1469,11 @@ int gsp_rm_force_post(struct nv_vgpu_device *vgpu, u32 idx)
 	for (i = 0; i < rm->events_n; i++) {
 		int r;
 
-		/* m171: retired slots are not errors - skipping them
+		/*
+		 * m171: retired slots are not errors - skipping them
 		 * keeps the hint's rc meaningful (a valid table must not
-		 * report EINVAL because the last allocated slot is dead). */
+		 * report EINVAL because the last allocated slot is dead).
+		 */
 		if (!rm->events[i].valid)
 			continue;
 		r = gsp_rm_post_event_idx(ctx, i);
@@ -1541,8 +1561,10 @@ int gsp_rm_post_all_events(struct nv_vgpu_device *vgpu)
 
 	if (n)
 		return 0;
-	/* -EAGAIN: valid events existed but every one was dedup-skipped
-	 * (normal during an active post burst); -ENOENT: nothing to post. */
+	/*
+	 * -EAGAIN: valid events existed but every one was dedup-skipped
+	 * (normal during an active post burst); -ENOENT: nothing to post.
+	 */
 	return skipped ? -EAGAIN : -ENOENT;
 }
 
@@ -1594,8 +1616,7 @@ int gsp_rm_dump_state(struct nv_vgpu_device *vgpu)
 		gsp_rm_read_buf(ctx, rm->stat_off + stat_rxoff, &our_cmd_read, 4);
 
 	nv_vgpu_info(vgpu,
-		     "vgsp-rm: rmstate cmd{gpa=0x%llx->0x%llx off=0x%llx size=0x%x mc=%u ptes=%u read=%d our_read=%u hdr{wr=%u fl=0x%x rxoff=0x%x entryoff=0x%x}} "
-		     "stat{gpa=0x%llx->0x%llx off=0x%llx size=0x%x mc=%u read=%d our_write=%u seq=%u hdr{wr=%u fl=0x%x rxoff=0x%x ours_written=%u} guest_read=%u gr_ret=%d}",
+		     "vgsp-rm: rmstate cmd{gpa=0x%llx->0x%llx off=0x%llx size=0x%x mc=%u ptes=%u read=%d our_read=%u hdr{wr=%u fl=0x%x rxoff=0x%x entryoff=0x%x}} stat{gpa=0x%llx->0x%llx off=0x%llx size=0x%x mc=%u read=%d our_write=%u seq=%u hdr{wr=%u fl=0x%x rxoff=0x%x ours_written=%u} guest_read=%u gr_ret=%d}",
 		     rm->cmd_gpa, cmd_gpa_now, rm->cmd_off, rm->cmd_size,
 		     rm->cmd_msgcount, rm->mq.pageTableEntryCount, cmd_ret,
 		     rm->cmd_read, cmd_write, cmd_flags, cmd_rxoff, cmd_entryoff,
@@ -1621,9 +1642,11 @@ int gsp_rm_dump_state(struct nv_vgpu_device *vgpu)
 	return 0;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Queue-chain discovery (libos args -> RMARGS -> GSP_ARGUMENTS_CACHED)
- * ============================================================ */
+ * ============================================================
+ */
 
 static int gsp_rm_parse_queue_chain(struct gsp_emu_context *ctx)
 {
@@ -1664,13 +1687,15 @@ static int gsp_rm_parse_queue_chain(struct gsp_emu_context *ctx)
 	}
 	rm->gsp_args_gpa = gsp_args_gpa;
 
-	/* 3. Read GSP_ARGUMENTS_CACHED:
+	/*
+	 * 3. Read GSP_ARGUMENTS_CACHED:
 	 *   - OpenRM 620+: starts with magic "GSP " (0x20505347) at +0, followed
 	 *     by MESSAGE_QUEUE_INIT_ARGUMENTS (64 B) at +16 (flags@+0,
 	 *     sharedMemPhysAddr@+8, cmdQueueOffset@+16, statQueueOffset@+24,
 	 *     queueElementHdrSize@+32, Min@+36, Max@+40, hdrAlign@+44,
 	 *     elemAlign@+48, pageTableEntryCount@+52).
-	 *   - OpenRM 570..610: starts directly with legacy MESSAGE_QUEUE_INIT_ARGUMENTS at +0. */
+	 * - OpenRM 570..610: starts directly with legacy MESSAGE_QUEUE_INIT_ARGUMENTS at +0.
+	 */
 	{
 		u8 raw_args[80];
 		u32 magic = 0;
@@ -1730,13 +1755,15 @@ static int gsp_rm_parse_queue_chain(struct gsp_emu_context *ctx)
 		goto out;
 	}
 
-	/* Auto-detect OpenRM 570..610 queue element framing when not R620+:
+	/*
+	 * Auto-detect OpenRM 570..610 queue element framing when not R620+:
 	 *   - 570..590: bytes +0x20.. are GSP_SR_INIT_ARGUMENTS (queueElementSizeMin == 0)
 	 *     -> legacy 0x30 element header.
 	 *   - 595: explicit queueElementSizeMin == 0x1000, queueElementHdrSize == 0x30
 	 *     -> legacy 0x30 element header + 40 B control header + 580+ continuation seq.
 	 *   - 610: explicit queueElementSizeMin == 0x1000, queueElementHdrSize == 0x10
-	 *     -> MCTP/NVDM 0x10 element header + 40 B control header + 580+ continuation seq. */
+	 * -> MCTP/NVDM 0x10 element header + 40 B control header + 580+ continuation seq.
+	 */
 	if (rm->elem_is_mctp_v2) {
 		/* already configured above */
 	} else if (rm->mq.queueElementSizeMin == GSPRM_QUEUE_ELEMENT_SIZE &&
@@ -1778,9 +1805,11 @@ static int gsp_rm_parse_queue_chain(struct gsp_emu_context *ctx)
 		goto out;
 	}
 
-	/* 5. Compute queue geometry. NOTE: the shared buffer is
+	/*
+	 * 5. Compute queue geometry. NOTE: the shared buffer is
 	 * NV_MEMORY_NONCONTIGUOUS - only queue-offsets are linear, GPAs are
-	 * not. Every access must translate through rm->ptes (gsp_rm_off_to_gpa). */
+	 * not. Every access must translate through rm->ptes (gsp_rm_off_to_gpa).
+	 */
 	rm->cmd_off = rm->mq.cmdQueueOffset;
 	rm->stat_off = rm->mq.statQueueOffset;
 	rm->cmd_gpa = gsp_rm_off_to_gpa(rm, rm->cmd_off);
@@ -1821,7 +1850,8 @@ static int gsp_rm_link_status_queue(struct gsp_emu_context *ctx)
 	int ret;
 
 	if (rm->elem_is_mctp_v2) {
-		/* MSGQ Protocol v2.0 (OpenRM 620+):
+		/*
+		 * MSGQ Protocol v2.0 (OpenRM 620+):
 		 *   +0x00 u16 versionMajor=2, u16 versionMinor=0
 		 *   +0x04 u32 size
 		 *   +0x08 u32 msgSize
@@ -1832,7 +1862,8 @@ static int gsp_rm_link_status_queue(struct gsp_emu_context *ctx)
 		 *   0x110c00 QUEUE_HEAD(0) = cmd writePtr (guest)
 		 *   0x110c04 QUEUE_TAIL(0) = cmd readPtr  (host)
 		 *   0x110c80 MSGQ_HEAD(0)  = stat writePtr (host)
-		 *   0x110c84 MSGQ_TAIL(0)  = stat readPtr  (guest) */
+		 * 0x110c84 MSGQ_TAIL(0)  = stat readPtr  (guest)
+		 */
 		u8 v2[32] = { 0 };
 		u16 maj = 2u, min = 0u;
 		u32 msz = GSPRM_QUEUE_ELEMENT_SIZE;
@@ -1884,9 +1915,11 @@ static int gsp_rm_link_status_queue(struct gsp_emu_context *ctx)
 	return 0;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Command processing
- * ============================================================ */
+ * ============================================================
+ */
 
 static const char *gsp_rm_rpc_name(u32 function)
 {
@@ -1972,8 +2005,10 @@ static void gsp_rm_handle_set_guest_system_info(struct gsp_emu_context *ctx,
 	if (!minor && major != GSPRM_VGX_VERSION_MAJOR)
 		minor = GSPRM_VGX_VERSION_MINOR;
 
-	/* Detect Windows WDDM guests early from guestVersion/guestTitle before
-	 * FIFO_GET_DEVICE_INFO_TABLE so OS-specific engine topology applies. */
+	/*
+	 * Detect Windows WDDM guests early from guestVersion/guestTitle before
+	 * FIFO_GET_DEVICE_INFO_TABLE so OS-specific engine topology applies.
+	 */
 	if (ctx->vgpu && !ctx->vgpu->is_gb10b) {
 		char gver[64], gtitle[64];
 
@@ -1991,10 +2026,8 @@ static void gsp_rm_handle_set_guest_system_info(struct gsp_emu_context *ctx,
 	}
 
 	reply = kzalloc(GSPRM_SET_GUEST_INFO_SIZE, GFP_KERNEL);
-	if (!reply) {
-		nv_vgpu_err(ctx->vgpu, "vgsp-rm: SET_GUEST_SYSTEM_INFO reply alloc failed");
+	if (!reply)
 		return;
-	}
 	memcpy(reply + 0, &major, 4);
 	memcpy(reply + 4, &minor, 4);
 
@@ -2010,7 +2043,8 @@ static void gsp_rm_handle_set_guest_system_info(struct gsp_emu_context *ctx,
 	kfree(reply);
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * GET_GSP_STATIC_INFO (function 65)
  *
  * Compiler-verified GspStaticConfigInfo layouts across OpenRM 570..610+:
@@ -2020,7 +2054,8 @@ static void gsp_rm_handle_set_guest_system_info(struct gsp_emu_context *ctx,
  *   - 595.x:         1592 B (56 B fbRegion stride, grCaps/fb masks/unicode removed)
  *   - 610.x:         1600 B (56 B fbRegion stride, +vbiosRevision/OemRevision)
  * Every OpenRM client sends sizeof(GspStaticConfigInfo) in rpc_hdr->length - 32.
- * ============================================================ */
+ * ============================================================
+ */
 
 struct gsp_sci_layout {
 	const char *label;
@@ -2557,8 +2592,10 @@ static void gsp_rm_handle_get_static_info(struct gsp_emu_context *ctx,
 	if (!dst_lay)
 		dst_lay = gsp_sci_layout_for_size((ctx->vgpu && ctx->vgpu->is_gb10b) ?
 						  1792u : TU104_GSCI_SIZE);
-	/* OpenRM 580+ (1792/1808/1592/1600) all use 40-byte control headers and
-	 * increment waitSequence on CONTINUATION_RECORD frames. */
+	/*
+	 * OpenRM 580+ (1792/1808/1592/1600) all use 40-byte control headers and
+	 * increment waitSequence on CONTINUATION_RECORD frames.
+	 */
 	if (dst_lay->total_size != TU104_GSCI_SIZE) {
 		rm->cont_seq_inc = true;
 		if (!rm->guest_ctrl_hdr_size)
@@ -2652,10 +2689,8 @@ static void gsp_rm_handle_get_static_info(struct gsp_emu_context *ctx,
 	}
 
 	reply = kzalloc(dst_lay->total_size, GFP_KERNEL);
-	if (!reply) {
-		nv_vgpu_err(ctx->vgpu, "vgsp-rm: GET_GSP_STATIC_INFO reply alloc failed");
+	if (!reply)
 		return;
-	}
 
 	gsp_rm_build_static_info_layout(reply, dst_lay,
 					nv_vgpu_fb_emul_size(ctx->vgpu));
@@ -2675,12 +2710,14 @@ static void gsp_rm_handle_get_static_info(struct gsp_emu_context *ctx,
 	kfree(reply);
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * GSP_RM_CONTROL (function 76) - sub-command dispatch
  *
  * rpc_gsp_rm_control_v03_00: hClient(4) + hObject(4) + cmd(4) + status(4)
  *                            + paramsSize(4) + flags(4) + params[]
- * ============================================================ */
+ * ============================================================
+ */
 
 struct gsp_rm_control_req {
 	u32 hClient;
@@ -2731,9 +2768,11 @@ static void gsp_rm_handle_fifo_device_table(struct gsp_emu_context *ctx,
 		struct tu104_fifo_device_entry ent = tu104_engine_table[base + i];
 		u8 *dst = out_params + 12u + i * ent_stride;
 
-		/* Windows WDDM expects CE2 on GR0 runlist 0 (GRCE); Linux UVM
+		/*
+		 * Windows WDDM expects CE2 on GR0 runlist 0 (GRCE); Linux UVM
 		 * requires CE2 on its own async runlist 2 so TSG keys
-		 * (runlist_id << 32 | tsg_id) never collide with GR0. */
+		 * (runlist_id << 32 | tsg_id) never collide with GR0.
+		 */
 		if (ctx->vgpu && ctx->vgpu->is_wddm_guest &&
 		    base + i == 3 &&
 		    ent.engineData[EI_RM_ENGINE_TYPE] == TU104_RM_ENGINE_CE2) {
@@ -2742,8 +2781,10 @@ static void gsp_rm_handle_fifo_device_table(struct gsp_emu_context *ctx,
 			ent.pbdmaFaultIds[0] = TU104_PBDMA_FAULT_ID_BASE + 0;
 		}
 		if (wide_r620) {
-			/* R620+ ENGINE_DATA_TYPES = 18: engineData[18]@0, pbdmaIds@72,
-			 * pbdmaFaultIds@80, numPbdmas@88, engineName@92 (108 B). */
+			/*
+			 * R620+ ENGINE_DATA_TYPES = 18: engineData[18]@0, pbdmaIds@72,
+			 * pbdmaFaultIds@80, numPbdmas@88, engineName@92 (108 B).
+			 */
 			memset(dst, 0, 108u);
 			memcpy(dst + 0,  ent.engineData, 64u);
 			memcpy(dst + 72, ent.pbdmaIds, 8u);
@@ -2901,7 +2942,8 @@ static void gsp_rm_handle_user_register_access_map(struct gsp_emu_context *ctx,
 						    u8 *out_params,
 						    u32 *out_params_size)
 {
-	/* NV2080_CTRL_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP_PARAMS:
+	/*
+	 * NV2080_CTRL_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP_PARAMS:
 	 *   userRegisterAccessMapSize(4) + compressedSize(4) +
 	 *   compressedData[4096] + profilingRangesSize(4) + profilingRanges[4096]
 	 * Total: 8204 bytes
@@ -3038,8 +3080,10 @@ static void gsp_rm_handle_display_get_static_info(struct gsp_emu_context *ctx,
 	val32 = 0xff;
 	memcpy(out_params + 4, &val32, 4);
 
-	/* OpenRM 610 removed bFbRemapperEnabled (+8), shifting numHeads (+8)
-	 * and numDispChannels (+28) down by 4 bytes vs 570..595 (+12/+32). */
+	/*
+	 * OpenRM 610 removed bFbRemapperEnabled (+8), shifting numHeads (+8)
+	 * and numDispChannels (+28) down by 4 bytes vs 570..595 (+12/+32).
+	 */
 	val32 = 1;	/* numHeads */
 	memcpy(out_params + (v610 ? 8 : 12), &val32, 4);
 
@@ -3200,8 +3244,10 @@ static void gsp_rm_handle_fifo_engine_ctx_props(struct gsp_emu_context *ctx,
 	}
 
 	if (engine_id > 0x19) {
-		/* Same rejection the real RM's VF handler uses for ids
-		 * outside the engine context properties range. */
+		/*
+		 * Same rejection the real RM's VF handler uses for ids
+		 * outside the engine context properties range.
+		 */
 		*out_status = 0x56;	/* NV_ERR_NOT_SUPPORTED */
 		*out_params_size = 0;
 		nv_vgpu_info(ctx->vgpu,
@@ -3306,14 +3352,16 @@ static void gsp_rm_handle_display_heads(struct gsp_emu_context *ctx, u32 cmd,
 		break;
 	case 0x7302ad:	/* SPECIFIC_GET_VALID_HEAD_WINDOW_ASSIGNMENT:
 			 * {subDev, windowHeadMask[32]} - windows 0 and 1
-			 * flexible (0xFF), the rest absent (0). */
+			 * flexible (0xFF), the rest absent (0).
+			 */
 		if (sz >= 36) {
 			out_params[4] = 0xff;
 			out_params[5] = 0xff;
 		}
 		break;
 	case 0x730107:	/* SYSTEM_GET_SUPPORTED: {subDev, displayMask,
-			 * displayMaskDDC} - display id 0 supported + DDC. */
+			 * displayMaskDDC} - display id 0 supported + DDC.
+			 */
 		if (sz >= 12) {
 			memcpy(out_params + 4, &one, 4);
 			memcpy(out_params + 8, &one, 4);
@@ -3322,7 +3370,8 @@ static void gsp_rm_handle_display_heads(struct gsp_emu_context *ctx, u32 cmd,
 	case 0x730108:	/* SYSTEM_GET_CONNECT_STATE: {subDev, flags,
 			 * displayMask, retryTimeMs} - report the requested
 			 * display 0 connected (NVKMS polls this ~126x while
-			 * opening the display; zero made it set NoScanout). */
+			 * opening the display; zero made it set NoScanout).
+			 */
 		if (sz >= 16) {
 			u32 mask = 0;
 
@@ -3335,7 +3384,8 @@ static void gsp_rm_handle_display_heads(struct gsp_emu_context *ctx, u32 cmd,
 		}
 		break;
 	case 0x730240:	/* SPECIFIC_GET_TYPE: {subDev, displayId,
-			 * displayType} - display 0 is our static DFP. */
+			 * displayType} - display 0 is our static DFP.
+			 */
 		if (sz >= 12) {
 			v = 2;	/* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP */
 			memcpy(out_params + 8, &v, 4);
@@ -3344,7 +3394,8 @@ static void gsp_rm_handle_display_heads(struct gsp_emu_context *ctx, u32 cmd,
 	case 0x73028a:	/* SPECIFIC_GET_PCLK_LIMIT: {subDev, displayId,
 			 * pclkLimit, orPclkLimit, vbPclkLimit} in kHz. The
 			 * TMDS SOR caps (600 MHz) are the real limit; a sane
-			 * RM value also keeps non-TMDS validation working. */
+			 * RM value also keeps non-TMDS validation working.
+			 */
 		if (sz >= 20) {
 			v = 600000;
 			memcpy(out_params + 8, &v, 4);
@@ -3355,19 +3406,23 @@ static void gsp_rm_handle_display_heads(struct gsp_emu_context *ctx, u32 cmd,
 	case 0x73028b:	/* SPECIFIC_OR_GET_INFO: {subDev, displayId, index,
 			 * type, protocol, ditherType, ditherAlgo, location,
 			 * rootPortId, dcbIndex, vbiosAddress, bIsLitByVbios,
-			 * bIsDispDynamic} */
+			 * bIsDispDynamic}
+			 */
 		if (sz >= 52) {
 			v = 2;	/* NV0073_CTRL_SPECIFIC_OR_TYPE_SOR */
 			memcpy(out_params + 12, &v, 4);
 			v = 1;	/* SOR_SINGLE_TMDS_A (no DP aux) */
 			memcpy(out_params + 16, &v, 4);
-			/* location=0 (chip), remaining out-fields stay 0:
-			 * not lit by vbios, not dynamic. */
+			/*
+			 * location=0 (chip), remaining out-fields stay 0:
+			 * not lit by vbios, not dynamic.
+			 */
 		}
 		break;
 	case 0x730250:	/* SPECIFIC_GET_CONNECTOR_DATA: {subDev,
 			 * displayId, flags, DDCPartners, count,
-			 * data[4]{index,type,location}, platform} */
+			 * data[4]{index,type,location}, platform}
+			 */
 		if (sz >= 72) {
 			v = 1;	/* CONNECTOR_DATA_FLAGS_PRESENT_YES */
 			memcpy(out_params + 8, &v, 4);
@@ -3384,7 +3439,8 @@ static void gsp_rm_handle_display_heads(struct gsp_emu_context *ctx, u32 cmd,
 			 * headRoutingMap} - the generic zero reply dropped
 			 * displayMask (0), so the boot display init's head-
 			 * routing step saw no display. Keep display 0 routed
-			 * to head 0 (headRoutingMap=0). */
+			 * to head 0 (headRoutingMap=0).
+			 */
 		if (sz >= 20) {
 			u32 mask = 0;
 
@@ -3398,7 +3454,8 @@ static void gsp_rm_handle_display_heads(struct gsp_emu_context *ctx, u32 cmd,
 		}
 		break;
 	case 0x731140:	/* DFP_GET_INFO: {subDev, displayId, flags,
-			 * UHBRSupportedByDfp} - flags signal bits = TMDS(0) */
+			 * UHBRSupportedByDfp} - flags signal bits = TMDS(0)
+			 */
 		break;	/* zeros are the TMDS signal value */
 	}
 	*out_params_size = sz;
@@ -3525,14 +3582,16 @@ static void gsp_rm_handle_ce_physical_caps(struct gsp_emu_context *ctx,
 		out_params[4] = TU104_CE_CAPS0;
 		out_params[5] = TU104_CE_CAPS1;
 
-		/* The GR-synchronous CEs (GRCE) are the ones sharing the GR
+		/*
+		 * The GR-synchronous CEs (GRCE) are the ones sharing the GR
 		 * PBDMA. The client picks the last GRCE as its compute
 		 * companion ("ceForCompute", rm_device.c) and every non-GRCE
 		 * CE becomes an async CE. Measured on the same silicon: two
 		 * GRCEs (host ASYNC_ENGINE_COUNT=3 of 5); with fewer the
 		 * client's context-creation walk ends with an empty
 		 * secondary-engine record and the engine RM alloc is issued
-		 * with class 0. */
+		 * with class 0.
+		 */
 		if (TU104_IS_GRCE(idx))
 			out_params[4] |= TU104_CE_CAPS0_GRCE;
 	} else {
@@ -3816,12 +3875,14 @@ static void gsp_rm_handle_kgr_get_info(struct gsp_emu_context *ctx,
 	info->infoList[TU104_GR_INFO_IDX_LITTER_NUM_SM_PER_TPC].data = TU104_SM_PER_TPC;
 	info->infoList[TU104_GR_INFO_IDX_FAMILY_MAX_TPC_PER_GPC].data = TU104_TPC_PER_GPC;
 
-	/* Indices libcuda fetches via NV2080_CTRL_CMD_GR_GET_INFO when it
+	/*
+	 * Indices libcuda fetches via NV2080_CTRL_CMD_GR_GET_INFO when it
 	 * builds the ucode-image clock table (GR_GET_INFO copies
 	 * pGrInfo->infoList[index].data). Observed on real TU104: index 9
 	 * -> 24 (devstate+0xe94 TPC count; 0 makes FUN_003e35f0 return
 	 * NV_ERR_INVALID_ARGUMENT and cuCtxCreate fail 999), index 7 -> 6,
-	 * index 0x17 -> 6 (devstate+0xb0/+0xb4 SM/TPC), index 0x22 -> 48. */
+	 * index 0x17 -> 6 (devstate+0xb0/+0xb4 SM/TPC), index 0x22 -> 48.
+	 */
 	info->infoList[TU104_GR_INFO_IDX_SHADER_PIPE_COUNT].data =
 		TU104_GR_INFO_SHADER_PIPE_COUNT;
 	info->infoList[TU104_GR_INFO_IDX_SHADER_PIPE_SUB_COUNT].data =
@@ -3846,9 +3907,11 @@ static void gsp_rm_handle_kgr_get_info(struct gsp_emu_context *ctx,
 	info->infoList[TU104_GR_INFO_IDX_THREAD_STACK_SCALING_FACTOR].data =
 		TU104_THREAD_STACK_SCALING_FACTOR;
 
-	/* Complete TU104 GR static info fields queried by D3D11/D3D12 UMD
+	/*
+	 * Complete TU104 GR static info fields queried by D3D11/D3D12 UMD
 	 * (nvwgf2umx.dll divides by litter/register/SP counts during
-	 * D3D11CreateDevice and faults with 0xc0000094 if left zero). */
+	 * D3D11CreateDevice and faults with 0xc0000094 if left zero).
+	 */
 	info->infoList[0x00].data = 8;		/* MAXCLIPS */
 	info->infoList[0x02].data = 16;		/* XBUF_MAX_PSETS_PER_BANK */
 	info->infoList[0x03].data = 256;	/* BUFFER_ALIGNMENT */
@@ -3978,13 +4041,15 @@ static void gsp_rm_handle_kgr_get_context_buffers_info(
 
 	for (e = 0; e < TU104_CTX_GPU_MAX_ENGINES; e++) {
 		for (i = 0; i < TU104_CTX_ENGINE_ID_COUNT; i++) {
-			/* r1781/CONT.435: use 0 (not NV_U32_MAX) for buffer
+			/*
+			 * r1781/CONT.435: use 0 (not NV_U32_MAX) for buffer
 			 * kinds this chip does not support.  kgraphics treats
 			 * size==0 as "not supported" and skips the buffer
 			 * (kernel_graphics.c:1785); an NV_U32_MAX byte length
 			 * would instead round up to exactly 4 GiB in the
 			 * page-count computation.  The reserve-size sum also
-			 * guards on NV_U32_MAX, so 0 is both safe and honest. */
+			 * guards on NV_U32_MAX, so 0 is both safe and honest.
+			 */
 			if (sizes[i].size == 0) {
 				info->engineContextBuffersInfo[e].engine[i].size = 0;
 				info->engineContextBuffersInfo[e].engine[i].alignment = 0;
@@ -4206,9 +4271,7 @@ static void gsp_rm_handle_clk_domain_info(struct gsp_emu_context *ctx, u32 cmd,
 static u32 gsp_rm_bus_gart_mb = 256;
 module_param_named(bus_gart_mb, gsp_rm_bus_gart_mb, uint, 0644);
 MODULE_PARM_DESC(bus_gart_mb,
-	"BUS_GET_INFO_V2 GPU_GART_SIZE in MiB (default 256; 0 = historical zero reply, A/B). "
-	"4096 made the guest allocate a 4 GiB GART sysmem object at GL init (c15-c22 OOM/crash); "
-	"256 keeps the GART well below guest RAM.");
+	"BUS_GET_INFO_V2 GPU_GART_SIZE in MiB (default 256; 0 = historical zero reply, A/B). 4096 made the guest allocate a 4 GiB GART sysmem object at GL init (c15-c22 OOM/crash); 256 keeps the GART well below guest RAM.");
 
 static u32 tu104_bus_info_data(u32 index)
 {
@@ -4463,8 +4526,10 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 				     vdesc.num_entries,
 				     vidmem ? "vidmem" : "sysmem");
 		} else if (ctx->vgpu->is_wddm_guest) {
-			/* Partial non-root level copy (pageShift != 47): ignore
-			 * so lower page tables never pollute root PDB state. */
+			/*
+			 * Partial non-root level copy (pageShift != 47): ignore
+			 * so lower page tables never pollute root PDB state.
+			 */
 		} else {
 			gsp_sema_service_vaspace_candidate_add(
 				ctx->vgpu, h_object, rm->pt.levels[0].phys,
@@ -5729,17 +5794,19 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 		}
 	}
 
-	/* Full param dump for memory/channel classes and any class we have not
+	/*
+	 * Full param dump for memory/channel classes and any class we have not
 	 * classified yet (rate-limited). %phN is capped at 64 bytes per print,
-	 * so chunk it. */
+	 * so chunk it.
+	 */
 	if (gsp_sema_dbg && gsp_rm_alloc_interesting(class_id) &&
 	    rm->alloc_param_dumps < 500) {
-		u32 shown = min(params_size, (u32)384);
+		u32 shown = min_t(u32, params_size, 384);
 		u32 off;
 
 		rm->alloc_param_dumps++;
 		for (off = 0; off < shown; off += 64) {
-			u32 n = min(shown - off, (u32)64);
+			u32 n = min_t(u32, shown - off, 64);
 
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm:   alloc class=0x%x params[%u..%u]=%*phN",
@@ -5782,8 +5849,10 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 		}
 	}
 
-	/* Channels: hand the progress service everything it needs to run the
-	 * work submitted on this channel (GPFIFO ring + USERD). */
+	/*
+	 * Channels: hand the progress service everything it needs to run the
+	 * work submitted on this channel (GPFIFO ring + USERD).
+	 */
 	/*
 	 * Class 0xa06c is the channel group (TSG). Its
 	 * NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS carry the VAS its channels
@@ -5997,17 +6066,17 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 		}
 	}
 
-	/* Echo the fixed alloc header + as many param bytes as are contiguous
-	 * in the first queue element. */
+	/*
+	 * Echo the fixed alloc header + as many param bytes as are contiguous
+	 * in the first queue element.
+	 */
 	echo_len = min(params_size,
 		       (u32)GSPRM_MAX_SINGLE_ELEM_DATA - GSPRM_ALLOC_HDR_SIZE);
 	reply_len = GSPRM_ALLOC_HDR_SIZE + echo_len;
 
 	reply = kmalloc(reply_len, GFP_KERNEL);
-	if (!reply) {
-		nv_vgpu_err(ctx->vgpu, "vgsp-rm: GSP_RM_ALLOC reply alloc failed");
+	if (!reply)
 		return;
-	}
 
 	memcpy(reply, p, reply_len);
 	memset(reply + 16, 0, 4);	/* status = NV_OK */
@@ -6095,16 +6164,19 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 	kfree(reply);
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Missing RM_CONTROL handlers for 570.144 guest driver
- * ============================================================ */
+ * ============================================================
+ */
 
 static void gsp_rm_handle_memsys_l2_invalidate_evict(struct gsp_emu_context *ctx,
 						     const u8 *req_params, u32 params_size,
 						     u32 *out_status,
 						     u8 *out_params, u32 *out_params_size)
 {
-	/* NV2080_CTRL_INTERNAL_MEMSYS_L2_INVALIDATE_EVICT (0x20800a6c)
+	/*
+	 * NV2080_CTRL_INTERNAL_MEMSYS_L2_INVALIDATE_EVICT (0x20800a6c)
 	 * Input:  flags (NvU32)
 	 * Output: none (just status)
 	 *
@@ -6280,7 +6352,8 @@ static void gsp_rm_handle_gr_get_fecs_trace_hw_enable(struct gsp_emu_context *ct
 						      u32 *out_status,
 						      u8 *out_params, u32 *out_params_size)
 {
-	/* NV2080_CTRL_INTERNAL_GR_GET_FECS_TRACE_HW_ENABLE (0x20800a38)
+	/*
+	 * NV2080_CTRL_INTERNAL_GR_GET_FECS_TRACE_HW_ENABLE (0x20800a38)
 	 * Input:  grRouteInfo (aligned 8), bEnable (NvBool) - actually input is route info only
 	 * Output: bEnable (NvBool) - returns current enable state
 	 * The guest queries whether FECS context switch tracing is enabled.
@@ -6296,7 +6369,8 @@ static void gsp_rm_handle_gr_get_fecs_trace_hw_enable(struct gsp_emu_context *ct
 	} *out = (void *)out_params;
 
 	/* Input parsing (optional) - grRouteInfo is 28 bytes aligned to 8 = 32 bytes */
-	/* struct NV2080_CTRL_INTERNAL_GR_FECS_TRACE_HW_ENABLE_PARAMS {
+	/*
+	 * struct NV2080_CTRL_INTERNAL_GR_FECS_TRACE_HW_ENABLE_PARAMS {
 	 *     NV_DECLARE_ALIGNED(NV2080_CTRL_GR_ROUTE_INFO grRouteInfo, 8);
 	 *     NvBool bEnable;
 	 * };
@@ -6319,13 +6393,14 @@ static void gsp_rm_handle_system_map_shared_data(struct gsp_emu_context *ctx,
 						 u32 *out_status,
 						 u8 *out_params, u32 *out_params_size)
 {
-	/* NV0073_CTRL_CMD_SYSTEM_MAP_SHARED_DATA (0x730151)
+	/*
+	 * NV0073_CTRL_CMD_SYSTEM_MAP_SHARED_DATA (0x730151)
 	 * Input:  memDescInfo (base, size, alignment, addressSpace, cpuCacheAttrib), subDeviceInstance, bMap
 	 * Output: none (just status)
 	 * The guest maps/unmaps shared system memory.
 	 * For vGPU, we acknowledge success - no actual mapping needed.
 	 */
-	struct {
+	struct gsprm_sys_map_shared_in {
 		u64 base;
 		u64 size;
 		u64 alignment;
@@ -6333,7 +6408,8 @@ static void gsp_rm_handle_system_map_shared_data(struct gsp_emu_context *ctx,
 		u32 cpuCacheAttrib;
 		u32 subDeviceInstance;
 		u8  bMap;
-	} __attribute__((packed)) *in = (void *)req_params;
+	} __packed;
+	const struct gsprm_sys_map_shared_in *in = (const void *)req_params;
 
 	nv_vgpu_info(ctx->vgpu, "vgsp-rm: SYSTEM_MAP_SHARED_DATA base=0x%llx size=0x%llx subDev=%u bMap=%u",
 		     in ? in->base : 0, in ? in->size : 0,
@@ -6762,8 +6838,10 @@ static bool gsp_rm_ctrl_forward(struct gsp_emu_context *ctx,
 		gsp_rm_binapi07_be_object = obj;
 	}
 
-	/* Translate the guest's emulated internal handles; any other handle
-	 * domain stays emulated. */
+	/*
+	 * Translate the guest's emulated internal handles; any other handle
+	 * domain stays emulated.
+	 */
 	if (!guest_handles &&
 	    (req->hClient != TU104_H_INTERNAL_CLIENT ||
 	     (req->hObject != TU104_H_INTERNAL_DEVICE &&
@@ -7008,13 +7086,17 @@ static bool gsp_rm_kgr_snap_serve(struct gsp_emu_context *ctx, u32 cmd,
 	if (ret || !n)
 		return false;
 
-	/* Require an exact struct size match so a 570 host snapshot is never
-	 * handed to a 575..610+ guest expecting a wider KGR table layout. */
+	/*
+	 * Require an exact struct size match so a 570 host snapshot is never
+	 * handed to a 575..610+ guest expecting a wider KGR table layout.
+	 */
 	if (n != req_params_size)
 		return false;
 
-	/* r1784: never hand the guest the physical table's NV_U32_MAX
-	 * "not supported" entries (4 GiB rounding at V_Init). */
+	/*
+	 * r1784: never hand the guest the physical table's NV_U32_MAX
+	 * "not supported" entries (4 GiB rounding at V_Init).
+	 */
 	if (!gsp_rm_kgr_snap_sanitize_ctxbuf(ctx, cmd, out_params, n))
 		return false;
 
@@ -7026,7 +7108,8 @@ static bool gsp_rm_kgr_snap_serve(struct gsp_emu_context *ctx, u32 cmd,
 }
 
 
-/* ============================================================
+/*
+ * ============================================================
  * vGPU virtual display (NVA083 GRID_DISPLAYLESS + NVA080 VGPU)
  *
  * The X driver's virtual display HAL (disp/virtual/nv_virtual.c in the
@@ -7051,7 +7134,8 @@ static bool gsp_rm_kgr_snap_serve(struct gsp_emu_context *ctx, u32 cmd,
  * the emulated BAR1 scanout window when its backing guest memory resolves
  * through the RM memory-object table.  Everything here is host-side
  * emulation; the guest driver stays unmodified.
- * ============================================================ */
+ * ============================================================
+ */
 
 #define GSPRM_VGPU_CTRL_GET_CLASSLIST_V2	0x800292
 #define GSPRM_VGPU_CTRL_GET_VIRT_MODE		0x800289
@@ -7119,10 +7203,12 @@ static const u32 gsp_rm_vgpu_classlist[] = {
 	0x0000c361,	/* VOLTA_USERMODE_A */
 };
 
-/* One virtual DVI-D head, 1920x1080@60 detailed timing + 1280x720 standard
+/*
+ * One virtual DVI-D head, 1920x1080@60 detailed timing + 1280x720 standard
  * timing.  Used only when the guest has no CustomEDID override; the X config
  * in this campaign sets CustomEDID because the A083 EDID reply carries a
- * client pointer this emulation cannot dereference. */
+ * client pointer this emulation cannot dereference.
+ */
 static const u8 gsp_rm_vgpu_edid[128] = {
 	0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x3a, 0xc4, 0x01, 0x00,
 	0x01, 0x00, 0x00, 0x00, 0x01, 0x1e, 0x01, 0x03, 0x80, 0x34, 0x1e, 0x78,
@@ -7521,7 +7607,8 @@ static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
 	}
 
 	if (cmd == 0x20800a41u && src_sz > 4108u && req_sz > 4108u) {
-		/* NV2080_CTRL_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP_PARAMS:
+		/*
+		 * NV2080_CTRL_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP_PARAMS:
 		 *   u32 userRegisterAccessMapSize @ +0
 		 *   u32 compressedSize            @ +4
 		 *   u8  compressedData[MAX_COMP]  @ +8 (4096 in 570..580 -> 8204 B;
@@ -7604,7 +7691,8 @@ static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
 	}
 
 	if (cmd == 0x2080121bu && src_sz >= 0x2404u && req_sz >= 0x2404u) {
-		/* NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER:
+		/*
+		 * NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER:
 		 *   570..610: 512 * 18 B + numSm@0x2400 + numTpc@0x2402 (+ route@0x2408)
 		 *   620+:     512 * 20 B + numSm@0x2800 + numTpc@0x2802 (+ route@0x2808)
 		 */
@@ -7645,7 +7733,8 @@ static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
 
 	if (cmd == 0x20800aa2u && src_sz > 4u && req_sz > 4u &&
 	    ((src_sz - 4u) % 9u) == 0u && ((req_sz - 4u) % 9u) == 0u) {
-		/* NV2080_CTRL_CMD_INTERNAL_STATIC_GRMGR_GET_SKYLINE_INFO:
+		/*
+		 * NV2080_CTRL_CMD_INTERNAL_STATIC_GRMGR_GET_SKYLINE_INFO:
 		 *   9 * { u8 skylineVgpcSize[MAX_VGPCS], u32 tail[4] } + u32 validEntries
 		 */
 		u32 s_per = (src_sz - 4u) / 9u, d_per = (req_sz - 4u) / 9u;
@@ -7798,9 +7887,11 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 						  snap->h_internal_client;
 		int ret = -EINVAL;
 
-		/* Try exact guest paramsSize first; on NV_ERR_INVALID_PARAM_STRUCT
+		/*
+		 * Try exact guest paramsSize first; on NV_ERR_INVALID_PARAM_STRUCT
 		 * (0x1f) retry known host GSP struct sizes for cross-version
-		 * translatable controls so any (host_fw, guest_drv) pair works. */
+		 * translatable controls so any (host_fw, guest_drv) pair works.
+		 */
 		try_sizes[n_tries++] = req.paramsSize;
 		if (req.cmd == TU104_CTRL_STATIC_KGR_GET_GLOBAL_SM_ORDER) {
 			static const u32 kgr_sm_alts[] = {
@@ -8109,9 +8200,11 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 					     phys, nent, fl, hvas);
 			}
 		} else if (req.cmd == 0x20802a0fu && out_params_size >= 24u) {
-			/* R620+ NV2080_CTRL_CMD_INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE:
+			/*
+			 * R620+ NV2080_CTRL_CMD_INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE:
 			 * return 0 for unsupported LCE types (e.g. DECOMP on GB10) or
-			 * conservative CE config when queried with generic type 0. */
+			 * conservative CE config when queried with generic type 0.
+			 */
 			u32 lce_type = 0;
 
 			memcpy(&lce_type, reply + hdr_sz, 4);
@@ -8324,9 +8417,11 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			     "vgsp-rm: VGPU-CTRL cmd=0x%x hClient=0x%x hObject=0x%x params=%u",
 			     req.cmd, req.hClient, req.hObject, req.paramsSize);
 
-	/* Allocate reply + zero-padded bounded request copy so no control handler
-	 * can ever read past the guest element or wrap u32 size arithmetic. */
-	if (check_add_overflow(ctrl_hdr, max(req.paramsSize, (u32)4096),
+	/*
+	 * Allocate reply + zero-padded bounded request copy so no control handler
+	 * can ever read past the guest element or wrap u32 size arithmetic.
+	 */
+	if (check_add_overflow(ctrl_hdr, max_t(u32, req.paramsSize, 4096),
 			       &reply_data_len)) {
 		pr_warn_ratelimited("vgsp-rm: RM_CONTROL size overflow cmd=0x%x hdr=%u ps=%u\n",
 				    req.cmd, ctrl_hdr, req.paramsSize);
@@ -9658,7 +9753,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			   * behaviour is to acknowledge the registration, echo the
 			   * request (the caller may read the address back) and log
 			   * the address once so the page can be correlated with
-			   * guest RAM during diagnosis. */
+			 * guest RAM during diagnosis.
+			 */
 		u8 *rp = reply + ctrl_hdr;
 		const u8 *pp = req_data + ctrl_hdr;
 
@@ -9705,7 +9801,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			   *
 			   * Reply: verbatim echo (the request records are the
 			   * client's own query data) with the tunable words
-			   * applied. Defaults keep the completion-style flag. */
+			 * applied. Defaults keep the completion-style flag.
+			 */
 		u8 *rp = reply + ctrl_hdr;
 		const u8 *pp = req_data + ctrl_hdr;
 
@@ -9790,15 +9887,19 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	default:
-		/* Unknown control command - return success with zeroed params.
+		/*
+		 * Unknown control command - return success with zeroed params.
 		 * Do NOT echo the request: pure queries pass uninitialized
 		 * stack structs as input (e.g. DISPLAY_GET_IP_VERSION), so an
-		 * echo hands the driver its own stack garbage as the answer. */
+		 * echo hands the driver its own stack garbage as the answer.
+		 */
 		if (gsp_sema_dbg)
 			nv_vgpu_info(ctx->vgpu, "vgsp-rm: RM_CONTROL unknown cmd=0x%x -> generic SUCCESS",
 				     req.cmd);
-		/* Dump small request params so mapping/alloc controls that
-		 * carry PAs can be identified (rate-limited). */
+		/*
+		 * Dump small request params so mapping/alloc controls that
+		 * carry PAs can be identified (rate-limited).
+		 */
 		if (gsp_sema_dbg && req.paramsSize && req.paramsSize <= 96 &&
 		    rm->ctrl_param_dumps < 400) {
 			rm->ctrl_param_dumps++;
@@ -9858,11 +9959,13 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 
 	case TU104_CTRL_I2C_TRANSACTION:
-		/* I2C transactions have variable-length FINN-serialized
+		/*
+		 * I2C transactions have variable-length FINN-serialized
 		 * params: an all-zero reply fails the driver's DeserializeUp
 		 * and the calling ioctl never completes (nvidia-smi hang).
 		 * Echo the request's serialized params (valid stream) and
-		 * report NOT_SUPPORTED - headless vGPU has no DDC/I2C bus. */
+		 * report NOT_SUPPORTED - headless vGPU has no DDC/I2C bus.
+		 */
 		nv_vgpu_info(ctx->vgpu, "vgsp-rm: I2C_TRANSACTION -> NOT_SUPPORTED (echo)");
 		out_status = 0x56; /* NV_ERR_NOT_SUPPORTED */
 		out_params_size = req.paramsSize;
@@ -9911,8 +10014,10 @@ rm_control_reply:
 			memcpy(&val, rp + off, sizeof(val));
 			if (val != 0xffffffffu)
 				continue;
-			/* A second 0xffffffff word right after means an
-			 * all-ones 64-bit value; report it as such. */
+			/*
+			 * A second 0xffffffff word right after means an
+			 * all-ones 64-bit value; report it as such.
+			 */
 			if (off + 8 <= out_params_size) {
 				u64 v64;
 
@@ -10069,8 +10174,10 @@ static void gsp_rm_handle_dup_object(struct gsp_emu_context *ctx,
 			     "vgsp-rm: DUP_OBJECT mem-object alias h=0x%x (client 0x%x) -> src h=0x%x (client 0x%x)\n",
 			     hDstObject, hDstClient, hSrcObject, hSrcClient);
 
-	/* Small delay before the reply: same reply-matching race mitigation as
-	 * FREE/UNLOADING. */
+	/*
+	 * Small delay before the reply: same reply-matching race mitigation as
+	 * FREE/UNLOADING.
+	 */
 	udelay(2000);
 
 	if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_DUP_OBJECT, sequence, 0,
@@ -10170,10 +10277,12 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 			     "vgsp-rm: retired %u event record(s) on FREE hObjOld=0x%x hRoot=0x%x",
 			     removed, hObjOld, hRoot);
 
-	/* CONT.406: if this is a GR object we noted at alloc time, name the
+	/*
+	 * CONT.406: if this is a GR object we noted at alloc time, name the
 	 * class and the keep time. A ~0 ms keep means the alloc reply (or the
 	 * client's params copy-out) was rejected; a longer keep means the
-	 * client proceeded and cleaned up after a later step failed. */
+	 * client proceeded and cleaned up after a later step failed.
+	 */
 	{
 		u32 gcls = 0;
 		unsigned long gat = 0;
@@ -10192,8 +10301,10 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 		nv_vgpu_info(ctx->vgpu, "vgsp-rm: FREE hObjOld=0x%x seq=%u cmd_read=%u stat_write=%u",
 			     hObjOld, sequence, rm->cmd_read, rm->stat_write);
 
-	/* Small delay before FREE/UNLOADING replies: mitigates an intermittent
-	 * driver-side reply-matching race in the cleanup path. */
+	/*
+	 * Small delay before FREE/UNLOADING replies: mitigates an intermittent
+	 * driver-side reply-matching race in the cleanup path.
+	 */
 	udelay(2000);
 
 	if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_FREE, sequence, 0,
@@ -10302,8 +10413,10 @@ static void gsp_rm_handle_set_page_directory(struct gsp_emu_context *ctx,
 		gsp_phys_verbatim_vas_note(ctx->vgpu, h_client, vas_key, phys,
 					   num_entries, desc.b_vidmem);
 
-		/* Show the first entries of the directory: they are the ground
-		 * truth for the walk. */
+		/*
+		 * Show the first entries of the directory: they are the ground
+		 * truth for the walk.
+		 */
 		{
 			u64 peek[4] = {0};
 			char b[128];
@@ -10490,14 +10603,18 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 	switch (function) {
 	case GSPRM_RPC_FUNC_GSP_SET_SYSTEM_INFO:
 	case GSPRM_RPC_FUNC_SET_REGISTRY:
-		/* Async init RPCs - fire and forget, no reply expected.
-		 * Guest was treating SUCCESS replies as "unexpected events". */
+		/*
+		 * Async init RPCs - fire and forget, no reply expected.
+		 * Guest was treating SUCCESS replies as "unexpected events".
+		 */
 		nv_vgpu_info(ctx->vgpu, "vgsp-rm: async RPC %s(%u) seq=%u len=%u -> NO REPLY (fire-and-forget)",
 			     gsp_rm_rpc_name(function), function, sequence,
 			     hdr->length);
-		/* Detect Windows WDDM early from GspSystemInfo.bTdrEventSupported
+		/*
+		 * Detect Windows WDDM early from GspSystemInfo.bTdrEventSupported
 		 * (offset 909 across 570..610+ GspSystemInfo ABI) before
-		 * FIFO_GET_DEVICE_INFO_TABLE is queried. */
+		 * FIFO_GET_DEVICE_INFO_TABLE is queried.
+		 */
 		if (ctx->vgpu && !ctx->vgpu->is_gb10b &&
 		    function == GSPRM_RPC_FUNC_GSP_SET_SYSTEM_INFO) {
 			const u8 *pl = elem + ehdr +
@@ -10632,7 +10749,8 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 		return;
 
 	case GSPRM_RPC_FUNC_UPDATE_BAR_PDE:
-		/* UPDATE_BAR_PDE: guest updates BAR page directory entries.
+		/*
+		 * UPDATE_BAR_PDE: guest updates BAR page directory entries.
 		 * For vGPU, we just acknowledge success. */		nv_vgpu_info(ctx->vgpu, "vgsp-rm: RPC UPDATE_BAR_PDE(%u) seq=%u len=%u -> SUCCESS",
 			     function, sequence, hdr->length);
 		{
@@ -10664,8 +10782,10 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 		nv_vgpu_info(ctx->vgpu, "vgsp-rm: RPC UNLOADING_GUEST_DRIVER(%u) seq=%u cmd_read=%u stat_write=%u stat_seq=%u",
 			     function, sequence,
 			     rm->cmd_read, rm->stat_write, rm->stat_seq);
-		/* Small delay before UNLOADING replies: mitigates an intermittent
-		 * driver-side reply-matching race in the cleanup path. */
+		/*
+		 * Small delay before UNLOADING replies: mitigates an intermittent
+		 * driver-side reply-matching race in the cleanup path.
+		 */
 		udelay(2000);
 		if (gsp_rm_send(ctx, function, sequence, 0, NULL, 0))
 			nv_vgpu_err(ctx->vgpu, "vgsp-rm: UNLOADING reply send failed");
@@ -10679,8 +10799,10 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 		return;
 
 	default:
-		/* Synchronous RPC: echo function+sequence with success so the
-		 * driver's rpcRecvPoll completes. */
+		/*
+		 * Synchronous RPC: echo function+sequence with success so the
+		 * driver's rpcRecvPoll completes.
+		 */
 		rm->unknown_rpcs++;
 		if (gsp_sema_dbg)
 			nv_vgpu_info(ctx->vgpu, "vgsp-rm: RPC %s(%u) seq=%u len=%u -> generic SUCCESS reply (unknown #%llu)",
@@ -10720,9 +10842,11 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 	}
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * OpenRM 620+ GMCAPI + NVKV handler (NVDM_TYPE_GMCAPI = 0x26)
- * ============================================================ */
+ * ============================================================
+ */
 
 struct gsp_nvkv_enc {
 	u64 *words;
@@ -10839,10 +10963,12 @@ static u32 gsp_rm_encode_sci_nvkv(struct gsp_emu_context *ctx,
 		nvkv_put_array8(&e, 0, 0x2001u, sname, (u32)snlen + 1u);
 	nvkv_put_array8(&e, 0, 0x2002u, sci + l->off_gidInfo + 12u, 16u);
 
-	/* SKU info (NV2080_CTRL_BIOS_GET_SKU_INFO_PARAMS, 48 B):
+	/*
+	 * SKU info (NV2080_CTRL_BIOS_GET_SKU_INFO_PARAMS, 48 B):
 	 *   BoardID@0(4), chipSKU@4(9), chipSKUMod@13(5), skuConfigVersion@20(4),
 	 *   project@24(5), projectSKU@29(5), CDP@34(6), projectSKUMod@40(2),
-	 *   businessCycle@44(4). */
+	 * businessCycle@44(4).
+	 */
 	memcpy(&v32, sci + l->off_SKUInfo + 0, 4);
 	nvkv_put_imm32(&e, 0, 0x0001u, v32);
 	nvkv_put_array8(&e, 0, 0x2003u, sci + l->off_SKUInfo + 4,  9u);
@@ -11154,10 +11280,12 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 			return false;
 		}
 
-		/* A healthy driver ALWAYS has writePtr < msgCount. Anything else
+		/*
+		 * A healthy driver ALWAYS has writePtr < msgCount. Anything else
 		 * means the queue header is garbage (buffer freed on unload/crash
 		 * without an observable GSP shutdown) - declare the emulated GSP
-		 * dead so the next probe's WPR2-up check passes and it re-boots. */
+		 * dead so the next probe's WPR2-up check passes and it re-boots.
+		 */
 		if (tx.writePtr >= rm->cmd_msgcount) {
 			nv_vgpu_warn(ctx->vgpu, "vgsp-rm: insane cmd writePtr %u (msgCount=%u), GSP boot declared dead",
 				     tx.writePtr, rm->cmd_msgcount);
@@ -11251,8 +11379,10 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 
 		hdr = (const struct gsprm_rpc_header *)(elem + ehdr);
 		signature = hdr->signature;
-		/* Fallback auto-detect if a 610+ MCTP/NVDM guest arrives without
-		 * prior queueElementHdrSize discovery. */
+		/*
+		 * Fallback auto-detect if a 610+ MCTP/NVDM guest arrives without
+		 * prior queueElementHdrSize discovery.
+		 */
 		if (!rm->elem_is_mctp && signature != GSPRM_RPC_SIGNATURE) {
 			const struct gsprm_rpc_header *mhdr =
 				(const struct gsprm_rpc_header *)(elem + GSPRM_ELEM_HDR_SIZE_MCTP);
@@ -11321,14 +11451,18 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 		kfree(elem);
 		handled = true;
 
-		/* consume the whole record (all its elements), wrapping
-		 * at msgCount like the driver's own writePtr */
+		/*
+		 * consume the whole record (all its elements), wrapping
+		 * at msgCount like the driver's own writePtr
+		 */
 		rm->cmd_read = (rm->cmd_read + elem_count) % rm->cmd_msgcount;
 	}
 
-	/* Publish our command-queue read position:
+	/*
+	 * Publish our command-queue read position:
 	 *   - MSGQ v2.0 (R620+): monotonic counter in NV_PGSP_QUEUE_TAIL(0) (0x110c04)
-	 *   - MSGQ v0 (570..610): wrapped slot in status queue RX header (+0x20) */
+	 * - MSGQ v0 (570..610): wrapped slot in status queue RX header (+0x20)
+	 */
 	if (rm->elem_is_mctp_v2)
 		gsp_emu_shadow_write32(ctx, 0x110c04u, rm->cmd_read);
 	else
@@ -11337,9 +11471,11 @@ static bool gsp_rm_poll_commands(struct gsp_emu_context *ctx)
 	return handled;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Public interface
- * ============================================================ */
+ * ============================================================
+ */
 
 int gsp_rm_emu_init(struct nv_vgpu_device *vgpu, struct gsp_emu_context *ctx)
 {
@@ -11511,8 +11647,10 @@ static void gsp_rm_emu_start_with_gpa(struct gsp_emu_context *ctx,
 	rm->gb10b_carveout_queries = 0;
 
 	if (rm->elem_is_mctp_v2) {
-		/* OpenRM 620+ drives init via GMCAPI_CMD_GSP_INIT once the status
-		 * queue is linked; do not emit a legacy GSP_INIT_DONE event. */
+		/*
+		 * OpenRM 620+ drives init via GMCAPI_CMD_GSP_INIT once the status
+		 * queue is linked; do not emit a legacy GSP_INIT_DONE event.
+		 */
 		rm->init_done_sent = true;
 		nv_vgpu_info(ctx->vgpu, "vgsp-rm: status queue linked (R620+ GMCAPI/MCTP v2 loop active)");
 		return;
@@ -11571,12 +11709,14 @@ bool gsp_rm_emu_poll(struct gsp_emu_context *ctx)
 	if (!rm)
 		return false;
 
-	/* Retry chain parsing if the first attempt at BOOTER_DONE failed
+	/*
+	 * Retry chain parsing if the first attempt at BOOTER_DONE failed
 	 * (e.g. mailbox not yet visible). Boot stage 2 == BOOTER_DONE.
 	 * Cadence matters: the guest's GspStatusQueueInit gives the link only
 	 * 4 s, so retries are throttled just enough to keep a persistent
 	 * failure from spamming dmesg (the failure log is ratelimited), not
-	 * at 250 ms which burns a fifth of the guest's budget per attempt. */
+	 * at 250 ms which burns a fifth of the guest's budget per attempt.
+	 */
 	if (!rm->parsed) {
 		if (ctx->boot_stage == 2 &&
 		    time_after(jiffies, rm->last_parse_retry + HZ / 20)) {

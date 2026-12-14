@@ -621,7 +621,8 @@ static int gsp_phys_vbios_parse_desc(const struct gsp_phys_vbios *img,
 			return -EIO;
 	}
 
-	/* V2 fields: Stored, Uncompressed, VirtualEntry, Interface, IMEMPhys,
+	/*
+	 * V2 fields: Stored, Uncompressed, VirtualEntry, Interface, IMEMPhys,
 	 * IMEMLoad, IMEMVirt, IMEMSecBase, IMEMSecSize, DMEMOffset, DMEMPhys,
 	 * DMEMLoad, altIMEM, altDMEM.
 	 */

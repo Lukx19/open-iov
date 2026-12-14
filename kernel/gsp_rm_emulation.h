@@ -25,10 +25,12 @@
 
 struct gsp_emu_context;
 
-/* Wire constants (from NVIDIA OpenRM 570.144 msgq/rpc headers - the guest
+/*
+ * Wire constants (from NVIDIA OpenRM 570.144 msgq/rpc headers - the guest
  * driver is the 570.144 stock runfile, whose GSP_MSG_QUEUE_ELEMENT has NO
  * MCTP/NVDM transport headers: authTag[16]+aad[16]+checkSum+seqNum+elemCount
- * +rpc@0x30). */
+ * +rpc@0x30).
+ */
 #define GSPRM_MSGQ_VERSION		0
 #define GSPRM_MSGQ_FLAGS_SWAP_RX	1
 #define GSPRM_RPC_SIGNATURE		0x43505256  /* NV_VGPU_MSG_SIGNATURE_VALID */
@@ -103,8 +105,10 @@ struct gsp_rm_mem_object {
 #define GSPRM_RPC_EVENT_GSP_INIT_DONE		0x1001
 #define GSPRM_RPC_EVENT_UPDATE_GRID_DISPLAYLESS_PARAMS	0x1028
 
-/* rpc_set_guest_system_info_v03_00: version fields the driver reads back
- * from the reply to negotiate the RPC interface version (ipVersion). */
+/*
+ * rpc_set_guest_system_info_v03_00: version fields the driver reads back
+ * from the reply to negotiate the RPC interface version (ipVersion).
+ */
 #define GSPRM_SET_GUEST_INFO_SIZE	0x324
 #define GSPRM_VGX_VERSION_MAJOR		0x29
 #define GSPRM_VGX_VERSION_MINOR		0x0C
@@ -179,9 +183,11 @@ struct gsp_rm_emu {
 	struct gsprm_mq_init_args mq;
 	u64		*ptes;		/* pageTableEntryCount guest-phys addrs */
 
-	/* computed queue geometry. cmd_off/stat_off are offsets into the shared
+	/*
+	 * computed queue geometry. cmd_off/stat_off are offsets into the shared
 	 * buffer (linear); GPAs must be computed per-access via the page table
-	 * (buffer is NV_MEMORY_NONCONTIGUOUS). */
+	 * (buffer is NV_MEMORY_NONCONTIGUOUS).
+	 */
 	u64		cmd_off;
 	u64		stat_off;
 	u64		cmd_gpa;	/* GPA of command queue base (diagnostic) */
@@ -301,17 +307,17 @@ struct gsp_rm_emu {
  * post_all_events call that found nothing postable - the evidence needed
  * when a client parks waiting for a completion wake-up that never arrives.
  */
-extern unsigned gsp_rm_ev_log_max;
+extern unsigned int gsp_rm_ev_log_max;
 
 /*
  * r577 experiment knobs (runtime-writable; default 0 = legacy). See the
  * definitions in gsp_rm_emulation.c: event record sequence, bNotifyList,
  * hClient override - the A/B space for the guest-RM event drop.
  */
-extern unsigned gsp_rm_ev_seq;
-extern unsigned gsp_rm_ev_nlist;
-extern unsigned gsp_rm_ev_cl;
-extern unsigned gsp_rm_ev_func;
+extern unsigned int gsp_rm_ev_seq;
+extern unsigned int gsp_rm_ev_nlist;
+extern unsigned int gsp_rm_ev_cl;
+extern unsigned int gsp_rm_ev_func;
 
 int  gsp_rm_emu_init(struct nv_vgpu_device *vgpu, struct gsp_emu_context *ctx);
 void gsp_rm_emu_fini(struct gsp_emu_context *ctx);

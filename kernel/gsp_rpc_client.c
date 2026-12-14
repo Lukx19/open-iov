@@ -24,9 +24,11 @@
 #include "memory.h"
 #include "gsp_rpc_client.h"
 
-/* ============================================================
+/*
+ * ============================================================
  * FIRMWARE ADDRESSES (from decompilation)
- * ============================================================ */
+ * ============================================================
+ */
 
 #define GSP_FW_BASE                 0x04000000UL
 
@@ -63,9 +65,11 @@
 /* Entry point */
 #define GSP_ENTRY_POINT             (GSP_FW_BASE + 0x0009000)  /* 0x04009000 */
 
-/* ============================================================
+/*
+ * ============================================================
  * RPC PROTOCOL DEFINITIONS
- * ============================================================ */
+ * ============================================================
+ */
 
 #define GSP_RPC_ALLOC       0x01
 #define GSP_RPC_FREE        0x02
@@ -117,13 +121,17 @@
 /* BAR TRAP sub-commands */
 #define GSP_BAR_TRAP_SUBCMD_DEFAULT 0x0A
 
-/* ============================================================
+/*
+ * ============================================================
  * RPC MESSAGE STRUCTURES
- * ============================================================ */
+ * ============================================================
+ */
 
-/* ============================================================
+/*
+ * ============================================================
  * GSP RPC CLIENT CONTEXT
- * ============================================================ */
+ * ============================================================
+ */
 
 struct gsp_client {
 	struct device *dev;
@@ -147,9 +155,11 @@ struct gsp_pending_rpc {
 	u32 timeout_ms;
 };
 
-/* ============================================================
+/*
+ * ============================================================
  * LOW-LEVEL RPC SUBMISSION
- * ============================================================ */
+ * ============================================================
+ */
 
 static inline u32 gsp_next_seq(struct gsp_client *client)
 {
@@ -209,9 +219,11 @@ cleanup:
 	return ret;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * HIGH-LEVEL RPC API
- * ============================================================ */
+ * ============================================================
+ */
 
 /* Memory Allocation */
 int gsp_rpc_alloc(struct gsp_client *client,
@@ -394,11 +406,13 @@ int gsp_rpc_bar_trap(struct gsp_client *client,
 	u32 seq = gsp_next_seq(client);
 	int ret;
 
-	/* In emulation mode there is no real firmware to submit to, and
+	/*
+	 * In emulation mode there is no real firmware to submit to, and
 	 * submit_raw would ring the very doorbell the emulation thread polls
 	 * (self-triggered RPC livelock + timeout stall). Guest BAR access is
 	 * synchronous MMIO via the shadow mapping and never needs this RPC.
-	 * Real shadow-register handlers are TODO; fail fast and loudly. */
+	 * Real shadow-register handlers are TODO; fail fast and loudly.
+	 */
 	if (gsp_rpc_emulation_is_enabled()) {
 		pr_warn_ratelimited("vgsp-rpc-bar-trap: not supported in emulation mode (bar=%u addr=0x%llx)\n",
 							bar_num, bar_addr);
@@ -438,10 +452,12 @@ int gsp_rpc_migrate_save(struct gsp_client *client,
 	u32 seq;
 	int ret;
 
-	/* Emulation mode: no real firmware; submit_raw would ring the doorbell
+	/*
+	 * Emulation mode: no real firmware; submit_raw would ring the doorbell
 	 * the emulation thread polls (self-triggered livelock + 30s stall).
 	 * Live migration over the emulated vGPU is not yet implemented;
-	 * see kernel/migration.c for the 4-phase host-side protocol work. */
+	 * see kernel/migration.c for the 4-phase host-side protocol work.
+	 */
 	if (gsp_rpc_emulation_is_enabled()) {
 		pr_warn_ratelimited("vgsp-rpc-migrate-save: not supported in emulation mode\n");
 		return -ENOTSUPP;
@@ -503,9 +519,11 @@ int gsp_rpc_migrate_restore(struct gsp_client *client,
 	return response.status ? -EIO : 0;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * EMULATION FALLBACKS
- * ============================================================ */
+ * ============================================================
+ */
 
 static bool gsp_emulation_enabled;
 
@@ -513,6 +531,7 @@ void gsp_rpc_emulation_set(bool enable)
 {
 	gsp_emulation_enabled = enable;
 }
+EXPORT_SYMBOL_GPL(gsp_rpc_emulation_set);
 
 bool gsp_rpc_emulation_is_enabled(void)
 {
@@ -606,10 +625,12 @@ int gsp_rpc_alloc_emul(struct gsp_client *client,
 	static u64 next_vidmem_va = 0x100000; /* Start after 1MB (skip WPR2/reserved) */
 	u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
 
-	/* For vidmem allocations (golden image, channels, etc.), allocate from
+	/*
+	 * For vidmem allocations (golden image, channels, etc.), allocate from
 	 * the emulated GPU's vidmem address range (0 - fb_size). The memmgr
 	 * rejects VAs outside this range. For sysmem allocations, use the
-	 * default 4GB hint. */
+	 * default 4GB hint.
+	 */
 	if (!addr_hint) {
 		if (mem_type == 0 /* vidmem */ || flags & 0x1 /* FBMEM hint */) {
 			va = ALIGN(next_vidmem_va, alignment);
@@ -655,9 +676,11 @@ int gsp_rpc_alloc_emul(struct gsp_client *client,
 		return -ENOMEM;
 	}
 
-	/* Allocate host pages. For contiguous allocations (golden image,
+	/*
+	 * Allocate host pages. For contiguous allocations (golden image,
 	 * large channels), use alloc_pages with a single contiguous block.
-	 * For small allocations, fall back to individual pages. */
+	 * For small allocations, fall back to individual pages.
+	 */
 	if (size > PAGE_SIZE && size <= (PAGE_SIZE << 9)) {
 		/* Try contiguous allocation first (order = log2(page_count)) */
 		int order = get_order(size);
@@ -700,8 +723,10 @@ int gsp_rpc_alloc_emul(struct gsp_client *client,
 	}
 	alloc->mapping->pinned = true;
 
-	/* Map to IOVA for DMA (dma_addr_t is 64-bit - do NOT truncate into int;
-	 * with an IOMMU the IOVA may exceed 32 bits) */
+	/*
+	 * Map to IOVA for DMA (dma_addr_t is 64-bit - do NOT truncate into int;
+	 * with an IOMMU the IOVA may exceed 32 bits)
+	 */
 	iova = dma_map_page(&vgpu->pdev->dev, alloc->mapping->pages[0], 0, size, DMA_BIDIRECTIONAL);
 	if (dma_mapping_error(&vgpu->pdev->dev, iova)) {
 		for (int i = 0; i < alloc->mapping->page_count; i++)
@@ -998,9 +1023,11 @@ void gsp_handle_notification(struct gsp_client *client, struct gsp_rpc_msg *msg)
 	spin_unlock(&gsp_notify_lock);
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * CLIENT INITIALIZATION
- * ============================================================ */
+ * ============================================================
+ */
 
 struct gsp_client *gsp_client_init(struct device *dev, phys_addr_t fw_base, phys_addr_t doorbell)
 {
@@ -1095,6 +1122,7 @@ struct gsp_client *gsp_client_init_emulation(struct device *dev, void __iomem *f
 
 	return client;
 }
+EXPORT_SYMBOL_GPL(gsp_client_init_emulation);
 
 void gsp_client_fini(struct gsp_client *client)
 {
@@ -1120,10 +1148,13 @@ void gsp_client_fini(struct gsp_client *client)
 
 	kfree(client);
 }
+EXPORT_SYMBOL_GPL(gsp_client_fini);
 
-/* ============================================================
+/*
+ * ============================================================
  * WPR MANAGEMENT (from firmware strings)
- * ============================================================ */
+ * ============================================================
+ */
 
 /* WPR mutex operations (from firmware: VPR_WPR_WRITE_MUTEX*) */
 int gsp_wpr_write_mutex_acquire(struct gsp_client *client, u32 wpr_id)
@@ -1156,33 +1187,6 @@ int gsp_wpr_scratch_mutex_release(struct gsp_client *client, u32 wpr_id)
 	(void)wpr_id;
 	return 0;
 }
-
-/* ============================================================
- * MODULE EXPORTS
- * ============================================================ */
-
-EXPORT_SYMBOL(gsp_client_init);
-EXPORT_SYMBOL(gsp_client_init_emulation);
-EXPORT_SYMBOL(gsp_client_fini);
-EXPORT_SYMBOL(gsp_rpc_alloc);
-EXPORT_SYMBOL(gsp_rpc_free);
-EXPORT_SYMBOL(gsp_rpc_map);
-EXPORT_SYMBOL(gsp_rpc_unmap);
-EXPORT_SYMBOL(gsp_rpc_pin);
-EXPORT_SYMBOL(gsp_rpc_unpin);
-EXPORT_SYMBOL(gsp_rpc_schedule);
-EXPORT_SYMBOL(gsp_rpc_yield);
-EXPORT_SYMBOL(gsp_rpc_bar_trap);
-EXPORT_SYMBOL(gsp_rpc_migrate_save);
-EXPORT_SYMBOL(gsp_rpc_migrate_restore);
-EXPORT_SYMBOL(gsp_wpr_write_mutex_acquire);
-EXPORT_SYMBOL(gsp_wpr_write_mutex_release);
-EXPORT_SYMBOL(gsp_wpr_scratch_mutex_acquire);
-EXPORT_SYMBOL(gsp_wpr_scratch_mutex_release);
-EXPORT_SYMBOL(gsp_rpc_emulation_set);
-EXPORT_SYMBOL(gsp_rpc_emulation_is_enabled);
-EXPORT_SYMBOL(gsp_rpc_notify_register);
-EXPORT_SYMBOL(gsp_rpc_notify_unregister);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("vGPU-IO Team");

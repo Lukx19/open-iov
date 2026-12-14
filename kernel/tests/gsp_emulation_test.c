@@ -187,8 +187,10 @@ static int test_notify(void)
 
 	pr_info("Testing NOTIFY...\n");
 
-	/* subcmd carries the event type; dispatch is log-only, must succeed
-	 * even with a NULL vgpu (exercises NULL-safe logging macros). */
+	/*
+	 * subcmd carries the event type; dispatch is log-only, must succeed
+	 * even with a NULL vgpu (exercises NULL-safe logging macros).
+	 */
 	ret = run_rpc(GSP_RPC_NOTIFY, 1, NULL, 0, &rsp);
 	T_CHECK(ret == 0, notifyret, "dispatch returned %d\n", ret);
 	T_CHECK((s32)rsp.status == 0, notifystatus,

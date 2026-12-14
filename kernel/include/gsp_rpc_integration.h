@@ -17,9 +17,11 @@ int nv_vgpu_gsp_rpc_integration_init(struct nv_vgpu_device *vgpu,
 /* Cleanup the RPC integration layer */
 void nv_vgpu_gsp_rpc_integration_cleanup(struct nv_vgpu_device *vgpu);
 
-/* ============================================================
+/*
+ * ============================================================
  * Enhanced RPC Operations (using firmware-decompiled addresses)
- * ============================================================ */
+ * ============================================================
+ */
 
 /* Memory allocation with full firmware parameter support */
 int nv_vgpu_gsp_rpc_alloc_fw(struct nv_vgpu_device *vgpu,
@@ -74,18 +76,22 @@ int nv_vgpu_gsp_rpc_migrate_restore_fw(struct nv_vgpu_device *vgpu,
 										u64 memory_bitmap, u64 page_table_ptr,
 										u64 checkpoint);
 
-/* ============================================================
+/*
+ * ============================================================
  * WPR Management (from firmware strings: VPR_WPR_WRITE_MUTEX*)
- * ============================================================ */
+ * ============================================================
+ */
 
 int nv_vgpu_gsp_wpr_write_mutex_acquire(struct nv_vgpu_device *vgpu, u32 wpr_id);
 int nv_vgpu_gsp_wpr_write_mutex_release(struct nv_vgpu_device *vgpu, u32 wpr_id);
 int nv_vgpu_gsp_wpr_scratch_mutex_acquire(struct nv_vgpu_device *vgpu, u32 wpr_id);
 int nv_vgpu_gsp_wpr_scratch_mutex_release(struct nv_vgpu_device *vgpu, u32 wpr_id);
 
-/* ============================================================
+/*
+ * ============================================================
  * Firmware Address Accessors (for debugging/validation)
- * ============================================================ */
+ * ============================================================
+ */
 
 u64 nv_vgpu_gsp_get_primary_dispatcher(void);       /* 0x057a1ac0 */
 u64 nv_vgpu_gsp_get_secondary_dispatcher(void);     /* 0x04ed39dc */

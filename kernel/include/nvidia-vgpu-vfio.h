@@ -215,10 +215,12 @@ struct nv_vgpu_device {
 
 	u64 fb_base;
 	u64 fb_size;
-	/* Emulated framebuffer/vidmem size for this mdev, from its type's
+	/*
+	 * Emulated framebuffer/vidmem size for this mdev, from its type's
 	 * vram_mb (nv_vgpu_type_info); defaults to NV_VGPU_EMUL_FB_SIZE. All
 	 * emulated-GSP consumers (GSCI fb_length/lb region/frtsOffset, WPR2,
-	 * LOCAL_MEMORY_RANGE, vidmem allocator, BAR shadow) must agree. */
+	 * LOCAL_MEMORY_RANGE, vidmem allocator, BAR shadow) must agree.
+	 */
 	u64 fb_emul_size;
 	u64 bar0_config_base;
 
@@ -239,10 +241,12 @@ struct nv_vgpu_device {
 	/* VFIO device registration state */
 	bool vfio_dev_registered;
 
-	/* True when this mdev holds a reference on the physical backend
+	/*
+	 * True when this mdev holds a reference on the physical backend
 	 * session (gsp_phys_backend_start() succeeded in init_work); the
 	 * matching gsp_phys_backend_stop() runs in cleanup_work after the
-	 * emulation thread is stopped. */
+	 * emulation thread is stopped.
+	 */
 	bool phys_backend_ref;
 
 	/* Host-side BAR1 GMMU demand-paged translation */
@@ -282,7 +286,7 @@ struct nv_vgpu_device {
 
 	/* Per-vGPU GB10B mid-batch non-stall IRQ rate limiter */
 	u64 verbatim_last_mid_irq_ns;
- };
+};
 
 typedef struct nv_vgpu_device nv_vgpu_device;
 
@@ -382,8 +386,18 @@ int nv_vgpu_bar1_read(struct nv_vgpu_device *vgpu, u64 bar1_off,
 int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,
 		       const void *src, size_t count);
 
-/* NULL-tolerant logging: emulation paths may run with a NULL vgpu
- * (e.g. unit tests, early init) - fall back to plain pr_*. */
+/* vGPU type & mdev driver management (defined in main.c) */
+struct nv_vgpu_type_info;
+extern struct mdev_driver nv_vgpu_mdev_driver;
+int nv_vgpu_register_type_info(struct nv_vgpu_type_info *info);
+struct nv_vgpu_type_info *nv_vgpu_find_type_info(const char *name);
+int nv_vgpu_create_mdev_types(void);
+void nv_vgpu_free_type_info(void);
+
+/*
+ * NULL-tolerant logging: emulation paths may run with a NULL vgpu
+ * (e.g. unit tests, early init) - fall back to plain pr_*.
+ */
 #define nv_vgpu_dbg(vgpu, fmt, ...) do { \
 	if (vgpu) \
 		dev_dbg(&(vgpu)->dev, KBUILD_MODNAME ": %s: " fmt, __func__, ##__VA_ARGS__); \

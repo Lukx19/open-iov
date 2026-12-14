@@ -226,9 +226,11 @@ bool gsp_sema_service_vaspace_pdb_for_va(struct nv_vgpu_device *vgpu,
 					 u32 h_vaspace, u64 va,
 					 u64 *pdb_out, u32 *entries_out,
 					 bool *vidmem_out);
-/* m177: guest RM reload = new guest boot; wipe boot-scoped discovery state
+/*
+ * m177: guest RM reload = new guest boot; wipe boot-scoped discovery state
  * (direct-map base, content-scanned tables) on the svc thread. Client
- * session flushes keep that state - see svc_session_flush. */
+ * session flushes keep that state - see svc_session_flush.
+ */
 void gsp_sema_service_guest_reset(void);
 
 /*
@@ -411,7 +413,7 @@ extern bool gsp_sema_pool_slot_model;
 extern bool gsp_sema_pool_rank_rel;
 
 /* Hold (ms) for that no-decoded-release pool class (sema_pool_grace_ms). */
-extern unsigned gsp_sema_pool_grace_ms;
+extern unsigned int gsp_sema_pool_grace_ms;
 
 /*
  * r27: do not trust a non-zero word on the boot-cached pool page for a
@@ -419,7 +421,7 @@ extern unsigned gsp_sema_pool_grace_ms;
  * (bounded by sema_pool_firstrel_ms). Default off (opt-in).
  */
 extern bool gsp_sema_pool_firstrel_walk;
-extern unsigned gsp_sema_pool_firstrel_ms;
+extern unsigned int gsp_sema_pool_firstrel_ms;
 
 /*
  * r5 (2026-11-17): forward a CUDA/UVM CE copy whose source is the push's own
@@ -455,13 +457,13 @@ extern bool gsp_sema_skip_ops;
  * How many executed CE ops to log with full operands (diagnostic bound; the
  * default keeps a healthy run quiet, raise it to audit a data path).
  */
-extern unsigned gsp_sema_ops_log;
+extern unsigned int gsp_sema_ops_log;
 
 /*
  * Data-path watch: for copies of exactly this many bytes, log the first 8
  * source/destination bytes before the copy (0 = off).
  */
-extern unsigned gsp_sema_copy_watch;
+extern unsigned int gsp_sema_copy_watch;
 
 /* Data-path watch: 8-byte value matched in copy src/dst and push bytes. */
 extern u64 gsp_sema_copy_pat;
@@ -473,7 +475,7 @@ extern u64 gsp_sema_copy_dst;
 extern u64 gsp_sema_copy_dst2;
 
 /* CE pending-entry grace window in ms before the release fallback fires. */
-extern unsigned gsp_sema_ce_grace_ms;
+extern unsigned int gsp_sema_ce_grace_ms;
 extern u32 gsp_phys_gr_peek;
 
 /*
@@ -481,9 +483,9 @@ extern u32 gsp_phys_gr_peek;
  * translation/pins typically land 0.5-2 s late (observed via the deferred
  * retry probe). Absolute deadline per entry, never reset; 0 disables.
  */
-extern unsigned gsp_sema_push_hold_ms;
+extern unsigned int gsp_sema_push_hold_ms;
 /* SESSION 153-CONTINUED-54: GR setup-push (MME-setup / >=12 KB) hold. */
-extern unsigned gsp_sema_gr_setup_hold_ms;
+extern unsigned int gsp_sema_gr_setup_hold_ms;
 
 /*
  * Grace window (ms) an untranslatable GR GPFIFO entry is left pending before
@@ -491,7 +493,7 @@ extern unsigned gsp_sema_gr_setup_hold_ms;
  * truth a moment after the channels appear; the window lets those pins land
  * so the releases inside the pushes are applied.
  */
-extern unsigned gsp_sema_gr_grace_ms;
+extern unsigned int gsp_sema_gr_grace_ms;
 
 /*
  * GRFIX FIX1b (r213): absolute per-launch bound (ms) for the GR
@@ -500,7 +502,7 @@ extern unsigned gsp_sema_gr_grace_ms;
  * re-arms it, and when it passes the launch proceeds (the pre-8b058884
  * behaviour) so the guest can never wait unboundedly.
  */
-extern unsigned gsp_phys_gr_hold_max_ms;
+extern unsigned int gsp_phys_gr_hold_max_ms;
 
 /*
  * GRFIX FIX1e (r215): master gate for the GR fill hold (default 0 =
@@ -509,7 +511,7 @@ extern unsigned gsp_phys_gr_hold_max_ms;
  * GRFILL-HOLD/GRFILL-EXPIRED machinery is skipped. At 1 the page-count
  * hold and its absolute bound apply.
  */
-extern unsigned gsp_phys_gr_fill_hold;
+extern unsigned int gsp_phys_gr_fill_hold;
 
 /*
  * r576 DIAG: per-boot witness budget for the GR launch-decision dump
@@ -520,8 +522,8 @@ extern unsigned gsp_phys_gr_fill_hold;
  * the pending CE opdef entries - the evidence needed to explain a red draw
  * of the readback lottery.
  */
-extern unsigned gsp_phys_gr_dec_log_max;
-extern unsigned gsp_sema_walk_trace;
+extern unsigned int gsp_phys_gr_dec_log_max;
+extern unsigned int gsp_sema_walk_trace;
 
 /*
  * r365: execute fill-shaped CE transfers to VIDMEM-window VAs (the guest's
@@ -533,7 +535,7 @@ extern bool gsp_sema_winfill;
  * m164 CLASS-2: hold window (ms) for a GR launch push whose decode saw QMD
  * words but built no launch candidate; 0 disables the hold.
  */
-extern unsigned gsp_sema_gr_nocap_hold_ms;
+extern unsigned int gsp_sema_gr_nocap_hold_ms;
 
 /*
  * m165 (D-F2a): skip the post-registration pool hold when a verified
@@ -546,17 +548,23 @@ extern bool gsp_sema_pool_hold_fresh;
  * walk/RAM scan until a pin confirms (default on).
  */
 extern bool gsp_sema_copy_dst_pin_guard;
-/* r609: after a device-dst guard window expires WITHOUT a pin, skip the
+/*
+ * r609: after a device-dst guard window expires WITHOUT a pin, skip the
  * window for further first-write device-dst pages of the same channel for
- * this long (ms). 0 restores the per-page windows (pre-r609). */
-extern unsigned gsp_sema_copy_dst_age_ms;
+ * this long (ms). 0 restores the per-page windows (pre-r609).
+ */
+extern unsigned int gsp_sema_copy_dst_age_ms;
 extern bool gsp_sema_wait_gate;
-/* r401: bounded acquire-wait hold (fail-open) in ms; must exceed the
- * emulated launch completion latency for copy-after-launch ordering. */
-extern unsigned gsp_sema_wait_hold_ms;
-/* r481: verbatim method-stream dump for the first N large GR pushes
- * (default 0 off). Diagnostic only; no behaviour change. */
-extern unsigned gsp_sema_push_raw;
+/*
+ * r401: bounded acquire-wait hold (fail-open) in ms; must exceed the
+ * emulated launch completion latency for copy-after-launch ordering.
+ */
+extern unsigned int gsp_sema_wait_hold_ms;
+/*
+ * r481: verbatim method-stream dump for the first N large GR pushes
+ * (default 0 off). Diagnostic only; no behaviour change.
+ */
+extern unsigned int gsp_sema_push_raw;
 
 /*
  * r384 (guest boot-corruption lottery): fill-destination guards (default
@@ -566,7 +574,7 @@ extern unsigned gsp_sema_push_raw;
  * fills targeting a page-table-shaped guest page are refused loudly.
  */
 extern bool gsp_sema_fill_guard;
-extern unsigned gsp_sema_fill_guard_ms;
+extern unsigned int gsp_sema_fill_guard_ms;
 
 /*
  * r231 READ-ORDER guard (default 0: witness only). Defer a device-src copy
@@ -581,7 +589,7 @@ extern bool gsp_sema_read_order_guard;
  * discrimination cycle so the failing clients' H2D/D2H resolutions are
  * visible; 0 disables the lines.
  */
-extern unsigned gsp_sema_bigcopy_log_max;
+extern unsigned int gsp_sema_bigcopy_log_max;
 
 /*
  * F1-b: authorship gate for the GR completion release the forwarded launch's
@@ -998,5 +1006,21 @@ int gsp_sema_service_sem_write_va(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 				  u32 val, u32 *back);
 
 u8 *gsp_sema_gr_shadow_base(void);
+
+/* VA/semaphore helpers shared with gsp_cuda_bridge.c. */
+extern bool gsp_sema_dbg;
+int gsp_sema_service_va_read(struct nv_vgpu_device *vgpu, u64 va, void *buf,
+			     size_t len);
+int gsp_sema_service_va_write(struct nv_vgpu_device *vgpu, u64 va,
+			      const void *buf, size_t len);
+int gsp_sema_service_va_resolve(struct nv_vgpu_device *vgpu, u64 va, u64 *pa,
+				u32 *ap);
+int gsp_sema_service_va_translate(struct nv_vgpu_device *vgpu, u64 va,
+				  u64 *pa, u32 *ap);
+void gsp_sema_service_va_explain(struct nv_vgpu_device *vgpu, u64 va);
+void gsp_sema_service_trace_window(u32 ms);
+int gsp_sema_service_sem_read(struct nv_vgpu_device *vgpu, u64 va, u32 *val);
+int gsp_sema_service_sem_write(struct nv_vgpu_device *vgpu, u32 h, u64 va,
+			       u32 val);
 
 #endif /* _GSP_SEMA_SERVICE_H_ */

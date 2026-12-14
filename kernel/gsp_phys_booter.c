@@ -1061,9 +1061,11 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_RMCALL_GR_CTX_PT_MAX \
 	(GSP_PHYS_RMCALL_GR_CTX_MAX_SIZE / (2u * 1024u * 1024u))
 #define GSP_PHYS_RMCALL_VA_GR_CTX			0x02200000ULL
-/* PATCH is mapped in the same 2 MB window, 1 MB above MAIN (MAIN max is
+/*
+ * PATCH is mapped in the same 2 MB window, 1 MB above MAIN (MAIN max is
  * 32 MB but the live server MAIN is 0x133000; PATCH lives at +0x140000 to
- * stay clear of MAIN's tail). */
+ * stay clear of MAIN's tail).
+ */
 #define GSP_PHYS_RMCALL_VA_GR_PATCH			(GSP_PHYS_RMCALL_VA_GR_CTX + 0x140000ULL)
 /*
  * Golden9e (mode 25): the promoted FECS/PRIV/UNR buffers and the VA-only
@@ -1557,23 +1559,29 @@ bool gsp_phys_boot_requested(void)
  */
 #define GSP_PHYS_RMCALL_NOTIF_INDEX		3u
 
-/* NVOS32 type of the error-notifier allocation (nvos.h:939); attr bits
+/*
+ * NVOS32 type of the error-notifier allocation (nvos.h:939); attr bits
  * 26:25 = VIDMEM location and 31:29 = UNCACHED coherency are both zero, the
  * shape the RM's own channel-notifier allocation uses
- * (mem_utils_gm107.c:344-352). */
+ * (mem_utils_gm107.c:344-352).
+ */
 #define GSP_PHYS_RMCALL_OS32_TYPE_IMAGE		0u
 #define GSP_PHYS_RMCALL_OS32_ATTR_VIDMEM_UNCACHED	0u
 
-/* Owner of the notifier allocation. NV_MEMORY_ALLOCATION_PARAMS.owner may not
+/*
+ * Owner of the notifier allocation. NV_MEMORY_ALLOCATION_PARAMS.owner may not
  * be 0, 0xFFFFFFFF or an RM scratch owner
  * [HEAP_OWNER_RM_SCRATCH_BEGIN=0xDEAF0000, ..._END=0xDEAF0009]
  * (standard_mem.c:73-79), and the reference notifier allocation uses
  * HEAP_OWNER_RM_CLIENT_GENERIC = HEAP_OWNER_RM_SCRATCH_END + 3 = 0xDEAF000C
- * (g_heap_nvoc.h:168-181; mem_utils_gm107.c:348-355). */
+ * (g_heap_nvoc.h:168-181; mem_utils_gm107.c:348-355).
+ */
 #define GSP_PHYS_RMCALL_HEAP_OWNER_RM_CLIENT_GENERIC	0xDEAF000Cu
 
-/* NVOS32_ALLOC_INTERNAL_FLAGS_SKIP_SCRUB (nvos.h:1511), used by the reference
- * notifier allocation (mem_utils_gm107.c:355). */
+/*
+ * NVOS32_ALLOC_INTERNAL_FLAGS_SKIP_SCRUB (nvos.h:1511), used by the reference
+ * notifier allocation (mem_utils_gm107.c:355).
+ */
 #define GSP_PHYS_RMCALL_OS32_INTERNAL_FLAG_SKIP_SCRUB	0x4u
 
 /*
@@ -2172,10 +2180,12 @@ enum gsp_phys_rmcall_buf {
 	GSP_PHYS_RMCALL_BUF_GUEST_PT13,
 	GSP_PHYS_RMCALL_BUF_GUEST_PT14,
 	GSP_PHYS_RMCALL_BUF_GUEST_PT15,
-	/* m152: extension pool PT pages: 48 separate single-page chunks
+	/*
+	 * m152: extension pool PT pages: 48 separate single-page chunks
 	 * (GUEST_PT_EXT0..47). The server only accepts single-page memdescs
 	 * for client buffers (a 48-page chunk was refused with rpc_result
-	 * 0x1f + a firmware ASSERT in stage 2). */
+	 * 0x1f + a firmware ASSERT in stage 2).
+	 */
 	GSP_PHYS_RMCALL_BUF_GUEST_PT_EXT0,
 	GSP_PHYS_RMCALL_BUF_GUEST_PT_EXT1,
 	GSP_PHYS_RMCALL_BUF_GUEST_PT_EXT2,
@@ -2254,8 +2264,10 @@ enum gsp_phys_rmcall_buf {
 #define GSP_PHYS_RMCALL_GPFIFO_ENTRIES	8u
 #define GSP_PHYS_RMCALL_USERD_GPPUT_OFF	0x8cu	/* Nvc46fControl GPPut (clc46f.h:57) */
 #define GSP_PHYS_RMCALL_USERD_GPGET_OFF	0x88u	/* Nvc46fControl GPGet (clc46f.h:56) */
-/* Captured golden flags pin USERD_INDEX_VALUE=3, so the control block (and
- * the GP_PUT/GP_GET words inside it) sits 0x600 into the USERD chunk. */
+/*
+ * Captured golden flags pin USERD_INDEX_VALUE=3, so the control block (and
+ * the GP_PUT/GP_GET words inside it) sits 0x600 into the USERD chunk.
+ */
 #define GSP_PHYS_RMCALL_USERD_CTL_OFF_CAPTURED	0x600u
 #define GSP_PHYS_RMCALL_SEM_PAYLOAD	0xc0ffee01u
 #define GSP_PHYS_RMCALL_TIMEOUT_MS	2000u
@@ -2319,9 +2331,11 @@ static inline void gsp_phys_rmcall_wait_quantum(void)
  */
 #define GSP_PHYS_RMCALL_DOORBELL_OFF	0xbb0090u
 
-/* MFREE subchannel method headers: OPCODE_IMM=1 31:29, COUNT 28:16,
+/*
+ * MFREE subchannel method headers: OPCODE_IMM=1 31:29, COUNT 28:16,
  * SUBCHANNEL 15:13, ADDRESS=(method >> 2) 11:0 (class/cl906f.h:185-189;
- * generated/g_mem_mgr_nvoc.h:372-378); CE subchannel 4 (cla06fsubch.h:30). */
+ * generated/g_mem_mgr_nvoc.h:372-378); CE subchannel 4 (cla06fsubch.h:30).
+ */
 #define GSP_PHYS_RMCALL_METHOD_IMM	1u
 #define GSP_PHYS_RMCALL_CE_SUBCHANNEL	4u
 
@@ -2440,11 +2454,13 @@ vgsp_dbg_param_named(sema_gl_mme_reload_win,
 vgsp_dbg_param_desc(sema_gl_mme_reload_win,
 	"Re-emit the packed MME program from word 0 on a client 3D window launch / saved-window release after pack completion so the window keeps the prelude+window block shape that drains (default 1; 0 = legacy window-only replay)");
 
-/* LAUNCH_DMA: PIPELINED 1:0=1, FLUSH_ENABLE bit2, SEMAPHORE_TYPE 4:3=
+/*
+ * LAUNCH_DMA: PIPELINED 1:0=1, FLUSH_ENABLE bit2, SEMAPHORE_TYPE 4:3=
  * RELEASE_ONE_WORD_SEMAPHORE, SRC/DST PITCH bits7/8, SRC/DST TYPE VIRTUAL
  * bits12/13=0 (clc5b5.h:69-108); exactly the UVM user-channel pitch copy
  * with a one-word release (uvm_maxwell_ce.c:277-291, uvm_pascal_ce.c:42-63):
- * 0x18d. */
+ * 0x18d.
+ */
 #define GSP_PHYS_RMCALL_LAUNCH_DMA			\
 	(0x1u | (0x1u << 2) | (0x1u << 3) |		\
 	 (0x1u << 7) | (0x1u << 8))
@@ -2901,14 +2917,16 @@ static struct gsp_phys_boot_stage {
 	bool preinit_submitted;		/* fn 72/73 queued before the booter kick */
 	u32 tx_seq_num;		/* next command-queue element seqNum */
 	u32 status_read_ptr;	/* next status-queue slot to consume (persists
-				 * across stage 3e and debugfs probe walks) */
+				 * across stage 3e and debugfs probe walks)
+				 */
 	/*
 	 * Host RM client ladder (debugfs gsp-phys-rm-call). Inert until the file
 	 * is written; stage persists across writes within one session.
 	 */
 	bool rmcall_ran;		/* the ladder ran at least once */
 	u32 rmcall_stage;		/* highest stage completed (0..4; 1 after
-					 * an adopted stage 5) */
+					 * an adopted stage 5)
+					 */
 	u32 rmcall_last_stage;		/* stage the last run stopped in */
 	int rmcall_last_ret;		/* last run status (0 = success) */
 	u32 rmcall_rpcs;		/* RPCs submitted by the ladder */
@@ -2920,10 +2938,12 @@ static struct gsp_phys_boot_stage {
 	u32 rmcall_ctxshare;		/* explicit FERMI_CONTEXT_SHARE_A handle
 					 * (mode 18: the client context share
 					 * whose construct allocates the
-					 * GraphicsSubcontext) */
+					 * GraphicsSubcontext)
+					 */
 	u32 rmcall_channel;
 	u32 rmcall_channel_variant;	/* winning stage-3 variant (0=none; see
-					 * the variant table for its number) */
+					 * the variant table for its number)
+					 */
 	bool rmcall_channel_server_mem;	/* winning variant had server-allocated mem */
 	/*
 	 * H1 engine snapshot: gsp_phys_rmcall_engine (0=COPY0, 1=GR0) is
@@ -2972,12 +2992,16 @@ static struct gsp_phys_boot_stage {
 	 * The engine context pointer needs a VA; a PA-only entry books none.
 	 */
 	bool rmcall_srv_ctxva;
-	/* true when the VA path commits the CLIENT buffer (V6 KMD virtual
+	/*
+	 * true when the VA path commits the CLIENT buffer (V6 KMD virtual
 	 * context: the server neither allocates nor books the ctx buffer), so
-	 * INITIALIZE_CTX must run first to install the memdesc. */
+	 * INITIALIZE_CTX must run first to install the memdesc.
+	 */
 	bool rmcall_srv_ctxva_client;
-	/* Server-reported PATCH buffer (bufferType 2), mapped at VA_GR_PATCH
-	 * on the server-VA path and promoted VA-only with MAIN. */
+	/*
+	 * Server-reported PATCH buffer (bufferType 2), mapped at VA_GR_PATCH
+	 * on the server-VA path and promoted VA-only with MAIN.
+	 */
 	bool rmcall_srv_patch_valid;
 	u64 rmcall_srv_patch_pa;
 	u64 rmcall_srv_patch_size;
@@ -3373,7 +3397,6 @@ bool gsp_phys_boot_rm_ready(void)
 {
 	return boot_stage.rm_init_done && !boot_stage.rm_unload_submitted;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_boot_rm_ready);
 
 /* Companion detail for the fail-open log line (see gsp_phys_backend_start_work). */
 void gsp_phys_boot_rm_flags(u32 *init_done, u32 *unload_submitted)
@@ -3381,7 +3404,6 @@ void gsp_phys_boot_rm_flags(u32 *init_done, u32 *unload_submitted)
 	*init_done = boot_stage.rm_init_done;
 	*unload_submitted = boot_stage.rm_unload_submitted;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_boot_rm_flags);
 
 static void *gsp_phys_chunk_page_va(const struct gsp_phys_boot_chunk *c,
 				    u32 page)
@@ -4835,8 +4857,10 @@ static int gsp_phys_seq_run_buffer(struct gsp_phys_boot *boot,
 		 */
 		if (elem_count != 1 || ref_buffer_size == 0 ||
 		    ref_buffer_size > GSP_PHYS_SEQ_MAX_BUFFER_DWORDS) {
-			/* Legacy fallback: payload at element+68, length
-			 * payload-only. */
+			/*
+			 * Legacy fallback: payload at element+68, length
+			 * payload-only.
+			 */
 			offset = GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF_LEGACY;
 			payload = (u8 *)elem + offset;
 			payload_len = min_t(u32, rpc_len,
@@ -4886,9 +4910,11 @@ static int gsp_phys_seq_run_buffer(struct gsp_phys_boot *boot,
 	return 0;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Status-queue RX: ring walk, multi-element coalescing, reply wait
- * ============================================================ */
+ * ============================================================
+ */
 
 static void gsp_phys_rx_readptr_publish(u32 read_ptr);
 
@@ -5044,12 +5070,12 @@ static void gsp_phys_fault_corroborate(struct gsp_phys_fault_info *out);
 /* Local re-declaration of the reference record, only for the offset asserts. */
 struct gsp_phys_nocat_journal_record {
 	u32 flags;
-	u64 timestamp __attribute__((aligned(8)));
+	u64 timestamp __aligned(8);
 	u8 rec_type;
 	u32 bugcheck;
 	char source[GSP_PHYS_NOCAT_LEN_SOURCE];
 	u32 subsystem;
-	u64 error_code __attribute__((aligned(8)));
+	u64 error_code __aligned(8);
 	char faulting_engine[GSP_PHYS_NOCAT_LEN_SOURCE];
 	u32 tdr_reason;
 	u32 diag_buffer_len;
@@ -5477,7 +5503,7 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 				else if (el_ns < 200ULL * NSEC_PER_MSEC)
 					usleep_range(500, 1000);
 				else
-					msleep(5);
+					usleep_range(5000, 5500);
 				continue;
 			}
 			if (ret)
@@ -5506,7 +5532,7 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 			else if (el_ns < 200ULL * NSEC_PER_MSEC)
 				usleep_range(500, 1000);
 			else
-				msleep(5);
+				usleep_range(5000, 5500);
 			continue;
 		}
 		if (ret)
@@ -5976,8 +6002,10 @@ static bool gsp_phys_rmcall_gr_mme_iram_probe;
  * launch thread's time and stops early once the poison is seen).
  */
 static u32 gsp_phys_mme_fast_ms = 400u;
-/* r1497: defined with the emission knob below; used by the post-launch
- * DS ESR clear. */
+/*
+ * r1497: defined with the emission knob below; used by the post-launch
+ * DS ESR clear.
+ */
 static bool gsp_phys_rmcall_gr_ds_mask_clear;
 vgsp_dbg_param_named(sema_mme_fast_ms, gsp_phys_mme_fast_ms, uint, 0644);
 vgsp_dbg_param_desc(sema_mme_fast_ms,
@@ -7938,9 +7966,11 @@ out:
 	gsp_phys_nocat_summary_dump();
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Command-queue TX: host -> GSP-RM msgq producer
- * ============================================================ */
+ * ============================================================
+ */
 
 /*
  * Submit one command-queue record. Validates the staged command-queue TX
@@ -9066,9 +9096,11 @@ out:
 	return ret;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Host RM probe: SET_GUEST_SYSTEM_INFO / GET_GSP_STATIC_INFO
- * ============================================================ */
+ * ============================================================
+ */
 
 static u32 gsp_phys_sci_u32(const u8 *p, u32 len, u32 off)
 {
@@ -9533,9 +9565,11 @@ static int gsp_phys_rm_probe(void __iomem *bar0)
 	return ret;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Backend session transport API (P0 skeleton, inert)
- * ============================================================ */
+ * ============================================================
+ */
 
 int gsp_phys_backend_rpc(u32 function, const void *req, u32 req_len,
 			 void **reply, u32 *reply_len, u32 timeout_ms)
@@ -9672,7 +9706,6 @@ int gsp_phys_backend_static_wait(struct gsp_phys_backend_static_config *out,
 		msleep(GSP_PHYS_STATIC_WAIT_POLL_MS);
 	}
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_static_wait);
 
 /*
  * Mode-35 KGR static-data snapshots. The user-lane query set
@@ -9808,7 +9841,6 @@ int gsp_phys_backend_static_get(struct gsp_phys_backend_static_config *out)
 	mutex_unlock(&gsp_phys_rm_lock);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_static_get);
 
 /*
  * Copy the captured reply for cmd into dst. Returns 0 on success (with
@@ -9842,7 +9874,6 @@ int gsp_phys_kgr_snap_get(u32 cmd, void *dst, u32 dst_len, u32 *out_len)
 	}
 	return -ENODATA;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_kgr_snap_get);
 
 /*
  * r1791: read-only dump of the mode-35 KGR snapshot table.
@@ -9961,9 +9992,11 @@ static void gsp_phys_kgr_snap_store(u32 cmd, const void *data, u32 size)
 	slot->valid = true;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Host RM client ladder (R1): gsp-phys-rm-call
- * ============================================================ */
+ * ============================================================
+ */
 
 /*
  * Wire layouts, replicated from the 570.144 reference client:
@@ -10111,8 +10144,10 @@ struct gsp_phys_rmcall_memory_alloc_params {
 	__le32 pad1;
 };
 
-/* NV_VASPACE_ALLOCATION_PARAMETERS (nvos.h:2756-2765), 48 bytes: index, flags,
- * vaSize, vaStartInternal, vaLimitInternal, bigPageSize, vaBase. */
+/*
+ * NV_VASPACE_ALLOCATION_PARAMETERS (nvos.h:2756-2765), 48 bytes: index, flags,
+ * vaSize, vaStartInternal, vaLimitInternal, bigPageSize, vaBase.
+ */
 struct gsp_phys_rmcall_vas_params {
 	__le32 index;
 	__le32 flags;
@@ -10124,9 +10159,11 @@ struct gsp_phys_rmcall_vas_params {
 	__le64 va_base;
 };
 
-/* NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS (ctrl0080dma.h:832-840): the
+/*
+ * NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS (ctrl0080dma.h:832-840): the
  * sysmem physical address of the root page directory, its entry count, the
- * aperture/applicability flags, the VAS handle, chId and subDeviceId. */
+ * aperture/applicability flags, the VAS handle, chId and subDeviceId.
+ */
 struct gsp_phys_rmcall_pdb_params {
 	__le64 phys_address;
 	__le32 num_entries;
@@ -10137,14 +10174,16 @@ struct gsp_phys_rmcall_pdb_params {
 	__le32 pasid;
 };
 
-/* NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS (nvos.h:2511-2518): the TSG's
+/*
+ * NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS (nvos.h:2511-2518): the TSG's
  * hParent is the device (kernel_channel_group_api.c:150), engineType the
  * group engine (COPY0). hVASpace carries the explicit FERMI_VASPACE_A whose
  * page directory was committed before the alloc: the implicit default VAS
  * (hVASpace 0) has no root page-directory memdesc until a mapping reserves
  * one, and the channel's context-share/instance-block setup programs that
  * base and fails NV_ERR_INVALID_STATE (mem_mgr/vaspace.c:232-242,
- * gpu/mmu/arch/pascal/kern_gmmu_gp100.c:150-152). */
+ * gpu/mmu/arch/pascal/kern_gmmu_gp100.c:150-152).
+ */
 struct gsp_phys_rmcall_tsg_params {
 	__le32 h_object_error;
 	__le32 h_object_ecc_error;
@@ -10154,8 +10193,10 @@ struct gsp_phys_rmcall_tsg_params {
 	u8 pad[3];
 };
 
-/* NV_CTXSHARE_ALLOCATION_PARAMETERS (nvos.h:2834-2838), 12 bytes:
- * hVASpace/flags/subctxId; SYNC (flags 0) returns VEID 0 as subctxId. */
+/*
+ * NV_CTXSHARE_ALLOCATION_PARAMETERS (nvos.h:2834-2838), 12 bytes:
+ * hVASpace/flags/subctxId; SYNC (flags 0) returns VEID 0 as subctxId.
+ */
 struct gsp_phys_rmcall_ctxshare_params {
 	__le32 h_va_space;
 	__le32 flags;
@@ -10216,8 +10257,10 @@ struct gsp_phys_rmcall_gr_alloc_params {
 	__le32 caps;
 };
 
-/* NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS (12 bytes):
- * engineId in, alignment/size out (ctrl/ctrl0080/ctrl0080fifo.h:150-154). */
+/*
+ * NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS (12 bytes):
+ * engineId in, alignment/size out (ctrl/ctrl0080/ctrl0080fifo.h:150-154).
+ */
 struct gsp_phys_rmcall_engine_ctx_props {
 	__le32 engine_id;
 	__le32 alignment;
@@ -10240,8 +10283,10 @@ struct gsp_phys_rmcall_fifo_get_info_params {
 	__le32 engine_type;
 };
 
-/* NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY (32 bytes),
- * ctrl/ctrl2080/ctrl2080gpu.h:893-901. */
+/*
+ * NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY (32 bytes),
+ * ctrl/ctrl2080/ctrl2080gpu.h:893-901.
+ */
 struct gsp_phys_rmcall_promote_entry {
 	__le64 gpu_phys_addr;
 	__le64 gpu_virt_addr;
@@ -10348,10 +10393,12 @@ struct gsp_phys_rmcall_mem_virtual_params {
 	__le32 pad;
 };
 
-/* NV2080_CTRL_GR_CTX_BUFFER_INFO (80 bytes),
+/*
+ * NV2080_CTRL_GR_CTX_BUFFER_INFO (80 bytes),
  * ctrl/ctrl2080/ctrl2080gr.h:1066-1081. NvBool is NvU8 in the SDK
  * (nvtypes.h:272), so the four boolean flags are one byte each and the
- * uuid follows them at offset 60; the struct is 80 bytes, not 88. */
+ * uuid follows them at offset 60; the struct is 80 bytes, not 88.
+ */
 struct gsp_phys_rmcall_ctx_buffer_info {
 	__le64 alignment;
 	__le64 size;
@@ -10383,8 +10430,10 @@ struct gsp_phys_rmcall_ctx_buffer_info_params {
 	struct gsp_phys_rmcall_ctx_buffer_info ctx_buffer_info[64];
 };
 
-/* Bounded little-endian read of a reply payload word: a read past the
- * received payload is never performed (off+4 <= payload_len). */
+/*
+ * Bounded little-endian read of a reply payload word: a read past the
+ * received payload is never performed (off+4 <= payload_len).
+ */
 static u32 gsp_phys_rmcall_reply_u32(const struct gsp_phys_rx_record *rec,
 				     u32 off)
 {
@@ -10394,8 +10443,10 @@ static u32 gsp_phys_rmcall_reply_u32(const struct gsp_phys_rx_record *rec,
 				  off);
 }
 
-/* Decode the handful of NV_STATUS values seen in this ladder; the raw value is
- * always logged too. Names from the reference nvstatuscodes.h. */
+/*
+ * Decode the handful of NV_STATUS values seen in this ladder; the raw value is
+ * always logged too. Names from the reference nvstatuscodes.h.
+ */
 static const char *gsp_phys_rmcall_status_str(u32 status)
 {
 	switch (status) {
@@ -13789,9 +13840,11 @@ static void gsp_phys_rmcall_pdb_build(void)
 					GSP_PHYS_RMCALL_GR_MAIL_SLOT),
 				       mail, sizeof(mail));
 			}
-			/* m132: unique marker in a spare bounce page (101, past
+			/*
+			 * m132: unique marker in a spare bounce page (101, past
 			 * the 100 data pages) so a probe can prove whether the
-			 * SM's data path reaches the bounce chunk at all. */
+			 * SM's data path reaches the bounce chunk at all.
+			 */
 			put_unaligned_le64(0xCAFEBABEDEADBEEFULL,
 				(u8 *)gsp_phys_chunk_page_va(
 					&boot_stage.rmcall_gr_bounce,
@@ -16726,16 +16779,15 @@ static void gsp_phys_rmcall_gr_ctx_info(void __iomem *bar0)
 	int ret;
 
 	p = kvzalloc(sizeof(*p), GFP_KERNEL);
-	if (!p) {
-		pr_warn("vgsp-boot: rm-call: GR ctx info skipped: no memory for the %zu-byte best-effort query\n",
-			sizeof(*p));
+	if (!p)
 		return;
-	}
 	p->h_user_client = cpu_to_le32(boot_stage.rmcall_client);
 	p->h_channel = cpu_to_le32(boot_stage.rmcall_channel);
-	/* bufferCount is IN/OUT: the server rejects a max smaller than the
+	/*
+	 * bufferCount is IN/OUT: the server rejects a max smaller than the
 	 * context's buffer count (kgrctxGetCtxBufferInfo -> INVALID_ARGUMENT,
-	 * the 0x1f every earlier run saw). */
+	 * the 0x1f every earlier run saw).
+	 */
 	p->buffer_count = cpu_to_le32(64);
 	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
 			GSP_PHYS_RMCALL_CTRL_GR_GET_CTX_BUFFER_INFO,
@@ -18803,10 +18855,12 @@ static u32 gsp_phys_rmcall_build_methods(u32 *pb, u64 sem_va, u64 src_va,
 	return (u32)(p - pb);
 }
 
-/* H1 GR method header: the same immediate-pair shape as the CE helper but on
+/*
+ * H1 GR method header: the same immediate-pair shape as the CE helper but on
  * the selected subchannel (NVA06F_SUBCHANNEL_COMPUTE = 1 by default). The
  * 3D replay path binds C597 on subchannel 0, so its release tail must use
- * the same subchannel (see the r1801 note at the 3D release site). */
+ * the same subchannel (see the r1801 note at the 3D release site).
+ */
 static u32 *gsp_phys_rmcall_push_gr_sub(u32 *p, u32 subch, u32 method,
 					u32 data)
 {
@@ -19019,8 +19073,10 @@ vgsp_dbg_param_desc(sema_gl_publish_force_pending,
 	"After a bounded wait and one park recovery, force the publish with a corrective PB-fetch reset instead of deferring forever (default 1; 0 = defer-only)");
 /* One-shot: the next PB-fetch reset may move a pending pointer. */
 static bool gsp_phys_gr_pb_fetch_force;
-/* Re-entrancy guard: the park recovery's warm-sem probe can reach the
- * publisher again; a nested gate must not run a second recovery. */
+/*
+ * Re-entrancy guard: the park recovery's warm-sem probe can reach the
+ * publisher again; a nested gate must not run a second recovery.
+ */
 static bool gsp_phys_gr_publish_recovering;
 
 static int gsp_phys_gr_publish_wait_idle_locked(void __iomem *bar0,
@@ -19881,7 +19937,8 @@ drain_done:
 	return gsp_phys_gr_precopy_dec_gate_locked(bar0, tag, h_object, push_va);
 }
 
-/* r140/r143: restore the split-pack and prelude cursors after a refusal.
+/*
+ * r140/r143: restore the split-pack and prelude cursors after a refusal.
  * The cursor objects are defined later in the file (split-pack section);
  * these tentative declarations keep the helper next to the publish gate.
  */
@@ -20154,6 +20211,7 @@ static int gsp_phys_rmcall_publish_lane_locked(void __iomem *bar0,
 	 * when it is newer than the submission itself.
 	 */
 	WRITE_ONCE(gsp_phys_fault_submit_epoch, READ_ONCE(gsp_phys_fault_epoch));
+	/* Ensure preceding writes complete before device MMIO/doorbell */
 	wmb();
 	/*
 	 * r167 decode-state witness: sample the PBDMA's method-decode state
@@ -20388,6 +20446,7 @@ static int gsp_phys_rmcall_ce_submit_off_locked(void __iomem *bar0,
 
 	/* A stale release from a previous submission must not be observed. */
 	WRITE_ONCE(*(u32 *)gsp_phys_chunk_page_va(sem, 0), 0);
+	/* Ensure preceding writes complete before device MMIO/doorbell */
 	wmb();
 
 	if (gr_kind == 4u) {
@@ -20491,6 +20550,7 @@ static int gsp_phys_rmcall_ce_lane_submit_locked(
 
 	/* A stale release from a previous submission must not be observed. */
 	WRITE_ONCE(*(u32 *)gsp_phys_chunk_page_va(sem, 0), 0);
+	/* Ensure preceding writes complete before device MMIO/doorbell */
 	wmb();
 
 	words = gsp_phys_rmcall_build_methods(pb_va, sem_va, src_va, dst_va,
@@ -21084,6 +21144,7 @@ static void gsp_phys_rmcall_ctx_image_probe(void __iomem *bar0)
 			u32 i, nz = 0;
 
 			WRITE_ONCE(*(u32 *)gsp_phys_chunk_page_va(sem, 0), 0);
+			/* Ensure preceding writes complete before device MMIO/doorbell */
 			wmb();
 			r = gsp_phys_rmcall_ce_submit_locked(bar0, va,
 					GSP_PHYS_RMCALL_VA_DST,
@@ -21263,7 +21324,6 @@ bool gsp_phys_backend_work_ready(void)
 		return false;
 	return gsp_phys_backend_ladder_ready();
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_work_ready);
 
 /*
  * GR forwarding readiness: the parameter, a live client-memory GR ladder
@@ -21293,7 +21353,6 @@ bool gsp_phys_backend_gr_ready(void)
 		return false;
 	return true;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_gr_ready);
 
 bool gsp_phys_backend_work_operands(u64 *src_va, u64 *dst_va, u64 *sem_va,
 				    u32 *bytes)
@@ -21310,7 +21369,6 @@ bool gsp_phys_backend_work_operands(u64 *src_va, u64 *dst_va, u64 *sem_va,
 		*bytes = GSP_PHYS_RMCALL_COPY_SIZE;
 	return true;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_work_operands);
 
 int gsp_phys_backend_ce_copy_submit(u64 src_va, u64 dst_va, u64 sem_va,
 				    u32 bytes, u32 poll_ms)
@@ -21415,7 +21473,6 @@ int gsp_phys_backend_ce_copy_submit(u64 src_va, u64 dst_va, u64 sem_va,
 	gsp_phys_work_released++;
 	return 0;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_ce_copy_submit);
 
 void gsp_phys_backend_work_counters(u64 *submitted, u64 *released,
 				    u64 *timed_out, u64 *refused)
@@ -21429,7 +21486,6 @@ void gsp_phys_backend_work_counters(u64 *submitted, u64 *released,
 	if (refused)
 		*refused = gsp_phys_work_refused;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_work_counters);
 
 /*
  * P6b wave-1 guest-operand forwarding API (requires gsp_phys_work_forward=1
@@ -21476,7 +21532,6 @@ void gsp_phys_backend_guest_counters(u64 *ok, u64 *verify_ok, u64 *verify_fail,
 	if (refused)
 		*refused = gsp_phys_guest_refused;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_guest_counters);
 
 /*
  * P6c relay-path counters. Only a copy submitted with a nonzero sem_hpa (the
@@ -21515,7 +21570,6 @@ void gsp_phys_backend_relay_counters(u64 *requested, u64 *ok, u64 *verify_fail,
 	if (pool_exhausted)
 		*pool_exhausted = gsp_phys_relay_pool_exhausted;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_relay_counters);
 
 /*
  * C3: the ladder channel's runlistId/chid, decomposed from the work-submit
@@ -21533,7 +21587,6 @@ bool gsp_phys_backend_ladder_channel_ids(u32 *runlist_id, u32 *chid)
 		*chid = boot_stage.rmcall_token & 0xfffu;
 	return true;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_ladder_channel_ids);
 
 void gsp_phys_backend_fault_counters(u64 *seen, u64 *stale, u64 *drained,
 				     u64 *wait_unmatched, u32 *epoch)
@@ -21549,7 +21602,6 @@ void gsp_phys_backend_fault_counters(u64 *seen, u64 *stale, u64 *drained,
 	if (epoch)
 		*epoch = READ_ONCE(gsp_phys_fault_epoch);
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_fault_counters);
 
 /*
  * Allocate one fresh 128 B GMMU PTE fetch line from the guest scratch PT pool
@@ -21940,7 +21992,7 @@ static int gsp_phys_guest_ce_copy_common(u64 src_hpa, u32 src_off, u64 dst_hpa,
 		 * copy landed and keeps the verified-copy semantics, only a
 		 * persistent mismatch falls back as before.
 		 */
-		msleep(2);
+		usleep_range(2000, 2500);
 		if (memcmp((u8 *)__va(dst_hpa) + dst_off,
 			   (u8 *)__va(src_hpa) + src_off, bytes) != 0) {
 			gsp_phys_relay_verify_fail++;
@@ -22032,7 +22084,6 @@ int gsp_phys_backend_guest_ce_copy_ex(u64 src_hpa, u32 src_off, u64 dst_hpa,
 					     sem_hpa, sem_off, sem_payload,
 					     out, NULL);
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_guest_ce_copy_ex);
 
 int gsp_phys_backend_guest_ce_copy(u64 src_hpa, u32 src_off, u64 dst_hpa,
 				   u32 dst_off, u32 bytes, u32 poll_ms)
@@ -22041,7 +22092,6 @@ int gsp_phys_backend_guest_ce_copy(u64 src_hpa, u32 src_off, u64 dst_hpa,
 						 dst_off, bytes, poll_ms,
 						 0, 0, 0, NULL);
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_guest_ce_copy);
 
 /* ------------------------------------------------------------------ */
 /* GR (compute) forwarding backend (gsp_phys_gr_forward)               */
@@ -22147,7 +22197,8 @@ EXPORT_SYMBOL_GPL(gsp_phys_backend_guest_ce_copy);
 #define GSP_PHYS_RMCALL_GR_SET_CWD_SLOT_COUNT		0x02b0u
 #define GSP_PHYS_RMCALL_PRI_SKED_DEBUG_1		0x00407040u
 #define GSP_PHYS_RMCALL_PRI_SKED_DEBUG_1_EN_CWD_SLOT_COUNT 0x800u
-/* Method block bound: init(152) + inline run(67) + PCAS(4) + REPORT_SEM(8) +
+/*
+ * Method block bound: init(152) + inline run(67) + PCAS(4) + REPORT_SEM(8) +
  * the optional QMD-virt pair(2). Raised 512 -> 1024 (SESSION 153-
  * CONTINUED-53) so a 3D stream replay can carry the captured MME setup
  * prelude (<=512 words) ahead of the largest chunked window (<=448) in one
@@ -22155,7 +22206,8 @@ EXPORT_SYMBOL_GPL(gsp_phys_backend_guest_ce_copy);
  * reached 901 words and the deferral test (window=390 + prelude=901 + sa=47
  * vs the bound) dropped it on every launch; the block now spans the module
  * pushbuffer's TWO 4 KB pages (VA_PB..VA_PB2) and is copied page-wise by
- * gsp_phys_gr_pb_copy(). */
+ * gsp_phys_gr_pb_copy().
+ */
 #define GSP_PHYS_RMCALL_GR_METHOD_WORDS		4096u
 
 static u64 gsp_phys_gr_submitted;
@@ -22175,8 +22227,10 @@ static u64 gsp_phys_gr_pool_exhausted;
 /* r1497: launch fetch pages mapped through a real-FB VID leaf (empty shadow). */
 static u64 gsp_phys_gr_vid_map_pages;
 static u32 gsp_phys_gr_vid_log;
-/* m156 (E5): zero-write retries where the warm sem push proved the engine
- * wedged (the persistent-lottery class); further retries are skipped. */
+/*
+ * m156 (E5): zero-write retries where the warm sem push proved the engine
+ * wedged (the persistent-lottery class); further retries are skipped.
+ */
 static u64 gsp_phys_gr_sem_wedged;
 /*
  * STALLFREE: bounded-completion telemetry. stall_wait_max counts launches
@@ -22230,7 +22284,6 @@ bool gsp_phys_gr_quiet_hold_active(void)
 {
 	return READ_ONCE(gsp_phys_gr_quiet_hold_on);
 }
-EXPORT_SYMBOL_GPL(gsp_phys_gr_quiet_hold_active);
 
 /*
  * r425 experiment (the second-launch wedge): the stock guest driver emits the
@@ -22260,8 +22313,10 @@ static u32 gsp_phys_gr_prev_out_bi;
 static u64 gsp_phys_gr_prev_out_csum;
 static bool gsp_phys_gr_prev_out_valid;
 
-/* r425: SKED/FECS/CWD register witness (one line; the healthy-vs-wedged
- * comparison baseline lives in the same log). */
+/*
+ * r425: SKED/FECS/CWD register witness (one line; the healthy-vs-wedged
+ * comparison baseline lives in the same log).
+ */
 static void gsp_phys_gr_sked_wit(void __iomem *bar0, const char *tag)
 {
 	if (!bar0)
@@ -22326,7 +22381,6 @@ void gsp_phys_backend_gr_counters(u64 *submitted, u64 *ok, u64 *refused,
 	if (pool_exhausted)
 		*pool_exhausted = gsp_phys_gr_pool_exhausted;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_gr_counters);
 
 /*
  * Vendor per-channel compute init subset (turingInitComputeState): the state
@@ -23587,9 +23641,11 @@ struct gsp_phys_gr_mme_release_state {
 	unsigned long due_j;
 	u32 boot_n;
 	u32 fired_gen;	/* pack_done_gen already released (no retries) */
-	/* The launch that armed this record (h + push); a later launch of the
+	/*
+	 * The launch that armed this record (h + push); a later launch of the
 	 * same identity is "the arming launch", never a client that consumed
-	 * the release. */
+	 * the release.
+	 */
 	u32 arm_h;
 	u64 arm_push;
 	/* capture snapshot (see struct gsp_phys_gr_submit) */
@@ -23607,7 +23663,8 @@ struct gsp_phys_gr_mme_release_state {
 	u32 push_len;
 	u32 stream_rel;
 	u32 stream_n;
-	/* r79: the client's channel release captured with the held window.
+	/*
+	 * r79: the client's channel release captured with the held window.
 	 * The replayed draw must complete through the client semaphore; the
 	 * module-sem tail (c0ffee02) is held by the FE world-pipeline flush
 	 * after a real draw (FE sem b=0x10c004) while the same window with
@@ -25019,8 +25076,7 @@ static void gsp_phys_gr_mme_release_save(const struct gsp_phys_gr_submit *req,
 	if (keep) {
 		if (prefer_log < 16u) {
 			prefer_log++;
-			pr_info("vgsp-gr: MME-CARRY-SAVE-PREFER keep=%s "
-				"h=0x%x old_win=%u new_win=%u\n",
+			pr_info("vgsp-gr: MME-CARRY-SAVE-PREFER keep=%s h=0x%x old_win=%u new_win=%u\n",
 				prefer ? prefer : "keep", old_h, old_win,
 				win_n);
 		}
@@ -25031,8 +25087,7 @@ static void gsp_phys_gr_mme_release_save(const struct gsp_phys_gr_submit *req,
 		pr_info("vgsp-gr: MME-CARRY-SAVE-PREFER take=draw-ia h=0x%x win=%u\n",
 			req->h_object, win_n);
 	}
-	pr_info("vgsp-gr: MME-CARRY-SAVE h=0x%x win=%u held=%u draw_ia=%u "
-		"retry=%u owed=%u raw=%u vs_pre=%u push=0x%llx\n",
+	pr_info("vgsp-gr: MME-CARRY-SAVE h=0x%x win=%u held=%u draw_ia=%u retry=%u owed=%u raw=%u vs_pre=%u push=0x%llx\n",
 		req->h_object, win_n, held, draw_ia, retry, draw_owed,
 		req->stream_n, vs_n / 4u,
 		(unsigned long long)req->push_va);
@@ -25535,7 +25590,8 @@ bool gsp_phys_gr_mme_release_fill(struct gsp_phys_gr_submit *out)
  * for a one-flip A/B.
  */
 static u32 gsp_phys_gr_mme_pending_gen;	/* final part carried by the last
-					 * launch; consumed at its poll */
+					 * launch; consumed at its poll
+					 */
 static u32 gsp_phys_gr_mme_live_gen;	/* generation whose carrier executed */
 /*
  * r85 MME-REVERIFY: a completed pack is kept across a client channel
@@ -25693,9 +25749,11 @@ static bool gsp_phys_gr_mme_gen_resident(u32 pl_gen)
 	       live && pack && live == pack;
 }
 
-/* r86: true while a completed pack is still recorded resident.  Cleared by
+/*
+ * r86: true while a completed pack is still recorded resident.  Cleared by
  * every genuine context wipe; the service pump uses it to decide whether a
- * queued client window can run before the golden recarry carrier. */
+ * queued client window can run before the golden recarry carrier.
+ */
 bool gsp_phys_gr_mme_pack_resident(void)
 {
 	return READ_ONCE(gsp_phys_gr_mme_pack_done_gen) != 0;
@@ -26809,7 +26867,7 @@ vgsp_dbg_param_named(sema_gl_mme_pack_dump, gsp_phys_gr_mme_pack_dump,
 		   bool, 0644);
 vgsp_dbg_param_desc(sema_gl_mme_pack_dump,
 	"Dump the emitted MME pack block: SA entry groups and every 0x114 run header/pointer (default 0; one dump per boot)");
-static unsigned gsp_phys_gr_mme_pack_dump_n;
+static unsigned int gsp_phys_gr_mme_pack_dump_n;
 
 /*
  * r76m FULL METHOD-BLOCK DUMP. The pack dump above prints the reconstructed
@@ -26849,7 +26907,7 @@ vgsp_dbg_param_desc(sema_gl_mme_golden_synth,
  * golden image the vid169 branch verified resident; used with
  * sema_gl_mme_golden_synth=1 and sema_gl_mme_pack_perslot=0.
  */
-static unsigned gsp_phys_rmcall_gr_mme_ir_run_max = GSP_PHYS_GR_MME_IR_RUN_MAX;
+static unsigned int gsp_phys_rmcall_gr_mme_ir_run_max = GSP_PHYS_GR_MME_IR_RUN_MAX;
 vgsp_dbg_param_named(sema_gl_mme_ir_run_max,
 		   gsp_phys_rmcall_gr_mme_ir_run_max, uint, 0644);
 vgsp_dbg_param_desc(sema_gl_mme_ir_run_max,
@@ -28550,7 +28608,7 @@ static bool gsp_phys_gr_slot_kept(u32 j, u64 sa_mask, const u32 *sa_ent)
 		gsp_phys_gr_keep_clamp_log++;
 		pr_warn("vgsp-gr: MME-KEEP-CLAMP slot=%u (keep_mask set but capture has no SA entry/coverage; stubbed + calls dropped, never run) entry=0x%x covered=%u\n",
 			j, sa_ent[j],
-			(unsigned)gsp_sema_mme_ir_covered(sa_ent[j]));
+			(unsigned int)gsp_sema_mme_ir_covered(sa_ent[j]));
 	}
 	return false;
 }
@@ -29217,9 +29275,11 @@ static bool gsp_phys_gr_window_has_surface(const u32 *win, u32 n)
  * channel long before the launch), so the replay must not either.
  * Returns the block size in dwords.
  */
-/* SESSION 153-CONTINUED-101: forward declaration - the seed emission in
+/*
+ * SESSION 153-CONTINUED-101: forward declaration - the seed emission in
  * gsp_phys_rmcall_build_gr_launch (below) translates the seed page through
- * the same relocator the window operand pairs use (defined further down). */
+ * the same relocator the window operand pairs use (defined further down).
+ */
 static bool gsp_phys_rmcall_gr_3d_reloc(u32 *up_w, u32 *lo_w,
 					const struct gsp_phys_gr_submit *req,
 					u32 *n_shadow);
@@ -30810,7 +30870,7 @@ static u32 gsp_phys_gr_win_ia_tail_n;
  *  - sema_gl_block_dump=N dumps the next N emitted 3D STREAM replay blocks
  *    (full dwords with the window offset), the exact bytes the PBDMA walks.
  */
-static unsigned gsp_phys_gr_blockval_max = 48u;
+static unsigned int gsp_phys_gr_blockval_max = 48u;
 vgsp_dbg_param_named(sema_gl_blockval_max, gsp_phys_gr_blockval_max, uint, 0644);
 vgsp_dbg_param_desc(sema_gl_blockval_max,
 	"Number of emitted method blocks validated by BLOCKVAL (default 48)");
@@ -30819,7 +30879,7 @@ static unsigned int gsp_phys_gr_block_dump;
 vgsp_dbg_param_named(sema_gl_block_dump, gsp_phys_gr_block_dump, uint, 0644);
 vgsp_dbg_param_desc(sema_gl_block_dump,
 	"Dump the next N emitted 3D STREAM replay blocks in full (default 0)");
-static unsigned gsp_phys_gr_block_dump_n;
+static unsigned int gsp_phys_gr_block_dump_n;
 
 /*
  * r1794: does this 3D window actually dispatch an MME macro (CALL_MME_MACRO/
@@ -31570,8 +31630,10 @@ static u32 gsp_phys_rmcall_build_gr_launch(u32 *pb,
 			u32 wlim;
 			u32 r = 0, o = 0, dropped = 0, resyncs = 0;
 
-			/* r79d: the appended synthetic draw is carried verbatim;
-			 * only the client region is compacted. */
+			/*
+			 * r79d: the appended synthetic draw is carried verbatim;
+			 * only the client region is compacted.
+			 */
 			if (tail_n > full_n)
 				tail_n = 0;
 			wlim = full_n - tail_n;
@@ -34631,8 +34693,10 @@ if (gsp_phys_gr_slot_kept(j, sa_mask,
 			WRITE_ONCE(gsp_phys_gr_mme_pre_emit_off, doff);
 			pre_done = (doff >= pl_n);
 			pre_words_out = pwords;
-			/* seqcheck: a mid-copy append must not be recorded as
-			 * emitted (the copy may be a torn prefix). */
+			/*
+			 * seqcheck: a mid-copy append must not be recorded as
+			 * emitted (the copy may be a torn prefix).
+			 */
 			gsp_sema_mme_prelude_get(NULL, &g1);
 			/*
 			 * eng89l: the synthetic golden generation has no
@@ -34648,9 +34712,11 @@ if (gsp_phys_gr_slot_kept(j, sa_mask,
 				WRITE_ONCE(gsp_phys_gr_mme_prelude_gen, g0);
 				WRITE_ONCE(gsp_phys_gr_mme_prelude_h,
 					   req->h_object);
-				/* CONT-103: this launch carries the final
+				/*
+				 * CONT-103: this launch carries the final
 				 * part; its poll outcome (executed or not)
-				 * decides whether the program is live. */
+				 * decides whether the program is live.
+				 */
 				WRITE_ONCE(gsp_phys_gr_mme_pending_gen, g0);
 				pr_info("vgsp-gr: MME-PRELUDE emitted gen=%u words=%u window=%u h=0x%x push=0x%llx sdm_drop=%u cap=%u\n",
 					g0, pl_n, win3d_n, req->h_object,
@@ -37145,17 +37211,26 @@ clear_first_done:
 			 * behind that divergence. Bounded per boot.
 			 */
 			if (gr3d_log < 16) {
+				char line[256];
+				int pos;
 				u32 wi;
 
-				pr_info("vgsp-gr: 3DSTREAM hdr=%08x %08x win0..9=",
-					pb[0], pb[1]);
+				pos = scnprintf(line, sizeof(line),
+						"hdr=%08x %08x win0..9=",
+						pb[0], pb[1]);
 				for (wi = 0; wi < 10 && wi < win3d_n; wi++)
-					pr_cont("%08x ", win3d[wi]);
-				pr_cont("| tail=");
+					pos += scnprintf(line + pos,
+							 sizeof(line) - pos,
+							 "%08x ", win3d[wi]);
+				pos += scnprintf(line + pos,
+						 sizeof(line) - pos,
+						 "| tail=");
 				for (wi = (win3d_n > 10 ? win3d_n - 10 : 0);
 				     wi < win3d_n; wi++)
-					pr_cont("%08x ", win3d[wi]);
-				pr_cont("\n");
+					pos += scnprintf(line + pos,
+							 sizeof(line) - pos,
+							 "%08x ", win3d[wi]);
+				pr_info("vgsp-gr: 3DSTREAM %s\n", line);
 			}
 			/*
 			 * r1785: full emitted-block dump for the PBENTRY
@@ -37295,8 +37370,10 @@ clear_first_done:
 					2u);
 		}
 	}
-	/* r1801: the fallback 3D window binds C597 on subchannel 0 (see
-	 * the verbatim replay release note above); keep the release there. */
+	/*
+	 * r1801: the fallback 3D window binds C597 on subchannel 0 (see
+	 * the verbatim replay release note above); keep the release there.
+	 */
 	p = gsp_phys_rmcall_push_gr_sub(p, 0u,
 					GSP_PHYS_RMCALL_GR_SET_REPORT_SEMAPHORE_A,
 					(u32)(sem_va >> 32));
@@ -37695,8 +37772,10 @@ static int gsp_phys_rmcall_gr_map_shadow_contig_locked(u32 line, u32 pte,
 	return 0;
 }
 
-/* GR forward fault observation is armed by the GR parameters, not the CE
- * ones (gsp_phys_fault_relay_active() requires gsp_phys_work_forward). */
+/*
+ * GR forward fault observation is armed by the GR parameters, not the CE
+ * ones (gsp_phys_fault_relay_active() requires gsp_phys_work_forward).
+ */
 static bool gsp_phys_gr_fault_active(void)
 {
 	return gsp_phys_fault_relay_enabled() &&
@@ -37910,8 +37989,6 @@ static int gsp_phys_rmcall_gr_data_map(void __iomem *bar0, u64 va, u64 hpa,
 	if (ip < 0x110u || (ip >= 0x180u && ip < 0x190u))
 		return -ERANGE;
 	pt = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_PT];
-	if (pt->pages)
-		pt = pt;
 	if (!pt->pages)
 		return -EIO;
 	pte = gsp_phys_rmcall_pte(hpa);
@@ -37991,6 +38068,7 @@ static int gsp_phys_rmcall_gr_resched_locked(void __iomem *bar0)
 	ch_id = boot_stage.rmcall_token & 0xfffu;
 	doorbell = boot_stage.is_gb10b ? boot_stage.rmcall_token :
 		(((runlist_id << 16) & 0x7f00000u) | (ch_id & 0xfffu));
+	/* Ensure preceding writes complete before device MMIO/doorbell */
 	wmb();
 	writel(doorbell, bar0 + GSP_PHYS_RMCALL_DOORBELL_OFF);
 	return 0;
@@ -38468,9 +38546,11 @@ static bool gsp_phys_gr_reloc_fix_word(const struct gsp_phys_gr_submit *req,
 					break;
 				if (!gsp_phys_gr_gap_add(req->n_data, va, r.hpa,
 							 &ignored)) {
-					/* capacity cut: tail cannot be
+					/*
+					 * capacity cut: tail cannot be
 					 * authored though more mapping may
-					 * exist - reported below. */
+					 * exist - reported below.
+					 */
 					span_capped = true;
 					break;
 				}
@@ -38841,9 +38921,11 @@ static u64 gsp_phys_gr_launch_fp(const u32 *qmd,
 	u32 i;
 
 	for (i = 0; i < GSP_PHYS_GR_QMD_WORDS; i++) {
-		/* Skip release0's address (w23/w24) and payload (w25): the
+		/*
+		 * Skip release0's address (w23/w24) and payload (w25): the
 		 * driver allocates a fresh release slot per launch, so they
-		 * differ even for an identical re-launch. */
+		 * differ even for an identical re-launch.
+		 */
 		u32 w;
 
 		if (i == 23u || i == 24u || i == 25u)
@@ -39014,8 +39096,10 @@ static u32 gsp_phys_gr_fill_bounce(const struct gsp_phys_gr_submit *req,
 					    "gr-bounce-copy-in");
 		for (ci = 0; ci < GSP_PHYS_PAGE_SIZE; ci += 4)
 			csum += get_unaligned_le32(dst + ci);
-		/* r452: the change baseline is the FNV-1a fingerprint (the
-		 * add-sum above survives only as the all-zero test). */
+		/*
+		 * r452: the change baseline is the FNV-1a fingerprint (the
+		 * add-sum above survives only as the all-zero test).
+		 */
 		csum_in[bi] = gsp_phys_gr_fnv1a64(dst, GSP_PHYS_PAGE_SIZE);
 		zero = gsp_phys_gr_page_all_zero(csum, dst);
 		if (!zero && census && gsp_phys_gr_copywit_enabled()) {
@@ -39078,8 +39162,10 @@ static u32 gsp_phys_gr_fill_gap_bounce(u64 *csum_in, u64 *staged_hpa)
 		if (!src || !dst)
 			continue;
 		memcpy(dst, src, GSP_PHYS_PAGE_SIZE);
-		/* r378: the slot now holds THIS page's content (see the
-		 * tracked-page fill above). */
+		/*
+		 * r378: the slot now holds THIS page's content (see the
+		 * tracked-page fill above).
+		 */
 		staged_hpa[gsp_phys_gr_gap[gi].bi] = gsp_phys_gr_gap[gi].hpa;
 		gsp_phys_gr_page_spot_check(dst, src, gsp_phys_gr_gap[gi].va,
 					    "gr-bounce-copy-in");
@@ -39887,9 +39973,11 @@ gsp_phys_gr_code_src(const struct gsp_phys_gr_submit *req,
 		return GSP_PHYS_GR_CODESRC_OK;
 	if (why_out)
 		*why_out = why;
-	/* The page content must not be republished as code: PTE/filler
+	/*
+	 * The page content must not be republished as code: PTE/filler
 	 * bytes would execute as SASS. Empty is safe to copy (all zero)
-	 * but is republished with a known-good image at the entry. */
+	 * but is republished with a known-good image at the entry.
+	 */
 	if (unsafe_out && why &&
 	    (!strcmp(why, "pte-page") || !strcmp(why, "module-pt-page")))
 		*unsafe_out = true;
@@ -40822,7 +40910,8 @@ static void gsp_phys_gr_sentinel_report(const char *when, u64 push_va)
 	gsp_phys_gr_sent_nt = 0;
 }
 
-/* r167: the owner-gate knob is defined below; the sentinel must resolve the
+/*
+ * r167: the owner-gate knob is defined below; the sentinel must resolve the
  * engine's actual write target the same way the alias PTE builder does.
  */
 static bool gsp_phys_rmcall_gr_surf_owner_gate;
@@ -41900,8 +41989,10 @@ static u64 gsp_phys_gr_geom_span(u32 w, u32 h, u32 fmt, u32 td, u32 apitch)
 	u64 bpp = (u64)gsp_phys_gr_fmt_bpp(fmt);
 	u64 rows = h;
 
-	/* ARRAY_PITCH is the row distance between layers; a multi-layer
-	 * bind's last layer ends at (td-1)*apitch + h. */
+	/*
+	 * ARRAY_PITCH is the row distance between layers; a multi-layer
+	 * bind's last layer ends at (td-1)*apitch + h.
+	 */
 	if (td > 1u && apitch > h)
 		rows = (u64)(td - 1u) * (u64)apitch + (u64)h;
 	return (u64)w * bpp * rows;
@@ -42154,9 +42245,11 @@ static u32 gsp_phys_gr_rt_geom_validate(const u32 *win, u32 n,
 
 	if (!READ_ONCE(gsp_phys_rmcall_gr_geom_gate) || !win || !n)
 		return 0;
-	/* First CALL run: binds after it do not execute while the CALL is
+	/*
+	 * First CALL run: binds after it do not execute while the CALL is
 	 * held, and a bind before it executes with the state left by the
-	 * previous windows - the inheritance this gate bounds. */
+	 * previous windows - the inheritance this gate bounds.
+	 */
 	while (r < n) {
 		u32 hdr = win[r];
 		u32 op = (hdr >> 29) & 7u;
@@ -42589,9 +42682,11 @@ static u64 gsp_phys_gr_wit_va[GSP_PHYS_GR_WIT_MAX];
 static u64 gsp_phys_gr_wit_csum[GSP_PHYS_GR_WIT_MAX];
 static u64 gsp_phys_gr_wit_first8[GSP_PHYS_GR_WIT_MAX];
 static u32 gsp_phys_gr_wit_n;
-/* eng74: surface alias pages (guest VA + HPA) for the GUEST-WIT. The
+/*
+ * eng74: surface alias pages (guest VA + HPA) for the GUEST-WIT. The
  * surface alias scan maps the RT once per boot; the launch WIT capture
- * re-notes these pages so an RT store is visible on every launch. */
+ * re-notes these pages so an RT store is visible on every launch.
+ */
 #define GSP_PHYS_GR_SURF_WIT_MAX 4096u
 static u64 gsp_phys_gr_surf_wit_va[GSP_PHYS_GR_SURF_WIT_MAX];
 static u64 gsp_phys_gr_surf_wit_pa[GSP_PHYS_GR_SURF_WIT_MAX];
@@ -43851,8 +43946,10 @@ vgsp_dbg_param_named(sema_gl_attr_zero_fix, gsp_phys_rmcall_gr_attr_zero_fix, ui
 vgsp_dbg_param_desc(sema_gl_attr_zero_fix,
 	"Drop torn-read zero data words in the SET_VERTEX_ATTRIBUTE_A/B runs (0x1160..0x11dc) of 3D replays, splitting the run (default 1)");
 
-/* (SESSION 153-CONTINUED-53 MME prelude knob is declared before
- * gsp_phys_rmcall_build_gr_launch, its reader.) */
+/*
+ * (SESSION 153-CONTINUED-53 MME prelude knob is declared before
+ * gsp_phys_rmcall_build_gr_launch, its reader.)
+ */
 
 /*
  * SESSION 153-CONTINUED-48: ladder-wedge recovery. CONT-47 measured that
@@ -44455,26 +44552,31 @@ static u32 gsp_phys_rmcall_gr_3d_patch_window(const u32 *in, u32 n, u32 *out,
 				pair = true;
 			} else if (op == 1 && (addr == 0x1c00 || addr == 0x1c10) &&
 				   cnt >= 3) {
-				/* SESSION 153-CONTINUED-10: SET_VERTEX_STREAM_
+				/*
+				 * SESSION 153-CONTINUED-10: SET_VERTEX_STREAM_
 				 * A_FORMAT(j)+BASE(j) run [fmt, upper, lower]
 				 * (j*0x10 stride) - the vertex data the draw
-				 * reads. Observed [00001000 1 2150b790]. */
+				 * reads. Observed [00001000 1 2150b790].
+				 */
 				lo_i = 1;
 				pair = true;
 			} else if (READ_ONCE(gsp_phys_rmcall_gr_idx_reloc) &&
 				   op == 1 && addr >= 0x1c20 && addr <= 0x1cf0 &&
 				   (addr & 0xfu) == 0u && cnt >= 3) {
-				/* SESSION 153-CONTINUED-47 (A/B knob): widen
+				/*
+				 * SESSION 153-CONTINUED-47 (A/B knob): widen
 				 * the vertex-stream banks from j=0/1 to every
 				 * FORMAT slot (0x1c20..0x1cf0). The GLX
 				 * client's 3D window binds streams j>=2 that
 				 * svc_gl_field already collects into the page
-				 * set but the window never had rewritten. */
+				 * set but the window never had rewritten.
+				 */
 				lo_i = 1;
 				pair = true;
 			} else if (READ_ONCE(gsp_phys_rmcall_gr_idx_reloc) &&
 				   op == 1 && addr == 0x17c8 && cnt >= 2) {
-				/* SESSION 153-CONTINUED-47 (A/B knob): SET_
+				/*
+				 * SESSION 153-CONTINUED-47 (A/B knob): SET_
 				 * INDEX_BUFFER_A/B [ADDRESS_UPPER(7:0),
 				 * ADDRESS_LOWER(31:0)] - the indexed draw
 				 * fetches its indices through this VA. The
@@ -44486,12 +44588,14 @@ static u32 gsp_phys_rmcall_gr_3d_patch_window(const u32 *in, u32 n, u32 *out,
 				 * and every X window retired), so the
 				 * rewrite is gated off by default and A/B-ed
 				 * live per boot. Observed [00000000
-				 * 0450fcc8] -> VA 0x450fcc8. */
+				 * 0450fcc8] -> VA 0x450fcc8.
+				 */
 				lo_i = 0;
 				pair = true;
 			} else if (READ_ONCE(gsp_phys_rmcall_gr_idx_reloc) &&
 				   op == 1 && addr == 0x1b00 && cnt >= 2) {
-				/* SESSION 153-CONTINUED-48: NVC597_SET_REPORT_
+				/*
+				 * SESSION 153-CONTINUED-48: NVC597_SET_REPORT_
 				 * SEMAPHORE_A/B..D (0x1b00) - the engine's own
 				 * completion write [upper(7:0), lower(31:0),
 				 * payload, flags] (observed [0, 0x4181bb0,
@@ -44506,34 +44610,41 @@ static u32 gsp_phys_rmcall_gr_3d_patch_window(const u32 *in, u32 n, u32 *out,
 				 * svc_gl_field 0x1b00), so the write lands in
 				 * the client's own page - its wait then sees a
 				 * real hardware completion. MISS stays
-				 * verbatim like every other pair. */
+				 * verbatim like every other pair.
+				 */
 				lo_i = 0;
 				pair = true;
 			} else if (op == 1 && addr == 0x2380 && cnt >= 3) {
-				/* SET_CONSTANT_BUFFER_SELECTOR_A/B:
+				/*
+				 * SET_CONSTANT_BUFFER_SELECTOR_A/B:
 				 * [size, upper, lower]; observed
-				 * [00010000 1 2150a500]. */
+				 * [00010000 1 2150a500].
+				 */
 				lo_i = 1;
 				pair = true;
 			} else if (op == 1 && addr >= 0x0800 && addr < 0x0c00 &&
 				   (addr & 0x3fu) == 0u && cnt >= 2) {
-				/* SET_COLOR_TARGET_A/B(j) offset pair:
+				/*
+				 * SET_COLOR_TARGET_A/B(j) offset pair:
 				 * [upper, lower, w, h, fmt]; the surface the
 				 * draw rasterizes into (must live in guest
 				 * RAM for the present lane to see pixels).
-				 * Observed [1 222fa200 40 4 f7 0]. */
+				 * Observed [1 222fa200 40 4 f7 0].
+				 */
 				lo_i = 0;
 				pair = true;
 			} else if (op == 1 && addr == 0x218 && cnt >= 4 &&
 				   (d[2] & ~0xffu) == 0u &&
 				   (d[3] & 0xfffu) == 0u) {
-				/* SESSION 153-CONTINUED-27: the TWOD twin
+				/*
+				 * SESSION 153-CONTINUED-27: the TWOD twin
 				 * of the colour target - INC 0x218 cnt>=4
 				 * covers 0x218..0x224 = [w, h, upper,
 				 * lower] (the emulator's SET_DST sequence;
 				 * the glxgears client window fills the X
 				 * screen through it). Shape-checked so a
-				 * non-surface run can never be rewritten. */
+				 * non-surface run can never be rewritten.
+				 */
 				lo_i = 2;
 				pair = true;
 			}
@@ -44576,11 +44687,13 @@ static u32 gsp_phys_rmcall_gr_3d_patch_window(const u32 *in, u32 n, u32 *out,
 							req->h_object);
 					}
 				} else if (addr == 0x17c8u) {
-					/* r154 IDX-VID: a vidmem index page
+					/*
+					 * r154 IDX-VID: a vidmem index page
 					 * must use the FBMEM vid PTE (see
 					 * gsp_phys_rmcall_gr_3d_reloc_vid);
 					 * fall back to the generic chain for
-					 * a sys-memory index buffer. */
+					 * a sys-memory index buffer.
+					 */
 					ok = gsp_phys_rmcall_gr_3d_reloc_vid(
 						&d[lo_i], &d[lo_i + 1], req,
 						n_shadow);
@@ -44781,11 +44894,13 @@ static u32 gsp_phys_rmcall_gr_3d_patch_window(const u32 *in, u32 n, u32 *out,
 						}
 						if (line2 != 0xffffffffu)
 							(*n_shadow)++;
-						/* CONT-73: MME shadow-scratch
+						/*
+						 * CONT-73: MME shadow-scratch
 						 * destination maps this guest
 						 * HPA 1:1; record it so a store
 						 * through the MME path is
-						 * witnessed too. */
+						 * witnessed too.
+						 */
 						gsp_phys_gr_wit_note(
 							va2 &
 							~(u64)(GSP_PHYS_PAGE_SIZE - 1),
@@ -44993,8 +45108,10 @@ static bool gsp_phys_gr_surface_alias_locked(const struct gsp_phys_gr_submit *re
 	bool a080 = va == GSP_PHYS_GR_A080_SURFACE_VA;
 	u64 a080_k0 = a080 ?
 		      ((va - GSP_PHYS_GR_A080_SURFACE_VA) >> 12) : 0;
-	/* r125 resolution census for a non-A080 (client FBO) alias: which
-	 * source supplied each PTE, and how many pages fell to the dummy. */
+	/*
+	 * r125 resolution census for a non-A080 (client FBO) alias: which
+	 * source supplied each PTE, and how many pages fell to the dummy.
+	 */
 	u32 n_res = 0, n_launch = 0, n_reloc = 0, n_dummy = 0, n_audit = 0;
 	/* r136 live owner-VAS proof census (direct store target). */
 	u32 n_owner = 0, n_owner_miss = 0;
@@ -45686,7 +45803,8 @@ static void gsp_phys_gr_surface_alias_scan_locked(
 				h = d[1];
 				fmt = 0xe6u;	/* TWOD run carries fmt on
 						 * its own IMMD; the surface
-						 * class here is 32bpp */
+						 * class here is 32bpp
+						 */
 			} else {
 				va = ((u64)(d[0] & 0xffu) << 32) |
 				     (u64)(d[1] & 0xfffff000u);
@@ -45748,8 +45866,10 @@ static void gsp_phys_gr_surface_alias_scan_locked(
 			for (sdi = 0; sdi < gsp_phys_gr_surf_n; sdi++) {
 				if (gsp_phys_gr_surf[sdi].va != va)
 					continue;
-				/* r1510: content-gated screen code-heap
-				 * quarantine (no-op on a clean surface). */
+				/*
+				 * r1510: content-gated screen code-heap
+				 * quarantine (no-op on a clean surface).
+				 */
 				(void)gsp_sema_surf_clean_restore(va, npages);
 				gsp_phys_gr_surf[sdi].seq = ++gsp_phys_gr_surf_seq;
 				/*
@@ -46228,6 +46348,7 @@ static bool gsp_phys_gr_pb_fetch_reset_locked(void __iomem *bar0, u64 block_va,
 		 ((words & 0x1fffffu) << GSP_PHYS_PBDMA_PB_HI_LENGTH_SHIFT);
 	writel(lo_new, bar0 + GSP_PHYS_PBDMA0_PB_FETCH);
 	writel(hi_new, bar0 + GSP_PHYS_PBDMA0_PB_FETCH_HI);
+	/* Ensure preceding writes complete before device MMIO/doorbell */
 	wmb();
 	lo_rb = ioread32(bar0 + GSP_PHYS_PBDMA0_PB_FETCH);
 	hi_rb = ioread32(bar0 + GSP_PHYS_PBDMA0_PB_FETCH_HI);
@@ -47098,7 +47219,8 @@ static u32 gsp_phys_gr_clear_probe_insert(u32 *win, u32 *np,
 		0x3f800000u,	/* R 1.0 */
 		0x00000000u,	/* G 0.0 */
 		0x3f800000u,	/* B 1.0 (magenta; distinct from the
-				 * client's red/black clears) */
+				 * client's red/black clears)
+				 */
 		0x3f800000u,	/* A 1.0 */
 		0x20010674u,	/* INC 1 @ 0x19d0 */
 		0x0000003cu,	/* R|G|B|A */
@@ -47131,14 +47253,18 @@ static u32 gsp_phys_gr_clear_probe_insert(u32 *win, u32 *np,
 		if ((op == 1u || op == 3u || op == 5u) && cnt &&
 		    r + 1u + cnt <= n)
 			span = 1u + cnt;
-		/* The window's own colour bind, already aliased by the
+		/*
+		 * The window's own colour bind, already aliased by the
 		 * relocation pass: target/geometry must match the configured
-		 * tracked FBO. */
-		/* Both the 11-word (third-dim) and 6-word 0x800 forms put
+		 * tracked FBO.
+		 */
+		/*
+		 * Both the 11-word (third-dim) and 6-word 0x800 forms put
 		 * VA hi/lo at +1/+2 and W/H/FMT at +3/+4/+5. The emitted
 		 * A080/GLX binds are the 6-word form (r125h dump: the
 		 * window opens with 20060200 ...), so require >=6 data
-		 * words, not 8. */
+		 * words, not 8.
+		 */
 		if (bind_off >= n && op == 1u && addr == 0x800u &&
 		    cnt >= 2u && r + 1u + cnt <= n) {
 			u64 bva = ((u64)(win[r + 1u] & 0xffu) << 32) |
@@ -47392,10 +47518,12 @@ int gsp_phys_backend_guest_gr_submit(const struct gsp_phys_gr_submit *req,
 			out->elapsed_ms = jiffies_to_msecs(jiffies - start);
 			out->rc = 0;
 			out->ddx_rel_owe = true;
-			/* hw_rc==0 + ddx_notify_owe makes the service author
+			/*
+			 * hw_rc==0 + ddx_notify_owe makes the service author
 			 * BOTH the tracker release and the armed client
 			 * NvNotification (the fence its IdleChannel polls),
-			 * so the DDX stops retrying the kick immediately. */
+			 * so the DDX stops retrying the kick immediately.
+			 */
 			out->ddx_notify_owe = true;
 		}
 		return 0;
@@ -48470,11 +48598,13 @@ int gsp_phys_backend_guest_gr_submit(const struct gsp_phys_gr_submit *req,
 				       GSP_PHYS_PAGE_SIZE);
 				copied++;
 			}
-			/* m135: dump the raw guest param-page header before the
+			/*
+			 * m135: dump the raw guest param-page header before the
 			 * rewrite so a corrupted engine-visible header (vadd
 			 * blockDim read as 0x170100 instead of 0x100) can be
 			 * attributed to the guest copy, the rewrite or the
-			 * inline replay. */
+			 * inline replay.
+			 */
 			if (pg->hpa && pg->qmd_word == 32u) {
 				const u32 *g = (const u32 *)sh_page;
 
@@ -48552,9 +48682,11 @@ int gsp_phys_backend_guest_gr_submit(const struct gsp_phys_gr_submit *req,
 					w[0], w[1], w[2], w[3], w[4], w[5],
 					w[6], w[7], w[8], w[9], w[10], w[11],
 					w[12], w[13], w[14], w[15]);
-				/* m120: the new binary's first LDG base is
+				/*
+				 * m120: the new binary's first LDG base is
 				 * c[0x0][0x168] (msg) / [0x160] (out) -
-				 * bytes outside the 64 B window above. */
+				 * bytes outside the 64 B window above.
+				 */
 				pr_info("vgsp-gr: param page +0x150: %08x %08x %08x %08x %08x %08x %08x %08x | %08x %08x %08x %08x %08x %08x %08x %08x\n",
 					w[84], w[85], w[86], w[87], w[88],
 					w[89], w[90], w[91], w[92], w[93],
@@ -49252,6 +49384,7 @@ gr_page_unmapped:
 	    gsp_sema_gr_write_guard(req->rel_va, ch_rel_hpa,
 				    "gr-chrel-zero-first"))
 		WRITE_ONCE(*(u32 *)((u8 *)__va(ch_rel_hpa) + ch_rel_off), 0);
+	/* Ensure preceding writes complete before device MMIO/doorbell */
 	wmb();
 
 	/*
@@ -49264,6 +49397,7 @@ gr_page_unmapped:
 		put_unaligned_le32(GSP_PHYS_GR_QMD_SENTINEL,
 				   qmd_dst_mem +
 				   GSP_PHYS_GR_QMD_SENTINEL_WORD * 4);
+		/* Ensure preceding writes complete before device MMIO/doorbell */
 		wmb();
 		pr_info("vgsp-gr: QMD prewritten to dest 0x%llx (%u words, w%u sentinel=0x%08x; w0 left authentic)\n",
 			qmd_dst, GSP_PHYS_GR_QMD_WORDS,
@@ -49313,8 +49447,10 @@ gr_page_unmapped:
 		 */
 		gsp_phys_gr_surface_alias_scan_locked(req->stream,
 						      req->stream_n, req);
-		/* SESSION 153-CONTINUED-59: fresh miss census for this pass
-		 * (window + attr patch below both feed it). */
+		/*
+		 * SESSION 153-CONTINUED-59: fresh miss census for this pass
+		 * (window + attr patch below both feed it).
+		 */
 		gsp_phys_rmcall_gr_3d_miss_n = 0;
 		WRITE_ONCE(gsp_phys_gr_miss_va_n, 0u);
 		nrel = gsp_phys_rmcall_gr_3d_patch_window(
@@ -49581,7 +49717,7 @@ gr_page_unmapped:
 						     (GSP_PHYS_PAGE_SIZE - 1);
 						ie = io + inl->len;
 						if (io < 0x900u + vlen &&
-						    0x900u < ie) {
+						    ie > 0x900u) {
 							voverlap = true;
 							/*
 							 * r1789: an
@@ -51061,8 +51197,10 @@ gr_page_unmapped:
 			bool nocall_site = false;
 			const char *vsrc = "none";
 
-			/* r79d: this attempt's synthetic block is not a tail
-			 * block unless the insertion below says so. */
+			/*
+			 * r79d: this attempt's synthetic block is not a tail
+			 * block unless the insertion below says so.
+			 */
 			WRITE_ONCE(gsp_phys_gr_win_ia_tail_n, 0u);
 			if (draw_iab_done >= budget && !draw_retry_rel)
 				goto draw_iab_done;
@@ -52510,8 +52648,10 @@ draw_iab_done:
 			static u32 gr3d_win_log;
 			u32 wi;
 
-			/* eng15: 48/boot was consumed before the gl_frames
-			 * replays; keep the raw window on record for them. */
+			/*
+			 * eng15: 48/boot was consumed before the gl_frames
+			 * replays; keep the raw window on record for them.
+			 */
 			if (gr3d_win_log < 256) {
 				u32 wd = READ_ONCE(gsp_phys_rmcall_gr_win_dump);
 				bool dump = (wd == 1u);
@@ -52531,9 +52671,11 @@ draw_iab_done:
 					gr3d_win_log++;
 					pr_info("vgsp-gr: 3D window dump h=0x%x push=0x%llx words=%u\n",
 						req->h_object, req->push_va, win3d_n);
-					/* r78: the 640-word cap hid the warm
+					/*
+					 * r78: the 640-word cap hid the warm
 					 * window's tail (1103 words) where the
-					 * draw lives. */
+					 * draw lives.
+					 */
 					for (wi = 0; wi < win3d_n && wi < 2048;
 					     wi += 16)
 						pr_info("vgsp-gr: 3D win[%3u]: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
@@ -52773,8 +52915,10 @@ draw_iab_done:
 			qo += scnprintf(qb + qo, sizeof(qb) - qo, "%08x ", qmd[i]);
 		pr_info("vgsp-gr: QMD64 %s\n", qb);
 	}
-	/* m120: dump the main PT page slots 0x100..0x11f so the PTE content
-	 * the walker would read (win0 + bounce window) is visible in the log. */
+	/*
+	 * m120: dump the main PT page slots 0x100..0x11f so the PTE content
+	 * the walker would read (win0 + bounce window) is visible in the log.
+	 */
 	{
 		struct gsp_phys_boot_chunk *pt_c =
 			&boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_PT];
@@ -52791,10 +52935,12 @@ draw_iab_done:
 					le64_to_cpu(pv[s + 2]), le64_to_cpu(pv[s + 3]),
 					le64_to_cpu(pv[s + 4]), le64_to_cpu(pv[s + 5]),
 					le64_to_cpu(pv[s + 6]), le64_to_cpu(pv[s + 7]));
-			/* m143b: the b (0x130..) and c (0x150..) relocated windows
+			/*
+			 * m143b: the b (0x130..) and c (0x150..) relocated windows
 			 * and the trailing data window, so an aliased/stale PTE
 			 * that redirects an engine access into another window is
-			 * visible in the same log. */
+			 * visible in the same log.
+			 */
 			for (s = 0x130; s < 0x180; s += 0x20)
 				pr_info("vgsp-gr: main PT[%03x..%03x]=%016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
 					s, s + 7,
@@ -53649,6 +53795,7 @@ draw_iab_done:
 			if (!ch_rel_hpa && w0 == want_qmd &&
 			    w1 != want_ch) {
 				WRITE_ONCE(*(u32 *)(sem_va + 4), want_ch);
+				/* Ensure preceding writes complete before device MMIO/doorbell */
 				wmb();
 				w1 = READ_ONCE(*(u32 *)(sem_va + 4));
 				pair_auth = (w1 == want_ch);
@@ -53656,6 +53803,7 @@ draw_iab_done:
 			if (!qmd_rel_hpa && qmd_rel_mod_sem &&
 			    w1 == want_ch && w0 != want_qmd) {
 				WRITE_ONCE(*(u32 *)sem_va, want_qmd);
+				/* Ensure preceding writes complete before device MMIO/doorbell */
 				wmb();
 				w0 = READ_ONCE(*(u32 *)sem_va);
 				pair_auth = pair_auth || (w0 == want_qmd);
@@ -53702,6 +53850,7 @@ draw_iab_done:
 			else
 				relw = (u32 *)(sem_va + 4);
 			WRITE_ONCE(*relw, want_ch);
+			/* Ensure preceding writes complete before device MMIO/doorbell */
 			wmb();
 			w1 = READ_ONCE(*relw);
 			if (walked_rel_log < 16u) {
@@ -53927,6 +54076,7 @@ draw_iab_done:
 					 (chid & 0xfffu);
 
 				ddx_kicked = true;
+				/* Ensure preceding writes complete before device MMIO/doorbell */
 				wmb();
 				writel(db, bar0 + GSP_PHYS_RMCALL_DOORBELL_OFF);
 				pr_info("vgsp-gr: GR-DDX-KICK h=0x%x push=0x%llx at +%ums (doorbell re-rung; release still unset)\n",
@@ -54012,6 +54162,7 @@ draw_iab_done:
 							words,
 							(unsigned long long)f,
 							len, el_ms);
+						/* Ensure preceding writes complete before device MMIO/doorbell */
 						wmb();
 						writel(db,
 						       bar0 +
@@ -54053,6 +54204,7 @@ draw_iab_done:
 
 				beef_fetch_kicks++;
 				beef_fetch_kick_ms = el_ms;
+				/* Ensure preceding writes complete before device MMIO/doorbell */
 				wmb();
 				writel(db, bar0 + GSP_PHYS_RMCALL_DOORBELL_OFF);
 				pr_info("vgsp-gr: GR-GL-KICK-FETCHED h=0x%x push=0x%llx at +%ums n=%u (entry fetched, release unset; doorbell re-rung, no preempt)\n",
@@ -54069,6 +54221,7 @@ draw_iab_done:
 					 (chid & 0xfffu);
 
 				beef_kicked = true;
+				/* Ensure preceding writes complete before device MMIO/doorbell */
 				wmb();
 				writel(db, bar0 + GSP_PHYS_RMCALL_DOORBELL_OFF);
 				pr_info("vgsp-gr: GR-GL-KICK h=0x%x push=0x%llx at +%ums (doorbell re-rung; entry unfetched, releases unset)\n",
@@ -54474,15 +54627,19 @@ draw_iab_done:
 						WRITE_ONCE(
 						 gsp_phys_gr_mme_release_h,
 						 0);
-						/* r1453 PAIR-CHAIN: same
+						/*
+						 * r1453 PAIR-CHAIN: same
 						 * context wipe - the pair
-						 * install proof is void. */
+						 * install proof is void.
+						 */
 						WRITE_ONCE(
 						 gsp_phys_gr_mme_pairs_gen,
 						 0);
-						/* r1454 PAIR-CHAIN-ENTRY-
+						/*
+						 * r1454 PAIR-CHAIN-ENTRY-
 						 * ELIDE: same wipe - no
-						 * open FE pair remains. */
+						 * open FE pair remains.
+						 */
 						WRITE_ONCE(
 						 gsp_phys_gr_mme_pair_open,
 						 false);
@@ -54939,9 +55096,11 @@ sem_gate_done:
 		if (gsp_phys_gr_vidmem_bracket)
 			gsp_sema_service_vidmem_hash_diff("launch", 64);
 
-		/* CONT-73: where did the draw write? bounce count above;
+		/*
+		 * CONT-73: where did the draw write? bounce count above;
 		 * direct guest stores (relocated alias/shadow operands and
-		 * MME shadow-scratch destinations) here. */
+		 * MME shadow-scratch destinations) here.
+		 */
 		gsp_phys_gr_wit_report("retire");
 
 		/*
@@ -54964,9 +55123,11 @@ sem_gate_done:
 		if (wrote == 0 && n_tracked) {
 			bool ff = gsp_phys_gr_qmd_fetched(qmd_dst_mem);
 
-			/* CONT-103: no QMD deposit on the stream3d lane, so the
+			/*
+			 * CONT-103: no QMD deposit on the stream3d lane, so the
 			 * sentinel is vacuous there; the GP_GET FETCH-WIT is the
-			 * fetch witness for that lane. */
+			 * fetch witness for that lane.
+			 */
 			if (qmd_dst_mem)
 				pr_info("vgsp-gr: first-attempt witness: engine fetch %s (qmd sentinel %s) tracked=%u\n",
 					ff ? "OK" : "NONE",
@@ -55161,6 +55322,7 @@ sem_gate_done:
 							    ch_rel_off), 0);
 				WRITE_ONCE(*(u32 *)sem_va, 0);
 				WRITE_ONCE(*(u32 *)(sem_va + 4), 0);
+				/* Ensure preceding writes complete before device MMIO/doorbell */
 				wmb();
 				/*
 				 * F3 retry hygiene: recompute the win0 bank
@@ -55292,8 +55454,10 @@ sem_gate_done:
 							bounce_staged_hpa);
 				gsp_phys_gr_fill_gap_bounce(bounce_csum_in,
 							    bounce_staged_hpa);
-				/* CONT-73: refingerprint the direct-write
-				 * witness set for this retry publish. */
+				/*
+				 * CONT-73: refingerprint the direct-write
+				 * witness set for this retry publish.
+				 */
 				gsp_phys_gr_wit_capture(req);
 				mutex_lock(&gsp_phys_rm_lock);
 				gsp_phys_gr_pb_seg_witness(methods, words,
@@ -55379,7 +55543,7 @@ sem_gate_done:
 							fetched = true;
 							break;
 						}
-						msleep(5);
+						usleep_range(5000, 5500);
 					}
 					pr_info("vgsp-gr: outcome retry %u: engine fetch witness %s (qmd sentinel %s)\n",
 						nw_attempts,
@@ -55704,9 +55868,11 @@ sem_gate_done:
 			WRITE_ONCE(gsp_phys_gr_nw_streak,
 				   wrote ? 0u :
 				   READ_ONCE(gsp_phys_gr_nw_streak) + 1u);
-			/* r411: arm the wedge episode on any accepted
+			/*
+			 * r411: arm the wedge episode on any accepted
 			 * zero-write launch, so the next zero-write launch
-			 * quiets even after a heal reset the streak. */
+			 * quiets even after a heal reset the streak.
+			 */
 			if (!wrote)
 				WRITE_ONCE(gsp_phys_gr_wedge_episode, true);
 		}
@@ -55878,7 +56044,7 @@ sem_gate_done:
 						&rap, &rval);
 
 					outwit_chg++;
-					pr_info("vgsp-gr: OUT-PAGE-WIT va=0x%llx hpa=0x%llx bi=%u first8=%016llx last8=%016llx pre=%016llx post=%016llx res=%s pa=0x%llx ap=%u val8=%016llx vbase=%px\n",
+					pr_info("vgsp-gr: OUT-PAGE-WIT va=0x%llx hpa=0x%llx bi=%u first8=%016llx last8=%016llx pre=%016llx post=%016llx res=%s pa=0x%llx ap=%u val8=%016llx vbase=%p\n",
 						req->data[wbi].va,
 						req->data[wbi].hpa, bi, f8,
 						(u64)get_unaligned_le64(
@@ -56016,7 +56182,7 @@ sem_gate_done:
 				if (gsp_sema_gr_va_snap(req->data[wbi].va,
 							&rpa2, &rap2, &rval2)) {
 					outwit_chg++;
-					pr_info("vgsp-gr: OUT-PAGE-POST va=0x%llx hpa=0x%llx res_pa=0x%llx ap=%u val8=%016llx vbase=%px\n",
+					pr_info("vgsp-gr: OUT-PAGE-POST va=0x%llx hpa=0x%llx res_pa=0x%llx ap=%u val8=%016llx vbase=%p\n",
 						req->data[wbi].va,
 						req->data[wbi].hpa, rpa2,
 						rap2, rval2,
@@ -56043,10 +56209,12 @@ sem_gate_done:
 					   (u64)eligible << 12,
 					   (u64)(wrote + unchanged + aliased +
 						 skipped + bounded) << 12);
-		/* m143b: unconditional first words of the first page of each
+		/*
+		 * m143b: unconditional first words of the first page of each
 		 * 32-page relocation window after the run, so the engine's
 		 * read/write footprint per window is provable without relying
-		 * on the changed-page counter. */
+		 * on the changed-page counter.
+		 */
 		{
 			u32 wi;
 
@@ -56105,8 +56273,10 @@ sem_gate_done:
 				gskipped++;
 				continue;
 			}
-			/* r86: same 3D-lane store bracket as the tracked
-			 * copy-out above. */
+			/*
+			 * r86: same 3D-lane store bracket as the tracked
+			 * copy-out above.
+			 */
 			if (req->stream &&
 			    !gsp_phys_gr_store_target_bounded(req,
 							      gsp_phys_gr_gap[gi].va)) {
@@ -56221,11 +56391,13 @@ sem_gate_done:
 	    (gsp_phys_gr_pair_present(win3d, win3d_n) ||
 	     gsp_phys_gr_method_present(win3d, win3d_n, 0x17c8u)))
 		gsp_phys_draw_state_log(bar0, req->h_object, req->push_va);
-	/* m128: post-success qmdwin words so a probe that stores a value into
+	/*
+	 * m128: post-success qmdwin words so a probe that stores a value into
 	 * the qmdwin page (e.g. p6's constant-read dump at w48) is readable
 	 * from the success log (the post-mortem only prints on timeout).
 	 * r434: read the launch's OWN bank (qmd_dst_mem) when available -
-	 * the old bank-0-only read showed a stale page for odd epochs. */
+	 * the old bank-0-only read showed a stale page for odd epochs.
+	 */
 	if (qmd_dst_mem) {
 		const u32 *qw = (const u32 *)qmd_dst_mem;
 
@@ -56287,7 +56459,6 @@ out:
 	}
 	return ret;
 }
-EXPORT_SYMBOL_GPL(gsp_phys_backend_guest_gr_submit);
 
 /*
  * P6a trigger variant: identical to the exported forwarding call except that
@@ -57333,9 +57504,11 @@ static int gsp_phys_rmcall_run(void __iomem *bar0, u32 target)
 	return ret;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * S0: a second host GR lane on its own fresh VAS (host-only)
- * ============================================================ */
+ * ============================================================
+ */
 
 /*
  * S0 stage 1 of the per-guest-context GR lane design: a second, fully
@@ -58651,6 +58824,7 @@ static int gsp_phys_s0_submit_ex_locked(void __iomem *bar0, bool compute,
 	dma_wmb();
 	put_unaligned_le32((slot + 1) % GSP_PHYS_RMCALL_GPFIFO_ENTRIES,
 			   userd + GSP_PHYS_RMCALL_USERD_GPPUT_OFF);
+	/* Ensure preceding writes complete before device MMIO/doorbell */
 	wmb();
 	db = gsp_phys_s0_doorbell(l->token);
 	writel(db, bar0 + GSP_PHYS_RMCALL_DOORBELL_OFF);
@@ -59835,9 +60009,11 @@ static void gsp_phys_rmcall_fini(struct pci_dev *pdev)
 	gsp_phys_rmcall_reset();
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Debugfs read-only state snapshot (no device writes)
- * ============================================================ */
+ * ============================================================
+ */
 
 /*
  * Decode and print one queue TX header. Returns true when the header is
@@ -60378,9 +60554,11 @@ static const struct file_operations gsp_phys_state_fops = {
 	.release = single_release,
 };
 
-/* ============================================================
+/*
+ * ============================================================
  * Debugfs log-buffer dump (read-only): gsp-phys-log-dump
- * ============================================================ */
+ * ============================================================
+ */
 
 /*
  * Read one 64-bit/32-bit word from a staged libos task-log chunk. Word and
@@ -60531,9 +60709,11 @@ static const struct file_operations gsp_phys_log_dump_fops = {
 };
 #endif /* VGSP_DEBUG */
 
-/* ============================================================
+/*
+ * ============================================================
  * Debugfs status-queue drain (read-only): gsp-phys-status-drain
- * ============================================================ */
+ * ============================================================
+ */
 
 /*
  * gsp-phys-status-drain (read-only, mode 0444): every read runs one bounded
@@ -60571,9 +60751,11 @@ static const struct file_operations gsp_phys_status_drain_fops = {
 };
 #endif /* VGSP_DEBUG */
 
-/* ============================================================
+/*
+ * ============================================================
  * Debugfs trigger (test-enabling; inert unless a live boot ran)
- * ============================================================ */
+ * ============================================================
+ */
 
 static struct dentry *gsp_phys_debugfs_root;
 
@@ -62516,7 +62698,8 @@ module_param_cb(gsp_phys_guest_ram_cfg, &gsp_phys_guest_ram_cfg_ops,
 MODULE_PARM_DESC(gsp_phys_guest_ram_cfg,
 	"Secure-Boot safe mirror of debugfs gsp-phys-guest-ram");
 
-/* ============================================================
+/*
+ * ============================================================
  * Read-only register-liveness probe (debugfs): gsp-phys-reg-probe
  *
  * One-shot, side-effect-free 32-bit MMIO snapshot of the BAR0 blocks that
@@ -62530,7 +62713,8 @@ MODULE_PARM_DESC(gsp_phys_guest_ram_cfg,
  * these registers (no QMD window programmed, no context resident), so the
  * reading relies on the decoded lines and the PMC access-sanity word, not
  * on any single raw value.
- * ============================================================ */
+ * ============================================================
+ */
 
 static u32 gsp_phys_reg_probe_line(struct seq_file *m, void __iomem *bar0,
 				   const char *name, u32 addr)
@@ -62652,9 +62836,11 @@ static int gsp_phys_reg_probe_show(struct seq_file *m, void *unused)
 	sked_cwd1 = gsp_phys_reg_probe_line(m, bar0,
 					    "SKED_DEBUG_CWD_TABLE_1",
 					    0x00407064u);
-	/* r425: the wedge diagnostics - the rest of the SKED CWD table, the
+	/*
+	 * r425: the wedge diagnostics - the rest of the SKED CWD table, the
 	 * per-8-group GR TPC masks (a zero compute mask would dispatch no
-	 * TPCs), and the FE QMD-virtualization control for VEID 0. */
+	 * TPCs), and the FE QMD-virtualization control for VEID 0.
+	 */
 	(void)gsp_phys_reg_probe_line(m, bar0, "SKED_DEBUG_CWD_TABLE_2",
 				      0x00407068u);
 	(void)gsp_phys_reg_probe_line(m, bar0, "SKED_DEBUG_CWD_TABLE_3",
@@ -62988,6 +63174,7 @@ static ssize_t gsp_phys_pbdma_write(struct file *file,
 	writel((u32)lo & ~3u, bar0 + GSP_PHYS_PBDMA0_PB_FETCH);
 	if (n >= 2)
 		writel((u32)hi, bar0 + GSP_PHYS_PBDMA0_PB_FETCH_HI);
+	/* Ensure preceding writes complete before device MMIO/doorbell */
 	wmb();
 	lo_rb = readl(bar0 + GSP_PHYS_PBDMA0_PB_FETCH);
 	hi_rb = readl(bar0 + GSP_PHYS_PBDMA0_PB_FETCH_HI);
@@ -63079,7 +63266,7 @@ static int gsp_phys_pgraph_show(struct seq_file *m, void *unused)
 
 	if (!bar0)
 		return -ENODEV;
-	seq_printf(m, "# PGRAPH register snapshot\n");
+	seq_puts(m, "# PGRAPH register snapshot\n");
 	seq_printf(m, "PD_CYA          0x00406020 %08x\n", readl(bar0 + 0x00406020u));
 	seq_printf(m, "PD_HWW_ESR      0x00406018 %08x\n", readl(bar0 + 0x00406018u));
 	seq_printf(m, "DS_HWW_ESR      0x00405840 %08x\n", readl(bar0 + 0x00405840u));
@@ -63536,9 +63723,11 @@ void gsp_phys_boot_debugfs_fini(void)
 	gsp_phys_debugfs_root = NULL;
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Blackwell SoC GB10 / GB20B (10de:2e12, BOOT0 0x1bb000a1) SEC2-EMEM COT boot & quiesce
- * ============================================================ */
+ * ============================================================
+ */
 
 #define GB10B_BUNDLE_FW_DEFAULT		"nvidia/580.178.04/gb20b_boot_bundle.bin"
 #define GB10B_BUNDLE_MAGIC		0x31424746U /* "FGB1" */
@@ -64263,7 +64452,7 @@ void gsp_phys_gb10b_quiesce(void __iomem *bar0)
 			break;
 		if (time_after_eq(jiffies, deadline))
 			break;
-		msleep(10);
+		usleep_range(10000, 11000);
 	}
 
 	pr_info("vgsp-gb10b: release quiesce complete: RISCV_CPUCTL=0x%08x MAILBOX0=0x%08x WPR2_LO=0x%08x WPR2_HI=0x%08x\n",
@@ -64272,10 +64461,12 @@ void gsp_phys_gb10b_quiesce(void __iomem *bar0)
 		readl(bar0 + GSP_PHYS_WPR2_ADDR_HI));
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Ampere GA102 (RTX 3090, 10de:2204) & Blackwell PCIe GB202
  * (RTX 5090, 10de:2b85) physical host boot & teardown
- * ============================================================ */
+ * ============================================================
+ */
 
 #define GA102_FW_BOOTLOADER_PATH	"nvidia/ga102/gsp/bootloader-570.144.bin"
 #define GA102_FW_BOOTER_LOAD_PATH	"nvidia/ga102/gsp/booter_load-570.144.bin"
@@ -64344,7 +64535,7 @@ static int vgsp_parse_gb202_fmc_elf32(const u8 *buf, size_t len,
 	const u8 *shstr;
 	bool got_img = false, got_hash = false, got_sig = false, got_pk = false;
 
-	if (!buf || len < 52 || memcmp(buf, "\x7f""ELF", 4) != 0 ||
+	if (!buf || len < 52 || memcmp(buf, "\177ELF", 4) != 0 ||
 	    buf[4] != 1u || buf[5] != 1u)
 		return -EINVAL;
 	shoff    = get_unaligned_le32(buf + 32);
@@ -65520,8 +65711,7 @@ static_assert(GSP_PHYS_RMCALL_VA_GUEST_PT_BASE +
 static_assert(GSP_PHYS_RMCALL_GUEST_PT_CACHE_PTES *
 		      GSP_PHYS_RMCALL_GUEST_PT_LINES_PER_PAGE <=
 	      (GSP_PHYS_PAGE_SIZE / 8u),
-	      "each full 128 B guest scratch PT line (16 small-PTEs) must fit "
-	      "one 4 KB PT page");
+	      "each full 128 B guest scratch PT line (16 small-PTEs) must fit one 4 KB PT page");
 static_assert(GSP_PHYS_RMCALL_GUEST_PT_PAGES *
 		      GSP_PHYS_RMCALL_GUEST_PT_LINES_PER_PAGE ==
 	      512,
@@ -65707,9 +65897,11 @@ static_assert(offsetof(struct gsp_phys_packed_registry_table, size) == 0,
 static_assert(offsetof(struct gsp_phys_packed_registry_table, num_entries) == 4,
 	      "PACKED_REGISTRY_TABLE.numEntries offset (reference ABI)");
 
-/* ============================================================
+/*
+ * ============================================================
  * M0.1 Verbatim-Replay Hardware Primitives (exported intra-module)
- * ============================================================ */
+ * ============================================================
+ */
 
 #define GSP_PHYS_HW_FUNC_FREE			10u
 #define GSP_PHYS_HW_CLASS_2D			0x902du
@@ -67715,6 +67907,7 @@ int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 	dma_wmb();
 	new_put = (put + total) & mask;
 	put_unaligned_le32(new_put, userd + GSP_PHYS_RMCALL_USERD_GPPUT_OFF);
+	/* Ensure preceding writes complete before device MMIO/doorbell */
 	wmb();
 	writel(gsp_phys_hw_doorbell_val(hw->token),
 	       bar0 + GSP_PHYS_RMCALL_DOORBELL_OFF);
@@ -68223,7 +68416,8 @@ void gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw)
 	gsp_phys_hw_lane_destroy(hw);
 }
 
-/* ============================================================
+/*
+ * ============================================================
  * Physical Host GDDR6 FBMEM Backing Pool + Host CE Migration
  *
  * On GSP-RM GPUs, GSP-RM's internal heap (NV01_MEMORY_LOCAL_USER) only spans
@@ -68234,7 +68428,8 @@ void gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw)
  * verify round-trip physical GDDR6 DMA integrity with a 4 KiB self-test via
  * the migration CE lane before marking the pool ready, and map eligible guest
  * VIDMEM pages directly with L2-cacheable Turing GMMU v2 VIDMEM PTEs.
- * ============================================================ */
+ * ============================================================
+ */
 
 #define GSP_PHYS_GDDR6_PMA_LOW_GUARD	0x04000000ULL		/* 64 MiB bottom guard */
 #define GSP_PHYS_GDDR6_PMA_TOP_GUARD	0x14000000ULL		/* 64 MiB GSP heap guard + 256 MiB 128-lane GR ctx arena */
@@ -68534,6 +68729,7 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 		return ret;
 	}
 
+	/* Publish preceding stores before advancing shared index/flag */
 	smp_wmb();
 	pr_info("vgsp-gddr6: physical GDDR6 PMA arena READY & SELF-TEST PASSED: [0x%llx..0x%llx) (%llu MiB below gspRsvd=0x%llx) mig_ce_token=0x%x\n",
 		gddr6_pool.pma_base, gddr6_pool.pma_base + gddr6_pool.total_bytes,
