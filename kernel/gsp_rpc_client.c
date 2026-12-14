@@ -1196,7 +1196,3 @@ int gsp_wpr_scratch_mutex_release(struct gsp_client *client, u32 wpr_id)
 	(void)wpr_id;
 	return 0;
 }
-
-MODULE_LICENSE("GPL");
-MODULE_AUTHOR("vGPU-IO Team");
-MODULE_DESCRIPTION("GSP 570.144W RPC Client for vGPU-IO");

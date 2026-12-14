@@ -11,9 +11,6 @@
 
 #include "architecture.h"
 
-MODULE_LICENSE("GPL");
-MODULE_AUTHOR("Open-IOV");
-MODULE_DESCRIPTION("Hardware Architecture Abstraction");
 
 /* Turing architecture (TU102, TU104, TU106) */
 static struct hw_architecture arch_turing = {
@@ -161,7 +158,3 @@ const char *arch_get_gsp_version(struct hw_architecture *arch)
 {
 	return arch ? arch->gsp_version : "unknown";
 }
-
-
-MODULE_DESCRIPTION("Hardware Architecture Abstraction");
-MODULE_LICENSE("GPL");

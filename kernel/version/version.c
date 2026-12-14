@@ -12,9 +12,6 @@
 
 #include "version.h"
 
-MODULE_LICENSE("GPL");
-MODULE_AUTHOR("Open-IOV");
-MODULE_DESCRIPTION("Driver Version Adaptation Layer");
 
 /* Version 550 interface */
 static struct driver_interface interface_550 = {
@@ -119,7 +116,3 @@ const char *version_get_string(struct driver_interface *iface)
 {
 	return iface ? iface->version : "unknown";
 }
-
-
-MODULE_DESCRIPTION("Driver Version Adaptation Layer");
-MODULE_LICENSE("GPL");

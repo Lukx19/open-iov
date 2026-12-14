@@ -702,8 +702,8 @@ EXPORT_SYMBOL_GPL(nv_vgpu_mdev_unregister_parent);
  */
 
 MODULE_AUTHOR("Open-IOV Project");
-MODULE_DESCRIPTION("Open-IOV vGPU VFIO Mediated Device Driver");
-MODULE_LICENSE("GPL v2");
+MODULE_DESCRIPTION("Open-IOV vGSP VFIO Mediated Device Driver");
+MODULE_LICENSE("GPL");
 MODULE_VERSION(VGSP_VERSION);
 
 struct nv_vgpu_driver_data nv_vgpu_driver = {

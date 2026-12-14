@@ -1338,7 +1338,3 @@ void gsp_emu_get_stats(struct gsp_emu_context *ctx,
 	    *total_latency_ns = ctx->total_latency_ns;
 }
 EXPORT_SYMBOL_GPL(gsp_emu_process_rpc);
-
-MODULE_LICENSE("GPL");
-MODULE_AUTHOR("Open-IOV Project");
-MODULE_DESCRIPTION("GSP Emulation Engine for Host-Side vGPU");

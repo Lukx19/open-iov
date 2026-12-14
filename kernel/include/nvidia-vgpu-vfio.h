@@ -17,7 +17,7 @@ struct address_space;
 struct page;
 struct vm_area_struct;
 
-#define VGSP_VERSION "0.1.0"
+#define VGSP_VERSION "1.0.4"
 #define VGSP_NAME "vgsp"
 
 #define NVIDIA_VGPU_VFIO_VERSION VGSP_VERSION

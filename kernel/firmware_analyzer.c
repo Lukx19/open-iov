@@ -19,9 +19,6 @@
 #include "firmware_analyzer.h"
 #include "gsp_rpc_client.h"
 
-MODULE_LICENSE("GPL");
-MODULE_AUTHOR("Open-IOV");
-MODULE_DESCRIPTION("GSP Firmware Analyzer");
 
 /* Firmware signature database */
 struct fw_signature {
@@ -219,6 +216,3 @@ void fw_analyzer_print_result(const struct fw_analysis_result *result)
 	pr_info("  Migration Table 2: 0x%llx\n", result->addresses.migration_table2);
 	pr_info("  Entry Point: 0x%llx\n", result->addresses.entry_point);
 }
-
-MODULE_DESCRIPTION("GSP Firmware Analyzer");
-MODULE_LICENSE("GPL");

@@ -16,9 +16,6 @@
 #include "gsp_rpc_client.h"
 #include "firmware_analyzer.h"
 
-MODULE_LICENSE("GPL");
-MODULE_AUTHOR("Open-IOV");
-MODULE_DESCRIPTION("Dynamic RPC Dispatcher");
 
 /* Dispatcher context */
 struct dynamic_dispatcher {
@@ -440,6 +437,3 @@ const struct fw_addresses *dynamic_dispatcher_get_fw_addresses(void)
 }
 
 // EXPORT_SYMBOL_GPL(dynamic_dispatcher_get_interface); // Internal function, not exported
-
-MODULE_DESCRIPTION("Dynamic RPC Dispatcher");
-MODULE_LICENSE("GPL");
