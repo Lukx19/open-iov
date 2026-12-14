@@ -207,6 +207,10 @@ struct nv_vgpu_device {
 	enum vgsp_gpu_arch arch;
 	bool is_gb10b;
 	bool is_wddm_guest;
+#ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
+	bool is_host_client;
+	void *host_priv;
+#endif
 	u32 stall_vec_gsp;
 	u32 nonstall_vec_gr0;
 	u32 nonstall_vec_ce[20];

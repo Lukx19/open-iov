@@ -41,6 +41,7 @@
 #include "nvidia-vgpu-vfio.h"
 #include "gsp_phys_gpu.h"
 #include "gsp_phys_verbatim.h"
+#include "vgsp_host_video.h"
 
 static bool nv_vgpu_bar1_mmu = true;
 module_param_named(bar1_mmu, nv_vgpu_bar1_mmu, bool, 0644);
@@ -169,6 +170,9 @@ static int bar1_read_mem(struct nv_vgpu_device *vgpu, u64 pa, u32 ap,
 		memcpy(buf, (u8 *)vgpu->bars[1].vaddr + pa, len);
 		return 0;
 	}
+
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(pa, buf, len, false);
 
 	if (gsp_phys_guest_ram_active_vgpu(vgpu))
 		return gsp_phys_gpa_read_vgpu_direct(vgpu, pa, buf, len);
@@ -1241,7 +1245,10 @@ int nv_vgpu_bar1_read(struct nv_vgpu_device *vgpu, u64 bar1_off,
 				       (u8 *)vgpu->bars[1].vaddr + tr.pa, chunk);
 			}
 		} else if (tr.kind == BAR1_TGT_SYSMEM) {
-			if (gsp_phys_guest_ram_active_vgpu(vgpu))
+			if (vgsp_is_host_client(vgpu))
+				(void)vgsp_host_mem_rw(tr.pa,
+					(u8 *)dst + done, chunk, false);
+			else if (gsp_phys_guest_ram_active_vgpu(vgpu))
 				(void)gsp_phys_gpa_read_vgpu_direct(vgpu, tr.pa,
 					(u8 *)dst + done, chunk);
 			else
@@ -1288,7 +1295,11 @@ int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,
 				       (const u8 *)src + done, chunk);
 			}
 		} else if (tr.kind == BAR1_TGT_SYSMEM) {
-			if (gsp_phys_guest_ram_active_vgpu(vgpu))
+			if (vgsp_is_host_client(vgpu))
+				(void)vgsp_host_mem_rw(tr.pa,
+					(void *)((const u8 *)src + done),
+					chunk, true);
+			else if (gsp_phys_guest_ram_active_vgpu(vgpu))
 				(void)gsp_phys_gpa_write_vgpu_direct(vgpu, tr.pa,
 					(const u8 *)src + done, chunk);
 			else

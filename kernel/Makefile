@@ -29,9 +29,24 @@ vgsp-y := \
 	architecture/architecture.o \
 	version/version.o
 
-VGSP_DEBUG ?= 0
+KVER ?= $(shell uname -r)
+KDIR ?= /lib/modules/$(KVER)/build
 
-ccflags-y := -I$(src)/include -I$(src)/architecture -I$(src)/version -DVGSP_DEBUG=$(VGSP_DEBUG) -Wall -Wextra -Wno-error -Wno-unused-parameter -Wno-unused-function
+VGSP_DEBUG ?= 0
+VGSP_EXP_HOST_VIDEO ?= 0
+
+ifeq ($(VGSP_EXP_HOST_VIDEO),1)
+vgsp-y += vgsp_host_video.o
+ccflags-y += -DCONFIG_VFIO_VGSP_EXP_HOST_VIDEO=1
+ifneq ($(wildcard $(KDIR)/include/linux/irqchip/irq-msi-lib.h),)
+ccflags-y += -DVGSP_HAVE_MSI_PARENT_LIB=1
+endif
+ifneq ($(shell grep -q "(\*map_phys)" $(KDIR)/include/linux/dma-map-ops.h 2>/dev/null && echo 1),)
+ccflags-y += -DVGSP_HAVE_DMA_MAP_PHYS=1
+endif
+endif
+
+ccflags-y += -I$(src)/include -I$(src)/architecture -I$(src)/version -DVGSP_DEBUG=$(VGSP_DEBUG) -Wall -Wextra -Wno-error -Wno-unused-parameter -Wno-unused-function
 
 # mdev dependencies
 KBUILD_MODPOST_WARN := 1
@@ -41,9 +56,6 @@ _NV_SYMVERS := $(abspath $(src)/../nvidia-open-gpu-kernel-modules/kernel-open/Mo
 ifneq ($(wildcard $(_NV_SYMVERS)),)
 KBUILD_EXTRA_SYMBOLS := $(_NV_SYMVERS)
 endif
-
-KVER ?= $(shell uname -r)
-KDIR ?= /lib/modules/$(KVER)/build
 
 # Use $(CURDIR), NOT $(PWD): when invoked via the top-level Makefile
 # (make -C kernel), $(PWD) still points at the caller's directory and kbuild

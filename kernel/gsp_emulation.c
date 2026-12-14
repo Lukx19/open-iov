@@ -23,6 +23,7 @@
 #include "nvidia-vgpu-vfio.h"
 #include "gsp_emulation.h"
 #include "gsp_rm_emulation.h"
+#include "vgsp_host_video.h"
 #include "gsp_phys_verbatim.h"
 #include "gsp_rpc_client.h"
 #include "bar_emulation.h"
@@ -458,8 +459,10 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 
 			WRITE_ONCE(bctx->gb10b_cot_pending, false);
 			memset(fmc_buf, 0, sizeof(fmc_buf));
-			dret = vfio_dma_rw(&ctx->vgpu->vfio_dev, fmc_gpa,
-					   fmc_buf, sizeof(fmc_buf), false);
+			dret = vgsp_is_host_client(ctx->vgpu) ?
+				vgsp_host_mem_rw(fmc_gpa, fmc_buf, sizeof(fmc_buf), false) :
+				vfio_dma_rw(&ctx->vgpu->vfio_dev, fmc_gpa,
+					    fmc_buf, sizeof(fmc_buf), false);
 			if (!dret) {
 				u32 fmc_magic = 0;
 				u64 wpr_gpa = 0;
@@ -484,15 +487,21 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 				nv_vgpu_info(ctx->vgpu,
 					     "GB10B-BOOT: fmc_args@0x%llx magic=0x%08x wpr=0x%llx libos=0x%llx",
 					     fmc_gpa, fmc_magic, wpr_gpa, libos_gpa);
-				if (wpr_gpa && !vfio_dma_rw(&ctx->vgpu->vfio_dev, wpr_gpa,
-							    wbuf, sizeof(wbuf), false)) {
+				if (wpr_gpa &&
+				    !(vgsp_is_host_client(ctx->vgpu) ?
+				      vgsp_host_mem_rw(wpr_gpa, wbuf, sizeof(wbuf), false) :
+				      vfio_dma_rw(&ctx->vgpu->vfio_dev, wpr_gpa,
+						  wbuf, sizeof(wbuf), false))) {
 					nv_vgpu_info(ctx->vgpu, "GB10B-BOOT: wprMeta[0..64]=%*phN", 64, wbuf);
 					nv_vgpu_info(ctx->vgpu, "GB10B-BOOT: wprMeta[64..128]=%*phN", 64, wbuf + 64);
 					nv_vgpu_info(ctx->vgpu, "GB10B-BOOT: wprMeta[128..192]=%*phN", 64, wbuf + 128);
 					nv_vgpu_info(ctx->vgpu, "GB10B-BOOT: wprMeta[192..256]=%*phN", 64, wbuf + 192);
 				}
-				if (libos_gpa && !vfio_dma_rw(&ctx->vgpu->vfio_dev, libos_gpa,
-							      wbuf, sizeof(wbuf), false)) {
+				if (libos_gpa &&
+				    !(vgsp_is_host_client(ctx->vgpu) ?
+				      vgsp_host_mem_rw(libos_gpa, wbuf, sizeof(wbuf), false) :
+				      vfio_dma_rw(&ctx->vgpu->vfio_dev, libos_gpa,
+						  wbuf, sizeof(wbuf), false))) {
 					u32 li;
 
 					for (li = 0; li < 8; li++) {
@@ -807,6 +816,11 @@ void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id
 
 		u32 *pba = (u32 *)(ctx->bar0_vaddr + pba_off);
 		writel(1, pba); /* Set pending bit for vector 0 */
+	}
+
+	if (vgsp_is_host_client(ctx->vgpu)) {
+		vgsp_host_inject_irq(ctx->vgpu);
+		return;
 	}
 
 	/*

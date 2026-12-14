@@ -83,6 +83,7 @@
 #include "gsp_phys_verbatim.h"
 #include "gsp_phys_fwsec.h"
 #include "gsp_sema_service.h"
+#include "vgsp_host_video.h"
 
 #define GSP_PHYS_VENDOR			0x10de
 #define GSP_PHYS_DEVICE			0x1ed3
@@ -3041,7 +3042,11 @@ static void gsp_phys_unmap(struct pci_dev *pdev)
 		phys.bar0 = NULL;
 	}
 	if (phys.regions) {
-		pci_release_regions(pdev);
+		if (vgsp_exp_host_video_enabled()) {
+			pci_release_region(pdev, 0);
+		} else {
+			pci_release_regions(pdev);
+		}
 		phys.regions = false;
 	}
 	if (phys.enabled) {
@@ -3155,7 +3160,15 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		pci_cmd & PCI_COMMAND_MEMORY ? "on" : "off",
 		pci_cmd & PCI_COMMAND_IO ? "on" : "off", pdev->is_busmaster);
 
-	ret = pci_request_regions(pdev, "open-iov-gsp-phys");
+	/*
+	 * When experimental host video output is enabled, claim only BAR0 so
+	 * the host virtual PCI bridge can carve non-overlapping BAR1/BAR3
+	 * child windows for stock host nvidia.ko / nvidia-drm.ko.
+	 */
+	if (vgsp_exp_host_video_enabled())
+		ret = pci_request_region(pdev, 0, "open-iov-gsp-phys");
+	else
+		ret = pci_request_regions(pdev, "open-iov-gsp-phys");
 	if (ret) {
 		pr_err("vgsp: pci_request_regions failed: %d\n", ret);
 		goto err_unmap;
@@ -3861,6 +3874,12 @@ int gsp_phys_gpu_claim(void)
 		gsp_phys_gpu_release();
 		return -EIO;
 	}
+	if (vgsp_exp_host_video_enabled() && gsp_phys_boot_rm_ready()) {
+		ret = vgsp_host_video_start(phys.pdev);
+		if (ret)
+			pr_warn("vgsp: experimental host video device start failed: %d (mdev path unaffected)\n",
+				ret);
+	}
 	return 0;
 
 err_board:
@@ -3907,6 +3926,12 @@ void gsp_phys_gpu_release(void)
 		gsp_phys_guest_ram_clear();
 		return;
 	}
+
+	/*
+	 * Tear down any experimental host virtual vGSP PCI device (and detach
+	 * host nvidia.ko if bound) BEFORE quiescing the physical backend.
+	 */
+	vgsp_host_video_stop();
 
 	/*
 	 * P5 wave 1: a shadow CE copy may be polling the ladder's module

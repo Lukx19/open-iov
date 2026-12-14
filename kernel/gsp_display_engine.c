@@ -80,6 +80,7 @@
 #include "gsp_display_engine.h"
 #include "gsp_rm_emulation.h"
 #include "gsp_sema_service.h"
+#include "vgsp_host_video.h"
 
 #define GSP_DISP_MAX_CHANNELS	24
 #define GSP_DISP_MAX_NOTES	24
@@ -484,12 +485,16 @@ void gsp_disp_engine_surface_cleanup(struct nv_vgpu_device *vgpu, u32 head)
 static int gsp_disp_read(struct nv_vgpu_device *vgpu, u64 gpa, void *buf,
 			 size_t len)
 {
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(gpa, buf, len, false);
 	return vfio_dma_rw(&vgpu->vfio_dev, gpa, buf, len, false);
 }
 
 static int gsp_disp_write(struct nv_vgpu_device *vgpu, u64 gpa, void *buf,
 			  size_t len)
 {
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(gpa, buf, len, true);
 	return vfio_dma_rw(&vgpu->vfio_dev, gpa, buf, len, true);
 }
 
@@ -700,6 +705,8 @@ static int gsp_disp_im_read(struct nv_vgpu_device *vgpu, u64 pa,
 		memcpy(buf, fb + pa + off, len);
 		return 0;
 	}
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(pa + off, buf, len, false);
 	return vfio_dma_rw(&vgpu->vfio_dev, pa + off, buf, len, false);
 }
 
@@ -831,8 +838,12 @@ static int gsp_disp_find_block_ram(struct nv_vgpu_device *vgpu, u32 handle,
 	for (off = 0; off + chunk <= fb_size; off += chunk) {
 		size_t i;
 
-		if (vfio_dma_rw(&vgpu->vfio_dev, off, buf, chunk, false))
+		if (vgsp_is_host_client(vgpu)) {
+			if (vgsp_host_mem_rw(off, buf, chunk, false))
+				continue;
+		} else if (vfio_dma_rw(&vgpu->vfio_dev, off, buf, chunk, false)) {
 			continue;
+		}
 		for (i = 0; i + 8 <= chunk; i += 8) {
 			u32 a;
 

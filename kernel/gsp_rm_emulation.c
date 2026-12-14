@@ -26,6 +26,7 @@
 #include "gsp_phys_gpu.h"
 #include "gsp_phys_verbatim.h"
 #include "gsp_display_engine.h"
+#include "vgsp_host_video.h"
 
 /*
  * ============================================================
@@ -38,6 +39,9 @@ static int gsp_rm_read(struct gsp_emu_context *ctx, u64 gpa, void *buf,
 {
 	struct nv_vgpu_device *vgpu = ctx->vgpu;
 
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(gpa, buf, len, false);
+
 	if (atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 		return -ENODEV;
 
@@ -47,6 +51,9 @@ static int gsp_rm_read(struct gsp_emu_context *ctx, u64 gpa, void *buf,
 static int gsp_rm_read_dev(struct nv_vgpu_device *vgpu, u64 gpa, void *buf,
 			   size_t len)
 {
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(gpa, buf, len, false);
+
 	if (atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 		return -ENODEV;
 
@@ -57,6 +64,9 @@ static int gsp_rm_write(struct gsp_emu_context *ctx, u64 gpa, void *buf,
 			size_t len)
 {
 	struct nv_vgpu_device *vgpu = ctx->vgpu;
+
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(gpa, buf, len, true);
 
 	if (atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 		return -ENODEV;
@@ -876,6 +886,15 @@ static int gsp_rm_send(struct gsp_emu_context *ctx, u32 function,
 	return gsp_rm_send_flags(ctx, function, sequence, result, data,
 				 data_len, false);
 }
+
+#ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
+int gsp_rm_emu_send_reply(struct gsp_emu_context *ctx, u32 function,
+			  u32 sequence, u32 result, const void *data,
+			  u32 data_len)
+{
+	return gsp_rm_send(ctx, function, sequence, result, data, data_len);
+}
+#endif
 
 /*
  * Send an OpenRM 620+ NVDM_TYPE_GMCAPI response over the status queue
@@ -5770,6 +5789,12 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 			     "vgsp-rm: GSP_RM_ALLOC class=0x%x paramsSize=%u flags=0x%x hClient=0x%x hParent=0x%x hObject=0x%x",
 			     class_id, params_size, flags, hc, hp, ho);
 
+	if (vgsp_is_host_client(ctx->vgpu) &&
+	    vgsp_host_disp_is_display_class(class_id) &&
+	    vgsp_host_disp_forward_alloc(ctx, hc, hp, ho, class_id, params,
+					 params_size, flags, sequence))
+		return;
+
 	/*
 	 * CONT.405: same bounded step trace as gsp_rm_handle_rm_control, for
 	 * the direct-GL client's object allocations. Channel classes get a
@@ -7869,6 +7894,13 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			     req.flags);
 	}
 
+	if (vgsp_is_host_client(ctx->vgpu) &&
+	    vgsp_host_disp_is_display_ctrl(req.cmd) &&
+	    vgsp_host_disp_forward_ctrl(ctx, req.hClient, req.hObject, req.cmd,
+					req.paramsSize, req.flags, hdr_sz,
+					req_data + hdr_sz, sequence))
+		return;
+
 	if (gsp_rm_gb10b_ctrl_should_forward(req.cmd,
 					     ctx->vgpu && ctx->vgpu->is_gb10b) &&
 	    req.paramsSize <= 100000u)
@@ -8442,6 +8474,16 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 	memcpy(safe_req, raw_req_data, min(avail_req, reply_data_len));
 	req_data = safe_req;
+
+	if (vgsp_is_host_client(ctx->vgpu) &&
+	    vgsp_host_disp_is_display_ctrl(req.cmd) &&
+	    vgsp_host_disp_forward_ctrl(ctx, req.hClient, req.hObject, req.cmd,
+					req.paramsSize, req.flags, ctrl_hdr,
+					req_data + ctrl_hdr, sequence)) {
+		kvfree(safe_req);
+		kvfree(reply);
+		return;
+	}
 
 	if ((gsp_phys_ctrl_forward_enabled() || gsp_rm_binapi07_fwd_param) &&
 	    gsp_rm_ctrl_forward(ctx, &req, req_data, ctrl_hdr,
@@ -11205,7 +11247,7 @@ static int gsp_rm_read_cmd_hdr(struct gsp_emu_context *ctx,
 	struct gsp_rm_emu *rm = ctx->rm_emu;
 	struct nv_vgpu_device *vgpu = ctx->vgpu;
 
-	if (vgpu && vgpu->is_gb10b && rm->ptes &&
+	if (vgpu && !vgsp_is_host_client(vgpu) && vgpu->is_gb10b && rm->ptes &&
 	    atomic_read(&vgpu->vfio_dev_open_count) > 0) {
 		u32 pte_idx = (u32)(rm->cmd_off >> 12);
 		u32 pg_off = (u32)(rm->cmd_off & 0xfffu);

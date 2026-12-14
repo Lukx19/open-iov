@@ -60,6 +60,7 @@
 #include "gsp_phys_booter.h"
 #include "gsp_phys_gpu.h"
 #include "gsp_phys_verbatim.h"
+#include "vgsp_host_video.h"
 #include "gsp_cuda_bridge.h"
 
 /*
@@ -2492,6 +2493,8 @@ static int svc_read(struct nv_vgpu_device *vgpu, u64 gpa, void *buf, size_t len)
 	if (!vgpu || atomic_read(&vgpu->vfio_closing) ||
 	    atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 		return -ENODEV;
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(gpa, buf, len, false);
 	if (gsp_phys_guest_ram_active_vgpu(vgpu) &&
 	    !gsp_phys_gpa_read_vgpu_direct(vgpu, gpa, buf, len))
 		return 0;
@@ -2515,6 +2518,8 @@ static int svc_write(struct nv_vgpu_device *vgpu, u64 gpa, void *buf, size_t len
 	if (!vgpu || atomic_read(&vgpu->vfio_closing) ||
 	    atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 		return -ENODEV;
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(gpa, buf, len, true);
 	if (gsp_phys_guest_ram_active_vgpu(vgpu) &&
 	    !gsp_phys_gpa_write_vgpu_direct(vgpu, gpa, buf, len))
 		return 0;

@@ -359,5 +359,10 @@ void gsp_rm_emu_on_gb10b_cot_done(struct gsp_emu_context *ctx,
 				  u64 libos_args_gpa);
 bool gsp_rm_emu_poll(struct gsp_emu_context *ctx);
 void gsp_rm_emu_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova, u64 length);
+#ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
+int  gsp_rm_emu_send_reply(struct gsp_emu_context *ctx, u32 function,
+			   u32 sequence, u32 result, const void *data,
+			   u32 data_len);
+#endif
 
 #endif /* _GSP_RM_EMULATION_H_ */

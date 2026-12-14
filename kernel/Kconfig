@@ -36,4 +36,18 @@ config VFIO_VGSP_MIGRATION
 	  Enable VFIO migration state serialization for vgsp mediated
 	  devices.
 
+config VFIO_VGSP_EXP_HOST_VIDEO
+	bool "Experimental: host video output on a virtual vGSP PCI device"
+	default n
+	depends on KPROBES
+	help
+	  Experimental post-1.0 option that exposes a virtual vGSP PCI device
+	  on a dedicated software PCI domain so an unmodified host nvidia.ko
+	  + nvidia-modeset.ko + nvidia-drm.ko stack can bind on bare metal and
+	  drive physical HDMI/DP outputs while vgsp.ko owns the physical GPU
+	  and serves KVM guest VMs.
+
+	  Dual-gated: requires both this compile-time option and module load
+	  parameter vgsp_exp_host_video=1. Leave disabled for production.
+
 endif
