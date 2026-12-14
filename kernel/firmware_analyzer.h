@@ -7,26 +7,26 @@
 
 /* Firmware addresses discovered from analysis */
 struct fw_addresses {
-    u64 rpc_dispatch_primary;
-    u64 rpc_jump_table;
-    u64 alloc_main;
-    u64 schedule_main;
-    u64 bar_trap_handler;
-    u64 wpr_handler1;
-    u64 wpr_handler2;
-    u64 migration_table1;
-    u64 migration_table2;
-    u64 entry_point;
+	u64 rpc_dispatch_primary;
+	u64 rpc_jump_table;
+	u64 alloc_main;
+	u64 schedule_main;
+	u64 bar_trap_handler;
+	u64 wpr_handler1;
+	u64 wpr_handler2;
+	u64 migration_table1;
+	u64 migration_table2;
+	u64 entry_point;
 };
 
 /* Analysis result */
 struct fw_analysis_result {
-    char version[32];
-    size_t fw_size;
-    u32 crc32;
-    u8 sha256[32];
-    struct fw_addresses addresses;
-    bool matched;
+	char version[32];
+	size_t fw_size;
+	u32 crc32;
+	u8 sha256[32];
+	struct fw_addresses addresses;
+	bool matched;
 };
 
 /* Public API */

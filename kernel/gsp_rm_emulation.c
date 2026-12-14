@@ -271,7 +271,9 @@ int gsp_rm_scan_guest_ram_seq(struct nv_vgpu_device *vgpu, const u32 *pat,
 	pr_info("vgsp-rm: seq scan: range=0x%llx..0x%llx hits=%u\n",
 		start, end, hits);
 	return hits;
-}static u64 gsp_rm_off_to_gpa(struct gsp_rm_emu *rm, u64 off)
+}
+
+static u64 gsp_rm_off_to_gpa(struct gsp_rm_emu *rm, u64 off)
 {
 	u64 idx = off >> 12;
 
@@ -7302,19 +7304,68 @@ static bool gsp_rm_floorsweep_decode(u32 sz, u32 *max_gpc, u32 *max_tpc,
 				     bool *has_tail)
 {
 	switch (sz) {
-	case 2304u:  *max_gpc = 12u; *max_tpc = 10u; *has_tail = false; return true;
-	case 2368u:  *max_gpc = 12u; *max_tpc = 10u; *has_tail = true;  return true;
-	case 2944u:  *max_gpc = 16u; *max_tpc = 10u; *has_tail = false; return true;
-	case 3008u:  *max_gpc = 16u; *max_tpc = 10u; *has_tail = true;  return true;
-	case 5504u:  *max_gpc = 32u; *max_tpc = 10u; *has_tail = false; return true;
-	case 5568u:  *max_gpc = 32u; *max_tpc = 10u; *has_tail = true;  return true;
-	case 10624u: *max_gpc = 64u; *max_tpc = 10u; *has_tail = false; return true;
-	case 10688u: *max_gpc = 64u; *max_tpc = 10u; *has_tail = true;  return true;
-	case 10784u: *max_gpc = 64u; *max_tpc = 15u; *has_tail = false; return true;
-	case 10848u: *max_gpc = 64u; *max_tpc = 15u; *has_tail = true;  return true;
-	case 11328u: *max_gpc = 64u; *max_tpc = 32u; *has_tail = false; return true;
-	case 11392u: *max_gpc = 64u; *max_tpc = 32u; *has_tail = true;  return true;
-	default: return false;
+	case 2304u:
+		*max_gpc = 12u;
+		*max_tpc = 10u;
+		*has_tail = false;
+		return true;
+	case 2368u:
+		*max_gpc = 12u;
+		*max_tpc = 10u;
+		*has_tail = true;
+		return true;
+	case 2944u:
+		*max_gpc = 16u;
+		*max_tpc = 10u;
+		*has_tail = false;
+		return true;
+	case 3008u:
+		*max_gpc = 16u;
+		*max_tpc = 10u;
+		*has_tail = true;
+		return true;
+	case 5504u:
+		*max_gpc = 32u;
+		*max_tpc = 10u;
+		*has_tail = false;
+		return true;
+	case 5568u:
+		*max_gpc = 32u;
+		*max_tpc = 10u;
+		*has_tail = true;
+		return true;
+	case 10624u:
+		*max_gpc = 64u;
+		*max_tpc = 10u;
+		*has_tail = false;
+		return true;
+	case 10688u:
+		*max_gpc = 64u;
+		*max_tpc = 10u;
+		*has_tail = true;
+		return true;
+	case 10784u:
+		*max_gpc = 64u;
+		*max_tpc = 15u;
+		*has_tail = false;
+		return true;
+	case 10848u:
+		*max_gpc = 64u;
+		*max_tpc = 15u;
+		*has_tail = true;
+		return true;
+	case 11328u:
+		*max_gpc = 64u;
+		*max_tpc = 32u;
+		*has_tail = false;
+		return true;
+	case 11392u:
+		*max_gpc = 64u;
+		*max_tpc = 32u;
+		*has_tail = true;
+		return true;
+	default:
+		return false;
 	}
 }
 
@@ -10828,9 +10879,12 @@ static u32 gsp_rm_encode_sci_nvkv(struct gsp_emu_context *ctx,
 		memcpy(&limit, r + 8,  8);
 		memcpy(&rsvd,  r + 16, 8);
 		memcpy(&perf,  r + 24, 4);
-		if (r[28]) rflags |= BIT(0); /* supportCompressed */
-		if (r[29]) rflags |= BIT(1); /* supportISO */
-		if (r[30]) rflags |= BIT(2); /* bProtected */
+		if (r[28])
+			rflags |= BIT(0); /* supportCompressed */
+		if (r[29])
+			rflags |= BIT(1); /* supportISO */
+		if (r[30])
+			rflags |= BIT(2); /* bProtected */
 		nvkv_put_u64(&e, (u16)i, 0x1011u, base);
 		nvkv_put_u64(&e, (u16)i, 0x1012u, limit);
 		nvkv_put_u64(&e, (u16)i, 0x1013u, rsvd);

@@ -3839,10 +3839,10 @@ scrub_done:
 		if (!desc->engine_type &&
 		    (desc->h_object & 0xfffff000u) == 0xbeef0000u)
 			WRITE_ONCE(svc_pub_wit_h, desc->h_object);
-	}
-	else
+	} else {
 		pr_warn_ratelimited("sema-svc: channel 0x%x dropped: channel table full (%d)\n",
 				    desc->h_object, SVC_MAX_CHANNELS);
+	}
 }
 
 /* P6b wave-1.5 hold state is defined with the forwarding section below. */
@@ -15764,10 +15764,19 @@ static bool svc_gl_window_rt_valid(const u8 *buf, u32 len, u32 start_off,
 			for (j = 0; j < 4u; j++) {
 				u32 base = 0x800u + j * 0x40u;
 
-				if (mm == base) { A[j] = v; seen[j] = true; }
-				else if (mm == base + 4u) { B[j] = v; seen[j] = true; }
-				else if (mm == base + 8u) { W[j] = v; seen[j] = true; }
-				else if (mm == base + 0xcu) { H[j] = v; seen[j] = true; }
+				if (mm == base) {
+					A[j] = v;
+					seen[j] = true;
+				} else if (mm == base + 4u) {
+					B[j] = v;
+					seen[j] = true;
+				} else if (mm == base + 8u) {
+					W[j] = v;
+					seen[j] = true;
+				} else if (mm == base + 0xcu) {
+					H[j] = v;
+					seen[j] = true;
+				}
 			}
 		}
 		o += span * 4u;
@@ -16665,10 +16674,19 @@ static void svc_gl_rt_note(const u8 *buf, u32 len, u64 h, u64 push)
 			for (j = 0; j < 4u; j++) {
 				u32 base = 0x800u + j * 0x40u;
 
-				if (mm == base) { A[j] = v; sa[j] = true; }
-				else if (mm == base + 4u) { B[j] = v; sb[j] = true; }
-				else if (mm == base + 8u) { W[j] = v; sw[j] = true; }
-				else if (mm == base + 0xcu) { H[j] = v; sh[j] = true; }
+				if (mm == base) {
+					A[j] = v;
+					sa[j] = true;
+				} else if (mm == base + 4u) {
+					B[j] = v;
+					sb[j] = true;
+				} else if (mm == base + 8u) {
+					W[j] = v;
+					sw[j] = true;
+				} else if (mm == base + 0xcu) {
+					H[j] = v;
+					sh[j] = true;
+				}
 			}
 		}
 		o += span * 4u;
@@ -19240,7 +19258,7 @@ static void svc_copy_audit_chunk(struct nv_vgpu_device *vgpu, u64 dst_va,
 		if (total >= SVC_COPY_AUDIT_MIN)			\
 			pr_err_ratelimited("vgsp: COPY-TRUNC va=0x%llx want=0x%llx done=0x%llx path=ce-soft-copy rc=%d\n",	\
 					   dst_orig, (u64)total, (u64)o, (rc_));	\
-		return (rc_);						\
+		return rc_;						\
 	} while (0)
 
 /*
@@ -28984,7 +29002,7 @@ static void svc_push_raw_dump(const u8 *buf, u32 len, u64 push_va,
 			h_object, push_va, len, svc_pushraw_n);
 	}
 	while (off + 4 <= len && gi < 160) {
-		u32 hdr, op, cnt, subch, addr, v[4] = {0,0,0,0}, k, n;
+		u32 hdr, op, cnt, subch, addr, v[4] = { 0, 0, 0, 0 }, k, n;
 
 		memcpy(&hdr, buf + off, 4);
 		op = (hdr >> 29) & 0x7;
@@ -56055,15 +56073,16 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 						pa = lpa;
 						ap = lap;
 						cand_anchored = true;
-					} else if ((serve = svc_gr_shadow_fill_serve(
-							    va, is_arg[w],
-							    cand_anchored,
-							    cand_content,
-							    launch_arg_content,
-							    svc_gr_cand.push_va,
-							    wins[w],
-							    &real_content)) !=
-						   SVC_GR_SHADOW_NONE) {
+					} else {
+						serve = svc_gr_shadow_fill_serve(
+							va, is_arg[w],
+							cand_anchored,
+							cand_content,
+							launch_arg_content,
+							svc_gr_cand.push_va,
+							wins[w],
+							&real_content);
+						if (serve != SVC_GR_SHADOW_NONE) {
 						/*
 						 * r632/r633: no resolver, no
 						 * landing - serve the page
@@ -56190,6 +56209,7 @@ static void svc_gr_data_fill(struct nv_vgpu_device *vgpu,
 						}
 						dropped_pages++;
 						break;
+						}
 					}
 				} else {
 					/* r633: the trusted resolver answered
@@ -63487,8 +63507,7 @@ static u32 svc_gr_ahead_push(struct nv_vgpu_device *vgpu, struct svc_channel *ch
 							}
 						}
 						ce_sem_have = 0;
-					}
-					else if (forward) {
+					} else if (forward) {
 						/*
 						 * r21: a de-tile whose low
 						 * staging destination is
@@ -64786,10 +64805,14 @@ static u32 svc_gr_util_sweep_n(struct nv_vgpu_device *vgpu,
 						    (u64)cnt * 4u <=
 						    (u64)rlen)
 							sp = 1u + cnt;
-						if (ad == 0x114u) m114++;
-						else if (ad == 0x118u) m118++;
-						else if (ad == 0x11cu) m11c++;
-						else if (ad == 0x120u) m120++;
+						if (ad == 0x114u)
+							m114++;
+						else if (ad == 0x118u)
+							m118++;
+						else if (ad == 0x11cu)
+							m11c++;
+						else if (ad == 0x120u)
+							m120++;
 						so += sp * 4u;
 					}
 					if (svc_sweep_cap_log < 32u) {

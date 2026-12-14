@@ -6,23 +6,23 @@
 
 /* Driver features */
 enum driver_feature {
-    DRV_FEAT_VGPU_VFIO,
-    DRV_FEAT_MIGRATION,
-    DRV_FEAT_SCHEDULING,
-    DRV_FEAT_NOTIFICATIONS,
-    DRV_FEAT_WPR,
+	DRV_FEAT_VGPU_VFIO,
+	DRV_FEAT_MIGRATION,
+	DRV_FEAT_SCHEDULING,
+	DRV_FEAT_NOTIFICATIONS,
+	DRV_FEAT_WPR,
 };
 
 /* Driver interface definition */
 struct driver_interface {
-    const char *version;
-    int major;
-    int minor;
-    bool has_vgpu_vfio;
-    bool has_migration;
-    bool has_scheduling;
-    bool has_notifications;
-    bool has_wpr;
+	const char *version;
+	int major;
+	int minor;
+	bool has_vgpu_vfio;
+	bool has_migration;
+	bool has_scheduling;
+	bool has_notifications;
+	bool has_wpr;
 };
 
 /* Version registry */

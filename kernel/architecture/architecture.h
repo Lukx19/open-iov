@@ -6,31 +6,31 @@
 
 /* BAR configuration */
 struct hw_bar_config {
-    u64 bar0;
-    u64 bar1;
-    u64 bar2;
-    u64 bar3;
+	u64 bar0;
+	u64 bar1;
+	u64 bar2;
+	u64 bar3;
 };
 
 /* Hardware architecture definition */
 struct hw_architecture {
-    const char *name;
-    u32 pci_vendor_id;
-    u32 *pci_device_ids;
-    int num_device_ids;
-    struct hw_bar_config bar_sizes;
-    u64 doorbell_offset;
-    u64 shared_mem_offset;
-    u32 shared_mem_size;
-    u64 msix_table_offset;
-    u64 msix_pba_offset;
-    u32 msix_vectors;
-    u32 max_vfs;
-    u64 vram_size;
-    u32 page_size;
-    bool supports_mig;
-    bool supports_sriov;
-    const char *gsp_version;
+	const char *name;
+	u32 pci_vendor_id;
+	u32 *pci_device_ids;
+	int num_device_ids;
+	struct hw_bar_config bar_sizes;
+	u64 doorbell_offset;
+	u64 shared_mem_offset;
+	u32 shared_mem_size;
+	u64 msix_table_offset;
+	u64 msix_pba_offset;
+	u32 msix_vectors;
+	u32 max_vfs;
+	u64 vram_size;
+	u32 page_size;
+	bool supports_mig;
+	bool supports_sriov;
+	const char *gsp_version;
 };
 
 /* Architecture registry */

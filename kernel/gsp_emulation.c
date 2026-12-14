@@ -48,24 +48,24 @@
 
 static inline u32 gsp_emu_read_doorbell(struct gsp_emu_context *ctx)
 {
-    return readl(ctx->doorbell_reg);
+	return readl(ctx->doorbell_reg);
 }
 
 static inline void gsp_emu_write_doorbell(struct gsp_emu_context *ctx, u32 val)
 {
-    writel(val, ctx->doorbell_reg);
+	writel(val, ctx->doorbell_reg);
 }
 
 static inline void gsp_emu_copy_request_from_shared(struct gsp_emu_context *ctx,
-                                                     struct gsp_rpc_msg *req)
+													 struct gsp_rpc_msg *req)
 {
-    memcpy(req, ctx->shared_mem_virt, sizeof(*req));
+	memcpy(req, ctx->shared_mem_virt, sizeof(*req));
 }
 
 static inline void gsp_emu_copy_response_to_shared(struct gsp_emu_context *ctx,
-                                                    struct gsp_rpc_response *rsp)
+													struct gsp_rpc_response *rsp)
 {
-    memcpy(ctx->shared_mem_virt + 0x80, rsp, sizeof(*rsp));
+	memcpy(ctx->shared_mem_virt + 0x80, rsp, sizeof(*rsp));
 }
 
 /* ============================================================
@@ -592,167 +592,167 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
  * ============================================================ */
 
 static int gsp_emu_dispatch_rpc(struct gsp_emu_context *ctx,
-                                 struct gsp_rpc_msg *req,
-                                 struct gsp_rpc_response *rsp)
+								 struct gsp_rpc_msg *req,
+								 struct gsp_rpc_response *rsp)
 {
-    int ret = 0;
-    ktime_t start = ktime_get();
+	int ret = 0;
+	ktime_t start = ktime_get();
 
-    memset(rsp, 0, sizeof(*rsp));
-    rsp->type = req->type;
-    rsp->seq_id = req->seq_id;
+	memset(rsp, 0, sizeof(*rsp));
+	rsp->type = req->type;
+	rsp->seq_id = req->seq_id;
 
-    switch (req->type) {
-    case GSP_RPC_ALLOC: {
-        struct gsp_alloc_req *areq = (struct gsp_alloc_req *)req->payload;
-        struct gsp_alloc_rsp arsp = {0};
-        u64 gpu_va = 0, handle = 0, actual_size = 0;
+	switch (req->type) {
+	case GSP_RPC_ALLOC: {
+		struct gsp_alloc_req *areq = (struct gsp_alloc_req *)req->payload;
+		struct gsp_alloc_rsp arsp = {0};
+		u64 gpu_va = 0, handle = 0, actual_size = 0;
 
-        ret = gsp_rpc_alloc(ctx->rpc_client,
-                            areq->size, areq->alignment, areq->mem_type,
-                            areq->flags, areq->addr_hint, areq->pid,
-                            &gpu_va, &handle, &actual_size);
-        if (!ret) {
-            arsp.gpu_va = gpu_va;
-            arsp.handle = handle;
-            arsp.size = actual_size;
-            memcpy(rsp->result, &arsp, sizeof(arsp));
-        }
-        break;
-    }
+		ret = gsp_rpc_alloc(ctx->rpc_client,
+							areq->size, areq->alignment, areq->mem_type,
+							areq->flags, areq->addr_hint, areq->pid,
+							&gpu_va, &handle, &actual_size);
+		if (!ret) {
+			arsp.gpu_va = gpu_va;
+			arsp.handle = handle;
+			arsp.size = actual_size;
+			memcpy(rsp->result, &arsp, sizeof(arsp));
+		}
+		break;
+	}
 
-    case GSP_RPC_FREE: {
-        u64 handle = req->payload[0];
-        ret = gsp_rpc_free(ctx->rpc_client, handle);
-        break;
-    }
+	case GSP_RPC_FREE: {
+		u64 handle = req->payload[0];
+		ret = gsp_rpc_free(ctx->rpc_client, handle);
+		break;
+	}
 
-    case GSP_RPC_MAP: {
-        struct gsp_map_req *mreq = (struct gsp_map_req *)req->payload;
-        struct gsp_map_rsp mrsp = {0};
-        u64 mapped_va = 0;
+	case GSP_RPC_MAP: {
+		struct gsp_map_req *mreq = (struct gsp_map_req *)req->payload;
+		struct gsp_map_rsp mrsp = {0};
+		u64 mapped_va = 0;
 
-        ret = gsp_rpc_map(ctx->rpc_client,
-                          mreq->handle, mreq->gpu_va, mreq->size,
-                          mreq->prot, mreq->flags, mreq->offset,
-                          &mapped_va);
-        if (!ret) {
-            mrsp.gpu_va = mapped_va;
-            memcpy(rsp->result, &mrsp, sizeof(mrsp));
-        }
-        break;
-    }
+		ret = gsp_rpc_map(ctx->rpc_client,
+						  mreq->handle, mreq->gpu_va, mreq->size,
+						  mreq->prot, mreq->flags, mreq->offset,
+						  &mapped_va);
+		if (!ret) {
+			mrsp.gpu_va = mapped_va;
+			memcpy(rsp->result, &mrsp, sizeof(mrsp));
+		}
+		break;
+	}
 
-    case GSP_RPC_UNMAP: {
-        u64 handle = req->payload[0];
-        u64 gpu_va = req->payload[1];
-        u64 size = req->payload[2];
-        ret = gsp_rpc_unmap(ctx->rpc_client, handle, gpu_va, size);
-        break;
-    }
+	case GSP_RPC_UNMAP: {
+		u64 handle = req->payload[0];
+		u64 gpu_va = req->payload[1];
+		u64 size = req->payload[2];
+		ret = gsp_rpc_unmap(ctx->rpc_client, handle, gpu_va, size);
+		break;
+	}
 
-    case GSP_RPC_PIN: {
-        struct gsp_pin_req *preq = (struct gsp_pin_req *)req->payload;
-        struct gsp_pin_rsp prsp = {0};
-        u64 dma_addr = 0;
-        u32 num_pages = 0;
+	case GSP_RPC_PIN: {
+		struct gsp_pin_req *preq = (struct gsp_pin_req *)req->payload;
+		struct gsp_pin_rsp prsp = {0};
+		u64 dma_addr = 0;
+		u32 num_pages = 0;
 
-        ret = gsp_rpc_pin(ctx->rpc_client,
-                          preq->handle, preq->offset, preq->size,
-                          preq->flags, &dma_addr, &num_pages);
-        if (!ret) {
-            prsp.dma_addr = dma_addr;
-            prsp.num_pages = num_pages;
-            memcpy(rsp->result, &prsp, sizeof(prsp));
-        }
-        break;
-    }
+		ret = gsp_rpc_pin(ctx->rpc_client,
+						  preq->handle, preq->offset, preq->size,
+						  preq->flags, &dma_addr, &num_pages);
+		if (!ret) {
+			prsp.dma_addr = dma_addr;
+			prsp.num_pages = num_pages;
+			memcpy(rsp->result, &prsp, sizeof(prsp));
+		}
+		break;
+	}
 
-    case GSP_RPC_UNPIN: {
-        u64 handle = req->payload[0];
-        u64 offset = req->payload[1];
-        u64 size = req->payload[2];
-        ret = gsp_rpc_unpin(ctx->rpc_client, handle, offset, size);
-        break;
-    }
+	case GSP_RPC_UNPIN: {
+		u64 handle = req->payload[0];
+		u64 offset = req->payload[1];
+		u64 size = req->payload[2];
+		ret = gsp_rpc_unpin(ctx->rpc_client, handle, offset, size);
+		break;
+	}
 
-    case GSP_RPC_SCHEDULE: {
-        struct gsp_sched_req *sreq = (struct gsp_sched_req *)req->payload;
-        ret = gsp_rpc_schedule(ctx->rpc_client,
-                               sreq->work_handle, sreq->callback, sreq->arg,
-                               sreq->priority, sreq->flags);
-        break;
-    }
+	case GSP_RPC_SCHEDULE: {
+		struct gsp_sched_req *sreq = (struct gsp_sched_req *)req->payload;
+		ret = gsp_rpc_schedule(ctx->rpc_client,
+							   sreq->work_handle, sreq->callback, sreq->arg,
+							   sreq->priority, sreq->flags);
+		break;
+	}
 
-    case GSP_RPC_YIELD: {
-        ret = gsp_rpc_yield(ctx->rpc_client);
-        break;
-    }
+	case GSP_RPC_YIELD: {
+		ret = gsp_rpc_yield(ctx->rpc_client);
+		break;
+	}
 
-    case GSP_RPC_NOTIFY: {
-        /* NOTIFY is handled via registration, not direct RPC */
-        nv_vgpu_info(ctx->vgpu, "NOTIFY RPC received (type=0x%x)", req->subcmd);
-        ret = 0;
-        break;
-    }
+	case GSP_RPC_NOTIFY: {
+		/* NOTIFY is handled via registration, not direct RPC */
+		nv_vgpu_info(ctx->vgpu, "NOTIFY RPC received (type=0x%x)", req->subcmd);
+		ret = 0;
+		break;
+	}
 
-    case GSP_RPC_BAR_TRAP: {
-        struct gsp_bar_trap_req *breq = (struct gsp_bar_trap_req *)req->payload;
-        struct gsp_bar_trap_rsp brsp = {0};
-        u64 ret_value = 0;
+	case GSP_RPC_BAR_TRAP: {
+		struct gsp_bar_trap_req *breq = (struct gsp_bar_trap_req *)req->payload;
+		struct gsp_bar_trap_rsp brsp = {0};
+		u64 ret_value = 0;
 
-        ret = gsp_rpc_bar_trap(ctx->rpc_client,
-                               breq->bar_addr, breq->access_type, breq->size,
-                               breq->value, breq->bar_num, &ret_value);
-        if (!ret) {
-            brsp.value = ret_value;
-            brsp.handled = 1;
-            memcpy(rsp->result, &brsp, sizeof(brsp));
-        }
-        break;
-    }
+		ret = gsp_rpc_bar_trap(ctx->rpc_client,
+							   breq->bar_addr, breq->access_type, breq->size,
+							   breq->value, breq->bar_num, &ret_value);
+		if (!ret) {
+			brsp.value = ret_value;
+			brsp.handled = 1;
+			memcpy(rsp->result, &brsp, sizeof(brsp));
+		}
+		break;
+	}
 
-    case GSP_RPC_MIGRATE: {
-        struct gsp_migrate_req *mreq = (struct gsp_migrate_req *)req->payload;
-        struct gsp_migrate_rsp mrsp = {0};
-        u64 checkpoint = 0;
+	case GSP_RPC_MIGRATE: {
+		struct gsp_migrate_req *mreq = (struct gsp_migrate_req *)req->payload;
+		struct gsp_migrate_rsp mrsp = {0};
+		u64 checkpoint = 0;
 
-        if (mreq->flags == GSP_MIGRATE_SUBCMD_SAVE) {
-            ret = gsp_rpc_migrate_save(ctx->rpc_client,
-                                       mreq->src_gpu_id, mreq->dst_gpu_id,
-                                       mreq->memory_bitmap, mreq->page_table_ptr,
-                                       &checkpoint);
-            if (!ret) {
-                mrsp.checkpoint = checkpoint;
-                memcpy(rsp->result, &mrsp, sizeof(mrsp));
-            }
-        } else if (mreq->flags == GSP_MIGRATE_SUBCMD_RESTORE) {
-            ret = gsp_rpc_migrate_restore(ctx->rpc_client,
-                                          mreq->src_gpu_id, mreq->dst_gpu_id,
-                                          mreq->memory_bitmap, mreq->page_table_ptr,
-                                          mreq->context);
-        }
-        break;
-    }
+		if (mreq->flags == GSP_MIGRATE_SUBCMD_SAVE) {
+			ret = gsp_rpc_migrate_save(ctx->rpc_client,
+									   mreq->src_gpu_id, mreq->dst_gpu_id,
+									   mreq->memory_bitmap, mreq->page_table_ptr,
+									   &checkpoint);
+			if (!ret) {
+				mrsp.checkpoint = checkpoint;
+				memcpy(rsp->result, &mrsp, sizeof(mrsp));
+			}
+		} else if (mreq->flags == GSP_MIGRATE_SUBCMD_RESTORE) {
+			ret = gsp_rpc_migrate_restore(ctx->rpc_client,
+										  mreq->src_gpu_id, mreq->dst_gpu_id,
+										  mreq->memory_bitmap, mreq->page_table_ptr,
+										  mreq->context);
+		}
+		break;
+	}
 
-    case GSP_RPC_DEBUG: {
-        nv_vgpu_info(ctx->vgpu, "DEBUG RPC received (seq=%u)", req->seq_id);
-        ret = 0;
-        break;
-    }
+	case GSP_RPC_DEBUG: {
+		nv_vgpu_info(ctx->vgpu, "DEBUG RPC received (seq=%u)", req->seq_id);
+		ret = 0;
+		break;
+	}
 
-    default:
-        nv_vgpu_warn(ctx->vgpu, "Unknown RPC type: 0x%x", req->type);
-        rsp->status = -ENOTSUPP;
-        ret = -ENOTSUPP;
-        break;
-    }
+	default:
+		nv_vgpu_warn(ctx->vgpu, "Unknown RPC type: 0x%x", req->type);
+		rsp->status = -ENOTSUPP;
+		ret = -ENOTSUPP;
+		break;
+	}
 
-    if (ret)
-        rsp->status = ret;
+	if (ret)
+		rsp->status = ret;
 
-    ctx->total_latency_ns += ktime_to_ns(ktime_sub(ktime_get(), start));
-    return ret;
+	ctx->total_latency_ns += ktime_to_ns(ktime_sub(ktime_get(), start));
+	return ret;
 }
 
 /* ============================================================
@@ -761,25 +761,25 @@ static int gsp_emu_dispatch_rpc(struct gsp_emu_context *ctx,
 
 void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id)
 {
-    struct eventfd_ctx *trigger = NULL;
+	struct eventfd_ctx *trigger = NULL;
 
-    /* Write to MSI-X PBA (BAR0+0x3000 on TU104, BAR0+0xba0000 on GB10B) */
-    if (ctx->bar0_vaddr) {
-        u32 pba_off = (ctx->vgpu && ctx->vgpu->is_gb10b) ? 0x00ba0000u :
-                      GSP_EMU_MSIX_PBA_OFFSET;
-        u32 *pba = (u32 *)(ctx->bar0_vaddr + pba_off);
-        writel(1, pba); /* Set pending bit for vector 0 */
-    }
+	/* Write to MSI-X PBA (BAR0+0x3000 on TU104, BAR0+0xba0000 on GB10B) */
+	if (ctx->bar0_vaddr) {
+		u32 pba_off = (ctx->vgpu && ctx->vgpu->is_gb10b) ? 0x00ba0000u :
+					  GSP_EMU_MSIX_PBA_OFFSET;
+		u32 *pba = (u32 *)(ctx->bar0_vaddr + pba_off);
+		writel(1, pba); /* Set pending bit for vector 0 */
+	}
 
-    /* Look up the vector-0 trigger LIVE: QEMU wires eventfds via
-     * VFIO_DEVICE_SET_IRQS after gsp_emu_init runs, so an init-time copy
-     * would be stale (NULL). */
-    if (ctx->vgpu)
-        trigger = ctx->vgpu->irqs[0].trigger;
+	/* Look up the vector-0 trigger LIVE: QEMU wires eventfds via
+	 * VFIO_DEVICE_SET_IRQS after gsp_emu_init runs, so an init-time copy
+	 * would be stale (NULL). */
+	if (ctx->vgpu)
+		trigger = ctx->vgpu->irqs[0].trigger;
 
-    /* Signal eventfd for VFIO interrupt delivery */
-    if (trigger)
-        eventfd_signal(trigger);
+	/* Signal eventfd for VFIO interrupt delivery */
+	if (trigger)
+		eventfd_signal(trigger);
 }
 
 /*
@@ -953,106 +953,106 @@ void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector)
  */
 static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 {
-    u64 now, val;
+	u64 now, val;
 
-    if (!ctx->bar0_vaddr)
-        return;
+	if (!ctx->bar0_vaddr)
+		return;
 
-    now = ktime_get_ns();
-    if (!ctx->ptimer_seeded) {
-        u32 lo = gsp_emu_shadow_read32(ctx, 0x9400);
-        u32 hi = gsp_emu_shadow_read32(ctx, 0x9410);
+	now = ktime_get_ns();
+	if (!ctx->ptimer_seeded) {
+		u32 lo = gsp_emu_shadow_read32(ctx, 0x9400);
+		u32 hi = gsp_emu_shadow_read32(ctx, 0x9410);
 
-        ctx->ptimer_base = ((u64)hi << 32) | lo;
-        ctx->ptimer_t0 = now;
-        ctx->ptimer_seeded = true;
-    }
+		ctx->ptimer_base = ((u64)hi << 32) | lo;
+		ctx->ptimer_t0 = now;
+		ctx->ptimer_seeded = true;
+	}
 
-    val = ctx->ptimer_base + (now - ctx->ptimer_t0);
-    gsp_emu_shadow_write32(ctx, 0x9400, (u32)val);
-    gsp_emu_shadow_write32(ctx, 0x9410, (u32)(val >> 32));
+	val = ctx->ptimer_base + (now - ctx->ptimer_t0);
+	gsp_emu_shadow_write32(ctx, 0x9400, (u32)val);
+	gsp_emu_shadow_write32(ctx, 0x9410, (u32)(val >> 32));
 }
 
 static int gsp_emu_thread_fn(void *data)
 {
-    struct gsp_emu_context *ctx = data;
-    struct gsp_rpc_msg req;
-    struct gsp_rpc_response rsp;
-    u32 doorbell_val;
-    int ret;
+	struct gsp_emu_context *ctx = data;
+	struct gsp_rpc_msg req;
+	struct gsp_rpc_response rsp;
+	u32 doorbell_val;
+	int ret;
 
-    nv_vgpu_info(ctx->vgpu, "GSP emulation thread started");
+	nv_vgpu_info(ctx->vgpu, "GSP emulation thread started");
 
-    while (!kthread_should_stop()) {
-        /* Keep the guest-visible GPU timer advancing (RM timed waits) */
-        gsp_emu_tick_ptimer(ctx);
+	while (!kthread_should_stop()) {
+		/* Keep the guest-visible GPU timer advancing (RM timed waits) */
+		gsp_emu_tick_ptimer(ctx);
 
-        /* Read doorbell (skip legacy PV doorbell on Blackwell and whenever the
-         * GSP-RM msgq is active, since 0x110c00 is NV_PGSP_QUEUE_HEAD(0) in MSGQ v2.0). */
-        doorbell_val = ((ctx->vgpu && vgsp_arch_is_blackwell(ctx->vgpu->arch)) ||
-                        (ctx->rm_emu && ctx->rm_emu->parsed)) ? 0 :
-                       gsp_emu_read_doorbell(ctx);
+		/* Read doorbell (skip legacy PV doorbell on Blackwell and whenever the
+		 * GSP-RM msgq is active, since 0x110c00 is NV_PGSP_QUEUE_HEAD(0) in MSGQ v2.0). */
+		doorbell_val = ((ctx->vgpu && vgsp_arch_is_blackwell(ctx->vgpu->arch)) ||
+						(ctx->rm_emu && ctx->rm_emu->parsed)) ? 0 :
+					   gsp_emu_read_doorbell(ctx);
 
-        /* Watch GSP falcon boot registers (physical GSP boot tracing) */
-        gsp_emu_poll_falcon_watch(ctx);
+		/* Watch GSP falcon boot registers (physical GSP boot tracing) */
+		gsp_emu_poll_falcon_watch(ctx);
 
-        /* Drive the guest's physical GSP boot to completion */
-        gsp_emu_poll_boot(ctx);
+		/* Drive the guest's physical GSP boot to completion */
+		gsp_emu_poll_boot(ctx);
 
-        /* GSP-RM msgq emulation (physical path: sysmem cmd/status queues) */
-        bool rm_handled = gsp_rm_emu_poll(ctx);
+		/* GSP-RM msgq emulation (physical path: sysmem cmd/status queues) */
+		bool rm_handled = gsp_rm_emu_poll(ctx);
 
-        if (doorbell_val != 0) {
-            /* ACK doorbell immediately */
-            gsp_emu_write_doorbell(ctx, 0);
+		if (doorbell_val != 0) {
+			/* ACK doorbell immediately */
+			gsp_emu_write_doorbell(ctx, 0);
 
-            /* Copy request from shared memory */
-            gsp_emu_copy_request_from_shared(ctx, &req);
+			/* Copy request from shared memory */
+			gsp_emu_copy_request_from_shared(ctx, &req);
 
-            /* Validate sequence ID */
-            if (req.seq_id == 0) {
-                nv_vgpu_warn(ctx->vgpu, "Invalid seq_id=0, ignoring RPC");
-                continue;
-            }
+			/* Validate sequence ID */
+			if (req.seq_id == 0) {
+				nv_vgpu_warn(ctx->vgpu, "Invalid seq_id=0, ignoring RPC");
+				continue;
+			}
 
-            /* Process RPC */
-            ret = gsp_emu_dispatch_rpc(ctx, &req, &rsp);
+			/* Process RPC */
+			ret = gsp_emu_dispatch_rpc(ctx, &req, &rsp);
 
-            /* Write response to shared memory */
-            gsp_emu_copy_response_to_shared(ctx, &rsp);
+			/* Write response to shared memory */
+			gsp_emu_copy_response_to_shared(ctx, &rsp);
 
-            /* Inject completion interrupt */
-            gsp_emu_inject_completion_interrupt(ctx, req.seq_id);
+			/* Inject completion interrupt */
+			gsp_emu_inject_completion_interrupt(ctx, req.seq_id);
 
-            if (ret)
-                ctx->failed_rpcs++;
-            else
-                ctx->processed_rpcs++;
-        } else {
-            /* Adaptive polling: busy-wait only while bursts are active, then sleep */
-            if (rm_handled) {
-                ctx->poll_count = 0;
-                ctx->gb10b_last_rm_ns = ktime_get_ns();
-            } else if (ctx->poll_count < GSP_EMU_POLL_BUSY_US) {
-                udelay(1);
-                ctx->poll_count++;
-            } else if (ctx->vgpu && vgsp_arch_is_blackwell(ctx->vgpu->arch)) {
-                if (ktime_get_ns() - ctx->gb10b_last_rm_ns < 50000000ULL)
-                    usleep_range(50, 150);
-                else
-                    usleep_range(500, 1000);
-            } else {
-                /* Use interruptible sleep so kthread_stop can wake us */
-                schedule_timeout_interruptible(usecs_to_jiffies(GSP_EMU_POLL_SLEEP_MAX_US));
-                ctx->poll_count = 0;
-            }
-        }
-    }
+			if (ret)
+				ctx->failed_rpcs++;
+			else
+				ctx->processed_rpcs++;
+		} else {
+			/* Adaptive polling: busy-wait only while bursts are active, then sleep */
+			if (rm_handled) {
+				ctx->poll_count = 0;
+				ctx->gb10b_last_rm_ns = ktime_get_ns();
+			} else if (ctx->poll_count < GSP_EMU_POLL_BUSY_US) {
+				udelay(1);
+				ctx->poll_count++;
+			} else if (ctx->vgpu && vgsp_arch_is_blackwell(ctx->vgpu->arch)) {
+				if (ktime_get_ns() - ctx->gb10b_last_rm_ns < 50000000ULL)
+					usleep_range(50, 150);
+				else
+					usleep_range(500, 1000);
+			} else {
+				/* Use interruptible sleep so kthread_stop can wake us */
+				schedule_timeout_interruptible(usecs_to_jiffies(GSP_EMU_POLL_SLEEP_MAX_US));
+				ctx->poll_count = 0;
+			}
+		}
+	}
 
-    nv_vgpu_info(ctx->vgpu, "GSP emulation thread stopped (processed=%llu, failed=%llu)",
-                 ctx->processed_rpcs, ctx->failed_rpcs);
-    complete(&ctx->thread_stopped);
-    return 0;
+	nv_vgpu_info(ctx->vgpu, "GSP emulation thread stopped (processed=%llu, failed=%llu)",
+				 ctx->processed_rpcs, ctx->failed_rpcs);
+	complete(&ctx->thread_stopped);
+	return 0;
 }
 
 /* ============================================================
@@ -1061,170 +1061,170 @@ static int gsp_emu_thread_fn(void *data)
 
 int gsp_emu_init(struct nv_vgpu_device *vgpu)
 {
-    struct nv_vgpu_bar_emul_ctx *bar_ctx;
-    struct gsp_emu_context *ctx;
-    int ret = 0;
+	struct nv_vgpu_bar_emul_ctx *bar_ctx;
+	struct gsp_emu_context *ctx;
+	int ret = 0;
 
-    nv_vgpu_info(vgpu, "Initializing GSP emulation engine");
+	nv_vgpu_info(vgpu, "Initializing GSP emulation engine");
 
-    ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-    if (!ctx)
-        return -ENOMEM;
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
 
-    ctx->vgpu = vgpu;
-    ctx->running = false;
-    ctx->initialized = false;
-    ctx->stopping = false;
-    init_completion(&ctx->thread_stopped);
-    spin_lock_init(&ctx->lock);
+	ctx->vgpu = vgpu;
+	ctx->running = false;
+	ctx->initialized = false;
+	ctx->stopping = false;
+	init_completion(&ctx->thread_stopped);
+	spin_lock_init(&ctx->lock);
 
-    /* Physical GSP boot emulation state. wpr2_addr_lo matches what the
-     * guest driver expects WPR2_ADDR_LO to read after FWSEC FRTS:
-     * frtsOffset = fbSize - reservedFromEnd. With fbSize = 512MB
-     * (LOCAL_MEMORY_RANGE / GSCI fb_length) and the 570.144 image's 2MB
-     * reservation, frtsOffset = 0x20000000 - 0x200000 = 0x1fe00000; the
-     * register's _VAL field (bits31:4) must equal frtsOffset >> 12 =
-     * 0x1fe00, so the raw register value is 0x1fe000. Kept in lockstep
-     * with GSCI fb_length/frtsOffset and NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE. */
-    ctx->boot_stage = 0;    /* GSP_BOOT_STAGE_IDLE */
-    ctx->flcn_kick_count = 0;
-    ctx->wpr2_addr_lo = (u32)(((nv_vgpu_fb_emul_size(vgpu) - 0x200000) >> 12) << 4);
+	/* Physical GSP boot emulation state. wpr2_addr_lo matches what the
+	 * guest driver expects WPR2_ADDR_LO to read after FWSEC FRTS:
+	 * frtsOffset = fbSize - reservedFromEnd. With fbSize = 512MB
+	 * (LOCAL_MEMORY_RANGE / GSCI fb_length) and the 570.144 image's 2MB
+	 * reservation, frtsOffset = 0x20000000 - 0x200000 = 0x1fe00000; the
+	 * register's _VAL field (bits31:4) must equal frtsOffset >> 12 =
+	 * 0x1fe00, so the raw register value is 0x1fe000. Kept in lockstep
+	 * with GSCI fb_length/frtsOffset and NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE. */
+	ctx->boot_stage = 0;    /* GSP_BOOT_STAGE_IDLE */
+	ctx->flcn_kick_count = 0;
+	ctx->wpr2_addr_lo = (u32)(((nv_vgpu_fb_emul_size(vgpu) - 0x200000) >> 12) << 4);
 
-    /* The guest's BAR0 is the emulation shadow (vzalloc'd by
-     * nv_vgpu_bar_emul_init, mapped to the guest via VFIO mmap) - NOT the
-     * host physical BAR0 (vgpu->bars[0].vaddr, which belongs to the real GPU
-     * and the host nvidia driver). All guest doorbell writes, RPC messages,
-     * MSI-X table writes and PBA reads land in the shadow, so the emulation
-     * engine must operate on the shadow exclusively. Polling the physical
-     * BAR0 would never see guest traffic and would corrupt host GPU state. */
-    bar_ctx = (struct nv_vgpu_bar_emul_ctx *)vgpu->bar_emul_ctx;
-    if (!bar_ctx || !bar_ctx->bar0_shadow) {
-        nv_vgpu_err(vgpu, "BAR0 emulation shadow not available");
-        ret = -ENODEV;
-        goto err_free_ctx;
-    }
+	/* The guest's BAR0 is the emulation shadow (vzalloc'd by
+	 * nv_vgpu_bar_emul_init, mapped to the guest via VFIO mmap) - NOT the
+	 * host physical BAR0 (vgpu->bars[0].vaddr, which belongs to the real GPU
+	 * and the host nvidia driver). All guest doorbell writes, RPC messages,
+	 * MSI-X table writes and PBA reads land in the shadow, so the emulation
+	 * engine must operate on the shadow exclusively. Polling the physical
+	 * BAR0 would never see guest traffic and would corrupt host GPU state. */
+	bar_ctx = (struct nv_vgpu_bar_emul_ctx *)vgpu->bar_emul_ctx;
+	if (!bar_ctx || !bar_ctx->bar0_shadow) {
+		nv_vgpu_err(vgpu, "BAR0 emulation shadow not available");
+		ret = -ENODEV;
+		goto err_free_ctx;
+	}
 
-    ctx->bar0_vaddr = (void __iomem *)bar_ctx->bar0_shadow;
-    ctx->bar0_size = bar_ctx->bar0_shadow_size;
+	ctx->bar0_vaddr = (void __iomem *)bar_ctx->bar0_shadow;
+	ctx->bar0_size = bar_ctx->bar0_shadow_size;
 
-    /* Doorbell register at BAR0+0x110C00 (guest-visible shadow) */
-    ctx->doorbell_reg = ctx->bar0_vaddr + GSP_EMU_DOORBELL_OFFSET;
+	/* Doorbell register at BAR0+0x110C00 (guest-visible shadow) */
+	ctx->doorbell_reg = ctx->bar0_vaddr + GSP_EMU_DOORBELL_OFFSET;
 
-    /* RPC shared memory at BAR0+0x1000. This ALIASES the guest-visible
-     * shadow - it is NOT a separate allocation. shared_mem_dma stays 0 to
-     * mark it as aliased so cleanup does not dma_free it. */
-    ctx->shared_mem_size = GSP_EMU_SHARED_MEM_SIZE;
-    ctx->shared_mem = ctx->bar0_vaddr + GSP_EMU_SHARED_MEM_OFFSET;
-    ctx->shared_mem_virt = (void *)ctx->shared_mem;
-    ctx->shared_mem_dma = 0;
+	/* RPC shared memory at BAR0+0x1000. This ALIASES the guest-visible
+	 * shadow - it is NOT a separate allocation. shared_mem_dma stays 0 to
+	 * mark it as aliased so cleanup does not dma_free it. */
+	ctx->shared_mem_size = GSP_EMU_SHARED_MEM_SIZE;
+	ctx->shared_mem = ctx->bar0_vaddr + GSP_EMU_SHARED_MEM_OFFSET;
+	ctx->shared_mem_virt = (void *)ctx->shared_mem;
+	ctx->shared_mem_dma = 0;
 
-    /* Initialize RPC client with the shadow BAR0 base and doorbell */
-    ctx->rpc_client = gsp_client_init_emulation(&vgpu->dev, ctx->bar0_vaddr, ctx->doorbell_reg);
-    if (IS_ERR(ctx->rpc_client)) {
-        ret = PTR_ERR(ctx->rpc_client);
-        nv_vgpu_err(vgpu, "Failed to init GSP RPC client: %d", ret);
-        goto err_free_ctx;
-    }
+	/* Initialize RPC client with the shadow BAR0 base and doorbell */
+	ctx->rpc_client = gsp_client_init_emulation(&vgpu->dev, ctx->bar0_vaddr, ctx->doorbell_reg);
+	if (IS_ERR(ctx->rpc_client)) {
+		ret = PTR_ERR(ctx->rpc_client);
+		nv_vgpu_err(vgpu, "Failed to init GSP RPC client: %d", ret);
+		goto err_free_ctx;
+	}
 
-    /* Enable emulation mode in RPC client */
-    gsp_rpc_emulation_set(true);
+	/* Enable emulation mode in RPC client */
+	gsp_rpc_emulation_set(true);
 
-    /* Initialize GSP-RM msgq emulation (physical path) */
-    ret = gsp_rm_emu_init(vgpu, ctx);
-    if (ret) {
-        nv_vgpu_err(vgpu, "Failed to init GSP-RM emulation: %d", ret);
-        goto err_fini_client;
-    }
+	/* Initialize GSP-RM msgq emulation (physical path) */
+	ret = gsp_rm_emu_init(vgpu, ctx);
+	if (ret) {
+		nv_vgpu_err(vgpu, "Failed to init GSP-RM emulation: %d", ret);
+		goto err_fini_client;
+	}
 
-    /* NOTE: MSI-X eventfd triggers are NOT copied here - QEMU wires them
-     * via VFIO_DEVICE_SET_IRQS later, so gsp_emu_inject_completion_interrupt
-     * looks them up live from vgpu->irqs[]. */
+	/* NOTE: MSI-X eventfd triggers are NOT copied here - QEMU wires them
+	 * via VFIO_DEVICE_SET_IRQS later, so gsp_emu_inject_completion_interrupt
+	 * looks them up live from vgpu->irqs[]. */
 
-    /* Start emulation thread */
-    ctx->thread = kthread_run(gsp_emu_thread_fn, ctx, "gsp_emu_%u", vgpu->vgpu_id);
-    if (IS_ERR(ctx->thread)) {
-        ret = PTR_ERR(ctx->thread);
-        nv_vgpu_err(vgpu, "Failed to start GSP emulation thread: %d", ret);
-        goto err_fini_client;
-    }
-    /* Hold a reference on the thread's task_struct so it stays valid
-     * even if the thread crashes (e.g. fortify_panic). Without this,
-     * cleanup could dereference a freed task_struct. */
-    get_task_struct(ctx->thread);
+	/* Start emulation thread */
+	ctx->thread = kthread_run(gsp_emu_thread_fn, ctx, "gsp_emu_%u", vgpu->vgpu_id);
+	if (IS_ERR(ctx->thread)) {
+		ret = PTR_ERR(ctx->thread);
+		nv_vgpu_err(vgpu, "Failed to start GSP emulation thread: %d", ret);
+		goto err_fini_client;
+	}
+	/* Hold a reference on the thread's task_struct so it stays valid
+	 * even if the thread crashes (e.g. fortify_panic). Without this,
+	 * cleanup could dereference a freed task_struct. */
+	get_task_struct(ctx->thread);
 
-    ctx->running = true;
-    ctx->initialized = true;
-    vgpu->gsp_comm_ctx = ctx; /* Reuse existing field for emulation context */
+	ctx->running = true;
+	ctx->initialized = true;
+	vgpu->gsp_comm_ctx = ctx; /* Reuse existing field for emulation context */
 
-    nv_vgpu_info(vgpu, "GSP emulation engine initialized successfully");
-    return 0;
+	nv_vgpu_info(vgpu, "GSP emulation engine initialized successfully");
+	return 0;
 
 err_fini_client:
-    gsp_client_fini(ctx->rpc_client);
+	gsp_client_fini(ctx->rpc_client);
 err_free_ctx:
-    /* shared_mem_virt aliases the BAR0 shadow (owned by bar_emulation),
-     * nothing to free here */
-    kfree(ctx);
-    return ret;
+	/* shared_mem_virt aliases the BAR0 shadow (owned by bar_emulation),
+	 * nothing to free here */
+	kfree(ctx);
+	return ret;
 }
 
 void gsp_emu_cleanup(struct nv_vgpu_device *vgpu)
 {
-    struct gsp_emu_context *ctx = vgpu->gsp_comm_ctx;
+	struct gsp_emu_context *ctx = vgpu->gsp_comm_ctx;
 
-    if (!ctx)
-        return;
+	if (!ctx)
+		return;
 
-    nv_vgpu_info(vgpu, "Cleaning up GSP emulation engine");
+	nv_vgpu_info(vgpu, "Cleaning up GSP emulation engine");
 
-    /* Stop emulation thread with timeout */
-    if (ctx->thread) {
-        ctx->stopping = true;
-        /* Only call kthread_stop() if the thread is still alive.
-         * If the thread crashed (e.g. fortify_panic), the kernel already
-         * killed it and kthread_stop() would hit a refcount saturation
-         * warning on the dead task_struct. */
-        if (pid_alive(ctx->thread)) {
-            kthread_stop(ctx->thread);
-            /* Wait for thread to actually stop with timeout (5 seconds) */
-            if (!wait_for_completion_timeout(&ctx->thread_stopped, msecs_to_jiffies(5000))) {
-                nv_vgpu_warn(vgpu, "GSP emulation thread did not stop in time, forcing cleanup");
-            }
-        } else {
-            nv_vgpu_warn(vgpu, "GSP emulation thread already dead (crashed), skipping kthread_stop");
-        }
-        put_task_struct(ctx->thread);
-        ctx->thread = NULL;
-    }
-    ctx->running = false;
+	/* Stop emulation thread with timeout */
+	if (ctx->thread) {
+		ctx->stopping = true;
+		/* Only call kthread_stop() if the thread is still alive.
+		 * If the thread crashed (e.g. fortify_panic), the kernel already
+		 * killed it and kthread_stop() would hit a refcount saturation
+		 * warning on the dead task_struct. */
+		if (pid_alive(ctx->thread)) {
+			kthread_stop(ctx->thread);
+			/* Wait for thread to actually stop with timeout (5 seconds) */
+			if (!wait_for_completion_timeout(&ctx->thread_stopped, msecs_to_jiffies(5000))) {
+				nv_vgpu_warn(vgpu, "GSP emulation thread did not stop in time, forcing cleanup");
+			}
+		} else {
+			nv_vgpu_warn(vgpu, "GSP emulation thread already dead (crashed), skipping kthread_stop");
+		}
+		put_task_struct(ctx->thread);
+		ctx->thread = NULL;
+	}
+	ctx->running = false;
 
-    /* Teardown GSP-RM msgq emulation */
-    gsp_rm_emu_fini(ctx);
+	/* Teardown GSP-RM msgq emulation */
+	gsp_rm_emu_fini(ctx);
 
-    /* Disable emulation mode */
-    gsp_rpc_emulation_set(false);
+	/* Disable emulation mode */
+	gsp_rpc_emulation_set(false);
 
-    /* Cleanup RPC client */
-    if (ctx->rpc_client) {
-        gsp_client_fini(ctx->rpc_client);
-        ctx->rpc_client = NULL;
-    }
+	/* Cleanup RPC client */
+	if (ctx->rpc_client) {
+		gsp_client_fini(ctx->rpc_client);
+		ctx->rpc_client = NULL;
+	}
 
-    /* Shared memory aliases the BAR0 shadow (owned by bar_emulation) -
-     * only free it if it was a standalone DMA allocation (dma != 0) */
-    if (ctx->shared_mem_virt && ctx->shared_mem_dma) {
-        dma_free_wc(&vgpu->pdev->dev, ctx->shared_mem_size,
-                    ctx->shared_mem_virt, ctx->shared_mem_dma);
-    }
-    ctx->shared_mem_virt = NULL;
+	/* Shared memory aliases the BAR0 shadow (owned by bar_emulation) -
+	 * only free it if it was a standalone DMA allocation (dma != 0) */
+	if (ctx->shared_mem_virt && ctx->shared_mem_dma) {
+		dma_free_wc(&vgpu->pdev->dev, ctx->shared_mem_size,
+					ctx->shared_mem_virt, ctx->shared_mem_dma);
+	}
+	ctx->shared_mem_virt = NULL;
 
-    /* BAR0 shadow is managed by nv_vgpu_bar_emul_init/cleanup */
-    ctx->bar0_vaddr = NULL;
+	/* BAR0 shadow is managed by nv_vgpu_bar_emul_init/cleanup */
+	ctx->bar0_vaddr = NULL;
 
-    vgpu->gsp_comm_ctx = NULL;
-    kfree(ctx);
+	vgpu->gsp_comm_ctx = NULL;
+	kfree(ctx);
 
-    nv_vgpu_info(vgpu, "GSP emulation engine cleaned up");
+	nv_vgpu_info(vgpu, "GSP emulation engine cleaned up");
 }
 
 /* ============================================================
@@ -1233,24 +1233,24 @@ void gsp_emu_cleanup(struct nv_vgpu_device *vgpu)
 
 int gsp_emu_process_rpc(struct gsp_emu_context *ctx)
 {
-    struct gsp_rpc_msg req;
-    struct gsp_rpc_response rsp;
-    int ret;
+	struct gsp_rpc_msg req;
+	struct gsp_rpc_response rsp;
+	int ret;
 
-    if (!ctx || !ctx->initialized)
-        return -ENODEV;
+	if (!ctx || !ctx->initialized)
+		return -ENODEV;
 
-    gsp_emu_copy_request_from_shared(ctx, &req);
+	gsp_emu_copy_request_from_shared(ctx, &req);
 
-    if (req.seq_id == 0)
-        return -EINVAL;
+	if (req.seq_id == 0)
+		return -EINVAL;
 
-    ret = gsp_emu_dispatch_rpc(ctx, &req, &rsp);
+	ret = gsp_emu_dispatch_rpc(ctx, &req, &rsp);
 
-    gsp_emu_copy_response_to_shared(ctx, &rsp);
-    gsp_emu_inject_completion_interrupt(ctx, req.seq_id);
+	gsp_emu_copy_response_to_shared(ctx, &rsp);
+	gsp_emu_inject_completion_interrupt(ctx, req.seq_id);
 
-    return ret;
+	return ret;
 }
 
 /* ============================================================
@@ -1258,17 +1258,17 @@ int gsp_emu_process_rpc(struct gsp_emu_context *ctx)
  * ============================================================ */
 
 void gsp_emu_get_stats(struct gsp_emu_context *ctx,
-                       u64 *processed, u64 *failed, u64 *total_latency_ns)
+					   u64 *processed, u64 *failed, u64 *total_latency_ns)
 {
-    if (!ctx)
-        return;
+	if (!ctx)
+		return;
 
-    if (processed)
-        *processed = ctx->processed_rpcs;
-    if (failed)
-        *failed = ctx->failed_rpcs;
-    if (total_latency_ns)
-        *total_latency_ns = ctx->total_latency_ns;
+	if (processed)
+	    *processed = ctx->processed_rpcs;
+	if (failed)
+	    *failed = ctx->failed_rpcs;
+	if (total_latency_ns)
+	    *total_latency_ns = ctx->total_latency_ns;
 }
 
 EXPORT_SYMBOL(gsp_emu_process_rpc);

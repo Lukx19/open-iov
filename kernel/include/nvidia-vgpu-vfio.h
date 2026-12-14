@@ -181,7 +181,7 @@ struct nv_vgpu_migration_state {
 struct nv_vgpu_device {
 	/* VFIO device for VFIO group - must be first for vfio_alloc_device */
 	struct vfio_device vfio_dev;
-	
+
 	struct mdev_device *mdev;
 	struct pci_dev *pdev;
 	struct device dev;
@@ -191,16 +191,16 @@ struct nv_vgpu_device {
 	u32 vgpu_id;
 	u32 gpu_instance_id;
 	u32 compute_instance_id;
-	
+
 	struct nv_vgpu_bar bars[NV_VGPU_MAX_REGIONS];
 	struct nv_vgpu_irq irqs[NV_VGPU_MAX_IRQS];
 	struct nv_vgpu_region regions[NV_VGPU_MAX_REGIONS];
-	
+
 	struct nv_vgpu_migration_state migration;
-	
+
 	struct work_struct init_work;
 	struct work_struct cleanup_work;
-	
+
 	void *gsp_comm_ctx;
 	void *bar_emul_ctx;
 	void *mm_ctx;
@@ -212,7 +212,7 @@ struct nv_vgpu_device {
 	u32 nonstall_vec_ce[20];
 	u32 nonstall_vec_ce_any;
 	void *irq_ctx;
-	
+
 	u64 fb_base;
 	u64 fb_size;
 	/* Emulated framebuffer/vidmem size for this mdev, from its type's
@@ -221,23 +221,23 @@ struct nv_vgpu_device {
 	 * LOCAL_MEMORY_RANGE, vidmem allocator, BAR shadow) must agree. */
 	u64 fb_emul_size;
 	u64 bar0_config_base;
-	
+
 	struct list_head list;
-	
+
 	bool dry_run;
 
 	/* PCI Config Space for VFIO mdev */
 	u8 pci_config[4096];
 	bool config_space_dirty;
 
- 	/* VFIO device open/close tracking */
- 	atomic_t vfio_dev_open_count;
- 	atomic_t vfio_closing;
- 	wait_queue_head_t vfio_dev_close_wait;
+	/* VFIO device open/close tracking */
+	atomic_t vfio_dev_open_count;
+	atomic_t vfio_closing;
+	wait_queue_head_t vfio_dev_close_wait;
 	struct rw_semaphore vfio_io_rwsem;
 
- 	/* VFIO device registration state */
- 	bool vfio_dev_registered;
+	/* VFIO device registration state */
+	bool vfio_dev_registered;
 
 	/* True when this mdev holds a reference on the physical backend
 	 * session (gsp_phys_backend_start() succeeded in init_work); the

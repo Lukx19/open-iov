@@ -121,21 +121,21 @@ int nv_vgpu_gsp_load_firmware(struct nv_vgpu_device *vgpu)
 			return ret;
 		}
 		release_firmware(NULL);
-		
+
 		ret = request_firmware(NULL, NV_VGPU_GSP_BOOTER_LOAD_FILE, &vgpu->pdev->dev);
 		if (ret) {
 			nv_vgpu_err(vgpu, "DRY-RUN: Firmware %s not found: %d", NV_VGPU_GSP_BOOTER_LOAD_FILE, ret);
 			return ret;
 		}
 		release_firmware(NULL);
-		
+
 		ret = request_firmware(NULL, NV_VGPU_GSP_GSP_FILE, &vgpu->pdev->dev);
 		if (ret) {
 			nv_vgpu_err(vgpu, "DRY-RUN: Firmware %s not found: %d", NV_VGPU_GSP_GSP_FILE, ret);
 			return ret;
 		}
 		release_firmware(NULL);
-		
+
 		nv_vgpu_info(vgpu, "DRY-RUN: All GSP firmware files present");
 		return 0;
 	}
@@ -563,79 +563,79 @@ int nv_vgpu_gsp_notify_bar_trap(struct nv_vgpu_device *vgpu, u64 offset, u32 siz
  * ============================================================ */
 
 int nv_vgpu_gsp_rpc_alloc(struct nv_vgpu_device *vgpu,
-                           u64 size, u64 alignment, u32 mem_type,
-                           u32 flags, u64 addr_hint, u32 pid,
-                           u64 *gpu_va, u64 *handle, u64 *actual_size)
+						   u64 size, u64 alignment, u32 mem_type,
+						   u32 flags, u64 addr_hint, u32 pid,
+						   u64 *gpu_va, u64 *handle, u64 *actual_size)
 {
-    return nv_vgpu_gsp_rpc_alloc_fw(vgpu, size, alignment, mem_type, flags, addr_hint, pid,
-                                     gpu_va, handle, actual_size);
+	return nv_vgpu_gsp_rpc_alloc_fw(vgpu, size, alignment, mem_type, flags, addr_hint, pid,
+									 gpu_va, handle, actual_size);
 }
 
 int nv_vgpu_gsp_rpc_free(struct nv_vgpu_device *vgpu, u64 handle)
 {
-    return nv_vgpu_gsp_rpc_free_fw(vgpu, handle);
+	return nv_vgpu_gsp_rpc_free_fw(vgpu, handle);
 }
 
 int nv_vgpu_gsp_rpc_map(struct nv_vgpu_device *vgpu,
-                         u64 handle, u64 gpu_va, u64 size,
-                         u32 prot, u32 flags, u64 offset,
-                         u64 *mapped_va)
+						 u64 handle, u64 gpu_va, u64 size,
+						 u32 prot, u32 flags, u64 offset,
+						 u64 *mapped_va)
 {
-    return nv_vgpu_gsp_rpc_map_fw(vgpu, handle, gpu_va, size, prot, flags, offset, mapped_va);
+	return nv_vgpu_gsp_rpc_map_fw(vgpu, handle, gpu_va, size, prot, flags, offset, mapped_va);
 }
 
 int nv_vgpu_gsp_rpc_unmap(struct nv_vgpu_device *vgpu,
-                           u64 handle, u64 gpu_va, u64 size)
+						   u64 handle, u64 gpu_va, u64 size)
 {
-    return nv_vgpu_gsp_rpc_unmap_fw(vgpu, handle, gpu_va, size);
+	return nv_vgpu_gsp_rpc_unmap_fw(vgpu, handle, gpu_va, size);
 }
 
 int nv_vgpu_gsp_rpc_pin(struct nv_vgpu_device *vgpu,
-                         u64 handle, u64 offset, u64 size,
-                         u32 flags, u64 *dma_addr, u32 *num_pages)
+						 u64 handle, u64 offset, u64 size,
+						 u32 flags, u64 *dma_addr, u32 *num_pages)
 {
-    return nv_vgpu_gsp_rpc_pin_fw(vgpu, handle, offset, size, flags, dma_addr, num_pages);
+	return nv_vgpu_gsp_rpc_pin_fw(vgpu, handle, offset, size, flags, dma_addr, num_pages);
 }
 
 int nv_vgpu_gsp_rpc_unpin(struct nv_vgpu_device *vgpu,
-                           u64 handle, u64 offset, u64 size)
+						   u64 handle, u64 offset, u64 size)
 {
-    return nv_vgpu_gsp_rpc_unpin_fw(vgpu, handle, offset, size);
+	return nv_vgpu_gsp_rpc_unpin_fw(vgpu, handle, offset, size);
 }
 
 int nv_vgpu_gsp_rpc_schedule(struct nv_vgpu_device *vgpu,
-                              u64 work_handle, u64 callback, u64 arg,
-                              u32 priority, u32 flags)
+							  u64 work_handle, u64 callback, u64 arg,
+							  u32 priority, u32 flags)
 {
-    return nv_vgpu_gsp_rpc_schedule_fw(vgpu, work_handle, callback, arg, priority, flags);
+	return nv_vgpu_gsp_rpc_schedule_fw(vgpu, work_handle, callback, arg, priority, flags);
 }
 
 int nv_vgpu_gsp_rpc_yield(struct nv_vgpu_device *vgpu)
 {
-    return nv_vgpu_gsp_rpc_yield_fw(vgpu);
+	return nv_vgpu_gsp_rpc_yield_fw(vgpu);
 }
 
 int nv_vgpu_gsp_rpc_bar_trap(struct nv_vgpu_device *vgpu,
-                              u64 bar_addr, u32 access_type, u32 size,
-                              u64 value, u32 bar_num, u64 *ret_value)
+							  u64 bar_addr, u32 access_type, u32 size,
+							  u64 value, u32 bar_num, u64 *ret_value)
 {
-    return nv_vgpu_gsp_rpc_bar_trap_fw(vgpu, bar_addr, access_type, size, value, bar_num, ret_value);
+	return nv_vgpu_gsp_rpc_bar_trap_fw(vgpu, bar_addr, access_type, size, value, bar_num, ret_value);
 }
 
 int nv_vgpu_gsp_rpc_migrate_save(struct nv_vgpu_device *vgpu,
-                                  u64 src_gpu_id, u64 dst_gpu_id,
-                                  u64 memory_bitmap, u64 page_table_ptr,
-                                  u64 *checkpoint)
+								  u64 src_gpu_id, u64 dst_gpu_id,
+								  u64 memory_bitmap, u64 page_table_ptr,
+								  u64 *checkpoint)
 {
-    return nv_vgpu_gsp_rpc_migrate_save_fw(vgpu, src_gpu_id, dst_gpu_id,
-                                            memory_bitmap, page_table_ptr, checkpoint);
+	return nv_vgpu_gsp_rpc_migrate_save_fw(vgpu, src_gpu_id, dst_gpu_id,
+											memory_bitmap, page_table_ptr, checkpoint);
 }
 
 int nv_vgpu_gsp_rpc_migrate_restore(struct nv_vgpu_device *vgpu,
-                                     u64 src_gpu_id, u64 dst_gpu_id,
-                                     u64 memory_bitmap, u64 page_table_ptr,
-                                     u64 checkpoint)
+									 u64 src_gpu_id, u64 dst_gpu_id,
+									 u64 memory_bitmap, u64 page_table_ptr,
+									 u64 checkpoint)
 {
-    return nv_vgpu_gsp_rpc_migrate_restore_fw(vgpu, src_gpu_id, dst_gpu_id,
-                                               memory_bitmap, page_table_ptr, checkpoint);
+	return nv_vgpu_gsp_rpc_migrate_restore_fw(vgpu, src_gpu_id, dst_gpu_id,
+											   memory_bitmap, page_table_ptr, checkpoint);
 }

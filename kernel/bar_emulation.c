@@ -98,12 +98,12 @@ static void nv_vgpu_msix_write_table(struct nv_vgpu_bar_emul_ctx *ctx,
 {
 	u32 entry_idx = offset / NV_VGPU_MSIX_ENTRY_SIZE;
 	u32 entry_offset = offset % NV_VGPU_MSIX_ENTRY_SIZE;
-	
+
 	if (entry_idx >= NV_VGPU_MSIX_TABLE_ENTRIES)
 		return;
-	
+
 	spin_lock(&ctx->msix_lock);
-	
+
 	switch (entry_offset) {
 	case 0x0:  /* Message Address Low */
 		ctx->msix_table[entry_idx].addr = (ctx->msix_table[entry_idx].addr & 0xFFFFFFFF00000000ULL) | val;
@@ -118,7 +118,7 @@ static void nv_vgpu_msix_write_table(struct nv_vgpu_bar_emul_ctx *ctx,
 		ctx->msix_table[entry_idx].vector_control = (u32)val;
 		break;
 	}
-	
+
 	spin_unlock(&ctx->msix_lock);
 }
 
@@ -128,12 +128,12 @@ static u64 nv_vgpu_msix_read_table(struct nv_vgpu_bar_emul_ctx *ctx,
 	u32 entry_idx = offset / NV_VGPU_MSIX_ENTRY_SIZE;
 	u32 entry_offset = offset % NV_VGPU_MSIX_ENTRY_SIZE;
 	u64 val = 0;
-	
+
 	if (entry_idx >= NV_VGPU_MSIX_TABLE_ENTRIES)
 		return 0;
-	
+
 	spin_lock(&ctx->msix_lock);
-	
+
 	switch (entry_offset) {
 	case 0x0:  /* Message Address Low */
 		val = ctx->msix_table[entry_idx].addr & 0xFFFFFFFF;
@@ -148,7 +148,7 @@ static u64 nv_vgpu_msix_read_table(struct nv_vgpu_bar_emul_ctx *ctx,
 		val = ctx->msix_table[entry_idx].vector_control;
 		break;
 	}
-	
+
 	spin_unlock(&ctx->msix_lock);
 	return val;
 }
@@ -165,10 +165,10 @@ static u64 nv_vgpu_msix_read_pba(struct nv_vgpu_bar_emul_ctx *ctx, u32 size)
 void nv_vgpu_msix_set_pending(struct nv_vgpu_device *vgpu, int vector)
 {
 	struct nv_vgpu_bar_emul_ctx *ctx = vgpu->bar_emul_ctx;
-	
+
 	if (!ctx || vector < 0 || vector >= NV_VGPU_MSIX_TABLE_ENTRIES)
 		return;
-	
+
 	spin_lock(&ctx->msix_lock);
 	ctx->msix_pba |= (1ULL << vector);
 	spin_unlock(&ctx->msix_lock);
@@ -177,10 +177,10 @@ void nv_vgpu_msix_set_pending(struct nv_vgpu_device *vgpu, int vector)
 void nv_vgpu_msix_clear_pending(struct nv_vgpu_device *vgpu, int vector)
 {
 	struct nv_vgpu_bar_emul_ctx *ctx = vgpu->bar_emul_ctx;
-	
+
 	if (!ctx || vector < 0 || vector >= NV_VGPU_MSIX_TABLE_ENTRIES)
 		return;
-	
+
 	spin_lock(&ctx->msix_lock);
 	ctx->msix_pba &= ~(1ULL << vector);
 	spin_unlock(&ctx->msix_lock);

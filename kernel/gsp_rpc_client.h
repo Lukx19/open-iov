@@ -65,76 +65,76 @@
  * RPC TYPE DEFINITIONS
  * ============================================================ */
 enum gsp_rpc_type {
-    GSP_RPC_ALLOC       = 0x01,
-    GSP_RPC_FREE        = 0x02,
-    GSP_RPC_MAP         = 0x03,
-    GSP_RPC_UNMAP       = 0x04,
-    GSP_RPC_PIN         = 0x05,
-    GSP_RPC_UNPIN       = 0x06,
-    GSP_RPC_SCHEDULE    = 0x07,
-    GSP_RPC_YIELD       = 0x08,
-    GSP_RPC_NOTIFY      = 0x09,
-    GSP_RPC_BAR_TRAP    = 0x0A,
-    GSP_RPC_MIGRATE     = 0x0B,
-    GSP_RPC_DEBUG       = 0xFF,
-    GSP_RPC_MAX_TYPE    = 0x10,  /* Must be > highest RPC type value */
+	GSP_RPC_ALLOC       = 0x01,
+	GSP_RPC_FREE        = 0x02,
+	GSP_RPC_MAP         = 0x03,
+	GSP_RPC_UNMAP       = 0x04,
+	GSP_RPC_PIN         = 0x05,
+	GSP_RPC_UNPIN       = 0x06,
+	GSP_RPC_SCHEDULE    = 0x07,
+	GSP_RPC_YIELD       = 0x08,
+	GSP_RPC_NOTIFY      = 0x09,
+	GSP_RPC_BAR_TRAP    = 0x0A,
+	GSP_RPC_MIGRATE     = 0x0B,
+	GSP_RPC_DEBUG       = 0xFF,
+	GSP_RPC_MAX_TYPE    = 0x10,  /* Must be > highest RPC type value */
 };
 
 /* ============================================================
  * ALLOC SUB-COMMANDS (Primary Dispatcher Jump Table Indices)
  * ============================================================ */
 enum gsp_alloc_subcmd {
-    GSP_ALLOC_SUBCMD_DEFAULT    = 0,
-    GSP_ALLOC_SUBCMD_TYPE1      = 1,
-    GSP_ALLOC_SUBCMD_TYPE2      = 3,
-    GSP_ALLOC_SUBCMD_TYPE3      = 4,
-    GSP_ALLOC_SUBCMD_TYPE4      = 5,
-    GSP_ALLOC_SUBCMD_TYPE5      = 8,
-    GSP_ALLOC_SUBCMD_TYPE6      = 10,
-    GSP_ALLOC_SUBCMD_TYPE7      = 12,
-    GSP_ALLOC_SUBCMD_TYPE8      = 17,
-    GSP_ALLOC_SUBCMD_TYPE9      = 19,
-    GSP_ALLOC_SUBCMD_TYPE10     = 20,
-    GSP_ALLOC_SUBCMD_TYPE11     = 21,
-    GSP_ALLOC_SUBCMD_TYPE12     = 22,
-    GSP_ALLOC_SUBCMD_TYPE13     = 23,
-    GSP_ALLOC_SUBCMD_TYPE14     = 24,
-    GSP_ALLOC_SUBCMD_TYPE15     = 25,
-    GSP_ALLOC_SUBCMD_TYPE16     = 26,
-    GSP_ALLOC_SUBCMD_TYPE17     = 27,
-    GSP_ALLOC_SUBCMD_TYPE18     = 28,
-    GSP_ALLOC_SUBCMD_TYPE19     = 29,
-    GSP_ALLOC_SUBCMD_TYPE20     = 30,
-    GSP_ALLOC_SUBCMD_TYPE21     = 31,
+	GSP_ALLOC_SUBCMD_DEFAULT    = 0,
+	GSP_ALLOC_SUBCMD_TYPE1      = 1,
+	GSP_ALLOC_SUBCMD_TYPE2      = 3,
+	GSP_ALLOC_SUBCMD_TYPE3      = 4,
+	GSP_ALLOC_SUBCMD_TYPE4      = 5,
+	GSP_ALLOC_SUBCMD_TYPE5      = 8,
+	GSP_ALLOC_SUBCMD_TYPE6      = 10,
+	GSP_ALLOC_SUBCMD_TYPE7      = 12,
+	GSP_ALLOC_SUBCMD_TYPE8      = 17,
+	GSP_ALLOC_SUBCMD_TYPE9      = 19,
+	GSP_ALLOC_SUBCMD_TYPE10     = 20,
+	GSP_ALLOC_SUBCMD_TYPE11     = 21,
+	GSP_ALLOC_SUBCMD_TYPE12     = 22,
+	GSP_ALLOC_SUBCMD_TYPE13     = 23,
+	GSP_ALLOC_SUBCMD_TYPE14     = 24,
+	GSP_ALLOC_SUBCMD_TYPE15     = 25,
+	GSP_ALLOC_SUBCMD_TYPE16     = 26,
+	GSP_ALLOC_SUBCMD_TYPE17     = 27,
+	GSP_ALLOC_SUBCMD_TYPE18     = 28,
+	GSP_ALLOC_SUBCMD_TYPE19     = 29,
+	GSP_ALLOC_SUBCMD_TYPE20     = 30,
+	GSP_ALLOC_SUBCMD_TYPE21     = 31,
 };
 
 /* ============================================================
  * MIGRATE SUB-COMMANDS
  * ============================================================ */
 enum gsp_migrate_subcmd {
-    GSP_MIGRATE_SUBCMD_SAVE     = 0x04,
-    GSP_MIGRATE_SUBCMD_RESTORE  = 0x05,
+	GSP_MIGRATE_SUBCMD_SAVE     = 0x04,
+	GSP_MIGRATE_SUBCMD_RESTORE  = 0x05,
 };
 
 /* ============================================================
  * PIN SUB-COMMANDS
  * ============================================================ */
 enum gsp_pin_subcmd {
-    GSP_PIN_SUBCMD_DEFAULT      = 0x05,
+	GSP_PIN_SUBCMD_DEFAULT      = 0x05,
 };
 
 /* ============================================================
  * SCHEDULE SUB-COMMANDS
  * ============================================================ */
 enum gsp_sched_subcmd {
-    GSP_SCHED_SUBCMD_DEFAULT    = 0x07,
+	GSP_SCHED_SUBCMD_DEFAULT    = 0x07,
 };
 
 /* ============================================================
  * BAR TRAP SUB-COMMANDS
  * ============================================================ */
 enum gsp_bar_trap_subcmd {
-    GSP_BAR_TRAP_SUBCMD_DEFAULT = 0x0A,
+	GSP_BAR_TRAP_SUBCMD_DEFAULT = 0x0A,
 };
 
 /* ============================================================
@@ -142,110 +142,110 @@ enum gsp_bar_trap_subcmd {
  * ============================================================ */
 
 struct gsp_rpc_msg {
-    __le32 type;
-    __le32 subcmd;
-    __le64 payload[6];
-    __le32 seq_id;
-    __le32 flags;
-    __le32 reserved[2];
+	__le32 type;
+	__le32 subcmd;
+	__le64 payload[6];
+	__le32 seq_id;
+	__le32 flags;
+	__le32 reserved[2];
 } __packed;
 
 struct gsp_rpc_response {
-    __le32 status;
-    __le32 type;
-    __le64 result[6];
-    __le32 seq_id;
+	__le32 status;
+	__le32 type;
+	__le64 result[6];
+	__le32 seq_id;
 } __packed;
 
 /* ALLOC request/response */
 struct gsp_alloc_req {
-    __le64 size;
-    __le64 alignment;
-    __le32 mem_type;
-    __le32 flags;
-    __le64 addr_hint;
-    __le32 pid;
-    __le32 reserved;
+	__le64 size;
+	__le64 alignment;
+	__le32 mem_type;
+	__le32 flags;
+	__le64 addr_hint;
+	__le32 pid;
+	__le32 reserved;
 } __packed;
 
 struct gsp_alloc_rsp {
-    __le64 gpu_va;
-    __le64 handle;
-    __le64 size;
+	__le64 gpu_va;
+	__le64 handle;
+	__le64 size;
 } __packed;
 
 /* MAP request/response */
 struct gsp_map_req {
-    __le64 handle;
-    __le64 gpu_va;
-    __le64 size;
-    __le32 prot;
-    __le32 flags;
-    __le64 offset;
-    __le32 reserved[2];
+	__le64 handle;
+	__le64 gpu_va;
+	__le64 size;
+	__le32 prot;
+	__le32 flags;
+	__le64 offset;
+	__le32 reserved[2];
 } __packed;
 
 struct gsp_map_rsp {
-    __le64 gpu_va;
+	__le64 gpu_va;
 } __packed;
 
 /* PIN/UNPIN request/response */
 struct gsp_pin_req {
-    __le64 handle;
-    __le64 offset;
-    __le64 size;
-    __le32 flags;
-    __le32 reserved[3];
+	__le64 handle;
+	__le64 offset;
+	__le64 size;
+	__le32 flags;
+	__le32 reserved[3];
 } __packed;
 
 struct gsp_pin_rsp {
-    __le64 dma_addr;
-    __le32 num_pages;
-    __le32 reserved;
+	__le64 dma_addr;
+	__le32 num_pages;
+	__le32 reserved;
 } __packed;
 
 /* SCHEDULE request */
 struct gsp_sched_req {
-    __le64 work_handle;
-    __le64 callback;
-    __le64 arg;
-    __le32 priority;
-    __le32 flags;
-    __le32 reserved[2];
+	__le64 work_handle;
+	__le64 callback;
+	__le64 arg;
+	__le32 priority;
+	__le32 flags;
+	__le32 reserved[2];
 } __packed;
 
 /* BAR TRAP request/response */
 struct gsp_bar_trap_req {
-    __le64 bar_addr;
-    __le32 access_type;
-    __le32 size;
-    __le64 value;
-    __le32 bar_num;
-    __le32 reserved;
+	__le64 bar_addr;
+	__le32 access_type;
+	__le32 size;
+	__le64 value;
+	__le32 bar_num;
+	__le32 reserved;
 } __packed;
 
 struct gsp_bar_trap_rsp {
-    __le64 value;
-    __le32 handled;
-    __le32 reserved;
+	__le64 value;
+	__le32 handled;
+	__le32 reserved;
 } __packed;
 
 /* MIGRATE request/response */
 struct gsp_migrate_req {
-    __le64 src_gpu_id;
-    __le64 dst_gpu_id;
-    __le64 memory_bitmap;
-    __le64 page_table_ptr;
-    __le32 state;
-    __le32 flags;
-    __le64 context;
-    __le32 reserved;
+	__le64 src_gpu_id;
+	__le64 dst_gpu_id;
+	__le64 memory_bitmap;
+	__le64 page_table_ptr;
+	__le32 state;
+	__le32 flags;
+	__le64 context;
+	__le32 reserved;
 } __packed;
 
 struct gsp_migrate_rsp {
-    __le32 status;
-    __le32 progress;
-    __le64 checkpoint;
+	__le32 status;
+	__le32 progress;
+	__le64 checkpoint;
 } __packed;
 
 /* ============================================================
@@ -264,48 +264,48 @@ struct gsp_client;
 
 /* Memory management */
 int gsp_rpc_alloc(struct gsp_client *client,
-                   u64 size, u64 alignment, u32 mem_type,
-                   u32 flags, u64 addr_hint, u32 pid,
-                   u64 *gpu_va, u64 *handle, u64 *actual_size);
+				   u64 size, u64 alignment, u32 mem_type,
+				   u32 flags, u64 addr_hint, u32 pid,
+				   u64 *gpu_va, u64 *handle, u64 *actual_size);
 
 int gsp_rpc_free(struct gsp_client *client, u64 handle);
 
 int gsp_rpc_map(struct gsp_client *client,
-                 u64 handle, u64 gpu_va, u64 size,
-                 u32 prot, u32 flags, u64 offset,
-                 u64 *mapped_va);
+				 u64 handle, u64 gpu_va, u64 size,
+				 u32 prot, u32 flags, u64 offset,
+				 u64 *mapped_va);
 
 int gsp_rpc_unmap(struct gsp_client *client, u64 handle, u64 gpu_va, u64 size);
 
 /* Page pinning */
 int gsp_rpc_pin(struct gsp_client *client,
-                 u64 handle, u64 offset, u64 size,
-                 u32 flags, u64 *dma_addr, u32 *num_pages);
+				 u64 handle, u64 offset, u64 size,
+				 u32 flags, u64 *dma_addr, u32 *num_pages);
 
 int gsp_rpc_unpin(struct gsp_client *client, u64 handle, u64 offset, u64 size);
 
 /* Scheduling */
 int gsp_rpc_schedule(struct gsp_client *client,
-                      u64 work_handle, u64 callback, u64 arg,
-                      u32 priority, u32 flags);
+					  u64 work_handle, u64 callback, u64 arg,
+					  u32 priority, u32 flags);
 
 int gsp_rpc_yield(struct gsp_client *client);
 
 /* BAR trap emulation */
 int gsp_rpc_bar_trap(struct gsp_client *client,
-                      u64 bar_addr, u32 access_type, u32 size,
-                      u64 value, u32 bar_num, u64 *ret_value);
+					  u64 bar_addr, u32 access_type, u32 size,
+					  u64 value, u32 bar_num, u64 *ret_value);
 
 /* Migration */
 int gsp_rpc_migrate_save(struct gsp_client *client,
-                          u64 src_gpu_id, u64 dst_gpu_id,
-                          u64 memory_bitmap, u64 page_table_ptr,
-                          u64 *checkpoint);
+						  u64 src_gpu_id, u64 dst_gpu_id,
+						  u64 memory_bitmap, u64 page_table_ptr,
+						  u64 *checkpoint);
 
 int gsp_rpc_migrate_restore(struct gsp_client *client,
-                             u64 src_gpu_id, u64 dst_gpu_id,
-                             u64 memory_bitmap, u64 page_table_ptr,
-                             u64 checkpoint);
+							 u64 src_gpu_id, u64 dst_gpu_id,
+							 u64 memory_bitmap, u64 page_table_ptr,
+							 u64 checkpoint);
 
 /* WPR Management */
 int gsp_wpr_write_mutex_acquire(struct gsp_client *client, u32 wpr_id);
@@ -319,27 +319,27 @@ bool gsp_rpc_emulation_is_enabled(void);
 
 /* Emulation implementations */
 int gsp_rpc_alloc_emul(struct gsp_client *client,
-                        u64 size, u64 alignment, u32 mem_type,
-                        u32 flags, u64 addr_hint, u32 pid,
-                        u64 *gpu_va, u64 *handle, u64 *actual_size);
+						u64 size, u64 alignment, u32 mem_type,
+						u32 flags, u64 addr_hint, u32 pid,
+						u64 *gpu_va, u64 *handle, u64 *actual_size);
 int gsp_rpc_free_emul(struct gsp_client *client, u64 handle);
 int gsp_rpc_map_emul(struct gsp_client *client,
-                      u64 handle, u64 gpu_va, u64 size,
-                      u32 prot, u32 flags, u64 offset,
-                      u64 *mapped_va);
+					  u64 handle, u64 gpu_va, u64 size,
+					  u32 prot, u32 flags, u64 offset,
+					  u64 *mapped_va);
 int gsp_rpc_unmap_emul(struct gsp_client *client, u64 handle, u64 gpu_va, u64 size);
 int gsp_rpc_pin_emul(struct gsp_client *client,
-                      u64 handle, u64 offset, u64 size,
-                      u32 flags, u64 *dma_addr, u32 *num_pages);
+					  u64 handle, u64 offset, u64 size,
+					  u32 flags, u64 *dma_addr, u32 *num_pages);
 int gsp_rpc_unpin_emul(struct gsp_client *client, u64 handle, u64 offset, u64 size);
 
 /* Notification */
 int gsp_rpc_notify_register(struct gsp_client *client,
-                             u32 type,
-                             void (*callback)(struct gsp_client *,
-                                              struct gsp_rpc_response *,
-                                              void *),
-                             void *ctx);
+							 u32 type,
+							 void (*callback)(struct gsp_client *,
+											  struct gsp_rpc_response *,
+											  void *),
+							 void *ctx);
 void gsp_rpc_notify_unregister(struct gsp_client *client, u32 type);
 void gsp_handle_notification(struct gsp_client *client, struct gsp_rpc_msg *msg);
 

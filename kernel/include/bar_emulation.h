@@ -21,13 +21,13 @@ struct nv_vgpu_bar_emul_ctx {
 	void *bar0_shadow;
 	size_t bar0_shadow_size;
 	spinlock_t shadow_lock;
-	
+
 	/* MSI-X emulation */
 	struct nv_vgpu_msix_entry msix_table[NV_VGPU_MSIX_TABLE_ENTRIES];
 	u64 msix_pba;  /* Pending Bit Array */
 	spinlock_t msix_lock;
 	bool msix_enabled;
-	
+
 	struct {
 		u32 offset;
 		u32 value;

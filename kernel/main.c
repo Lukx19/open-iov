@@ -106,7 +106,7 @@ struct nv_vgpu_type_info *nv_vgpu_find_type_info(const char *name);
 #define NV_VGPU_MAX_TYPES 32
 struct mdev_type *nv_vgpu_mdev_types[NV_VGPU_MAX_TYPES];
 struct nv_vgpu_type_info g_vgpu_type_infos[NV_VGPU_MAX_TYPES];
-int g_num_vgpu_types = 0;
+int g_num_vgpu_types;
 static DEFINE_MUTEX(g_vgpu_type_lock);
 
 /*
@@ -250,11 +250,11 @@ static const struct vfio_device_ops nv_vgpu_vfio_dev_ops = {
  * Symbols we provide to nvidia.ko
  * ============================================================ */
 
-static vgpu_vfio_ops_t *g_vgpu_vfio_ops = NULL;
+static vgpu_vfio_ops_t *g_vgpu_vfio_ops;
 static rm_vgpu_vfio_ops_t g_rm_vgpu_vfio_ops;
 
 /* mdev parent structure for our physical device */
-static struct mdev_parent *g_mdev_parent = NULL;
+static struct mdev_parent *g_mdev_parent;
 
 static bool gsp_phys_gpu_param;
 static bool gsp_phys_gr_forward_param;
@@ -272,8 +272,8 @@ static vgpu_vfio_ops_t nv_vgpu_vfio_ops = {
 
 /* RM ops implementation - callbacks from nvidia.ko */
 static NV_STATUS nv_vgpu_create_callback(struct pci_dev *pdev, const NvU8 *uuid,
-                                         NvU32 type_id, NvU16 *vgpu_id,
-                                         NvU32 *gpu_pci_id, NvU32 gpu_pci_bdf)
+										 NvU32 type_id, NvU16 *vgpu_id,
+										 NvU32 *gpu_pci_id, NvU32 gpu_pci_bdf)
 {
 	pr_info("vgsp: vgpu_create callback: type_id=%u\n", type_id);
 	if (vgpu_id)
@@ -290,7 +290,7 @@ static NV_STATUS nv_vgpu_delete_callback(const NvU8 *uuid, NvU16 vgpu_id)
 }
 
 static NV_STATUS nv_vgpu_bar_info_callback(struct pci_dev *pdev, const NvU8 *uuid,
-                                           NvU64 *size, NvU32 bar_index, void *vgpu_dev)
+										   NvU64 *size, NvU32 bar_index, void *vgpu_dev)
 {
 	pr_info("vgsp: vgpu_bar_info callback: bar_index=%u\n", bar_index);
 	if (size) {
@@ -374,14 +374,14 @@ static NV_STATUS nv_vgpu_get_instances_callback(struct pci_dev *pdev, NvU32 type
 }
 
 static void nv_vgpu_update_request_callback(const NvU8 *uuid, NvU64 *vgpu_dev,
-                                            NvU64 *vgpu_vm, VGPU_DEVICE_STATE device_state,
-                                            const char *params)
+											NvU64 *vgpu_vm, VGPU_DEVICE_STATE device_state,
+											const char *params)
 {
 	pr_info("vgsp: update_request callback: state=%u\n", device_state);
 }
 
 static NV_STATUS nv_vgpu_start_callback(const NvU8 *uuid, void *wait_queue, NvS32 *return_status,
-                                        NvU8 *vm_name, NvU32 qemu_pid)
+										NvU8 *vm_name, NvU32 qemu_pid)
 {
 	pr_info("vgsp: vgpu_start callback: qemu_pid=%u\n", qemu_pid);
 	if (return_status)
@@ -390,7 +390,7 @@ static NV_STATUS nv_vgpu_start_callback(const NvU8 *uuid, void *wait_queue, NvS3
 }
 
 static NV_STATUS nv_vgpu_sparse_mmap_callback(struct pci_dev *pdev, const NvU8 *uuid,
-                                              NvU64 **pages, NvU64 **offsets, NvU32 *count)
+											  NvU64 **pages, NvU64 **offsets, NvU32 *count)
 {
 	pr_info("vgsp: sparse_mmap callback\n");
 	if (count)
@@ -420,189 +420,189 @@ static void populate_rm_ops(void)
 
 int nv_vgpu_register_type_info(struct nv_vgpu_type_info *info)
 {
-    int i;
-    
-    mutex_lock(&g_vgpu_type_lock);
-    
-    /* Check if already registered */
-    for (i = 0; i < g_num_vgpu_types; i++) {
-        if (strcmp(g_vgpu_type_infos[i].name, info->name) == 0) {
-            /* Update existing */
-            g_vgpu_type_infos[i] = *info;
-            mutex_unlock(&g_vgpu_type_lock);
-            return 0;
-        }
-    }
-    
-    /* Add new */
-    if (g_num_vgpu_types >= NV_VGPU_MAX_TYPES) {
-        mutex_unlock(&g_vgpu_type_lock);
-        return -ENOSPC;
-    }
-    
-    g_vgpu_type_infos[g_num_vgpu_types] = *info;
-    g_num_vgpu_types++;
-    
-    mutex_unlock(&g_vgpu_type_lock);
-    
-    pr_info("vgsp: Registered vGPU type: name='%s', vdev=0x%llx, pdev=0x%llx, max_inst=%u\n",
-            info->name, info->vdev_id, info->pdev_id, info->max_instances);
-    return 0;
+	int i;
+
+	mutex_lock(&g_vgpu_type_lock);
+
+	/* Check if already registered */
+	for (i = 0; i < g_num_vgpu_types; i++) {
+		if (strcmp(g_vgpu_type_infos[i].name, info->name) == 0) {
+			/* Update existing */
+			g_vgpu_type_infos[i] = *info;
+			mutex_unlock(&g_vgpu_type_lock);
+			return 0;
+		}
+	}
+
+	/* Add new */
+	if (g_num_vgpu_types >= NV_VGPU_MAX_TYPES) {
+		mutex_unlock(&g_vgpu_type_lock);
+		return -ENOSPC;
+	}
+
+	g_vgpu_type_infos[g_num_vgpu_types] = *info;
+	g_num_vgpu_types++;
+
+	mutex_unlock(&g_vgpu_type_lock);
+
+	pr_info("vgsp: Registered vGPU type: name='%s', vdev=0x%llx, pdev=0x%llx, max_inst=%u\n",
+			info->name, info->vdev_id, info->pdev_id, info->max_instances);
+	return 0;
 }
 EXPORT_SYMBOL(nv_vgpu_register_type_info);
 
 struct nv_vgpu_type_info *nv_vgpu_find_type_info(const char *name)
 {
-    int i;
-    
-    mutex_lock(&g_vgpu_type_lock);
-    for (i = 0; i < g_num_vgpu_types; i++) {
-        if (strcmp(g_vgpu_type_infos[i].name, name) == 0) {
-            mutex_unlock(&g_vgpu_type_lock);
-            return &g_vgpu_type_infos[i];
-        }
-    }
-    mutex_unlock(&g_vgpu_type_lock);
-    return NULL;
+	int i;
+
+	mutex_lock(&g_vgpu_type_lock);
+	for (i = 0; i < g_num_vgpu_types; i++) {
+		if (strcmp(g_vgpu_type_infos[i].name, name) == 0) {
+			mutex_unlock(&g_vgpu_type_lock);
+			return &g_vgpu_type_infos[i];
+		}
+	}
+	mutex_unlock(&g_vgpu_type_lock);
+	return NULL;
 }
 EXPORT_SYMBOL(nv_vgpu_find_type_info);
 
 static struct pci_dev *nv_vgpu_find_parent_gpu(void)
 {
-    const char *bdf = gsp_phys_bdf_filter();
-    struct pci_dev *pdev = NULL;
+	const char *bdf = gsp_phys_bdf_filter();
+	struct pci_dev *pdev = NULL;
 
-    if (bdf) {
-        while ((pdev = pci_get_device(0x10de, PCI_ANY_ID, pdev)) != NULL) {
-            if (strcmp(pci_name(pdev), bdf) == 0)
-                return pdev;
-        }
-        pr_err("vgsp: gsp_phys_bdf=%s not found for mdev parent registration\n", bdf);
-        return NULL;
-    }
+	if (bdf) {
+		while ((pdev = pci_get_device(0x10de, PCI_ANY_ID, pdev)) != NULL) {
+			if (strcmp(pci_name(pdev), bdf) == 0)
+				return pdev;
+		}
+		pr_err("vgsp: gsp_phys_bdf=%s not found for mdev parent registration\n", bdf);
+		return NULL;
+	}
 
-    /* Prefer known validated GPUs first (TU104BM, GA102, GB10B, GB202), then any NVIDIA VGA/3D GPU */
-    pdev = pci_get_device(0x10de, 0x1ed3, NULL);
-    if (pdev)
-        return pdev;
-    pdev = pci_get_device(0x10de, 0x2204, NULL);
-    if (pdev)
-        return pdev;
-    pdev = pci_get_device(0x10de, 0x2e12, NULL);
-    if (pdev)
-        return pdev;
-    pdev = pci_get_device(0x10de, 0x2b85, NULL);
-    if (pdev)
-        return pdev;
-    while ((pdev = pci_get_device(0x10de, PCI_ANY_ID, pdev)) != NULL) {
-        u8 base_class = (pdev->class >> 16) & 0xff;
-        if (base_class == PCI_BASE_CLASS_DISPLAY)
-            return pdev;
-    }
-    return NULL;
+	/* Prefer known validated GPUs first (TU104BM, GA102, GB10B, GB202), then any NVIDIA VGA/3D GPU */
+	pdev = pci_get_device(0x10de, 0x1ed3, NULL);
+	if (pdev)
+		return pdev;
+	pdev = pci_get_device(0x10de, 0x2204, NULL);
+	if (pdev)
+		return pdev;
+	pdev = pci_get_device(0x10de, 0x2e12, NULL);
+	if (pdev)
+		return pdev;
+	pdev = pci_get_device(0x10de, 0x2b85, NULL);
+	if (pdev)
+		return pdev;
+	while ((pdev = pci_get_device(0x10de, PCI_ANY_ID, pdev)) != NULL) {
+		u8 base_class = (pdev->class >> 16) & 0xff;
+		if (base_class == PCI_BASE_CLASS_DISPLAY)
+			return pdev;
+	}
+	return NULL;
 }
 
 static void nv_vgpu_create_static_types(struct pci_dev *pdev)
 {
-    int i, registered = 0;
-    u32 host_id = pdev ? (((u32)pdev->vendor << 16) | (u32)pdev->device) : 0u;
-    static struct nv_vgpu_type_info static_types[] = {
-        { .name = "nvidia-vgpu-ampere", .description = "NVIDIA Ampere vGPU", .vdev_id = 0x10de2235, .pdev_id = 0x10de2235, .max_instances = 1, .vram_mb = 512 },
-        { .name = "nvidia-vgpu-hopper", .description = "NVIDIA Hopper vGPU", .vdev_id = 0x10de2331, .pdev_id = 0x10de2331, .max_instances = 1, .vram_mb = 512 },
-        { .name = "nvidia-vgpu-turing", .description = "NVIDIA Turing vGPU", .vdev_id = 0x10de1ed3, .pdev_id = 0x10de1ed3, .max_instances = 6, .vram_mb = 512 },
-        { .name = "nvidia-vgpu-turing-1g", .description = "NVIDIA Turing vGPU (1 GiB)", .vdev_id = 0x10de1ed3, .pdev_id = 0x10de1ed3, .max_instances = 6, .vram_mb = 1024 },
-        { .name = "nvidia-vgpu-turing-2g", .description = "NVIDIA Turing vGPU (2 GiB)", .vdev_id = 0x10de1ed3, .pdev_id = 0x10de1ed3, .max_instances = 3, .vram_mb = 2048 },
-        { .name = "nvidia-vgpu-turing-4g", .description = "NVIDIA Turing vGPU (4 GiB)", .vdev_id = 0x10de1ed3, .pdev_id = 0x10de1ed3, .max_instances = 1, .vram_mb = 4096 },
-        { .name = "nvidia-vgpu-ga102-2g", .description = "NVIDIA RTX 3090 Ampere vGPU (2 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 11, .vram_mb = 2048 },
-        { .name = "nvidia-vgpu-ga102-4g", .description = "NVIDIA RTX 3090 Ampere vGPU (4 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 5, .vram_mb = 4096 },
-        { .name = "nvidia-vgpu-ga102-8g", .description = "NVIDIA RTX 3090 Ampere vGPU (8 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 2, .vram_mb = 8192 },
-        { .name = "nvidia-vgpu-ga102-12g", .description = "NVIDIA RTX 3090 Ampere vGPU (12 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 1, .vram_mb = 12288 },
-        { .name = "nvidia-vgpu-ga102-20g", .description = "NVIDIA RTX 3090 Ampere vGPU (20 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 1, .vram_mb = 20480 },
-        { .name = "nvidia-vgpu-gb10-4g", .description = "NVIDIA GB10 Blackwell vGPU (4 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 16, .vram_mb = 4096 },
-        { .name = "nvidia-vgpu-gb10-8g", .description = "NVIDIA GB10 Blackwell vGPU (8 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 12, .vram_mb = 8192 },
-        { .name = "nvidia-vgpu-gb10-16g", .description = "NVIDIA GB10 Blackwell vGPU (16 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 6, .vram_mb = 16384 },
-        { .name = "nvidia-vgpu-gb10-128g", .description = "NVIDIA GB10 Blackwell vGPU (128 GiB Unified)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 1, .vram_mb = 114688 },
-        { .name = "nvidia-vgpu-gb202-4g", .description = "NVIDIA RTX 5090 Blackwell vGPU (4 GiB)", .vdev_id = 0x10de2b85, .pdev_id = 0x10de2b85, .max_instances = 7, .vram_mb = 4096 },
-        { .name = "nvidia-vgpu-gb202-8g", .description = "NVIDIA RTX 5090 Blackwell vGPU (8 GiB)", .vdev_id = 0x10de2b85, .pdev_id = 0x10de2b85, .max_instances = 3, .vram_mb = 8192 },
-        { .name = "nvidia-vgpu-gb202-16g", .description = "NVIDIA RTX 5090 Blackwell vGPU (16 GiB)", .vdev_id = 0x10de2b85, .pdev_id = 0x10de2b85, .max_instances = 1, .vram_mb = 16384 },
-        { .name = "nvidia-vgpu-gb202-28g", .description = "NVIDIA RTX 5090 Blackwell vGPU (28 GiB)", .vdev_id = 0x10de2b85, .pdev_id = 0x10de2b85, .max_instances = 1, .vram_mb = 28672 },
-        { .name = "nvidia-vgpu-pascal", .description = "NVIDIA Pascal vGPU", .vdev_id = 0x10de1db1, .pdev_id = 0x10de1db1, .max_instances = 1, .vram_mb = 512 },
-    };
+	int i, registered = 0;
+	u32 host_id = pdev ? (((u32)pdev->vendor << 16) | (u32)pdev->device) : 0u;
+	static struct nv_vgpu_type_info static_types[] = {
+		{ .name = "nvidia-vgpu-ampere", .description = "NVIDIA Ampere vGPU", .vdev_id = 0x10de2235, .pdev_id = 0x10de2235, .max_instances = 1, .vram_mb = 512 },
+		{ .name = "nvidia-vgpu-hopper", .description = "NVIDIA Hopper vGPU", .vdev_id = 0x10de2331, .pdev_id = 0x10de2331, .max_instances = 1, .vram_mb = 512 },
+		{ .name = "nvidia-vgpu-turing", .description = "NVIDIA Turing vGPU", .vdev_id = 0x10de1ed3, .pdev_id = 0x10de1ed3, .max_instances = 6, .vram_mb = 512 },
+		{ .name = "nvidia-vgpu-turing-1g", .description = "NVIDIA Turing vGPU (1 GiB)", .vdev_id = 0x10de1ed3, .pdev_id = 0x10de1ed3, .max_instances = 6, .vram_mb = 1024 },
+		{ .name = "nvidia-vgpu-turing-2g", .description = "NVIDIA Turing vGPU (2 GiB)", .vdev_id = 0x10de1ed3, .pdev_id = 0x10de1ed3, .max_instances = 3, .vram_mb = 2048 },
+		{ .name = "nvidia-vgpu-turing-4g", .description = "NVIDIA Turing vGPU (4 GiB)", .vdev_id = 0x10de1ed3, .pdev_id = 0x10de1ed3, .max_instances = 1, .vram_mb = 4096 },
+		{ .name = "nvidia-vgpu-ga102-2g", .description = "NVIDIA RTX 3090 Ampere vGPU (2 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 11, .vram_mb = 2048 },
+		{ .name = "nvidia-vgpu-ga102-4g", .description = "NVIDIA RTX 3090 Ampere vGPU (4 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 5, .vram_mb = 4096 },
+		{ .name = "nvidia-vgpu-ga102-8g", .description = "NVIDIA RTX 3090 Ampere vGPU (8 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 2, .vram_mb = 8192 },
+		{ .name = "nvidia-vgpu-ga102-12g", .description = "NVIDIA RTX 3090 Ampere vGPU (12 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 1, .vram_mb = 12288 },
+		{ .name = "nvidia-vgpu-ga102-20g", .description = "NVIDIA RTX 3090 Ampere vGPU (20 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 1, .vram_mb = 20480 },
+		{ .name = "nvidia-vgpu-gb10-4g", .description = "NVIDIA GB10 Blackwell vGPU (4 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 16, .vram_mb = 4096 },
+		{ .name = "nvidia-vgpu-gb10-8g", .description = "NVIDIA GB10 Blackwell vGPU (8 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 12, .vram_mb = 8192 },
+		{ .name = "nvidia-vgpu-gb10-16g", .description = "NVIDIA GB10 Blackwell vGPU (16 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 6, .vram_mb = 16384 },
+		{ .name = "nvidia-vgpu-gb10-128g", .description = "NVIDIA GB10 Blackwell vGPU (128 GiB Unified)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 1, .vram_mb = 114688 },
+		{ .name = "nvidia-vgpu-gb202-4g", .description = "NVIDIA RTX 5090 Blackwell vGPU (4 GiB)", .vdev_id = 0x10de2b85, .pdev_id = 0x10de2b85, .max_instances = 7, .vram_mb = 4096 },
+		{ .name = "nvidia-vgpu-gb202-8g", .description = "NVIDIA RTX 5090 Blackwell vGPU (8 GiB)", .vdev_id = 0x10de2b85, .pdev_id = 0x10de2b85, .max_instances = 3, .vram_mb = 8192 },
+		{ .name = "nvidia-vgpu-gb202-16g", .description = "NVIDIA RTX 5090 Blackwell vGPU (16 GiB)", .vdev_id = 0x10de2b85, .pdev_id = 0x10de2b85, .max_instances = 1, .vram_mb = 16384 },
+		{ .name = "nvidia-vgpu-gb202-28g", .description = "NVIDIA RTX 5090 Blackwell vGPU (28 GiB)", .vdev_id = 0x10de2b85, .pdev_id = 0x10de2b85, .max_instances = 1, .vram_mb = 28672 },
+		{ .name = "nvidia-vgpu-pascal", .description = "NVIDIA Pascal vGPU", .vdev_id = 0x10de1db1, .pdev_id = 0x10de1db1, .max_instances = 1, .vram_mb = 512 },
+	};
 
-    /* Filter to only mdev profiles matching the claimed/parent host GPU. */
-    if (host_id) {
-        for (i = 0; i < (int)ARRAY_SIZE(static_types); i++) {
-            if (static_types[i].pdev_id == host_id) {
-                nv_vgpu_register_type_info(&static_types[i]);
-                registered++;
-            }
-        }
-    }
-    if (!registered) {
-        /* Fallback for unlisted NVIDIA PCI IDs: match by detected architecture. */
-        enum vgsp_gpu_arch arch = pdev ? vgsp_arch_from_pci_dev(pdev->device) : VGSP_ARCH_TU104;
-        u32 arch_id = 0x10de1ed3u;
+	/* Filter to only mdev profiles matching the claimed/parent host GPU. */
+	if (host_id) {
+		for (i = 0; i < (int)ARRAY_SIZE(static_types); i++) {
+			if (static_types[i].pdev_id == host_id) {
+				nv_vgpu_register_type_info(&static_types[i]);
+				registered++;
+			}
+		}
+	}
+	if (!registered) {
+		/* Fallback for unlisted NVIDIA PCI IDs: match by detected architecture. */
+		enum vgsp_gpu_arch arch = pdev ? vgsp_arch_from_pci_dev(pdev->device) : VGSP_ARCH_TU104;
+		u32 arch_id = 0x10de1ed3u;
 
-        if (arch == VGSP_ARCH_GA102)
-            arch_id = 0x10de2204u;
-        else if (arch == VGSP_ARCH_GB10B)
-            arch_id = 0x10de2e12u;
-        else if (arch == VGSP_ARCH_GB202)
-            arch_id = 0x10de2b85u;
-        for (i = 0; i < (int)ARRAY_SIZE(static_types); i++) {
-            if (static_types[i].pdev_id == arch_id) {
-                nv_vgpu_register_type_info(&static_types[i]);
-                registered++;
-            }
-        }
-    }
-    pr_info("vgsp: registered %d host-matching mdev type(s) for GPU 0x%08x\n",
-            registered, host_id);
+		if (arch == VGSP_ARCH_GA102)
+			arch_id = 0x10de2204u;
+		else if (arch == VGSP_ARCH_GB10B)
+			arch_id = 0x10de2e12u;
+		else if (arch == VGSP_ARCH_GB202)
+			arch_id = 0x10de2b85u;
+		for (i = 0; i < (int)ARRAY_SIZE(static_types); i++) {
+			if (static_types[i].pdev_id == arch_id) {
+				nv_vgpu_register_type_info(&static_types[i]);
+				registered++;
+			}
+		}
+	}
+	pr_info("vgsp: registered %d host-matching mdev type(s) for GPU 0x%08x\n",
+			registered, host_id);
 }
 
 int nv_vgpu_create_mdev_types(void)
 {
-    int i, ret;
-    
-    for (i = 0; i < g_num_vgpu_types; i++) {
-        nv_vgpu_mdev_types[i] = kzalloc(sizeof(struct mdev_type), GFP_KERNEL);
-        if (!nv_vgpu_mdev_types[i]) {
-            ret = -ENOMEM;
-            goto err_types;
-        }
-        nv_vgpu_mdev_types[i]->sysfs_name = kstrdup(g_vgpu_type_infos[i].name, GFP_KERNEL);
-        nv_vgpu_mdev_types[i]->pretty_name = kstrdup(g_vgpu_type_infos[i].description[0] ? g_vgpu_type_infos[i].description : g_vgpu_type_infos[i].name, GFP_KERNEL);
-        if (!nv_vgpu_mdev_types[i]->sysfs_name || !nv_vgpu_mdev_types[i]->pretty_name) {
-            ret = -ENOMEM;
-            goto err_types;
-        }
-    }
-    
-    return 0;
-    
+	int i, ret;
+
+	for (i = 0; i < g_num_vgpu_types; i++) {
+		nv_vgpu_mdev_types[i] = kzalloc(sizeof(struct mdev_type), GFP_KERNEL);
+		if (!nv_vgpu_mdev_types[i]) {
+			ret = -ENOMEM;
+			goto err_types;
+		}
+		nv_vgpu_mdev_types[i]->sysfs_name = kstrdup(g_vgpu_type_infos[i].name, GFP_KERNEL);
+		nv_vgpu_mdev_types[i]->pretty_name = kstrdup(g_vgpu_type_infos[i].description[0] ? g_vgpu_type_infos[i].description : g_vgpu_type_infos[i].name, GFP_KERNEL);
+		if (!nv_vgpu_mdev_types[i]->sysfs_name || !nv_vgpu_mdev_types[i]->pretty_name) {
+			ret = -ENOMEM;
+			goto err_types;
+		}
+	}
+
+	return 0;
+
 err_types:
-    for (i = 0; i < g_num_vgpu_types; i++) {
-        kfree(nv_vgpu_mdev_types[i]->sysfs_name);
-        kfree(nv_vgpu_mdev_types[i]->pretty_name);
-        kfree(nv_vgpu_mdev_types[i]);
-        nv_vgpu_mdev_types[i] = NULL;
-    }
-    return ret;
+	for (i = 0; i < g_num_vgpu_types; i++) {
+		kfree(nv_vgpu_mdev_types[i]->sysfs_name);
+		kfree(nv_vgpu_mdev_types[i]->pretty_name);
+		kfree(nv_vgpu_mdev_types[i]);
+		nv_vgpu_mdev_types[i] = NULL;
+	}
+	return ret;
 }
 EXPORT_SYMBOL(nv_vgpu_create_mdev_types);
 
 void nv_vgpu_free_type_info(void)
 {
-    int i;
-    for (i = 0; i < g_num_vgpu_types; i++) {
-        if (!nv_vgpu_mdev_types[i])
-            continue;
-        kfree(nv_vgpu_mdev_types[i]->sysfs_name);
-        kfree(nv_vgpu_mdev_types[i]->pretty_name);
-        kfree(nv_vgpu_mdev_types[i]);
-        nv_vgpu_mdev_types[i] = NULL;
-    }
-    g_num_vgpu_types = 0;
+	int i;
+	for (i = 0; i < g_num_vgpu_types; i++) {
+		if (!nv_vgpu_mdev_types[i])
+			continue;
+		kfree(nv_vgpu_mdev_types[i]->sysfs_name);
+		kfree(nv_vgpu_mdev_types[i]->pretty_name);
+		kfree(nv_vgpu_mdev_types[i]);
+		nv_vgpu_mdev_types[i] = NULL;
+	}
+	g_num_vgpu_types = 0;
 }
 EXPORT_SYMBOL(nv_vgpu_free_type_info);
 
@@ -611,7 +611,7 @@ NV_STATUS nvidia_vgpu_vfio_get_ops(rm_vgpu_vfio_ops_t *ops)
 {
 	if (!ops)
 		return NV_ERR_INVALID_ARGUMENT;
-	
+
 	populate_rm_ops();
 	memcpy(ops, &g_rm_vgpu_vfio_ops, sizeof(rm_vgpu_vfio_ops_t));
 	pr_info("vgsp: get_ops provided RM ops\n");
@@ -624,7 +624,7 @@ NV_STATUS nvidia_vgpu_vfio_set_ops(vgpu_vfio_ops_t *ops)
 {
 	if (!ops)
 		return NV_ERR_INVALID_ARGUMENT;
-	
+
 	g_vgpu_vfio_ops = ops;
 	pr_info("vgsp: set_ops received VFIO ops\n");
 	return NV_OK;
@@ -722,8 +722,8 @@ static int nv_vgpu_mdev_create(struct mdev_device *mdev)
 	if (IS_ERR(vgpu))
 		return PTR_ERR(vgpu);
 
- 	vgpu->mdev = mdev;
- 	vgpu->state = NV_VGPU_STATE_UNINITIALIZED;
+	vgpu->mdev = mdev;
+	vgpu->state = NV_VGPU_STATE_UNINITIALIZED;
 	/*
 	 * Bind the emulated FB size to this mdev's type (the type's vram_mb;
 	 * 0/absent keeps the 512 MiB default). sysfs_name is the registered
@@ -743,12 +743,12 @@ static int nv_vgpu_mdev_create(struct mdev_device *mdev)
 			tname ? tname : "(none)",
 			(unsigned long long)(vgpu->fb_emul_size >> 20));
 	}
- 	mutex_init(&vgpu->lock);
- 	INIT_WORK(&vgpu->init_work, nv_vgpu_device_init_work);
- 	INIT_WORK(&vgpu->cleanup_work, nv_vgpu_device_cleanup_work);
+	mutex_init(&vgpu->lock);
+	INIT_WORK(&vgpu->init_work, nv_vgpu_device_init_work);
+	INIT_WORK(&vgpu->cleanup_work, nv_vgpu_device_cleanup_work);
 
- 	/* Initialize VFIO device registration state */
- 	vgpu->vfio_dev_registered = false;
+	/* Initialize VFIO device registration state */
+	vgpu->vfio_dev_registered = false;
 
 	/* No physical backend reference until init_work starts one */
 	vgpu->phys_backend_ref = false;
@@ -761,9 +761,9 @@ static int nv_vgpu_mdev_create(struct mdev_device *mdev)
 			vgpu->nonstall_vec_ce[ci] = U32_MAX;
 	}
 
- 	/* Initialize VFIO device open/close tracking */
- 	atomic_set(&vgpu->vfio_dev_open_count, 0);
- 	init_waitqueue_head(&vgpu->vfio_dev_close_wait);
+	/* Initialize VFIO device open/close tracking */
+	atomic_set(&vgpu->vfio_dev_open_count, 0);
+	init_waitqueue_head(&vgpu->vfio_dev_close_wait);
 	init_rwsem(&vgpu->vfio_io_rwsem);
 
 /* Set drvdata so we can retrieve it in remove */
@@ -827,15 +827,15 @@ vgpu->pdev = pci_dev_get(pdev);
 	return 0;
 
  err_list_del:
- 	mutex_lock(&nv_vgpu_driver.lock);
- 	list_del(&vgpu->list);
- 	nv_vgpu_driver.device_count--;
- 	mutex_unlock(&nv_vgpu_driver.lock);
+	mutex_lock(&nv_vgpu_driver.lock);
+	list_del(&vgpu->list);
+	nv_vgpu_driver.device_count--;
+	mutex_unlock(&nv_vgpu_driver.lock);
  err_put:
- 	pci_dev_put(vgpu->pdev);
+	pci_dev_put(vgpu->pdev);
  err_put_vdev:
- 	vfio_put_device(&vgpu->vfio_dev);
- 	return ret;
+	vfio_put_device(&vgpu->vfio_dev);
+	return ret;
 }
 
 static void nv_vgpu_mdev_remove(struct mdev_device *mdev)
@@ -916,7 +916,7 @@ static void nv_vgpu_vfio_dev_release(struct vfio_device *vdev)
 static int nv_vgpu_vfio_dev_open(struct vfio_device *vdev)
 {
 	struct nv_vgpu_device *vgpu = container_of(vdev, struct nv_vgpu_device, vfio_dev);
-	
+
 	/* Ensure asynchronous BAR/emulation init completes before QEMU queries
 	 * or mmaps BAR0/BAR1/BAR3 immediately after mdev creation. */
 	flush_work(&vgpu->init_work);
@@ -977,7 +977,7 @@ static ssize_t nv_vgpu_vfio_dev_read(struct vfio_device *vdev, char __user *buf,
 {
 	struct nv_vgpu_device *vgpu = container_of(vdev, struct nv_vgpu_device, vfio_dev);
 	loff_t pos = *ppos;
-	
+
 	if (gsp_sema_dbg)
 		pr_info("vgsp: VFIO device read count=%zu pos=%lld (0x%llx)\n",
 			count, pos, pos);
@@ -1061,7 +1061,7 @@ static ssize_t nv_vgpu_vfio_dev_write(struct vfio_device *vdev, const char __use
 {
 	struct nv_vgpu_device *vgpu = container_of(vdev, struct nv_vgpu_device, vfio_dev);
 	loff_t pos = *ppos;
-	
+
 	if (gsp_sema_dbg)
 		pr_info_ratelimited("vgsp: VFIO device write count=%zu pos=%lld (0x%llx)\n",
 				    count, pos, pos);
@@ -1250,7 +1250,7 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 	struct nv_vgpu_device *vgpu = container_of(vdev, struct nv_vgpu_device, vfio_dev);
 	unsigned long minsz;
 	int ret;
-	
+
 	pr_info("vgsp: VFIO device ioctl cmd=0x%x\n", cmd);
 
 	if (cmd == VFIO_DEVICE_GET_INFO) {
@@ -1834,17 +1834,17 @@ static void nv_vgpu_vfio_dev_dma_unmap(struct vfio_device *vdev, u64 iova, u64 l
 static int nv_vgpu_vfio_dev_match(struct vfio_device *vdev, char *buf)
 {
 	struct nv_vgpu_device *vgpu = container_of(vdev, struct nv_vgpu_device, vfio_dev);
-	
+
 	/* Match by mdev UUID */
 	if (vgpu->mdev && !strcmp(dev_name(&vgpu->mdev->dev), buf)) {
 		return 1;
 	}
-	
+
 	/* Also match by vfio device name (vfio0, vfio1, etc.) */
 	if (!strcmp(dev_name(&vdev->device), buf)) {
 		return 1;
 	}
-	
+
 	return 0;
 }
 
@@ -2068,120 +2068,120 @@ static void __exit nv_vgpu_exit(void)
 
 static void nv_vgpu_device_init_work(struct work_struct *work)
 {
-    struct nv_vgpu_device *vgpu = container_of(work, struct nv_vgpu_device, init_work);
-    int ret;
+	struct nv_vgpu_device *vgpu = container_of(work, struct nv_vgpu_device, init_work);
+	int ret;
 
-    mutex_lock(&vgpu->lock);
-    vgpu->state = NV_VGPU_STATE_INITIALIZING;
-    mutex_unlock(&vgpu->lock);
+	mutex_lock(&vgpu->lock);
+	vgpu->state = NV_VGPU_STATE_INITIALIZING;
+	mutex_unlock(&vgpu->lock);
 
-    ret = nv_vgpu_bar_init(vgpu);
-    if (ret) {
-        nv_vgpu_err(vgpu, "BAR init failed: %d", ret);
-        goto err_state;
-    }
+	ret = nv_vgpu_bar_init(vgpu);
+	if (ret) {
+		nv_vgpu_err(vgpu, "BAR init failed: %d", ret);
+		goto err_state;
+	}
 
-    ret = nv_vgpu_irq_init(vgpu);
-    if (ret) {
-        nv_vgpu_err(vgpu, "IRQ init failed: %d", ret);
-        goto err_bar;
-    }
+	ret = nv_vgpu_irq_init(vgpu);
+	if (ret) {
+		nv_vgpu_err(vgpu, "IRQ init failed: %d", ret);
+		goto err_bar;
+	}
 
-    ret = nv_vgpu_memory_init(vgpu);
-    if (ret) {
-        nv_vgpu_err(vgpu, "Memory init failed: %d", ret);
-        goto err_irq;
-    }
+	ret = nv_vgpu_memory_init(vgpu);
+	if (ret) {
+		nv_vgpu_err(vgpu, "Memory init failed: %d", ret);
+		goto err_irq;
+	}
 
-    /* Physical GSP is managed by host nvidia.ko - skip nv_vgpu_gsp_init to avoid conflict */
-    nv_vgpu_info(vgpu, "Skipping physical GSP init (host nvidia.ko manages physical GSP)");
+	/* Physical GSP is managed by host nvidia.ko - skip nv_vgpu_gsp_init to avoid conflict */
+	nv_vgpu_info(vgpu, "Skipping physical GSP init (host nvidia.ko manages physical GSP)");
 
-    /* Initialize GSP emulation engine (host-side) for guest GSP RPC handling */
-    ret = gsp_emu_init(vgpu);
-    if (ret) {
-        nv_vgpu_err(vgpu, "GSP emulation init failed: %d", ret);
-        goto err_memory;
-    }
+	/* Initialize GSP emulation engine (host-side) for guest GSP RPC handling */
+	ret = gsp_emu_init(vgpu);
+	if (ret) {
+		nv_vgpu_err(vgpu, "GSP emulation init failed: %d", ret);
+		goto err_memory;
+	}
 
-    ret = nv_vgpu_migration_init(vgpu);
-    if (ret) {
-        nv_vgpu_warn(vgpu, "Migration init failed: %d", ret);
-    }
+	ret = nv_vgpu_migration_init(vgpu);
+	if (ret) {
+		nv_vgpu_warn(vgpu, "Migration init failed: %d", ret);
+	}
 
-    /*
-     * mdev-owned physical backend: the first mdev create (refcount 0 -> 1)
-     * claims and boots the real GPU asynchronously (gsp_phys_backend_start()
-     * only schedules the claim/boot work item, so this never blocks). Any
-     * failure is fail-open: log it, leave the backend OFF and keep serving
-     * the guest from the emulation path.
-     */
-    if (gsp_phys_mdev_owned_enabled()) {
-        ret = gsp_phys_backend_start();
-        if (ret) {
-            nv_vgpu_warn(vgpu, "Physical backend start refused/failed: %d; continuing on the emulation path",
-                         ret);
-        } else {
-            vgpu->phys_backend_ref = true;
-        }
-    }
+	/*
+	 * mdev-owned physical backend: the first mdev create (refcount 0 -> 1)
+	 * claims and boots the real GPU asynchronously (gsp_phys_backend_start()
+	 * only schedules the claim/boot work item, so this never blocks). Any
+	 * failure is fail-open: log it, leave the backend OFF and keep serving
+	 * the guest from the emulation path.
+	 */
+	if (gsp_phys_mdev_owned_enabled()) {
+		ret = gsp_phys_backend_start();
+		if (ret) {
+			nv_vgpu_warn(vgpu, "Physical backend start refused/failed: %d; continuing on the emulation path",
+						 ret);
+		} else {
+			vgpu->phys_backend_ref = true;
+		}
+	}
 
-    mutex_lock(&vgpu->lock);
-    vgpu->state = NV_VGPU_STATE_READY;
-    mutex_unlock(&vgpu->lock);
+	mutex_lock(&vgpu->lock);
+	vgpu->state = NV_VGPU_STATE_READY;
+	mutex_unlock(&vgpu->lock);
 
-    nv_vgpu_info(vgpu, "vGPU device initialized successfully");
-    return;
+	nv_vgpu_info(vgpu, "vGPU device initialized successfully");
+	return;
 
 err_memory:
-    nv_vgpu_memory_cleanup(vgpu);
+	nv_vgpu_memory_cleanup(vgpu);
 err_irq:
-    nv_vgpu_irq_cleanup(vgpu);
+	nv_vgpu_irq_cleanup(vgpu);
 err_bar:
-    nv_vgpu_bar_cleanup(vgpu);
+	nv_vgpu_bar_cleanup(vgpu);
 err_state:
-    mutex_lock(&vgpu->lock);
-    vgpu->state = NV_VGPU_STATE_ERROR;
-    mutex_unlock(&vgpu->lock);
+	mutex_lock(&vgpu->lock);
+	vgpu->state = NV_VGPU_STATE_ERROR;
+	mutex_unlock(&vgpu->lock);
 }
 
 static void nv_vgpu_device_cleanup_work(struct work_struct *work)
 {
-    struct nv_vgpu_device *vgpu = container_of(work, struct nv_vgpu_device, cleanup_work);
+	struct nv_vgpu_device *vgpu = container_of(work, struct nv_vgpu_device, cleanup_work);
 
-    nv_vgpu_migration_cleanup(vgpu);
-    gsp_emu_cleanup(vgpu);
+	nv_vgpu_migration_cleanup(vgpu);
+	gsp_emu_cleanup(vgpu);
 
-    /*
-     * Dual-guest (goal 1.0): release everything the sema service still holds
-     * for this mdev (channel entries, session/scrubber records, a release
-     * hold that names it - quiescing any in-flight forwarding work) and drop
-     * its per-mdev guest-RAM record, BEFORE the vgpu struct can be freed: a
-     * stale pointer in the service's tables must never match a later device.
-     */
-    gsp_phys_verbatim_vgpu_cleanup(vgpu);
-    gsp_sema_service_vgpu_cleanup(vgpu);
-    gsp_phys_guest_ram_vgpu_clear(vgpu);
+	/*
+	 * Dual-guest (goal 1.0): release everything the sema service still holds
+	 * for this mdev (channel entries, session/scrubber records, a release
+	 * hold that names it - quiescing any in-flight forwarding work) and drop
+	 * its per-mdev guest-RAM record, BEFORE the vgpu struct can be freed: a
+	 * stale pointer in the service's tables must never match a later device.
+	 */
+	gsp_phys_verbatim_vgpu_cleanup(vgpu);
+	gsp_sema_service_vgpu_cleanup(vgpu);
+	gsp_phys_guest_ram_vgpu_clear(vgpu);
 
-    /*
-     * Last-reference backend teardown: gsp_emu_cleanup() above has stopped
-     * this mdev's emulation thread, so no forward can be in flight when the
-     * claim is released. The backend session stays up until the last mdev
-     * removes (refcount 1 -> 0).
-     */
-    if (vgpu->phys_backend_ref) {
-        vgpu->phys_backend_ref = false;
-        gsp_phys_backend_stop();
-    }
+	/*
+	 * Last-reference backend teardown: gsp_emu_cleanup() above has stopped
+	 * this mdev's emulation thread, so no forward can be in flight when the
+	 * claim is released. The backend session stays up until the last mdev
+	 * removes (refcount 1 -> 0).
+	 */
+	if (vgpu->phys_backend_ref) {
+		vgpu->phys_backend_ref = false;
+		gsp_phys_backend_stop();
+	}
 
-    nv_vgpu_memory_cleanup(vgpu);
-    nv_vgpu_irq_cleanup(vgpu);
-    nv_vgpu_bar_cleanup(vgpu);
+	nv_vgpu_memory_cleanup(vgpu);
+	nv_vgpu_irq_cleanup(vgpu);
+	nv_vgpu_bar_cleanup(vgpu);
 
-    mutex_lock(&vgpu->lock);
-    vgpu->state = NV_VGPU_STATE_UNINITIALIZED;
-    mutex_unlock(&vgpu->lock);
+	mutex_lock(&vgpu->lock);
+	vgpu->state = NV_VGPU_STATE_UNINITIALIZED;
+	mutex_unlock(&vgpu->lock);
 
-    nv_vgpu_info(vgpu, "vGPU device cleaned up");
+	nv_vgpu_info(vgpu, "vGPU device cleaned up");
 }
 
 static NV_STATUS nv_vgpu_vfio_probe(struct pci_dev *pdev, NvU32 vgpu_type_id, NvU32 *vgpu_id)

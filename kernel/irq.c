@@ -14,10 +14,10 @@
 static irqreturn_t nv_vgpu_msi_handler(int irq, void *data)
 {
 	struct nv_vgpu_msi_irq *msi = data;
-	
+
 	if (msi->trigger)
 		eventfd_signal(msi->trigger);
-	
+
 	return IRQ_HANDLED;
 }
 

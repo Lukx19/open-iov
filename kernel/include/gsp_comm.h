@@ -53,27 +53,27 @@ struct nv_vgpu_gsp_firmware {
 
 struct nv_vgpu_gsp_comm_ctx {
 	struct nv_vgpu_device *vgpu;
-	
+
 	void __iomem *gsp_doorbell;
 	void __iomem *gsp_shared_mem;
 	size_t shared_mem_size;
-	
+
 	struct mutex queue_lock;
 	struct list_head pending_queue;
 	struct list_head complete_queue;
 	atomic_t sequence_counter;
-	
+
 	wait_queue_head_t wait_queue;
-	
+
 	struct workqueue_struct *rpc_wq;
 	struct work_struct rpc_work;
-	
+
 	struct delayed_work poll_work;
 	bool poll_active;
-	
+
 	spinlock_t irq_lock;
 	bool irq_enabled;
-	
+
 	struct nv_vgpu_gsp_firmware firmware;
 	bool firmware_loaded;
 };
@@ -107,46 +107,46 @@ int nv_vgpu_gsp_boot(struct nv_vgpu_device *vgpu);
  * ============================================================ */
 
 int nv_vgpu_gsp_rpc_alloc(struct nv_vgpu_device *vgpu,
-                           u64 size, u64 alignment, u32 mem_type,
-                           u32 flags, u64 addr_hint, u32 pid,
-                           u64 *gpu_va, u64 *handle, u64 *actual_size);
+						   u64 size, u64 alignment, u32 mem_type,
+						   u32 flags, u64 addr_hint, u32 pid,
+						   u64 *gpu_va, u64 *handle, u64 *actual_size);
 
 int nv_vgpu_gsp_rpc_free(struct nv_vgpu_device *vgpu, u64 handle);
 
 int nv_vgpu_gsp_rpc_map(struct nv_vgpu_device *vgpu,
-                         u64 handle, u64 gpu_va, u64 size,
-                         u32 prot, u32 flags, u64 offset,
-                         u64 *mapped_va);
+						 u64 handle, u64 gpu_va, u64 size,
+						 u32 prot, u32 flags, u64 offset,
+						 u64 *mapped_va);
 
 int nv_vgpu_gsp_rpc_unmap(struct nv_vgpu_device *vgpu,
-                           u64 handle, u64 gpu_va, u64 size);
+						   u64 handle, u64 gpu_va, u64 size);
 
 int nv_vgpu_gsp_rpc_pin(struct nv_vgpu_device *vgpu,
-                         u64 handle, u64 offset, u64 size,
-                         u32 flags, u64 *dma_addr, u32 *num_pages);
+						 u64 handle, u64 offset, u64 size,
+						 u32 flags, u64 *dma_addr, u32 *num_pages);
 
 int nv_vgpu_gsp_rpc_unpin(struct nv_vgpu_device *vgpu,
-                           u64 handle, u64 offset, u64 size);
+						   u64 handle, u64 offset, u64 size);
 
 int nv_vgpu_gsp_rpc_schedule(struct nv_vgpu_device *vgpu,
-                              u64 work_handle, u64 callback, u64 arg,
-                              u32 priority, u32 flags);
+							  u64 work_handle, u64 callback, u64 arg,
+							  u32 priority, u32 flags);
 
 int nv_vgpu_gsp_rpc_yield(struct nv_vgpu_device *vgpu);
 
 int nv_vgpu_gsp_rpc_bar_trap(struct nv_vgpu_device *vgpu,
-                              u64 bar_addr, u32 access_type, u32 size,
-                              u64 value, u32 bar_num, u64 *ret_value);
+							  u64 bar_addr, u32 access_type, u32 size,
+							  u64 value, u32 bar_num, u64 *ret_value);
 
 int nv_vgpu_gsp_rpc_migrate_save(struct nv_vgpu_device *vgpu,
-                                  u64 src_gpu_id, u64 dst_gpu_id,
-                                  u64 memory_bitmap, u64 page_table_ptr,
-                                  u64 *checkpoint);
+								  u64 src_gpu_id, u64 dst_gpu_id,
+								  u64 memory_bitmap, u64 page_table_ptr,
+								  u64 *checkpoint);
 
 int nv_vgpu_gsp_rpc_migrate_restore(struct nv_vgpu_device *vgpu,
-                                     u64 src_gpu_id, u64 dst_gpu_id,
-                                     u64 memory_bitmap, u64 page_table_ptr,
-                                     u64 checkpoint);
+									 u64 src_gpu_id, u64 dst_gpu_id,
+									 u64 memory_bitmap, u64 page_table_ptr,
+									 u64 checkpoint);
 
 static inline u32 nv_vgpu_gsp_next_sequence(struct nv_vgpu_gsp_comm_ctx *ctx)
 {

@@ -141,7 +141,7 @@ struct gsp_phys_wpr_meta {
 			__u32 partition_rpc_padding[4];
 			__u64 sysmem_addr_of_crash_report_queue;
 			__u32 size_of_crash_report_queue;
-			__u32 ls_ucode_version_padding[1];
+			__u32 ls_ucode_version_padding;
 		};
 	};
 	__u8 gsp_fw_heap_vf_partition_count;

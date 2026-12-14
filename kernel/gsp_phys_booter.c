@@ -2031,8 +2031,8 @@ bool gsp_phys_boot_requested(void)
  * channels cannot promote, so the lane must stay non-SKIP.)
  */
 #define GSP_PHYS_RMCALL_CHANNEL_FLAG_USER_LANE \
-	(u32)(GSP_PHYS_RMCALL_CHANNEL_FLAG_PRIVILEGED | (4u << 8) | \
-	      (1u << 21))
+	((u32)(GSP_PHYS_RMCALL_CHANNEL_FLAG_PRIVILEGED | (4u << 8) | \
+	       (1u << 21)))
 /*
  * User-lane GPFIFO depth. MUST equal the host ring's push modulus
  * (GSP_PHYS_RMCALL_GPFIFO_ENTRIES, 8): the host publishes into the
@@ -2095,8 +2095,8 @@ bool gsp_phys_boot_requested(void)
  * channel flags.
  */
 #define GSP_PHYS_RMCALL_CHANNEL_FLAG_GOLDEN9 \
-	(u32)(GSP_PHYS_RMCALL_CHANNEL_FLAG_PRIVILEGED | (3u << 8) | \
-	      (1u << 21))
+	((u32)(GSP_PHYS_RMCALL_CHANNEL_FLAG_PRIVILEGED | (3u << 8) | \
+	       (1u << 21)))
 
 /*
  * Mode-31 sibling A flags (m29 decode): the identical captured golden shape
@@ -2108,8 +2108,8 @@ bool gsp_phys_boot_requested(void)
  * carrier, so its ChID is functionally irrelevant; index 4 is a free slot.
  */
 #define GSP_PHYS_RMCALL_CHANNEL_FLAG_GOLDEN9_SIBLING_A \
-	(u32)(GSP_PHYS_RMCALL_CHANNEL_FLAG_PRIVILEGED | (4u << 8) | \
-	      (1u << 21))
+	((u32)(GSP_PHYS_RMCALL_CHANNEL_FLAG_PRIVILEGED | (4u << 8) | \
+	       (1u << 21)))
 
 /*
  * Mode-28 alternative golden flags (unused after the m3b first run kept the
@@ -2118,7 +2118,7 @@ bool gsp_phys_boot_requested(void)
  * userd+0 (publish offset 0x8c).
  */
 #define GSP_PHYS_RMCALL_CHANNEL_FLAG_GOLDEN_EXEC \
-	(u32)(GSP_PHYS_RMCALL_CHANNEL_FLAG_PRIVILEGED)
+	((u32)(GSP_PHYS_RMCALL_CHANNEL_FLAG_PRIVILEGED))
 
 /*
  * BANNED - do not use: internalFlags bit 6 = 0x40 marks the channel as
@@ -19222,13 +19222,17 @@ static bool gsp_phys_gr_pb_dec_ready(u32 c)
 }
 
 /* One-line rendering shared by the quiesce, fault-drain and fault receipts. */
-#define GSP_PHYS_PB_DEC_FMT \
-	"chan=%08x st=%08x gp=%u/%u/%u fetch=0x%llx len=%u get=0x%llx put=0x%llx pbhd=%08x cnt=%08x hdr=%08x m0=%08x"
-#define GSP_PHYS_PB_DEC_ARGS(d) \
-	(d)->chan, (d)->status, (d)->gp_get, (d)->gp_put, (d)->gp_fetch, \
-	(unsigned long long)(d)->fetch, (d)->len, \
-	(unsigned long long)(d)->get, (unsigned long long)(d)->put, \
-	(d)->pbhd, (d)->cnt, (d)->hdr, (d)->m0
+static const char *gsp_phys_pb_dec_str(const struct gsp_phys_pb_dec *d,
+				       char *buf, size_t sz)
+{
+	scnprintf(buf, sz,
+		  "chan=%08x st=%08x gp=%u/%u/%u fetch=0x%llx len=%u get=0x%llx put=0x%llx pbhd=%08x cnt=%08x hdr=%08x m0=%08x",
+		  d->chan, d->status, d->gp_get, d->gp_put, d->gp_fetch,
+		  (unsigned long long)d->fetch, d->len,
+		  (unsigned long long)d->get, (unsigned long long)d->put,
+		  d->pbhd, d->cnt, d->hdr, d->m0);
+	return buf;
+}
 
 /*
  * r169 DECODER-QUIESCE. Default on (2000 us); 0 turns every decoder check
@@ -19306,15 +19310,17 @@ static int gsp_phys_gr_pb_quiesce_locked(void __iomem *bar0, const char *tag,
 
 		if (defer_log < 32u ||
 		    (defer_log < 64u && !(gsp_phys_gr_pb_quiesce_defers % 64u))) {
+			char dec_buf[192];
+
 			defer_log++;
-			pr_info("vgsp-gr: PB-QUIESCE-DEFER %s at=%s reason=%s cls=%s waited_us=%lld polls=%u va=0x%llx words=%u " GSP_PHYS_PB_DEC_FMT " n=%llu stale=%llu (nothing written; publish deferred)\n",
+			pr_info("vgsp-gr: PB-QUIESCE-DEFER %s at=%s reason=%s cls=%s waited_us=%lld polls=%u va=0x%llx words=%u %s n=%llu stale=%llu (nothing written; publish deferred)\n",
 				tag, where,
 				(*cls == GSP_PHYS_PB_DEC_OPEN_DRY && !moved) ?
 					"stale-open" : "busy",
 				gsp_phys_gr_pb_dec_name(*cls),
 				(long long)waited, polls,
 				(unsigned long long)va, words,
-				GSP_PHYS_PB_DEC_ARGS(d),
+				gsp_phys_pb_dec_str(d, dec_buf, sizeof(dec_buf)),
 				(unsigned long long)gsp_phys_gr_pb_quiesce_defers,
 				(unsigned long long)gsp_phys_gr_pb_quiesce_stale);
 		}
@@ -19328,12 +19334,13 @@ ready:
 static void gsp_phys_gr_pb_dec_dump_line(void __iomem *bar0, u32 chid)
 {
 	struct gsp_phys_pb_dec d;
+	char dec_buf[192];
 
 	gsp_phys_gr_pb_dec_read(bar0, &d);
-	pr_info("vgsp-gr: PB-FAULT-DUMP P0-STATE cls=%s resident=%u " GSP_PHYS_PB_DEC_FMT "\n",
+	pr_info("vgsp-gr: PB-FAULT-DUMP P0-STATE cls=%s resident=%u %s\n",
 		gsp_phys_gr_pb_dec_name(gsp_phys_gr_pb_dec_class(&d, chid)),
 		(d.chan & GSP_PHYS_PBDMA_CHAN_VALID) ? (d.chan & 0xfffu) : ~0u,
-		GSP_PHYS_PB_DEC_ARGS(&d));
+		gsp_phys_pb_dec_str(&d, dec_buf, sizeof(dec_buf)));
 }
 
 /*
@@ -19820,13 +19827,15 @@ static int gsp_phys_gr_publish_precopy_gate_locked(void __iomem *bar0,
 				static u32 fdr_log;
 
 				if (fdr_log < 16u) {
+					char dec_buf[192];
+
 					fdr_log++;
-					pr_info("vgsp-gr: PUBLISH-FAULT-DRAIN-REJECT %s h=0x%x push=0x%llx slot=%u gp=%u/%u cls=%s " GSP_PHYS_PB_DEC_FMT " (the PBDMA still holds the faulted entry; USERD GET not advanced, record kept)\n",
+					pr_info("vgsp-gr: PUBLISH-FAULT-DRAIN-REJECT %s h=0x%x push=0x%llx slot=%u gp=%u/%u cls=%s %s (the PBDMA still holds the faulted entry; USERD GET not advanced, record kept)\n",
 						tag, h_object,
 						(unsigned long long)push_va,
 						gpget, gpget, gpput,
 						gsp_phys_gr_pb_dec_name(c),
-						GSP_PHYS_PB_DEC_ARGS(&d));
+						gsp_phys_pb_dec_str(&d, dec_buf, sizeof(dec_buf)));
 				}
 				goto drain_done;
 			}
@@ -28676,7 +28685,7 @@ static u32 gsp_phys_gr_mme_drop_calls(u32 *win, u32 n, u64 sa_mask,
 					win[r] = (h & ~0xfffu) |
 						 ((nm >> 2) & 0xfffu);
 					dmask |= 1ull << j;
-					transform++;				
+					transform++;
 				} else if (gsp_phys_gr_slot_stubbed(j, sa_mask,
 								    sa_ent)) {
 					iscall = true;
@@ -29169,7 +29178,8 @@ vgsp_dbg_param_desc(sema_gl_surf_prelude,
  * seen on the client's 0x402094c push) does not count - the surface
  * prelude is injected for it too.
  */
-static bool gsp_phys_gr_window_has_surface(const u32 *win, u32 n){
+static bool gsp_phys_gr_window_has_surface(const u32 *win, u32 n)
+{
 	u32 off = 0;
 
 	while (off < n) {
@@ -30805,7 +30815,7 @@ vgsp_dbg_param_named(sema_gl_blockval_max, gsp_phys_gr_blockval_max, uint, 0644)
 vgsp_dbg_param_desc(sema_gl_blockval_max,
 	"Number of emitted method blocks validated by BLOCKVAL (default 48)");
 
-static unsigned gsp_phys_gr_block_dump = 0u;
+static unsigned int gsp_phys_gr_block_dump;
 vgsp_dbg_param_named(sema_gl_block_dump, gsp_phys_gr_block_dump, uint, 0644);
 vgsp_dbg_param_desc(sema_gl_block_dump,
 	"Dump the next N emitted 3D STREAM replay blocks in full (default 0)");
@@ -42786,7 +42796,7 @@ static u32 gsp_phys_gr_wit_report(const char *where)
 			where, late, changed,
 			late > changed ?
 				" - GUEST-ACTIVE (growing; noise)" :
-				" - quiescent (engine-final writes)"); 
+				" - quiescent (engine-final writes)");
 	}
 	return changed;
 }
@@ -44646,11 +44656,15 @@ static u32 gsp_phys_rmcall_gr_3d_patch_window(const u32 *in, u32 n, u32 *out,
 					     READ_ONCE(
 					      gsp_phys_rmcall_gr_vstream_clamp)) &&
 					    *n_shadow <
-						    GSP_PHYS_RMCALL_GR_SHADOW_PAGES &&
-					    (lva = gsp_phys_rmcall_gr_stream_line_locked(
-						     req, bva, eva,
-						     *n_shadow, &eva_map,
-						     &mpages)) != 0) {
+						    GSP_PHYS_RMCALL_GR_SHADOW_PAGES) {
+						lva = gsp_phys_rmcall_gr_stream_line_locked(
+							req, bva, eva,
+							*n_shadow, &eva_map,
+							&mpages);
+					} else {
+						lva = 0;
+					}
+					if (lva) {
 						u64 bpage = bva &
 							~(u64)(GSP_PHYS_PAGE_SIZE - 1);
 
@@ -45299,12 +45313,23 @@ static bool gsp_phys_gr_surface_alias_locked(const struct gsp_phys_gr_submit *re
 					     8);
 			if (!a080) {
 				switch (src) {
-				case 1: n_res++; break;
-				case 2: n_launch++; break;
-				case 3: n_reloc++; break;
-				case 4: n_dummy++; break;
-				case 5: n_audit++; break;
-				default: break;
+				case 1:
+					n_res++;
+					break;
+				case 2:
+					n_launch++;
+					break;
+				case 3:
+					n_reloc++;
+					break;
+				case 4:
+					n_dummy++;
+					break;
+				case 5:
+					n_audit++;
+					break;
+				default:
+					break;
 				}
 			}
 			/* eng74: keep the RT pages for the WIT */
@@ -46152,12 +46177,14 @@ static bool gsp_phys_gr_pb_fetch_reset_locked(void __iomem *bar0, u64 block_va,
 
 			WRITE_ONCE(gsp_phys_gr_pb_fetch_force, false);
 			if (dec_skip_log < 24u) {
+				char dec_buf[192];
+
 				dec_skip_log++;
-				pr_info("vgsp-gr: PB-FETCH-RESET-SKIP e0=0x%llx words=%u old=0x%llx oldhi=%08x reason=decoder cls=%s " GSP_PHYS_PB_DEC_FMT " (not our idle channel; PB state not moved)\n",
+				pr_info("vgsp-gr: PB-FETCH-RESET-SKIP e0=0x%llx words=%u old=0x%llx oldhi=%08x reason=decoder cls=%s %s (not our idle channel; PB state not moved)\n",
 					(unsigned long long)block_va, words,
 					(unsigned long long)old_fetch, hi_raw,
 					gsp_phys_gr_pb_dec_name(c),
-					GSP_PHYS_PB_DEC_ARGS(&d));
+					gsp_phys_pb_dec_str(&d, dec_buf, sizeof(dec_buf)));
 			}
 			return false;
 		}
@@ -46970,21 +46997,39 @@ static void gsp_phys_gr_draw_census(const u32 *win, u32 n, u32 h_object,
 			const char *name = NULL;
 
 			switch (m) {
-			case 0x1618u: name = "BEGIN"; break;
-			case 0x1614u: name = "END"; break;
-			case 0xd78u: name = "DRAW_VERTEX_ARRAY"; break;
-			case 0xd74u: name = "SET_VERTEX_ARRAY_START"; break;
+			case 0x1618u:
+				name = "BEGIN";
+				break;
+			case 0x1614u:
+				name = "END";
+				break;
+			case 0xd78u:
+				name = "DRAW_VERTEX_ARRAY";
+				break;
+			case 0xd74u:
+				name = "SET_VERTEX_ARRAY_START";
+				break;
 			case 0x1214u:
 				name = "DRAW_VERTEX_ARRAY_BE_FIRST";
 				break;
 			case 0x1218u:
 				name = "DRAW_VERTEX_ARRAY_BE_SUBSEQ";
 				break;
-			case 0x0268u: name = "DRAW_INDEX_BUFFER_BE_A"; break;
-			case 0x026cu: name = "DRAW_INDEX_BUFFER_BE_B"; break;
-			case 0x0270u: name = "DRAW_VERTEX_ARRAY_BE_A"; break;
-			case 0x0274u: name = "DRAW_VERTEX_ARRAY_BE_B"; break;
-			case 0x3910u: name = "CALL_DRAW_IAB"; break;
+			case 0x0268u:
+				name = "DRAW_INDEX_BUFFER_BE_A";
+				break;
+			case 0x026cu:
+				name = "DRAW_INDEX_BUFFER_BE_B";
+				break;
+			case 0x0270u:
+				name = "DRAW_VERTEX_ARRAY_BE_A";
+				break;
+			case 0x0274u:
+				name = "DRAW_VERTEX_ARRAY_BE_B";
+				break;
+			case 0x3910u:
+				name = "CALL_DRAW_IAB";
+				break;
 			case 0x3800u:
 				if (call0 >= 4u)
 					continue;
@@ -47658,10 +47703,14 @@ int gsp_phys_backend_guest_gr_submit(const struct gsp_phys_gr_submit *req,
 					if (cnt && so + 1u + cnt <= scan_n)
 						span = 1u + cnt;
 					if (addr >= 0x114u && addr <= 0x120u) {
-						if (addr == 0x114u) m114++;
-						else if (addr == 0x118u) m118++;
-						else if (addr == 0x11cu) m11c++;
-						else m120++;
+						if (addr == 0x114u)
+							m114++;
+						else if (addr == 0x118u)
+							m118++;
+						else if (addr == 0x11cu)
+							m11c++;
+						else
+							m120++;
 						if (!irhit) {
 							irhit = true;
 							ir_off = so;
@@ -67513,7 +67562,7 @@ int gsp_phys_hw_tlb_invalidate(u32 h_vas)
  * CE visibility, and a CE copy's read of a surface only needs the GR work it
  * is ordered against to be complete, which the WFI guarantees.
  */
-static unsigned gsp_phys_verb_ce_l2flush = 0u;
+static unsigned int gsp_phys_verb_ce_l2flush;
 vgsp_dbg_param_named(gsp_phys_verb_ce_l2flush, gsp_phys_verb_ce_l2flush,
 		   uint, 0644);
 vgsp_dbg_param_desc(gsp_phys_verb_ce_l2flush,

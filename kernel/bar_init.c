@@ -29,7 +29,7 @@ int nv_vgpu_bar_init(struct nv_vgpu_device *vgpu)
 			bar_addr = pci_resource_start(pdev, i);
 			bar_size = pci_resource_len(pdev, i);
 			if (bar_addr && bar_size) {
-				nv_vgpu_info(vgpu, "  BAR%d: gpa=0x%llx, size=0x%llx (%s)", 
+				nv_vgpu_info(vgpu, "  BAR%d: gpa=0x%llx, size=0x%llx (%s)",
 					     i, bar_addr, bar_size,
 					     i == 0 ? "config" : (i == 1 ? "FB" : (i == 2 ? "I/O" : "other")));
 			}

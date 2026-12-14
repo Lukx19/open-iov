@@ -158,60 +158,60 @@
  * ============================================================ */
 
 struct gsp_emu_context {
-    struct nv_vgpu_device *vgpu;
-    struct task_struct *thread;
-    struct completion thread_stopped;
-    void __iomem *bar0_vaddr;
-    void __iomem *doorbell_reg;
-    void __iomem *shared_mem;
-    struct gsp_client *rpc_client;
-    spinlock_t lock;
-    bool running;
-    bool initialized;
-    bool stopping;
+	struct nv_vgpu_device *vgpu;
+	struct task_struct *thread;
+	struct completion thread_stopped;
+	void __iomem *bar0_vaddr;
+	void __iomem *doorbell_reg;
+	void __iomem *shared_mem;
+	struct gsp_client *rpc_client;
+	spinlock_t lock;
+	bool running;
+	bool initialized;
+	bool stopping;
 
-    /* Shared memory for RPC communication (4KB at BAR0+0x1000) */
-    void *shared_mem_virt;
-    dma_addr_t shared_mem_dma;
-    size_t shared_mem_size;
+	/* Shared memory for RPC communication (4KB at BAR0+0x1000) */
+	void *shared_mem_virt;
+	dma_addr_t shared_mem_dma;
+	size_t shared_mem_size;
 
-    /* Statistics */
-    u64 processed_rpcs;
-    u64 failed_rpcs;
-    u64 total_latency_ns;
+	/* Statistics */
+	u64 processed_rpcs;
+	u64 failed_rpcs;
+	u64 total_latency_ns;
 
-    /* MSI-X injection */
-    struct eventfd_ctx *msix_trigger[NV_VGPU_MAX_IRQS];
+	/* MSI-X injection */
+	struct eventfd_ctx *msix_trigger[NV_VGPU_MAX_IRQS];
 
-    /* Falcon boot-watch: last-sampled values for change detection */
-    u32 falcon_watch_last[GSP_EMU_FALCON_WATCH_COUNT];
-    bool falcon_watch_valid;
+	/* Falcon boot-watch: last-sampled values for change detection */
+	u32 falcon_watch_last[GSP_EMU_FALCON_WATCH_COUNT];
+	bool falcon_watch_valid;
 
-    /* Physical GSP boot emulation state (gsp_emu_poll_boot) */
-    u32 boot_stage;         /* enum gsp_emu_boot_stage */
-    u32 flcn_kick_count;    /* STARTCPU kicks seen since last ENGINE reset */
-    u32 wpr2_addr_lo;       /* WPR2_ADDR_LO value to report after FWSEC */
+	/* Physical GSP boot emulation state (gsp_emu_poll_boot) */
+	u32 boot_stage;         /* enum gsp_emu_boot_stage */
+	u32 flcn_kick_count;    /* STARTCPU kicks seen since last ENGINE reset */
+	u32 wpr2_addr_lo;       /* WPR2_ADDR_LO value to report after FWSEC */
 
-    /* GSP-RM msgq emulation (physical path, guest-sysmem queues) */
-    struct gsp_rm_emu *rm_emu;
+	/* GSP-RM msgq emulation (physical path, guest-sysmem queues) */
+	struct gsp_rm_emu *rm_emu;
 
-    /* PRAMIN window translation state (BAR0 window -> emulated vidmem) */
-    u32 bar0_window_base;   /* last-seen NV_PBUS_BAR0_WINDOW BASE (page) */
-    u32 bar0_window_target; /* last-seen TARGET (0=vidmem, 2/3=sysmem) */
-    bool bar0_window_valid; /* base/target captured at least once */
+	/* PRAMIN window translation state (BAR0 window -> emulated vidmem) */
+	u32 bar0_window_base;   /* last-seen NV_PBUS_BAR0_WINDOW BASE (page) */
+	u32 bar0_window_target; /* last-seen TARGET (0=vidmem, 2/3=sysmem) */
+	bool bar0_window_valid; /* base/target captured at least once */
 
-    /* Emulated PTIMER (BAR0 0x9400/0x9410): the guest RM's time source.
-     * Seeded from the shadow's current 64-bit value on the first tick so
-     * the guest-observed time stays continuous, then advanced by the host
-     * monotonic clock. Without this the RM's timed waits never expire. */
-    u64 ptimer_base;
-    u64 ptimer_t0;
-    bool ptimer_seeded;
+	/* Emulated PTIMER (BAR0 0x9400/0x9410): the guest RM's time source.
+	 * Seeded from the shadow's current 64-bit value on the first tick so
+	 * the guest-observed time stays continuous, then advanced by the host
+	 * monotonic clock. Without this the RM's timed waits never expire. */
+	u64 ptimer_base;
+	u64 ptimer_t0;
+	bool ptimer_seeded;
 
-    /* Per-context adaptive polling state (isolated across concurrent VMs) */
-    int poll_count;
-    u64 gb10b_last_rm_ns;
-    size_t bar0_size;
+	/* Per-context adaptive polling state (isolated across concurrent VMs) */
+	int poll_count;
+	u64 gb10b_last_rm_ns;
+	size_t bar0_size;
 };
 
 /* Shadow accessors shared with gsp_rm_emulation.c */
@@ -255,6 +255,6 @@ void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector);
  * ============================================================ */
 
 void gsp_emu_get_stats(struct gsp_emu_context *ctx,
-                       u64 *processed, u64 *failed, u64 *total_latency_ns);
+					   u64 *processed, u64 *failed, u64 *total_latency_ns);
 
 #endif /* _GSP_EMULATION_H_ */
