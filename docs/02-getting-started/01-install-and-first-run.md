@@ -45,7 +45,22 @@ for the complete support ladder (including the community Rust RTX 3090 fork at
 
 ---
 
-## 2. Clone, Build & Verify (Rootless Fast Gate)
+## 2. Install via DKMS (Debian / Ubuntu `.deb`) or Build From Source
+
+### Option A: Out-of-tree DKMS `.deb` package (Debian / Ubuntu)
+
+Download `vgsp-dkms_<version>_all.deb` from the GitHub Release page (or build it
+locally with `make dkms-deb VERSION=1.0.4`), then install:
+
+```bash
+sudo apt install ./vgsp-dkms_1.0.4_all.deb
+dkms status vgsp
+```
+
+DKMS installs the release sources (`VGSP_DEBUG=0`) to `/usr/src/vgsp-<version>/`
+and automatically rebuilds `vgsp.ko` across kernel upgrades.
+
+### Option B: Clone, Build & Verify From Source (Rootless Fast Gate)
 
 ```bash
 # Clone release tag 1.0.0 from GitHub or the self-hosted mirror:

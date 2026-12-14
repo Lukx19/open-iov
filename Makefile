@@ -21,7 +21,7 @@ USERSPACE_LIB_LINK := $(USERSPACE_DIR)/lib/libvgpu.so  # compat symlink
 EXAMPLES := example_vgpu
 
 # Default target
-.PHONY: all kernel userspace examples tests test-fast test-live test-nightly clean install firmware-check help
+.PHONY: all kernel userspace examples tests test-fast test-live test-nightly dkms-deb clean install firmware-check help
 
 all: kernel userspace examples
 
@@ -37,6 +37,7 @@ help:
 	@echo "  test-fast     - Acceptance fast lane: static + build + syntax (no root, ~3 min)"
 	@echo "  test-live     - Acceptance live lane: GSP boot + guest CUDA/GL (staffed)"
 	@echo "  test-nightly  - Acceptance nightly: live + performance + soak"
+	@echo "  dkms-deb      - Build out-of-tree Debian/Ubuntu DKMS package (vgsp-dkms_*.deb)"
 	@echo "  clean         - Clean all build artifacts"
 	@echo "  install       - Install kernel module and userspace library"
 	@echo "  firmware-check - Verify GSP firmware exists"
@@ -74,6 +75,10 @@ test-live:
 
 test-nightly:
 	$(MAKE) -C tests/acceptance nightly
+
+VERSION ?= 1.0.4
+dkms-deb:
+	./packaging/dkms/build-deb.sh "$(VERSION)" dist
 
 # Tests build
 tests: kernel userspace

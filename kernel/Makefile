@@ -42,18 +42,21 @@ ifneq ($(wildcard $(_NV_SYMVERS)),)
 KBUILD_EXTRA_SYMBOLS := $(_NV_SYMVERS)
 endif
 
+KVER ?= $(shell uname -r)
+KDIR ?= /lib/modules/$(KVER)/build
+
 # Use $(CURDIR), NOT $(PWD): when invoked via the top-level Makefile
 # (make -C kernel), $(PWD) still points at the caller's directory and kbuild
 # silently builds nothing (the "stale .ko" trap).
 all:
-	$(MAKE) -C /lib/modules/$(shell uname -r)/build M=$(CURDIR) modules
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
 clean:
-	$(MAKE) -C /lib/modules/$(shell uname -r)/build M=$(CURDIR) clean
+	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 
 install:
-	$(MAKE) -C /lib/modules/$(shell uname -r)/build M=$(CURDIR) modules_install
-	depmod -a
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules_install
+	depmod -a $(KVER)
 
 # Verify release builds (VGSP_DEBUG=0) strip arbitrary guest memory, fault
 # injection, and diagnostic debugfs/module_param attack surfaces.
