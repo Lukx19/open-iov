@@ -25,6 +25,7 @@ struct gsp_emu_context;
 #ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
 
 bool vgsp_exp_host_video_enabled(void);
+bool vgsp_host_disp_passthrough_enabled(void);
 
 static inline bool vgsp_is_host_client(const struct nv_vgpu_device *vgpu)
 {
@@ -33,6 +34,21 @@ static inline bool vgsp_is_host_client(const struct nv_vgpu_device *vgpu)
 
 /* Direct host physical RAM accessor (replaces vfio_dma_rw for host client). */
 int vgsp_host_mem_rw(u64 pa, void *buf, size_t len, bool write);
+
+/* Borrow/release the active host vGPU client for gsp-sema-svc polling. */
+struct nv_vgpu_device *vgsp_host_vgpu_try_get(void);
+void vgsp_host_vgpu_put(struct nv_vgpu_device *vgpu);
+
+/* Sync virtual BAR2 (PCI BAR3) mapped VIDMEM pages into bars[1].vaddr. */
+void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu);
+
+/* Mirror host NV_PDISP instance memory (with FB ctxdma translation) to GDDR6. */
+void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu);
+
+/* Atomic-safe BAR1->VIDMEM contiguous resolver for host BAR1 ioremap redirect. */
+bool nv_vgpu_bar1_resolve_vidmem_atomic(struct nv_vgpu_device *vgpu,
+					u64 bar1_off, u64 size,
+					u64 *fb_pa_out);
 
 /* Inject virtual PCI MSI into stock host nvidia.ko (irq_work hardirq-safe). */
 void vgsp_host_inject_irq(struct nv_vgpu_device *vgpu);
@@ -64,10 +80,18 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 				 u32 sequence);
 
 void vgsp_host_disp_free_client(struct nv_vgpu_device *vgpu, u32 h_client);
+void vgsp_host_disp_free_object(struct nv_vgpu_device *vgpu, u32 h_client,
+				u32 h_object);
+void vgsp_host_on_reset(struct nv_vgpu_device *vgpu);
 
 #else /* !CONFIG_VFIO_VGSP_EXP_HOST_VIDEO */
 
 static inline bool vgsp_exp_host_video_enabled(void)
+{
+	return false;
+}
+
+static inline bool vgsp_host_disp_passthrough_enabled(void)
 {
 	return false;
 }
@@ -85,6 +109,26 @@ static inline int vgsp_host_mem_rw(u64 pa, void *buf, size_t len, bool write)
 	(void)len;
 	(void)write;
 	return -EOPNOTSUPP;
+}
+
+static inline struct nv_vgpu_device *vgsp_host_vgpu_try_get(void)
+{
+	return NULL;
+}
+
+static inline void vgsp_host_vgpu_put(struct nv_vgpu_device *vgpu)
+{
+	(void)vgpu;
+}
+
+static inline void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu)
+{
+	(void)vgpu;
+}
+
+static inline void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu)
+{
+	(void)vgpu;
 }
 
 static inline void vgsp_host_inject_irq(struct nv_vgpu_device *vgpu)
@@ -164,6 +208,19 @@ static inline void vgsp_host_disp_free_client(struct nv_vgpu_device *vgpu,
 {
 	(void)vgpu;
 	(void)h_client;
+}
+
+static inline void vgsp_host_disp_free_object(struct nv_vgpu_device *vgpu,
+					      u32 h_client, u32 h_object)
+{
+	(void)vgpu;
+	(void)h_client;
+	(void)h_object;
+}
+
+static inline void vgsp_host_on_reset(struct nv_vgpu_device *vgpu)
+{
+	(void)vgpu;
 }
 
 #endif /* CONFIG_VFIO_VGSP_EXP_HOST_VIDEO */

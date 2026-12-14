@@ -778,6 +778,42 @@ static void nv_vgpu_bar1_translate_locked(struct nv_vgpu_device *vgpu,
  * mmap_lock). Snapshots pd2 under down_read and drops bar1_mmu_sem before
  * walking so vfio_dma_rw() never runs while bar1_mmu_sem is held.
  */
+#ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
+bool nv_vgpu_bar1_resolve_vidmem_atomic(struct nv_vgpu_device *vgpu,
+					u64 bar1_off, u64 size,
+					u64 *fb_pa_out)
+{
+	u64 pd2_pa, fb_sz, base_pa = 0, off;
+	u32 pd2_ap;
+
+	if (!vgpu || !vgpu->bars[1].vaddr || !size || !fb_pa_out)
+		return false;
+	if (!READ_ONCE(vgpu->bar1_pd2_valid))
+		return false;
+
+	pd2_pa = READ_ONCE(vgpu->bar1_pd2_pa);
+	pd2_ap = READ_ONCE(vgpu->bar1_pd2_ap);
+	fb_sz = nv_vgpu_fb_emul_size(vgpu);
+
+	for (off = 0; off < size; off += PAGE_SIZE) {
+		struct bar1_translation tr;
+
+		bar1_walk_pd2(vgpu, pd2_pa, pd2_ap, bar1_off + off, false, &tr);
+		if (tr.kind != BAR1_TGT_VIDMEM || tr.pa >= fb_sz)
+			return false;
+		if (off == 0)
+			base_pa = tr.pa;
+		else if (tr.pa != base_pa + off)
+			return false;
+	}
+
+	if (base_pa + size > fb_sz)
+		return false;
+	*fb_pa_out = base_pa;
+	return true;
+}
+#endif
+
 static void nv_vgpu_bar1_translate(struct nv_vgpu_device *vgpu, u64 bar1_off,
 				   bool allow_vfio_rw,
 				   struct bar1_translation *out)

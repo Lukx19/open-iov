@@ -167,6 +167,33 @@ design resolves all ten findings using standard mainline kernel mechanics:
     `nvidia-smi` succeeded (`NVIDIA GB10`, `43C`, `P0`, `00008000:00:00.0`),
     and full teardown (`rmmod nvidia_drm nvidia_modeset nvidia && rmmod vgsp`)
     completed cleanly without reboot.
-- **Next hardware validation step**: live HDMI/DP monitor modeset test with a
-  physical display connected on both `x86_64` Turing (`TU104`) and `aarch64`
-  Blackwell (`GB10`), plus simultaneous KVM guest mdev coexistence soak.
+- **Turing (`TU104`, RTX 2080 SUPER Max-Q, `x86_64`, Ubuntu 24.04, Linux
+  `6.8.0-155-generic`, stock unmodified `nvidia` `570.211.01` +
+  `nvidia-modeset.ko`, external physical HDMI monitor wired to the NVIDIA GPU)**:
+  - Physical GPU `0000:01:00.0` stays bound to `open-iov-gsp-phys`; virtual
+    host PCI device `8000:00:00.0` (`[10de:1ed3]`, VGA `0x030000`, `BAR0 = 16
+    MiB`, `BAR1 = 128 MiB`, `BAR3 = 32 MiB`) bound natively by unmodified stock
+    `nvidia.ko` + `nvidia-modeset.ko`.
+  - Single-mapping `x86_64` hybrid BAR0 `vmap()` patches the 240 `NV_PDISP` /
+    `NV_UDISP` PTEs (`[0x610000, 0x700000)`) directly to physical GPU BAR0
+    (`pgprot_noncached(PAGE_KERNEL)`), redirects BAR3 (virtual BAR2) to
+    `bars[3].vaddr` with automatic BAR2 leaf-PTE synchronization to `bars[1]`,
+    and resolves contiguous BAR1 VIDMEM `ioremap`s atomically.
+  - Display instance memory (`NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM`)
+    re-hashes `NV_UDISP` Context-DMA hash-table entries from the host client's
+    handle to physical GSP-RM's internal client (`instmemHashFunc_v03_00`) and
+    translates `NV_DMA_TARGET_NODE_PHYSICAL_NVM` base/limit offsets by
+    `+host_vram_pma_base` into the host client's isolated `2048 MiB` GDDR6 slice.
+  - Live physical HDMI monitor (`BenQ GW2765 (HDMI-0)`, `dpy=0x2000`, 256-byte
+    EDID, `2560x1440` / `1920x1080` / `1280x720`) brought up with
+    `NVKMS_IOCTL_SET_MODE` (`reply.status=0`, `head[0..3].status=0`), live
+    hardware raster scanline verified at both `1920x1080@60Hz` and
+    `1280x720@60Hz` (`disp_alloc_fwd=191`, `disp_alloc_fb=0`,
+    `disp_ctrl_fwd=2224`, `disp_inst_syncs=218`, `4,954` MSIs), and host
+    `nvidia-smi` (`00008000:00:00.0`, `Disp.A = On`) + host `cuInit(0)` passed.
+  - **Simultaneous KVM guest coexistence verified**: Windows 10 vGPU VM
+    (`nvidia-nvidia-vgpu-turing-4g`, stock WHQL `621.47`, `4096 MiB` disjoint
+    GDDR6 slice, `d3d_test.exe` D3D11 + CUDA PASS, `nvidia-smi.exe` PASS) ran
+    concurrently while streaming live `1920x1080` desktop frames from Looking
+    Glass (`KVMFR` v34) onto the physical external HDMI monitor with
+    **`faults: seen=0`**.

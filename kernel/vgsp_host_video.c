@@ -57,10 +57,13 @@
 #include <linux/ktime.h>
 #include <linux/dma-map-ops.h>
 #include <linux/iommu.h>
+#include <linux/smp.h>
 
 #ifdef CONFIG_X86
 #include <asm/pci.h>
 #include <asm/ptrace.h>
+#include <asm/pgtable.h>
+#include <asm/tlbflush.h>
 #elif defined(CONFIG_ARM64)
 #include <linux/pci-ecam.h>
 #endif
@@ -161,6 +164,7 @@ struct vgsp_host_ioremap_slot {
 
 struct vgsp_host_disp_handle {
 	bool in_use;
+	bool shared_phys;
 	u32 host_client;
 	u32 host_parent;
 	u32 host_handle;
@@ -213,6 +217,8 @@ struct vgsp_host_video_dev {
 	 */
 	void __iomem *hybrid_bar0;
 	void __iomem *pdisp_iomap;
+	bool hybrid_bar0_is_vmap;
+	bool hybrid_bar0_pdisp_patched;
 	resource_size_t vbar0_size;
 	resource_size_t phys_bar0_start;
 	resource_size_t phys_bar0_len;
@@ -237,9 +243,17 @@ struct vgsp_host_video_dev {
 	/* Physical display GSP-RM handle translation & VRAM partition. */
 	struct mutex disp_lock;
 	struct vgsp_host_disp_handle disp_handles[VGSP_HOST_DISP_MAX_HANDLES];
+	u32 phys_disp_common_client;
+	u32 phys_disp_common_handle;
+	u32 phys_disp_obj_client;
+	u32 phys_disp_obj_handle;
+	u32 phys_disp_obj_class;
+	u32 phys_disp_sw_client;
+	u32 phys_disp_sw_handle;
 	u32 next_phys_handle;
 	u64 host_vram_pma_base;
 	u64 host_vram_size;
+	bool vram_slice_allocated;
 	atomic64_t disp_alloc_fwd;
 	atomic64_t disp_alloc_fallback;
 	atomic64_t disp_ctrl_fwd;
@@ -248,14 +262,350 @@ struct vgsp_host_video_dev {
 	/* Debugfs status directory & entry (/sys/kernel/debug/vgsp-host/state). */
 	struct dentry *dbg_dir;
 	struct dentry *dbg_entry;
+
+	/* Reference tracking for gsp-sema-svc borrowing hdev->vgpu. */
+	atomic_t vgpu_users;
+	wait_queue_head_t vgpu_users_wq;
+
+	/* Cached BAR2 leaf PTE table offset inside vgpu->bars[3].vaddr. */
+	u64 bar2_pte_off;
+	bool bar2_pte_found;
+	u32 bar2_diag_logs;
+	u32 ioremap_diag_logs;
+
+	/* Mirrored NV_PDISP instance memory (host FB shadow -> physical GDDR6). */
+	struct mutex disp_inst_lock;
+	u64 disp_inst_fb_pa;
+	u64 disp_inst_size;
+	u32 disp_inst_phys_client;
+	u8 *disp_inst_last;
+	u8 *disp_inst_tx;
+	bool disp_inst_active;
+	atomic64_t disp_inst_syncs;
+
+	/* Latest large PHYSICAL_NVM scanout surface seen in disp inst_mem. */
+	u64 scanout_fb_pa;
+	u64 scanout_fb_size;
+	struct dentry *dbg_scanout;
 };
 
 static DEFINE_MUTEX(vgsp_host_lock);
+static DEFINE_SPINLOCK(vgsp_host_vgpu_lock);
 static struct vgsp_host_video_dev *g_host_dev;
+static struct vgsp_host_video_dev *g_host_vgpu_dev;
+
+struct nv_vgpu_device *vgsp_host_vgpu_try_get(void)
+{
+	struct nv_vgpu_device *vgpu = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&vgsp_host_vgpu_lock, flags);
+	if (g_host_vgpu_dev && READ_ONCE(g_host_vgpu_dev->active) &&
+	    g_host_vgpu_dev->vgpu &&
+	    !atomic_read(&g_host_vgpu_dev->vgpu->vfio_closing) &&
+	    atomic_read(&g_host_vgpu_dev->vgpu->vfio_dev_open_count) > 0) {
+		atomic_inc(&g_host_vgpu_dev->vgpu_users);
+		vgpu = g_host_vgpu_dev->vgpu;
+	}
+	spin_unlock_irqrestore(&vgsp_host_vgpu_lock, flags);
+	return vgpu;
+}
+
+void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu)
+{
+	struct vgsp_host_video_dev *hdev;
+	u8 *bar3, *fb;
+	u64 bar3_sz, fb_sz, pte_off;
+	u32 n_pages, idx, synced = 0;
+
+	if (!vgpu || !vgpu->is_host_client || vgpu->is_gb10b)
+		return;
+	hdev = vgpu->host_priv;
+	if (!hdev || !vgpu->bars[3].vaddr || !vgpu->bars[1].vaddr)
+		return;
+
+	bar3 = vgpu->bars[3].vaddr;
+	bar3_sz = vgpu->bars[3].size;
+	fb = vgpu->bars[1].vaddr;
+	fb_sz = nv_vgpu_fb_emul_size(vgpu);
+	if (bar3_sz < 0x10000ULL || fb_sz < 0x100000ULL)
+		return;
+
+	n_pages = (u32)(bar3_sz >> 12);
+
+	if (!READ_ONCE(hdev->bar2_pte_found)) {
+		u64 off;
+		u32 best_score = 0;
+		u64 best_off = 0;
+		u32 nz_pages = 0;
+
+		/*
+		 * Locate BAR2's 16-page (64 KiB) leaf PTE array inside bars[3]:
+		 * Turing VER2 4-KiB VIDMEM PTEs have bit0=1 (valid), bits[2:1]=0
+		 * (VIDMEM), and PA = ((e >> 8) & 0x1ffffff) << 12 in [0..fb_sz).
+		 */
+		for (off = 0; off + 0x10000ULL <= bar3_sz; off += 0x1000ULL) {
+			const __le64 *pt = (const __le64 *)(bar3 + off);
+			u32 valid_vid = 0, bad = 0, j;
+
+			for (j = 0; j < 512; j++) {
+				u64 e = le64_to_cpu(pt[j]);
+
+				if (!e)
+					continue;
+				if ((e & 7ULL) == 1ULL) {
+					u64 pa = ((e >> 8) & 0x01ffffffULL) << 12;
+
+					if (pa < fb_sz)
+						valid_vid++;
+					else
+						bad++;
+				} else if ((e & 1ULL) &&
+					   (((e >> 1) & 3ULL) == 2ULL ||
+					    ((e >> 1) & 3ULL) == 3ULL)) {
+					/* Valid sysmem PTE is legal in BAR2 */
+				} else if ((e & 1ULL) == 0ULL &&
+					   ((e >> 1) & 3ULL) == 0ULL &&
+					   (e & ~0xffULL) == 0ULL) {
+					/* Sparse/cleared PTE slot */
+				} else {
+					bad++;
+				}
+			}
+			if (valid_vid > 0 || bad > 0)
+				nz_pages++;
+			if (valid_vid >= 4 && bad == 0 && valid_vid > best_score) {
+				best_score = valid_vid;
+				best_off = off;
+			}
+		}
+
+		if (best_score >= 4) {
+			hdev->bar2_pte_off = best_off;
+			WRITE_ONCE(hdev->bar2_pte_found, true);
+			pr_info("latched BAR2 leaf PTE table in BAR3+0x%llx (%u valid VIDMEM PTEs)\n",
+				best_off, best_score);
+		} else {
+			if (nz_pages > 0 && hdev->bar2_diag_logs < 6) {
+				u32 shown = 0;
+
+				hdev->bar2_diag_logs++;
+				pr_info("BAR2 PTE scan: not found yet (nz_pages=%u best_score=%u)\n",
+					nz_pages, best_score);
+				for (off = 0; off < bar3_sz && shown < 24; off += 0x1000ULL) {
+					const __le64 *q = (const __le64 *)(bar3 + off);
+
+					if (q[0] || q[1] || q[2] || q[3]) {
+						pr_info("  BAR3+0x%llx: %016llx %016llx %016llx %016llx\n",
+							off, le64_to_cpu(q[0]),
+							le64_to_cpu(q[1]),
+							le64_to_cpu(q[2]),
+							le64_to_cpu(q[3]));
+						shown++;
+					}
+				}
+			}
+			return;
+		}
+	}
+
+	pte_off = hdev->bar2_pte_off;
+	for (idx = 0; idx < n_pages; idx++) {
+		u64 e = le64_to_cpu(((const __le64 *)(bar3 + pte_off))[idx]);
+		u64 bar2_va = (u64)idx << 12;
+		u64 fb_pa;
+
+		if ((e & 7ULL) != 1ULL)
+			continue;
+		fb_pa = ((e >> 8) & 0x01ffffffULL) << 12;
+		if (fb_pa + 0x1000ULL > fb_sz)
+			continue;
+		/* Do not clobber BAR2's own page-table pages if self-mapped. */
+		if (bar2_va >= pte_off && bar2_va < pte_off + 0x10000ULL)
+			continue;
+		if (memcmp(fb + fb_pa, bar3 + bar2_va, 0x1000) != 0) {
+			memcpy(fb + fb_pa, bar3 + bar2_va, 0x1000);
+			synced++;
+		}
+	}
+
+	if (synced && hdev->bar2_diag_logs < 16) {
+		hdev->bar2_diag_logs++;
+		pr_info("BAR2->FB sync: updated %u page(s) via BAR3+0x%llx\n",
+			synced, pte_off);
+	}
+}
+
+static inline u32 vgsp_disp_hash_v03(u32 h_client, u32 h_ctxdma, u32 chn)
+{
+	return ((h_ctxdma >> 0) & 0x3ffu) ^
+	       ((h_ctxdma >> 10) & 0x3ffu) ^
+	       ((h_ctxdma >> 20) & 0x3ffu) ^
+	       (((h_client & 0xffu) << 2) | (h_ctxdma >> 30)) ^
+	       (((chn & 0xfu) << 6) | ((h_client >> 8) & 0x3fu)) ^
+	       ((chn >> 4) & 0x7u);
+}
+
+void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu)
+{
+	struct vgsp_host_video_dev *hdev;
+	u8 *src;
+	u64 fb_pa, sz;
+	u32 off, fb_ctxdmas = 0, hash_entries = 0, phys_client;
+	int ret;
+
+	if (!vgpu || !vgpu->is_host_client || vgpu->is_gb10b)
+		return;
+	hdev = vgpu->host_priv;
+	if (!hdev || !READ_ONCE(hdev->disp_inst_active) ||
+	    !READ_ONCE(hdev->vram_slice_allocated) || !vgpu->bars[1].vaddr)
+		return;
+
+	vgsp_host_sync_bar2_to_fb(vgpu);
+
+	mutex_lock(&hdev->disp_inst_lock);
+	if (!hdev->disp_inst_active || !hdev->disp_inst_last ||
+	    !hdev->disp_inst_tx || !vgpu->gddr6_slice_valid) {
+		mutex_unlock(&hdev->disp_inst_lock);
+		return;
+	}
+
+	fb_pa = hdev->disp_inst_fb_pa;
+	sz = hdev->disp_inst_size;
+	phys_client = hdev->disp_inst_phys_client;
+	if (fb_pa + sz > nv_vgpu_fb_emul_size(vgpu)) {
+		mutex_unlock(&hdev->disp_inst_lock);
+		return;
+	}
+
+	src = (u8 *)vgpu->bars[1].vaddr + fb_pa;
+	if (memcmp(hdev->disp_inst_last, src, sz) == 0) {
+		mutex_unlock(&hdev->disp_inst_lock);
+		return;
+	}
+
+	memcpy(hdev->disp_inst_last, src, sz);
+	memcpy(hdev->disp_inst_tx, src, sz);
+
+	/*
+	 * Re-hash NV_UDISP hash-table entries [0x0000..0x2000) (1024 x 8B) from
+	 * the host RM client handle to physical GSP-RM's h_internal_client so
+	 * real physical NV_PDISP channels (allocated under h_internal_client)
+	 * resolve every host Context-DMA handle (notifiers, semaphores, FBs).
+	 */
+	if (phys_client && sz >= 0x2000ULL) {
+		u32 i;
+
+		memset(hdev->disp_inst_tx, 0, 0x2000U);
+		for (i = 0; i < 1024U; i++) {
+			u32 h_ctx = vgsp_get_le32(src + i * 8U + 0);
+			u32 d = vgsp_get_le32(src + i * 8U + 4);
+			u32 inst = (d >> 14) & 0x7ffU;
+			u32 chn = (d >> 25) & 0x7fU;
+			u32 h, p;
+
+			if (!h_ctx || !inst)
+				continue;
+			h = vgsp_disp_hash_v03(phys_client, h_ctx, chn) & 0x3ffU;
+			for (p = 0; p < 1024U; p++) {
+				u32 slot = (h + p) & 0x3ffU;
+
+				if (vgsp_get_le32(hdev->disp_inst_tx + slot * 8U) == 0) {
+					u32 nd = (phys_client & 0x3fffU) |
+						 (inst << 14) | (chn << 25);
+
+					vgsp_put_le32(h_ctx, hdev->disp_inst_tx + slot * 8U);
+					vgsp_put_le32(nd, hdev->disp_inst_tx + slot * 8U + 4);
+					hash_entries++;
+					break;
+				}
+			}
+		}
+	}
+
+	/*
+	 * Translate NV_UDISP Context-DMA slots in [0x2000..sz):
+	 *   word 0 bits 1:0 = NV_DMA_TARGET_NODE (1 = PHYSICAL_NVM / FBMEM)
+	 *   words 1..2      = BASE >> 8  (39-bit 256B-aligned FB address)
+	 *   words 3..4      = LIMIT >> 8 (39-bit 256B-aligned FB limit)
+	 * Shift PHYSICAL_NVM base & limit by +host_vram_pma_base (bounds-checked
+	 * inside [0, host_vram_size)) so physical NV_PDISP reads/writes strictly
+	 * inside the host client's isolated GDDR6 partition.
+	 */
+	for (off = 0x2000U; off + 20U <= sz; off += 32U) {
+		u8 *e = hdev->disp_inst_tx + off;
+		u32 w0 = vgsp_get_le32(e + 0);
+
+		if ((w0 & 0x3U) != 1U)
+			continue;
+		{
+			u64 base256 = (u64)vgsp_get_le32(e + 4) |
+				      ((u64)(vgsp_get_le32(e + 8) & 0x7fU) << 32);
+			u64 lim256 = (u64)vgsp_get_le32(e + 12) |
+				     ((u64)(vgsp_get_le32(e + 16) & 0x7fU) << 32);
+			u64 base = base256 << 8;
+			u64 lim = lim256 << 8;
+
+			if (base < hdev->host_vram_size &&
+			    lim < hdev->host_vram_size && lim >= base) {
+				u64 pbase256 = (hdev->host_vram_pma_base + base) >> 8;
+				u64 plim256 = (hdev->host_vram_pma_base + lim) >> 8;
+				u64 span = (lim - base) + 256ULL;
+
+				vgsp_put_le32(lower_32_bits(pbase256), e + 4);
+				vgsp_put_le32((vgsp_get_le32(e + 8) & ~0x7fU) |
+					      (upper_32_bits(pbase256) & 0x7fU),
+					      e + 8);
+				vgsp_put_le32(lower_32_bits(plim256), e + 12);
+				vgsp_put_le32((vgsp_get_le32(e + 16) & ~0x7fU) |
+					      (upper_32_bits(plim256) & 0x7fU),
+					      e + 16);
+				fb_ctxdmas++;
+				if (span >= 0x100000ULL &&
+				    base + span <= hdev->host_vram_size) {
+					WRITE_ONCE(hdev->scanout_fb_pa, base);
+					WRITE_ONCE(hdev->scanout_fb_size, span);
+				}
+			}
+		}
+	}
+
+	ret = gsp_phys_gddr6_copy_to_fb(vgpu->gddr6_slice_off,
+					vgpu->gddr6_slice_bytes, fb_pa,
+					hdev->disp_inst_tx, sz);
+	mutex_unlock(&hdev->disp_inst_lock);
+
+	if (!ret) {
+		s64 n = atomic64_inc_return(&hdev->disp_inst_syncs);
+
+		if (n <= 16)
+			pr_info("disp inst_mem synced #%lld -> phys GDDR6 0x%llx (sz=0x%llx hash=%u fb_ctxdma=%u)\n",
+				n, hdev->host_vram_pma_base + fb_pa, sz,
+				hash_entries, fb_ctxdmas);
+	}
+}
+
+void vgsp_host_vgpu_put(struct nv_vgpu_device *vgpu)
+{
+	struct vgsp_host_video_dev *hdev;
+
+	if (!vgpu || !vgpu->is_host_client)
+		return;
+	hdev = vgpu->host_priv;
+	if (!hdev)
+		return;
+	if (atomic_dec_and_test(&hdev->vgpu_users))
+		wake_up_all(&hdev->vgpu_users_wq);
+}
 
 bool vgsp_exp_host_video_enabled(void)
 {
 	return vgsp_exp_host_video_param && gsp_phys_gpu_enabled();
+}
+
+bool vgsp_host_disp_passthrough_enabled(void)
+{
+	return vgsp_exp_host_video_enabled() && vgsp_exp_host_disp_passthrough;
 }
 
 resource_size_t vgsp_host_video_bar1_reserve_len(struct pci_dev *phys_pdev)
@@ -980,6 +1330,55 @@ static struct pci_ops vgsp_host_pci_ops = {
  * ============================================================
  */
 
+#ifdef CONFIG_X86
+static void vgsp_host_flush_tlb_cpu(void *unused)
+{
+	(void)unused;
+	__flush_tlb_all();
+}
+
+static bool vgsp_host_patch_pdisp_ptes(struct vgsp_host_video_dev *hdev,
+				       bool to_phys)
+{
+	struct nv_vgpu_bar_emul_ctx *bctx = hdev->vgpu ? hdev->vgpu->bar_emul_ctx : NULL;
+	unsigned long p, p_start, p_end;
+
+	if (!hdev->hybrid_bar0 || !bctx || !bctx->bar0_shadow)
+		return false;
+
+	p_start = VGSP_HOST_PDISP_BASE >> PAGE_SHIFT;
+	p_end = VGSP_HOST_PDISP_END >> PAGE_SHIFT;
+
+	for (p = p_start; p < p_end; p++) {
+		unsigned long va = (unsigned long)hdev->hybrid_bar0 + (p << PAGE_SHIFT);
+		unsigned int level = 0;
+		pte_t *ptep = lookup_address(va, &level);
+		pte_t new_pte;
+
+		if (!ptep || level != PG_LEVEL_4K) {
+			pr_warn("hybrid BAR0 PTE lookup failed at page 0x%lx (level=%u)\n",
+				p, level);
+			return false;
+		}
+		if (to_phys) {
+			unsigned long mmio_pfn =
+				(unsigned long)(hdev->phys_bar0_start >> PAGE_SHIFT) + p;
+
+			new_pte = pfn_pte(mmio_pfn, pgprot_noncached(PAGE_KERNEL));
+		} else {
+			struct page *pg = vmalloc_to_page((u8 *)bctx->bar0_shadow +
+							  (p << PAGE_SHIFT));
+
+			new_pte = pfn_pte(page_to_pfn(pg), PAGE_KERNEL);
+		}
+		set_pte(ptep, new_pte);
+	}
+
+	on_each_cpu(vgsp_host_flush_tlb_cpu, NULL, 1);
+	return true;
+}
+#endif
+
 static int vgsp_host_build_hybrid_bar0(struct vgsp_host_video_dev *hdev)
 {
 	struct nv_vgpu_device *vgpu = hdev->vgpu;
@@ -993,16 +1392,9 @@ static int vgsp_host_build_hybrid_bar0(struct vgsp_host_video_dev *hdev)
 		return -EINVAL;
 
 	/*
-	 * Use the host client's isolated bar0_shadow directly for non-display
-	 * BAR0 windows (exact WB cacheability match with gsp_emu on arm64 and
-	 * x86_64; stock nvidia.ko can never disturb physical GSP/SEC2/WPR2).
-	 */
-	hdev->hybrid_bar0 = (void __iomem *)bctx->bar0_shadow;
-
-	/*
 	 * Pre-map the real physical display engine window [0x610000, 0x700000)
 	 * (NV_PDISP + NV_UDISP) as uncached device MMIO so nvidia-modeset's
-	 * channel control-page mappings hit real HDMI/DP/eDP hardware directly.
+	 * sub-range channel mappings hit real HDMI/DP/eDP hardware directly.
 	 */
 	if (vgsp_exp_host_disp_passthrough &&
 	    hdev->phys_bar0_len >= VGSP_HOST_PDISP_END) {
@@ -1014,14 +1406,74 @@ static int vgsp_host_build_hybrid_bar0(struct vgsp_host_video_dev *hdev)
 			pr_warn("physical PDISP/UDISP ioremap failed; display will use shadow\n");
 	}
 
-	pr_info("BAR0 shadow ready at %p (%llu MiB), PDISP/UDISP direct=%p\n",
+#ifdef CONFIG_X86
+	/*
+	 * Build a single contiguous hybrid BAR0 alias via vmap(): non-display
+	 * pages share bctx->bar0_shadow (WB RAM, cache-coherent with gsp_emu),
+	 * while [0x610000, 0x700000) (240 4-KiB pages) are patched directly to
+	 * real physical GPU BAR0 (UC- MMIO) so even inlined full-BAR0 accesses
+	 * in stock nvidia.ko hit real NV_PDISP/NV_UDISP hardware zero-trap.
+	 */
+	if (vgsp_exp_host_disp_passthrough &&
+	    hdev->phys_bar0_len >= VGSP_HOST_PDISP_END) {
+		unsigned long nr_pages = hdev->vbar0_size >> PAGE_SHIFT;
+		struct page **pages = kvcalloc(nr_pages, sizeof(*pages), GFP_KERNEL);
+
+		if (pages) {
+			unsigned long i;
+			void *v;
+
+			for (i = 0; i < nr_pages; i++)
+				pages[i] = vmalloc_to_page((u8 *)bctx->bar0_shadow +
+							   (i << PAGE_SHIFT));
+			v = vmap(pages, nr_pages, VM_MAP, PAGE_KERNEL);
+			kvfree(pages);
+			if (v) {
+				hdev->hybrid_bar0 = (void __iomem *)v;
+				hdev->hybrid_bar0_is_vmap = true;
+				if (vgsp_host_patch_pdisp_ptes(hdev, true)) {
+					hdev->hybrid_bar0_pdisp_patched = true;
+				} else {
+					vgsp_host_patch_pdisp_ptes(hdev, false);
+					vunmap(v);
+					hdev->hybrid_bar0 = NULL;
+					hdev->hybrid_bar0_is_vmap = false;
+				}
+			}
+		}
+	}
+#endif
+
+	if (!hdev->hybrid_bar0) {
+		/*
+		 * Fallback (or arm64): use isolated bar0_shadow directly for
+		 * non-display BAR0 windows (exact WB cacheability match with
+		 * gsp_emu; stock nvidia.ko never touches physical GSP/SEC2/WPR2).
+		 */
+		hdev->hybrid_bar0 = (void __iomem *)bctx->bar0_shadow;
+		hdev->hybrid_bar0_is_vmap = false;
+		hdev->hybrid_bar0_pdisp_patched = false;
+	}
+
+	pr_info("BAR0 hybrid ready at %p (%llu MiB, vmap=%u pdisp_pte=%u), PDISP/UDISP direct=%p\n",
 		hdev->hybrid_bar0, (u64)(hdev->vbar0_size >> 20),
+		hdev->hybrid_bar0_is_vmap, hdev->hybrid_bar0_pdisp_patched,
 		hdev->pdisp_iomap);
 	return 0;
 }
 
 static void vgsp_host_destroy_hybrid_bar0(struct vgsp_host_video_dev *hdev)
 {
+#ifdef CONFIG_X86
+	if (hdev->hybrid_bar0_is_vmap && hdev->hybrid_bar0) {
+		if (hdev->hybrid_bar0_pdisp_patched) {
+			vgsp_host_patch_pdisp_ptes(hdev, false);
+			hdev->hybrid_bar0_pdisp_patched = false;
+		}
+		vunmap((void *)hdev->hybrid_bar0);
+		hdev->hybrid_bar0_is_vmap = false;
+	}
+#endif
 	if (hdev->pdisp_iomap) {
 		iounmap(hdev->pdisp_iomap);
 		hdev->pdisp_iomap = NULL;
@@ -1036,6 +1488,7 @@ static void vgsp_host_destroy_hybrid_bar0(struct vgsp_host_video_dev *hdev)
  */
 struct vgsp_ioremap_rp_data {
 	bool matched;
+	u8 target_bar;
 	resource_size_t phys_addr;
 	unsigned long size;
 };
@@ -1049,6 +1502,7 @@ static int vgsp_ioremap_entry(struct kretprobe_instance *ri,
 	unsigned long size;
 
 	d->matched = false;
+	d->target_bar = 0;
 	if (!hdev || !hdev->hybrid_bar0 || !hdev->vbar0_allocated)
 		return 0;
 
@@ -1062,9 +1516,30 @@ static int vgsp_ioremap_entry(struct kretprobe_instance *ri,
 	return 0;
 #endif
 
+	if (size == 0)
+		return 0;
+
 	if (phys >= hdev->vbar0_res.start && phys <= hdev->vbar0_res.end &&
-	    size > 0 && phys + size - 1 <= hdev->vbar0_res.end) {
+	    phys + size - 1 <= hdev->vbar0_res.end) {
 		d->matched = true;
+		d->target_bar = 0;
+		d->phys_addr = phys;
+		d->size = size;
+	} else if (hdev->vbar3_valid && hdev->vgpu &&
+		   hdev->vgpu->bars[3].vaddr &&
+		   phys >= hdev->vbar3_res.start &&
+		   phys <= hdev->vbar3_res.end &&
+		   phys + size - 1 <= hdev->vbar3_res.end) {
+		d->matched = true;
+		d->target_bar = 3;
+		d->phys_addr = phys;
+		d->size = size;
+	} else if (hdev->vbar1_valid &&
+		   phys >= hdev->vbar1_res.start &&
+		   phys <= hdev->vbar1_res.end &&
+		   phys + size - 1 <= hdev->vbar1_res.end) {
+		d->matched = true;
+		d->target_bar = 1;
 		d->phys_addr = phys;
 		d->size = size;
 	}
@@ -1094,13 +1569,45 @@ static int vgsp_ioremap_ret(struct kretprobe_instance *ri,
 	if (!orig_vaddr)
 		return 0;
 
-	off = (unsigned long)(d->phys_addr - hdev->vbar0_res.start);
-	if (hdev->pdisp_iomap &&
-	    off >= VGSP_HOST_PDISP_BASE &&
-	    off + d->size <= VGSP_HOST_PDISP_END)
-		hybrid_vaddr = hdev->pdisp_iomap + (off - VGSP_HOST_PDISP_BASE);
-	else
-		hybrid_vaddr = hdev->hybrid_bar0 + off;
+	if (hdev->ioremap_diag_logs < 32) {
+		hdev->ioremap_diag_logs++;
+		pr_info("ioremap BAR%u phys=0x%llx size=0x%lx\n",
+			d->target_bar, (u64)d->phys_addr, d->size);
+	}
+
+	if (d->target_bar == 1) {
+		u64 fb_pa = 0;
+
+		if (!hdev->vgpu || !hdev->vgpu->bars[1].vaddr)
+			return 0;
+		if (READ_ONCE(hdev->bar2_pte_found))
+			vgsp_host_sync_bar2_to_fb(hdev->vgpu);
+		off = (unsigned long)(d->phys_addr - hdev->vbar1_res.start);
+		if (!nv_vgpu_bar1_resolve_vidmem_atomic(hdev->vgpu, off,
+							d->size, &fb_pa)) {
+			pr_info_ratelimited("BAR1 ioremap off=0x%lx size=0x%lx not contiguous VIDMEM (kept phys)\n",
+					    off, d->size);
+			return 0;
+		}
+		pr_info_ratelimited("BAR1 ioremap off=0x%lx size=0x%lx -> VIDMEM FB+0x%llx\n",
+				    off, d->size, fb_pa);
+		hybrid_vaddr = (void __iomem *)((u8 *)hdev->vgpu->bars[1].vaddr + fb_pa);
+	} else if (d->target_bar == 3) {
+		if (!hdev->vgpu || !hdev->vgpu->bars[3].vaddr)
+			return 0;
+		off = (unsigned long)(d->phys_addr - hdev->vbar3_res.start);
+		if (off + d->size > hdev->vgpu->bars[3].size)
+			return 0;
+		hybrid_vaddr = (void __iomem *)((u8 *)hdev->vgpu->bars[3].vaddr + off);
+	} else {
+		off = (unsigned long)(d->phys_addr - hdev->vbar0_res.start);
+		if (hdev->pdisp_iomap &&
+		    off >= VGSP_HOST_PDISP_BASE &&
+		    off + d->size <= VGSP_HOST_PDISP_END)
+			hybrid_vaddr = hdev->pdisp_iomap + (off - VGSP_HOST_PDISP_BASE);
+		else
+			hybrid_vaddr = hdev->hybrid_bar0 + off;
+	}
 
 	spin_lock_irqsave(&hdev->map_lock, flags);
 	for (i = 0; i < VGSP_HOST_MAX_IOREMAPS; i++) {
@@ -1156,8 +1663,16 @@ static int vgsp_iounmap_pre(struct kprobe *p, struct pt_regs *regs)
 				addr >= hdev->pdisp_iomap &&
 				addr < hdev->pdisp_iomap +
 				       (VGSP_HOST_PDISP_END - VGSP_HOST_PDISP_BASE);
+		bool in_bar3 = hdev->vgpu && hdev->vgpu->bars[3].vaddr &&
+			       addr >= (void __iomem *)hdev->vgpu->bars[3].vaddr &&
+			       addr < (void __iomem *)((u8 *)hdev->vgpu->bars[3].vaddr +
+						       hdev->vgpu->bars[3].size);
+		bool in_bar1 = hdev->vgpu && hdev->vgpu->bars[1].vaddr &&
+			       addr >= (void __iomem *)hdev->vgpu->bars[1].vaddr &&
+			       addr < (void __iomem *)((u8 *)hdev->vgpu->bars[1].vaddr +
+						       nv_vgpu_fb_emul_size(hdev->vgpu));
 
-		if (!in_shadow && !in_pdisp)
+		if (!in_shadow && !in_pdisp && !in_bar3 && !in_bar1)
 			return 0;
 	}
 
@@ -1470,6 +1985,7 @@ bool vgsp_host_disp_is_display_class(u32 class_id)
 
 	switch (class_id) {
 	case 0x0073:	/* NV04_DISPLAY_COMMON */
+	case 0xc372:	/* NVC372_DISPLAY_SW */
 	/* Turing DISP v04.00 */
 	case 0xc570:	/* NVC570_DISPLAY */
 	case 0xc573:	/* NVC573_DISP_CAPABILITIES */
@@ -1523,18 +2039,40 @@ bool vgsp_host_disp_is_display_ctrl(u32 cmd)
 	if (cls == 0x0073U)
 		return true;
 
-	/* NVC570 / NVC670 / NVC770 / NVC970 / NVCA70 / NVCB70 display object controls */
-	if (cls == 0xc570U || cls == 0xc670U || cls == 0xc770U ||
+	/* NV0080_CTRL_CMD_DISP_* (0x008004xx) */
+	if ((cmd & 0xffffff00U) == 0x00800400U)
+		return true;
+
+	/* NVC370 / NVC372 / NVC570..NVCB70 display object controls */
+	if (cls == 0xc370U || cls == 0xc372U ||
+	    cls == 0xc570U || cls == 0xc670U || cls == 0xc770U ||
 	    cls == 0xc970U || cls == 0xca70U || cls == 0xcb70U)
 		return true;
 
-	/* NV2080_CTRL_CMD_DISP_* (0x208004xx) & INTERNAL_DISPLAY_* (0x20800a40..7f) */
+	/* NV2080_CTRL_CMD_DISP_* (0x208004xx) */
 	if ((cmd & 0xffffff00U) == 0x20800400U)
 		return true;
-	if (cmd >= 0x20800a40U && cmd <= 0x20800a7fU)
-		return true;
 
-	return false;
+	/* Explicit NV2080_CTRL_CMD_INTERNAL_DISP* allowlist (never trap MEMSYS/BUS/GR). */
+	switch (cmd) {
+	case 0x20800a01U: /* INTERNAL_DISPLAY_GET_STATIC_INFO */
+	case 0x20800a49U: /* INTERNAL_DISPLAY_WRITE_INST_MEM */
+	case 0x20800a4bU: /* INTERNAL_DISPLAY_GET_IP_VERSION */
+	case 0x20800a4dU: /* INTERNAL_DISPLAY_SETUP_RG_LINE_INTR */
+	case 0x20800a54U: /* INTERNAL_DISPLAY_SET_IMP_INIT_INFO */
+	case 0x20800a58U: /* INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER */
+	case 0x20800a5dU: /* INTERNAL_DISPLAY_GET_ACTIVE_DISPLAY_DEVICES */
+	case 0x20800a76U: /* INTERNAL_DISPLAY_PRE_UNIX_CONSOLE */
+	case 0x20800a77U: /* INTERNAL_DISPLAY_POST_UNIX_CONSOLE */
+	case 0x20800adcU: /* INTERNAL_DISP_PINSETS_TO_LOCKPINS */
+	case 0x20800adeU: /* INTERNAL_DISP_SET_SLI_LINK_GPIO_SW_CONTROL */
+	case 0x20800af0U: /* INTERNAL_DISPLAY_ACPI_SUBSYSTEM_ACTIVATED */
+	case 0x20800af1U: /* INTERNAL_DISPLAY_PRE_MODESET */
+	case 0x20800af2U: /* INTERNAL_DISPLAY_POST_MODESET */
+		return true;
+	default:
+		return false;
+	}
 }
 
 static struct vgsp_host_disp_handle *
@@ -1565,21 +2103,74 @@ vgsp_host_disp_alloc_slot_locked(struct vgsp_host_video_dev *hdev)
 	return NULL;
 }
 
+static void vgsp_host_ensure_vram_slice(struct vgsp_host_video_dev *hdev)
+{
+	struct nv_vgpu_device *vgpu = hdev ? hdev->vgpu : NULL;
+	u64 slice_off = 0, slice_bytes = 0, fb_pa = 0;
+
+	if (!hdev || !vgpu || vgpu->is_gb10b ||
+	    (hdev->vram_slice_allocated && READ_ONCE(vgpu->gddr6_slice_valid)))
+		return;
+	if (!gsp_phys_gddr6_enabled())
+		return;
+
+	mutex_lock(&hdev->disp_lock);
+	if (!hdev->vram_slice_allocated || !READ_ONCE(vgpu->gddr6_slice_valid)) {
+		if (!gsp_phys_gddr6_slice_alloc(vgpu, vgpu->fb_emul_size,
+						&slice_off, &slice_bytes) &&
+		    !gsp_phys_gddr6_fb_pa(slice_off, slice_bytes, 0, &fb_pa)) {
+			vgpu->gddr6_slice_off = slice_off;
+			vgpu->gddr6_slice_bytes = slice_bytes;
+			WRITE_ONCE(vgpu->gddr6_slice_valid, true);
+			hdev->host_vram_pma_base = fb_pa;
+			hdev->host_vram_size = slice_bytes;
+			hdev->vram_slice_allocated = true;
+			pr_info("host GDDR6 VRAM slice reserved: [0x%llx..0x%llx) (%llu MiB)\n",
+				fb_pa, fb_pa + slice_bytes, slice_bytes >> 20);
+		}
+	}
+	mutex_unlock(&hdev->disp_lock);
+}
+
 /*
  * Translate ADDR_FBMEM offsets in display internal controls so physical
  * NV_PDISP scans out strictly inside the host client's GDDR6 VRAM partition.
  */
 static int vgsp_host_disp_translate_fb_ctrl(struct vgsp_host_video_dev *hdev,
-					    u32 cmd, u8 *params, u32 len)
+					    u32 phys_client, u32 cmd,
+					    u8 *params, u32 len)
 {
 	/* NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM (0x20800a49) */
 	if (cmd == 0x20800a49U && len >= 24U) {
 		u32 addr_space = vgsp_get_le32(params + 16);
 		u64 pa = vgsp_get_le64(params + 0);
+		u64 sz = vgsp_get_le64(params + 8);
 
 		if (addr_space == 2U /* ADDR_FBMEM */) {
-			if (pa >= hdev->host_vram_size)
+			u64 track_sz = clamp_t(u64, sz ? sz : 0x10000ULL,
+					       0x10000ULL, 0x40000ULL);
+
+			vgsp_host_ensure_vram_slice(hdev);
+			if (pa >= hdev->host_vram_size ||
+			    pa + track_sz > hdev->host_vram_size)
 				return -EACCES;
+			mutex_lock(&hdev->disp_inst_lock);
+			if (!hdev->disp_inst_last || hdev->disp_inst_size != track_sz) {
+				kvfree(hdev->disp_inst_last);
+				kvfree(hdev->disp_inst_tx);
+				hdev->disp_inst_last = kvzalloc(track_sz, GFP_KERNEL);
+				hdev->disp_inst_tx = kvzalloc(track_sz, GFP_KERNEL);
+			}
+			hdev->disp_inst_fb_pa = pa;
+			hdev->disp_inst_size = track_sz;
+			hdev->disp_inst_phys_client = phys_client;
+			if (hdev->disp_inst_last)
+				memset(hdev->disp_inst_last, 0xff, track_sz);
+			WRITE_ONCE(hdev->disp_inst_active,
+				   hdev->disp_inst_last && hdev->disp_inst_tx);
+			mutex_unlock(&hdev->disp_inst_lock);
+			pr_info("display inst_mem registered: fb=0x%llx -> phys_fb=0x%llx size=0x%llx\n",
+				pa, hdev->host_vram_pma_base + pa, track_sz);
 			vgsp_put_le64(hdev->host_vram_pma_base + pa, params + 0);
 		}
 	}
@@ -1590,6 +2181,7 @@ static int vgsp_host_disp_translate_fb_ctrl(struct vgsp_host_video_dev *hdev,
 		u64 pa = vgsp_get_le64(params + 8);
 
 		if (addr_space == 2U /* ADDR_FBMEM */) {
+			vgsp_host_ensure_vram_slice(hdev);
 			if (pa >= hdev->host_vram_size)
 				return -EACCES;
 			vgsp_put_le64(hdev->host_vram_pma_base + pa, params + 8);
@@ -1597,6 +2189,31 @@ static int vgsp_host_disp_translate_fb_ctrl(struct vgsp_host_video_dev *hdev,
 	}
 
 	return 0;
+}
+
+static bool vgsp_host_disp_is_root_disp_class(u32 class_id)
+{
+	return class_id == 0xc570U || class_id == 0xc670U ||
+	       class_id == 0xc770U || class_id == 0xc970U ||
+	       class_id == 0xca70U || class_id == 0xcb70U;
+}
+
+static void vgsp_host_disp_phys_free(u32 phys_client, u32 phys_parent,
+				     u32 phys_handle)
+{
+	u8 req[16];
+	void *rsp = NULL;
+	u32 rsp_len = 0;
+
+	if (!phys_client || !phys_handle)
+		return;
+	memset(req, 0, sizeof(req));
+	vgsp_put_le32(phys_client, req + 0);
+	vgsp_put_le32(phys_parent, req + 4);
+	vgsp_put_le32(phys_handle, req + 8);
+	(void)gsp_phys_backend_rpc(GSPRM_RPC_FUNC_FREE, req, sizeof(req),
+				   &rsp, &rsp_len, 1000);
+	kfree(rsp);
 }
 
 bool vgsp_host_disp_forward_alloc(struct gsp_emu_context *ctx,
@@ -1608,6 +2225,7 @@ bool vgsp_host_disp_forward_alloc(struct gsp_emu_context *ctx,
 	struct gsp_phys_backend_static_config *snap = NULL;
 	struct vgsp_host_disp_handle *parent_map, *slot;
 	u32 phys_parent, phys_obj, req_len, rsp_len = 0, out_status = 0;
+	u32 reuse_client = 0, reuse_handle = 0;
 	u8 *fwd_req = NULL, *reply = NULL;
 	void *rsp = NULL;
 	int ret;
@@ -1622,6 +2240,8 @@ bool vgsp_host_disp_forward_alloc(struct gsp_emu_context *ctx,
 	if (params_size > 4096U)
 		goto fallback;
 
+	vgsp_host_sync_disp_inst_mem(ctx->vgpu);
+
 	snap = kmalloc(sizeof(*snap), GFP_KERNEL);
 	if (!snap || gsp_phys_backend_static_get(snap))
 		goto fallback;
@@ -1630,21 +2250,76 @@ bool vgsp_host_disp_forward_alloc(struct gsp_emu_context *ctx,
 	parent_map = vgsp_host_disp_find_locked(hdev, h_client, h_parent);
 	if (parent_map) {
 		phys_parent = parent_map->phys_handle;
-	} else if (class_id == 0x0073U || class_id == 0xc570U ||
-		   class_id == 0xc670U || class_id == 0xc770U ||
-		   class_id == 0xc970U || class_id == 0xca70U ||
-		   class_id == 0xcb70U) {
+	} else if (class_id == 0x0073U || class_id == 0xc372U ||
+		   vgsp_host_disp_is_root_disp_class(class_id)) {
 		phys_parent = snap->h_internal_device;
 	} else {
 		mutex_unlock(&hdev->disp_lock);
 		goto fallback;
 	}
 
-	slot = vgsp_host_disp_alloc_slot_locked(hdev);
+	/*
+	 * Physical GSP-RM permits only one NV04_DISPLAY_COMMON (0x0073), one
+	 * root display object (0xc570..0xcb70), and one NVC372_DISPLAY_SW
+	 * (0xc372) per internal device. Reuse the live physical singleton so
+	 * multiple host RM clients (nvidia.ko, nvidia-smi, nvidia-modeset,
+	 * Xorg) never collide with NV_ERR_STATE_IN_USE (0x63).
+	 */
+	if (class_id == 0x0073U && hdev->phys_disp_common_handle) {
+		reuse_client = hdev->phys_disp_common_client;
+		reuse_handle = hdev->phys_disp_common_handle;
+	} else if (vgsp_host_disp_is_root_disp_class(class_id) &&
+		   hdev->phys_disp_obj_handle &&
+		   hdev->phys_disp_obj_class == class_id) {
+		reuse_client = hdev->phys_disp_obj_client;
+		reuse_handle = hdev->phys_disp_obj_handle;
+	} else if (class_id == 0xc372U && hdev->phys_disp_sw_handle) {
+		reuse_client = hdev->phys_disp_sw_client;
+		reuse_handle = hdev->phys_disp_sw_handle;
+	}
+
+	slot = vgsp_host_disp_find_locked(hdev, h_client, h_object);
+	if (!slot)
+		slot = vgsp_host_disp_alloc_slot_locked(hdev);
 	if (!slot) {
 		mutex_unlock(&hdev->disp_lock);
 		goto fallback;
 	}
+
+	if (reuse_handle) {
+		u32 rep_len = 32U + params_size;
+
+		slot->in_use = true;
+		slot->shared_phys = true;
+		slot->host_client = h_client;
+		slot->host_parent = h_parent;
+		slot->host_handle = h_object;
+		slot->class_id = class_id;
+		slot->phys_client = reuse_client;
+		slot->phys_parent = phys_parent;
+		slot->phys_handle = reuse_handle;
+		mutex_unlock(&hdev->disp_lock);
+
+		reply = kzalloc(rep_len, GFP_KERNEL);
+		if (!reply)
+			goto fallback;
+		vgsp_put_le32(h_client, reply + 0);
+		vgsp_put_le32(h_parent, reply + 4);
+		vgsp_put_le32(h_object, reply + 8);
+		vgsp_put_le32(class_id, reply + 12);
+		vgsp_put_le32(0, reply + 16);
+		vgsp_put_le32(params_size, reply + 20);
+		vgsp_put_le32(flags, reply + 24);
+		if (params_size && params)
+			memcpy(reply + 32, params, params_size);
+		gsp_rm_emu_send_reply(ctx, GSPRM_RPC_FUNC_GSP_RM_ALLOC,
+				      sequence, 0, reply, rep_len);
+		kfree(reply);
+		kfree(snap);
+		atomic64_inc(&hdev->disp_alloc_fwd);
+		return true;
+	}
+
 	phys_obj = hdev->next_phys_handle++;
 	mutex_unlock(&hdev->disp_lock);
 
@@ -1669,20 +2344,24 @@ bool vgsp_host_disp_forward_alloc(struct gsp_emu_context *ctx,
 				   req_len, &rsp, &rsp_len, 1000);
 	kfree(fwd_req);
 	if (ret || !rsp || rsp_len < 32U) {
+		pr_info_ratelimited("phys display alloc class=0x%x parent=0x%x rpc ret=%d (fallback)\n",
+				    class_id, phys_parent, ret);
 		kfree(rsp);
 		goto fallback;
 	}
 
 	out_status = vgsp_get_le32((u8 *)rsp + 16);
 	if (out_status != 0) {
-		pr_debug("phys display alloc class=0x%x failed status=0x%x (fallback)\n",
-			 class_id, out_status);
+		pr_info_ratelimited("phys display alloc class=0x%x parent=0x%x failed status=0x%x (fallback)\n",
+				    class_id, phys_parent, out_status);
 		kfree(rsp);
 		goto fallback;
 	}
 
 	mutex_lock(&hdev->disp_lock);
 	slot->in_use = true;
+	slot->shared_phys = (class_id == 0x0073U || class_id == 0xc372U ||
+			     vgsp_host_disp_is_root_disp_class(class_id));
 	slot->host_client = h_client;
 	slot->host_parent = h_parent;
 	slot->host_handle = h_object;
@@ -1690,7 +2369,21 @@ bool vgsp_host_disp_forward_alloc(struct gsp_emu_context *ctx,
 	slot->phys_client = snap->h_internal_client;
 	slot->phys_parent = phys_parent;
 	slot->phys_handle = phys_obj;
+	if (class_id == 0x0073U) {
+		hdev->phys_disp_common_client = snap->h_internal_client;
+		hdev->phys_disp_common_handle = phys_obj;
+	} else if (vgsp_host_disp_is_root_disp_class(class_id)) {
+		hdev->phys_disp_obj_client = snap->h_internal_client;
+		hdev->phys_disp_obj_handle = phys_obj;
+		hdev->phys_disp_obj_class = class_id;
+	} else if (class_id == 0xc372U) {
+		hdev->phys_disp_sw_client = snap->h_internal_client;
+		hdev->phys_disp_sw_handle = phys_obj;
+	}
 	mutex_unlock(&hdev->disp_lock);
+
+	pr_info("phys display alloc OK class=0x%x host=(0x%x,0x%x) -> phys=0x%x\n",
+		class_id, h_client, h_object, phys_obj);
 
 	reply = kzalloc(rsp_len, GFP_KERNEL);
 	if (!reply) {
@@ -1742,6 +2435,9 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 	if (params_size > 65536U)
 		goto fallback;
 
+	if (cmd != 0x20800a49U)
+		vgsp_host_sync_disp_inst_mem(ctx->vgpu);
+
 	snap = kmalloc(sizeof(*snap), GFP_KERNEL);
 	if (!snap || gsp_phys_backend_static_get(snap))
 		goto fallback;
@@ -1754,6 +2450,9 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 	} else if ((cmd >> 16) == 0x2080U) {
 		phys_client = snap->h_internal_client;
 		phys_obj = snap->h_internal_subdevice;
+	} else if ((cmd >> 16) == 0x0080U) {
+		phys_client = snap->h_internal_client;
+		phys_obj = snap->h_internal_device;
 	} else {
 		mutex_unlock(&hdev->disp_lock);
 		goto fallback;
@@ -1772,7 +2471,7 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 	vgsp_put_le32(flags, fwd_req + 20);
 	if (params_size && req_params) {
 		memcpy(fwd_req + phys_hdr, req_params, params_size);
-		if (vgsp_host_disp_translate_fb_ctrl(hdev, cmd,
+		if (vgsp_host_disp_translate_fb_ctrl(hdev, phys_client, cmd,
 						     fwd_req + phys_hdr,
 						     params_size)) {
 			kvfree(fwd_req);
@@ -1808,6 +2507,16 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 	if (out_ps)
 		memcpy(reply + client_hdr_size, (u8 *)rsp + phys_hdr, out_ps);
 
+	if (cmd == 0x730107U || cmd == 0x730108U || cmd == 0x730245U ||
+	    cmd == 0x20800a01U) {
+		u32 w0 = (out_ps >= 4U) ? vgsp_get_le32((u8 *)rsp + phys_hdr + 0) : 0;
+		u32 w1 = (out_ps >= 8U) ? vgsp_get_le32((u8 *)rsp + phys_hdr + 4) : 0;
+		u32 w2 = (out_ps >= 12U) ? vgsp_get_le32((u8 *)rsp + phys_hdr + 8) : 0;
+
+		pr_info_ratelimited("phys display ctrl cmd=0x%x status=0x%x ps=%u w=[0x%x 0x%x 0x%x]\n",
+				    cmd, out_status, out_ps, w0, w1, w2);
+	}
+
 	gsp_rm_emu_send_reply(ctx, GSPRM_RPC_FUNC_GSP_RM_CONTROL, sequence, 0,
 			      reply, client_hdr_size + out_ps);
 	kvfree(reply);
@@ -1837,8 +2546,99 @@ void vgsp_host_disp_free_client(struct nv_vgpu_device *vgpu, u32 h_client)
 	mutex_lock(&hdev->disp_lock);
 	for (i = 0; i < VGSP_HOST_DISP_MAX_HANDLES; i++) {
 		if (hdev->disp_handles[i].in_use &&
-		    hdev->disp_handles[i].host_client == h_client)
+		    hdev->disp_handles[i].host_client == h_client) {
+			bool shared = hdev->disp_handles[i].shared_phys;
+			u32 pc = hdev->disp_handles[i].phys_client;
+			u32 pp = hdev->disp_handles[i].phys_parent;
+			u32 ph = hdev->disp_handles[i].phys_handle;
+
 			hdev->disp_handles[i].in_use = false;
+			if (!shared && pc && ph) {
+				mutex_unlock(&hdev->disp_lock);
+				vgsp_host_disp_phys_free(pc, pp, ph);
+				mutex_lock(&hdev->disp_lock);
+			}
+		}
+	}
+	mutex_unlock(&hdev->disp_lock);
+}
+
+void vgsp_host_disp_free_object(struct nv_vgpu_device *vgpu, u32 h_client,
+				u32 h_object)
+{
+	struct vgsp_host_video_dev *hdev;
+	unsigned int i;
+
+	if (!vgpu || !vgpu->is_host_client || !h_client)
+		return;
+	if (h_object == h_client) {
+		vgsp_host_disp_free_client(vgpu, h_client);
+		return;
+	}
+
+	hdev = vgpu->host_priv;
+	if (!hdev)
+		return;
+
+	mutex_lock(&hdev->disp_lock);
+	for (i = 0; i < VGSP_HOST_DISP_MAX_HANDLES; i++) {
+		struct vgsp_host_disp_handle *e = &hdev->disp_handles[i];
+
+		if (e->in_use && e->host_client == h_client &&
+		    e->host_handle == h_object) {
+			bool shared = e->shared_phys;
+			u32 pc = e->phys_client;
+			u32 pp = e->phys_parent;
+			u32 ph = e->phys_handle;
+
+			e->in_use = false;
+			mutex_unlock(&hdev->disp_lock);
+			if (!shared && pc && ph)
+				vgsp_host_disp_phys_free(pc, pp, ph);
+			return;
+		}
+	}
+	mutex_unlock(&hdev->disp_lock);
+}
+
+void vgsp_host_on_reset(struct nv_vgpu_device *vgpu)
+{
+	struct vgsp_host_video_dev *hdev;
+	unsigned int i;
+
+	if (!vgpu || !vgpu->is_host_client)
+		return;
+
+	hdev = vgpu->host_priv;
+	if (!hdev)
+		return;
+
+	WRITE_ONCE(hdev->bar2_pte_found, false);
+	hdev->bar2_pte_off = 0;
+	mutex_lock(&hdev->disp_inst_lock);
+	WRITE_ONCE(hdev->disp_inst_active, false);
+	WRITE_ONCE(hdev->scanout_fb_pa, 0);
+	WRITE_ONCE(hdev->scanout_fb_size, 0);
+	mutex_unlock(&hdev->disp_inst_lock);
+	mutex_lock(&hdev->disp_lock);
+	hdev->vram_slice_allocated = false;
+	for (i = 0; i < VGSP_HOST_DISP_MAX_HANDLES; i++) {
+		if (!hdev->disp_handles[i].in_use)
+			continue;
+		if (!hdev->disp_handles[i].shared_phys &&
+		    hdev->disp_handles[i].phys_client &&
+		    hdev->disp_handles[i].phys_handle) {
+			u32 pc = hdev->disp_handles[i].phys_client;
+			u32 pp = hdev->disp_handles[i].phys_parent;
+			u32 ph = hdev->disp_handles[i].phys_handle;
+
+			hdev->disp_handles[i].in_use = false;
+			mutex_unlock(&hdev->disp_lock);
+			vgsp_host_disp_phys_free(pc, pp, ph);
+			mutex_lock(&hdev->disp_lock);
+		} else {
+			hdev->disp_handles[i].in_use = false;
+		}
 	}
 	mutex_unlock(&hdev->disp_lock);
 }
@@ -1877,13 +2677,82 @@ static int vgsp_host_state_show(struct seq_file *m, void *v)
 		   atomic64_read(&hdev->ioremap_redirects),
 		   atomic64_read(&hdev->iounmap_restores),
 		   atomic64_read(&hdev->reg_port_traps));
-	seq_printf(m, "disp_alloc_fwd=%lld disp_alloc_fb=%lld disp_ctrl_fwd=%lld disp_ctrl_fb=%lld\n",
+	seq_printf(m, "disp_alloc_fwd=%lld disp_alloc_fb=%lld disp_ctrl_fwd=%lld disp_ctrl_fb=%lld disp_inst_syncs=%lld\n",
 		   atomic64_read(&hdev->disp_alloc_fwd),
 		   atomic64_read(&hdev->disp_alloc_fallback),
 		   atomic64_read(&hdev->disp_ctrl_fwd),
-		   atomic64_read(&hdev->disp_ctrl_fallback));
+		   atomic64_read(&hdev->disp_ctrl_fallback),
+		   atomic64_read(&hdev->disp_inst_syncs));
+	if (hdev->pdisp_iomap) {
+		u32 dpca = readl(hdev->pdisp_iomap + 0x6330U);
+
+		seq_printf(m, "pdisp_rg0_dpca=0x%08x (frame=%u line=%u) scanout_fb=0x%llx size=0x%llx\n",
+			   dpca, dpca >> 16, dpca & 0xffffU,
+			   READ_ONCE(hdev->scanout_fb_pa),
+			   READ_ONCE(hdev->scanout_fb_size));
+	}
 	return 0;
 }
+
+static ssize_t vgsp_host_scanout_write(struct file *file,
+				       const char __user *ubuf,
+				       size_t count, loff_t *ppos)
+{
+	struct vgsp_host_video_dev *hdev = file->private_data;
+	struct nv_vgpu_device *vgpu;
+	u64 fb_pa, fb_sz, pos = (u64)*ppos;
+	u8 *kbuf;
+	size_t chunk_max = 1024U * 1024U;
+	size_t done = 0;
+	int ret = 0;
+
+	if (!hdev || !READ_ONCE(hdev->active))
+		return -ENODEV;
+	vgpu = hdev->vgpu;
+	if (!vgpu || !READ_ONCE(vgpu->gddr6_slice_valid))
+		return -ENODEV;
+
+	fb_pa = READ_ONCE(hdev->scanout_fb_pa);
+	fb_sz = READ_ONCE(hdev->scanout_fb_size);
+	if (!fb_sz || pos >= fb_sz)
+		return -EINVAL;
+	if (count > fb_sz - pos)
+		count = (size_t)(fb_sz - pos);
+	if (!count)
+		return 0;
+
+	kbuf = kvmalloc(min(count, chunk_max), GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+
+	while (done < count) {
+		size_t n = min(count - done, chunk_max);
+
+		if (copy_from_user(kbuf, ubuf + done, n)) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = gsp_phys_gddr6_copy_to_fb(vgpu->gddr6_slice_off,
+						vgpu->gddr6_slice_bytes,
+						fb_pa + pos + done, kbuf, n);
+		if (ret)
+			break;
+		done += n;
+	}
+
+	kvfree(kbuf);
+	if (ret)
+		return ret;
+	*ppos += (loff_t)done;
+	return (ssize_t)done;
+}
+
+static const struct file_operations vgsp_host_scanout_fops = {
+	.owner	= THIS_MODULE,
+	.open	= simple_open,
+	.write	= vgsp_host_scanout_write,
+	.llseek	= default_llseek,
+};
 
 static int vgsp_host_state_open(struct inode *inode, struct file *file)
 {
@@ -1987,6 +2856,18 @@ static int vgsp_host_init_vgpu_client(struct vgsp_host_video_dev *hdev,
 	if (ret)
 		goto err_put;
 
+	/* Align emulated BAR metadata with the virtual host PCI device BARs. */
+	vgpu->bars[0].gpa = hdev->vbar0_res.start;
+	vgpu->bars[0].size = resource_size(&hdev->vbar0_res);
+	if (hdev->vbar1_valid) {
+		vgpu->bars[1].gpa = hdev->vbar1_res.start;
+		vgpu->bars[1].size = resource_size(&hdev->vbar1_res);
+	}
+	if (hdev->vbar3_valid) {
+		vgpu->bars[3].gpa = hdev->vbar3_res.start;
+		vgpu->bars[3].size = resource_size(&hdev->vbar3_res);
+	}
+
 	ret = nv_vgpu_memory_init(vgpu);
 	if (ret)
 		goto err_bar;
@@ -2014,15 +2895,28 @@ err_put:
 static void vgsp_host_cleanup_vgpu_client(struct vgsp_host_video_dev *hdev)
 {
 	struct nv_vgpu_device *vgpu = hdev->vgpu;
+	unsigned long flags;
 
 	if (!vgpu)
 		return;
 
+	spin_lock_irqsave(&vgsp_host_vgpu_lock, flags);
+	if (g_host_vgpu_dev == hdev)
+		g_host_vgpu_dev = NULL;
 	atomic_set(&vgpu->vfio_closing, 1);
 	atomic_set(&vgpu->vfio_dev_open_count, 0);
+	spin_unlock_irqrestore(&vgsp_host_vgpu_lock, flags);
+
+	wait_event(hdev->vgpu_users_wq, atomic_read(&hdev->vgpu_users) == 0);
+
 	gsp_emu_cleanup(vgpu);
 	gsp_phys_verbatim_vgpu_cleanup(vgpu);
 	gsp_sema_service_vgpu_cleanup(vgpu);
+	if (hdev->vram_slice_allocated) {
+		WRITE_ONCE(vgpu->gddr6_slice_valid, false);
+		gsp_phys_gddr6_slice_free(vgpu);
+		hdev->vram_slice_allocated = false;
+	}
 	nv_vgpu_memory_cleanup(vgpu);
 	nv_vgpu_bar_cleanup(vgpu);
 	if (vgpu->pdev)
@@ -2061,7 +2955,10 @@ int vgsp_host_video_start(struct pci_dev *phys_pdev)
 	hdev->next_phys_handle = 0x5d000001U;
 	spin_lock_init(&hdev->map_lock);
 	mutex_init(&hdev->disp_lock);
+	mutex_init(&hdev->disp_inst_lock);
 	init_irq_work(&hdev->irq_work, vgsp_host_irq_work_fn);
+	atomic_set(&hdev->vgpu_users, 0);
+	init_waitqueue_head(&hdev->vgpu_users_wq);
 
 	hdev->domain_nr = vgsp_host_find_free_domain();
 	if (hdev->domain_nr < 0) {
@@ -2199,14 +3096,25 @@ int vgsp_host_video_start(struct pci_dev *phys_pdev)
 #endif
 	}
 	WRITE_ONCE(hdev->active, true);
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&vgsp_host_vgpu_lock, flags);
+		g_host_vgpu_dev = hdev;
+		spin_unlock_irqrestore(&vgsp_host_vgpu_lock, flags);
+	}
 	pci_bus_add_devices(hdev->vbus);
 	pci_unlock_rescan_remove();
 
 	hdev->dbg_dir = debugfs_create_dir("vgsp-host", NULL);
-	if (!IS_ERR_OR_NULL(hdev->dbg_dir))
+	if (!IS_ERR_OR_NULL(hdev->dbg_dir)) {
 		hdev->dbg_entry = debugfs_create_file("state", 0444,
 						      hdev->dbg_dir, hdev,
 						      &vgsp_host_state_fops);
+		hdev->dbg_scanout = debugfs_create_file("scanout-fb", 0200,
+							hdev->dbg_dir, hdev,
+							&vgsp_host_scanout_fops);
+	}
 
 	pr_info("experimental host vGSP PCI device online: %s (phys=%s, vbar0=0x%llx, vbar1=%llu MiB, vram=%llu MiB)\n",
 		hdev->vpdev ? pci_name(hdev->vpdev) : "(none)",
@@ -2265,6 +3173,7 @@ void vgsp_host_video_stop(void)
 	WRITE_ONCE(hdev->active, false);
 	WRITE_ONCE(hdev->msi_enabled, false);
 	debugfs_remove_recursive(hdev->dbg_dir);
+	hdev->dbg_scanout = NULL;
 	hdev->dbg_entry = NULL;
 	hdev->dbg_dir = NULL;
 
@@ -2292,6 +3201,10 @@ void vgsp_host_video_stop(void)
 	WRITE_ONCE(g_host_dev, NULL);
 	vgsp_host_destroy_hybrid_bar0(hdev);
 	vgsp_host_cleanup_vgpu_client(hdev);
+	kvfree(hdev->disp_inst_last);
+	kvfree(hdev->disp_inst_tx);
+	hdev->disp_inst_last = NULL;
+	hdev->disp_inst_tx = NULL;
 
 	if (hdev->vbar3_valid) {
 		release_resource(&hdev->vbar3_res);

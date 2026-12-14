@@ -21,6 +21,7 @@
 #include "gsp_comm.h"
 #include "gsp_emulation.h"
 #include "gsp_phys_verbatim.h"
+#include "vgsp_host_video.h"
 
 #define NV_VGPU_BAR0_TRAP_REGIONS 64
 
@@ -569,9 +570,19 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 	/*
 	 * r654m: optional display-present fuse override.  A non-negative
 	 * value sets NV_FUSE_STATUS_OPT_DISPLAY.DATA (BAR0+0x21c04 bit 0).
-	 * See the module_param comment above.
+	 * See the module_param comment above.  Host video client with physical
+	 * display passthrough always keeps bit 0 cleared (display enabled)
+	 * even when guest mdevs use vdisp_display_fuse=1 (WDDM A083).
 	 */
-	if (nv_vgpu_display_fuse >= 0) {
+	if (vgsp_is_host_client(vgpu) && vgsp_host_disp_passthrough_enabled()) {
+		u32 v = *(u32 *)((u8 *)ctx->bar0_shadow + 0x21c04);
+
+		v &= ~1u;
+		*(u32 *)((u8 *)ctx->bar0_shadow + 0x21c04) = v;
+		nv_vgpu_info(vgpu,
+			     "host display passthrough: BAR0+0x21c04 = 0x%08x (display enabled)",
+			     v);
+	} else if (nv_vgpu_display_fuse >= 0) {
 		u32 v = *(u32 *)((u8 *)ctx->bar0_shadow + 0x21c04);
 
 		v = (v & ~1u) | ((u32)nv_vgpu_display_fuse & 1u);

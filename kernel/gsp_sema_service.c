@@ -352,7 +352,8 @@ static inline u64 svc_pa_max(void)
 
 static inline u64 svc_sys_pa_max(const struct nv_vgpu_device *vgpu)
 {
-	return (vgpu && vgpu->is_gb10b) ? (1ULL << 48) : svc_pa_max();
+	return (vgpu && (vgpu->is_gb10b || vgsp_is_host_client(vgpu))) ?
+	       (1ULL << 48) : svc_pa_max();
 }
 
 /*
@@ -5122,7 +5123,7 @@ static bool svc_ap_ok(struct nv_vgpu_device *vgpu, u64 addr, int ap)
 {
 	if (ap == SVC_APERTURE_FB)
 		return vgpu->bars[1].vaddr && addr + 8 <= svc_fb_shadow_size(vgpu);
-	if (vgpu->is_gb10b)
+	if (vgpu->is_gb10b || vgsp_is_host_client(vgpu))
 		return addr != 0 && addr < (1ULL << 48);
 	return addr + 8 <= svc_pa_max();
 }
@@ -35753,8 +35754,12 @@ static u64 svc_lastgood_ring_pa;
  */
 static u64 svc_push_pa_ceiling(void)
 {
+	struct nv_vgpu_device *cur = READ_ONCE(svc_cur_vgpu);
 	u64 top = READ_ONCE(gsp_sema_gr_scan_top);
 	u64 reg = gsp_phys_guest_ram_top();
+
+	if (cur && (cur->is_gb10b || vgsp_is_host_client(cur)))
+		return (1ULL << 48);
 
 	if (top > SVC_GR_SCAN_TOP_MAX)
 		top = SVC_GR_SCAN_TOP_MAX;
@@ -52464,6 +52469,9 @@ static bool svc_vgpu_open(const struct nv_vgpu_device *vgpu)
 
 	if (!vgpu)
 		return false;
+	if (vgsp_is_host_client(vgpu))
+		return atomic_read(&vgpu->vfio_dev_open_count) > 0 &&
+		       !atomic_read(&vgpu->vfio_closing);
 	mutex_lock(&nv_vgpu_driver.lock);
 	list_for_each_entry(d, &nv_vgpu_driver.devices, list) {
 		if (d == vgpu && atomic_read(&d->vfio_dev_open_count) > 0) {
@@ -73228,6 +73236,13 @@ static int svc_thread(void *arg)
 		}
 		mutex_unlock(&nv_vgpu_driver.lock);
 
+		if (n_vgpus < SVC_MAX_GUESTS) {
+			struct nv_vgpu_device *hv = vgsp_host_vgpu_try_get();
+
+			if (hv)
+				vgpus[n_vgpus++] = hv;
+		}
+
 		if (!n_vgpus) {
 			msleep(500);
 			continue;
@@ -73256,6 +73271,8 @@ static int svc_thread(void *arg)
 				svc.direct_base = gs ? gs->direct_base : 0;
 			}
 			if (!vgpu->is_wddm_guest) {
+				vgsp_host_sync_bar2_to_fb(vgpu);
+				vgsp_host_sync_disp_inst_mem(vgpu);
 				svc_shared_hold(vgpu);	/* CONT.36: GL slot-word keeper */
 				svc_ro_tick(vgpu);
 				svc_pub_track_tick(vgpu);
@@ -73265,7 +73282,8 @@ static int svc_thread(void *arg)
 				svc_handle_probe(vgpu);
 				svc_handle_walk_probe(vgpu);
 				svc_handle_chan_dump(vgpu);
-				svc_scrub_pass(vgpu);
+				if (!vgsp_is_host_client(vgpu))
+					svc_scrub_pass(vgpu);
 			} else {
 				ddx_before = svc_ddx_applied;
 			}
@@ -73286,10 +73304,12 @@ static int svc_thread(void *arg)
 				     time_before(jiffies,
 						 (unsigned long)svc.post_hint_until));
 			hold_rebuild = hold_ddx || hold_verb;
-			if (vgpu->is_wddm_guest) {
+			if (vgpu->is_wddm_guest || vgsp_is_host_client(vgpu)) {
 				/*
-				 * Windows WDDM publishes VASes directly via COPY_SERVER_PDES;
-				 * never stall the service thread scanning for Linux direct_base.
+				 * Windows WDDM and host video client publish
+				 * VASes directly via COPY_SERVER_PDES; never
+				 * stall the service thread scanning guest/host
+				 * RAM for Linux direct_base.
 				 */
 			} else if (svc_sess_flush ||
 				   (!vgpu->is_gb10b && !svc.direct_base) ||
@@ -73345,7 +73365,9 @@ static int svc_thread(void *arg)
 			 * The boot display-init and every Xorg mode set wait on
 			 * that completion.
 			 */
-			gsp_disp_engine_pump(vgpu);
+			if (!(vgsp_is_host_client(vgpu) &&
+			      vgsp_host_disp_passthrough_enabled()))
+				gsp_disp_engine_pump(vgpu);
 
 			/*
 			 * Host CUDA bridge: marshal one queued launch into a
@@ -73573,7 +73595,8 @@ static int svc_thread(void *arg)
 			 * Windows WDDM where all VASes are registered directly
 			 * via COPY_SERVER_PDES.
 			 */
-			if (!gb10b_verb_idle && !vgpu->is_wddm_guest)
+			if (!gb10b_verb_idle && !vgpu->is_wddm_guest &&
+			    !vgsp_is_host_client(vgpu))
 				svc_pb_discover(vgpu);
 
 			/*
@@ -73605,14 +73628,15 @@ static int svc_thread(void *arg)
 			 * bounded windows in parallel with the targeted pass.
 			 * Skip on GB10B once verbatim lanes are active.
 			 */
-			if (!gb10b_verb_idle && !vgpu->is_wddm_guest)
+			if (!gb10b_verb_idle && !vgpu->is_wddm_guest &&
+			    !vgsp_is_host_client(vgpu))
 				svc_apply_pushes(vgpu);
 
 			/*
 			 * Deferred readability probes for faked CE pushes
 			 * (observation only; see svc_retry_poll).
 			 */
-			if (!vgpu->is_wddm_guest)
+			if (!vgpu->is_wddm_guest && !vgsp_is_host_client(vgpu))
 				svc_retry_poll(vgpu);
 		}
 
@@ -73622,15 +73646,20 @@ static int svc_thread(void *arg)
 				usleep_range(10000, 11000);
 			else
 				usleep_range(200, 500);
-		} else if (n_vgpus && vgpus[0]->is_wddm_guest) {
-			usleep_range(1500, 2500);
+		} else if (n_vgpus && (vgpus[0]->is_wddm_guest ||
+				       vgsp_is_host_client(vgpus[0]))) {
+			usleep_range(500, 1000);
 		} else {
 			usleep_range(10000, 11000);
 		}
 pass_put:
 		WRITE_ONCE(svc_cur_vgpu, NULL);
-		for (g = 0; g < n_vgpus; g++)
-			put_device(&vgpus[g]->vfio_dev.device);
+		for (g = 0; g < n_vgpus; g++) {
+			if (vgsp_is_host_client(vgpus[g]))
+				vgsp_host_vgpu_put(vgpus[g]);
+			else
+				put_device(&vgpus[g]->vfio_dev.device);
+		}
 	}
 
 	/*

@@ -4472,6 +4472,7 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 	if (num_levels >= 1 && rm->pt.levels[0].phys &&
 	    rm->pt.levels[0].size >= 8 &&
 	    rm->pt.levels[0].size <= 4096 * 8) {
+		vgsp_host_sync_bar2_to_fb(ctx->vgpu);
 		/*
 		 * GMMU_APERTURE encoding in COPY_SERVER_PDES: 1 = VIDEO (FB),
 		 * 3 = SYS_COH, 4 = SYS_NONCOH. Never override explicit SYSMEM
@@ -6230,7 +6231,16 @@ static void gsp_rm_handle_memsys_l2_invalidate_evict(struct gsp_emu_context *ctx
 		u8 *fb = vgpu->bars[1].vaddr;
 		u64 fb_sz = nv_vgpu_fb_emul_size(vgpu);
 		u8 *pramin = (u8 *)bctx->bar0_shadow + 0x700000ULL;
-		u64 win_base_fb = (u64)bctx->bar0_win_base << 16;
+		u64 win_base_fb;
+
+		if (vgsp_is_host_client(vgpu)) {
+			u32 bw = READ_ONCE(*(u32 *)((u8 *)bctx->bar0_shadow + 0x1700));
+
+			bctx->bar0_win_base = bw & 0xffffffu;
+			bctx->bar0_win_target = (bw >> 24) & 3u;
+			bctx->bar0_win_valid = true;
+		}
+		win_base_fb = (u64)bctx->bar0_win_base << 16;
 
 		if (!rm->bar2_test_armed) {
 			u64 off;
@@ -6326,6 +6336,10 @@ static void gsp_rm_handle_memsys_l2_invalidate_evict(struct gsp_emu_context *ctx
 						   copy_len == 0x1000) {
 						memcpy(pramin + 0xe000ULL, bar3 + off, 0x1000);
 					}
+					if (vgsp_is_host_client(vgpu) &&
+					    (fb_off & 0xffffULL) + copy_len <= 0x100000ULL)
+						memcpy(pramin + (fb_off & 0xffffULL),
+						       bar3 + off, copy_len);
 					rm->bar2_test_bar3_off = off;
 					rm->bar2_test_fb_off = fb_off;
 					rm->bar2_test_armed = true;
@@ -6362,6 +6376,15 @@ static void gsp_rm_handle_memsys_l2_invalidate_evict(struct gsp_emu_context *ctx
 					memcpy(bar3 + b3, pramin + 0xe000ULL, copy_len);
 					nv_vgpu_info(vgpu, "vgsp-rm: kbusVerifyBar2 pass2 PRAMIN -> BAR3+0x%llx (0xabcdabdd)",
 						     b3);
+					rm->bar2_test_armed = false;
+					rm->bar2_test_hint_valid = false;
+				} else if (vgsp_is_host_client(vgpu) &&
+					   (fbo & 0xffffULL) + copy_len <= 0x100000ULL &&
+					   *(const u32 *)(pramin + (fbo & 0xffffULL)) ==
+						   0xabcdabddU) {
+					memcpy(bar3 + b3, pramin + (fbo & 0xffffULL), copy_len);
+					nv_vgpu_info(vgpu, "vgsp-rm: kbusVerifyBar2 pass2 host PRAMIN+0x%llx -> BAR3+0x%llx (0xabcdabdd)",
+						     fbo & 0xffffULL, b3);
 					rm->bar2_test_armed = false;
 					rm->bar2_test_hint_valid = false;
 				}
@@ -10263,6 +10286,8 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 	memset(params + 12, 0, 4); /* status = NV_OK */
 
 	gsp_rm_mem_object_retire(rm, hRoot, hObjOld);
+	if (vgsp_is_host_client(ctx->vgpu))
+		vgsp_host_disp_free_object(ctx->vgpu, hRoot, hObjOld);
 	/*
 	 * Remove the dying channel from svc.chan[] BEFORE tearing down its
 	 * verbatim host lane/VAS (which may sleep on host GSP-RM RPCs), so
@@ -11605,13 +11630,16 @@ void gsp_rm_emu_reset(struct gsp_emu_context *ctx)
 	 * boot-scoped wipe (executed on the sema svc thread; client session
 	 * flushes intentionally keep that state - see svc_session_flush).
 	 */
-	gsp_sema_service_guest_reset();
+	if (!vgsp_is_host_client(ctx->vgpu))
+		gsp_sema_service_guest_reset();
 
 	if (!rm->parsed)
 		return;
 
-	if (ctx->vgpu)
+	if (ctx->vgpu) {
 		gsp_sema_service_vgpu_cleanup(ctx->vgpu);
+		vgsp_host_on_reset(ctx->vgpu);
+	}
 
 	nv_vgpu_info(ctx->vgpu, "vgsp-rm: reset (rpcs=%llu replied=%llu unknown=%llu)",
 		     rm->rpcs_seen, rm->rpcs_replied, rm->unknown_rpcs);
