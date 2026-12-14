@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/ktime.h>
@@ -222,6 +223,7 @@ MODULE_PARM_DESC(vdisp_boot1,
 static struct nv_vgpu_bar_emul_ctx *nv_vgpu_vdisp_dbg_ctx;
 static struct dentry *nv_vgpu_vdisp_dbg_dir;
 
+#if VGSP_DEBUG
 static ssize_t nv_vgpu_vdisp_boot1_read(struct file *file, char __user *ubuf,
 					size_t count, loff_t *ppos)
 {
@@ -318,6 +320,7 @@ static const struct file_operations nv_vgpu_vdisp_bar0_fops = {
 	.write = nv_vgpu_vdisp_bar0_write,
 	.llseek = default_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 static void nv_vgpu_vdisp_debugfs_init(void)
 {

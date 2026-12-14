@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * GSP RPC Client Test/Validation Harness
  * Tests message encoding/decoding, RPC structure validation
@@ -11,7 +12,7 @@
 #include <linux/string.h>
 #include <linux/errno.h>
 
-#include "../include/gsp_rpc_client.h"
+#include "../gsp_rpc_client.h"
 #include "../include/nvidia-vgpu-vfio.h"
 
 #define TEST_PASS 0

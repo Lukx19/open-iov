@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * TU104 Hardware Tables for GSP-RM Emulation
  *
@@ -261,6 +262,7 @@ struct tu104_get_constructed_falcon_info_params {
  * SW engine shares NVJPG's runlist/PBDMA (per fifoConstructSwEngine).
  * ============================================================ */
 
+#ifdef GSP_RM_TU104_DEFINE_TABLES
 static const struct tu104_fifo_device_entry tu104_engine_table[] = {
 	/* [0] GR0 - Graphics */
 	{
@@ -705,6 +707,7 @@ static const struct tu104_internal_device_info tu104_internal_device_table[] = {
 	{ .faultId = TU104_FAULT_ID_SEC2,  .instanceId = 0, .typeEnum = TU104_PTOP_TYPE_SEC,      .resetId = 19, .devicePriBase = 0x00840000, .isEngine = 1, .rlEngId = 9,  .runlistPriBase = 0, .groupId = 0, .ginTargetId = 0, .deviceBroadcastPriBase = 0, .groupLocalInstanceId = 0 },
 	{ .faultId = TU104_FAULT_ID_NVJPG0, .instanceId = 0, .typeEnum = TU104_PTOP_TYPE_NVJPG,   .resetId = 20, .devicePriBase = 0x00080000, .isEngine = 1, .rlEngId = 10, .runlistPriBase = 0, .groupId = 0, .ginTargetId = 0, .deviceBroadcastPriBase = 0, .groupLocalInstanceId = 0 },
 };
+#endif /* GSP_RM_TU104_DEFINE_TABLES */
 
 #define TU104_INTERNAL_DEVICE_TABLE_SIZE	11
 

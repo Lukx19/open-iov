@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 #ifndef _NV_VGPU_IRQ_H_
 #define _NV_VGPU_IRQ_H_
 

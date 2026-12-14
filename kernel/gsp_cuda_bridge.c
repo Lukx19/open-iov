@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+// SPDX-License-Identifier: GPL-2.0
 /*
  * Host CUDA bridge transport (v2): module side of the debugfs protocol under
  * /sys/kernel/debug/vgsp/. The guest's queued kernel launches (inline-QMD

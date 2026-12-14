@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * Hardware Architecture Abstraction Layer
  * Defines hardware-specific configurations for different GPU architectures

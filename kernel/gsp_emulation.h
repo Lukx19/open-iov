@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * GSP Emulation Engine for Host-Side GSP Emulation
  * Replaces guest-side GSP communication with host kernel emulation

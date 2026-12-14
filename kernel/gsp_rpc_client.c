@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * GSP RPC Client for vGPU-IO
  * Based on GSP 570.144W firmware decompilation

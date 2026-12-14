@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * GSP-RM Emulation (physical-path) for Host-Side vGPU
  *
@@ -18,6 +19,7 @@
 #include "nvidia-vgpu-vfio.h"
 #include "gsp_emulation.h"
 #include "gsp_rm_emulation.h"
+#define GSP_RM_TU104_DEFINE_TABLES
 #include "gsp_rm_tu104.h"
 #include "gsp_sema_service.h"
 #include "gsp_phys_booter.h"

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 #ifndef _ARCHITECTURE_H_
 #define _ARCHITECTURE_H_
 

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 #ifndef _DYNAMIC_RPC_DISPATCHER_H_
 #define _DYNAMIC_RPC_DISPATCHER_H_
 

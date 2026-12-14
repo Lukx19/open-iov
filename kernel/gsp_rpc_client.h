@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * GSP 570.144W RPC Client Header
  * Auto-generated from firmware decompilation

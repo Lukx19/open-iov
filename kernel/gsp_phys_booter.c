@@ -5633,7 +5633,8 @@ static void gsp_phys_rx_readptr_publish(u32 read_ptr)
 #define GSP_PHYS_OSERR_OFF_PREVXID	268
 
 /* One decoded line: "vgsp-status:" prefix in dmesg and in the seq_file. */
-static void gsp_phys_status_emit(struct seq_file *m, const char *fmt, ...)
+static __printf(2, 3) void gsp_phys_status_emit(struct seq_file *m,
+						const char *fmt, ...)
 {
 	char line[GSP_PHYS_STATUS_LINE_MAX];
 	va_list args;
@@ -6059,7 +6060,7 @@ static void gsp_phys_store_side_log(void __iomem *bar0, const char *tag,
 {
 	static u32 ss_n;
 	u32 si, sph[6], sphu[6], rr_a, rr_b, ds, ds2, mminfo, mmex;
-	u32 mm2, mm3, mm4, fex[4], fed[4], fds[4];
+	u32 mm2, mm3, mm4, fex[4], fed[4];
 
 	if (!bar0 || ss_n >= 40u)
 		return;
@@ -6071,7 +6072,6 @@ static void gsp_phys_store_side_log(void __iomem *bar0, const char *tag,
 	for (si = 0; si < 4u; si++) {
 		fex[si] = ioread32(bar0 + 0x0040a630u + si * 4u);
 		fed[si] = ioread32(bar0 + 0x0040a620u + si * 4u);
-		fds[si] = ioread32(bar0 + 0x0040a640u + si * 4u);
 	}
 	rr_a = ioread32(bar0 + 0x00405c1cu);
 	rr_b = ioread32(bar0 + 0x00405c20u);
@@ -9920,6 +9920,7 @@ static int gsp_phys_kgr_dump_open(struct inode *inode, struct file *file)
 	return single_open(file, gsp_phys_kgr_dump_show, NULL);
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_kgr_dump_fops = {
 	.owner = THIS_MODULE,
 	.open = gsp_phys_kgr_dump_open,
@@ -9927,6 +9928,7 @@ static const struct file_operations gsp_phys_kgr_dump_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * Record one mode-35 KGR query reply. Called under the boot thread only
@@ -24195,7 +24197,7 @@ static u32 gsp_phys_gr_vs_scan(const struct gsp_phys_gr_submit *req,
 			       u64 *base_va, u32 *off_out)
 {
 	const u8 *best_p = NULL;
-	u32 best_off = 0, i, off, best = 0;
+	u32 i, off, best = 0;
 
 	if (!req || !req->n_data || !req->data)
 		return 0;
@@ -24239,7 +24241,6 @@ static u32 gsp_phys_gr_vs_scan(const struct gsp_phys_gr_submit *req,
 				 */
 				best = sc;
 				best_p = p + off;
-				best_off = off;
 				*base_va = va + off;
 				*off_out = off;
 			}
@@ -54525,9 +54526,10 @@ sem_gate_done:
 					attempts, pr_ret);
 			}
 			if (gsp_phys_gr_fault_active()) {
-				struct gsp_phys_fault_info fi;
+				static struct gsp_phys_fault_info fi;
 				u32 fep = 0;
 
+				memset(&fi, 0, sizeof(fi));
 				if (!gsp_phys_status_drain_fault(&fi, &fep) &&
 				    fi.valid &&
 				    fi.function ==
@@ -59885,6 +59887,7 @@ static int gsp_phys_mme_dump_open(struct inode *inode, struct file *file)
 	return single_open(file, gsp_phys_mme_dump_show, NULL);
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_mme_dump_fops = {
 	.owner = THIS_MODULE,
 	.open = gsp_phys_mme_dump_open,
@@ -59892,6 +59895,7 @@ static const struct file_operations gsp_phys_mme_dump_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * Read-only snapshot for /sys/kernel/debug/vgsp/gsp-phys-state.
@@ -60468,6 +60472,7 @@ static int gsp_phys_log_dump_open(struct inode *inode, struct file *file)
 	return single_open(file, gsp_phys_log_dump_show, NULL);
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_log_dump_fops = {
 	.owner = THIS_MODULE,
 	.open = gsp_phys_log_dump_open,
@@ -60475,6 +60480,7 @@ static const struct file_operations gsp_phys_log_dump_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+#endif /* VGSP_DEBUG */
 
 /* ============================================================
  * Debugfs status-queue drain (read-only): gsp-phys-status-drain
@@ -60506,6 +60512,7 @@ static int gsp_phys_status_drain_open(struct inode *inode, struct file *file)
 	return single_open(file, gsp_phys_status_drain_show, NULL);
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_status_drain_fops = {
 	.owner = THIS_MODULE,
 	.open = gsp_phys_status_drain_open,
@@ -60513,6 +60520,7 @@ static const struct file_operations gsp_phys_status_drain_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+#endif /* VGSP_DEBUG */
 
 /* ============================================================
  * Debugfs trigger (test-enabling; inert unless a live boot ran)
@@ -60573,12 +60581,14 @@ static ssize_t gsp_phys_unload_rpc_write(struct file *file,
 	return len;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_unload_rpc_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = gsp_phys_unload_rpc_write,
 	.llseek = no_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * gsp-phys-rm-probe (write-only, mode 0200): writing "1" runs one host RM
@@ -60642,12 +60652,14 @@ static ssize_t gsp_phys_rm_probe_write(struct file *file,
 	return len;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_rm_probe_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = gsp_phys_rm_probe_write,
 	.llseek = no_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * gsp-phys-rm-call (write-only, mode 0200): writing N (1..4) runs the host RM
@@ -60693,12 +60705,14 @@ static ssize_t gsp_phys_gr_override_write(struct file *file,
 	return (ssize_t)len;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_gr_override_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = gsp_phys_gr_override_write,
 	.llseek = no_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 static ssize_t gsp_phys_rm_call_write(struct file *file,
 				      const char __user *ubuf, size_t len,
@@ -61715,12 +61729,14 @@ static ssize_t gsp_phys_ctx_image_write(struct file *file,
 	return len;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_ctx_image_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = gsp_phys_ctx_image_write,
 	.llseek = no_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * r76o block-size sweep (debugfs gsp-phys-gr-sized, 0200): writing N (0..1800)
@@ -61773,12 +61789,14 @@ static ssize_t gsp_phys_gr_sized_write(struct file *file,
 	return len;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_gr_sized_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = gsp_phys_gr_sized_write,
 	.llseek = no_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * r76o raw method injection (debugfs gsp-phys-gr-raw, 0200). See the
@@ -61874,12 +61892,14 @@ static ssize_t gsp_phys_gr_raw_write(struct file *file,
 	return len;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_gr_raw_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = gsp_phys_gr_raw_write,
 	.llseek = no_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * r83a host-only selftest for the per-target colour-target constraint
@@ -62048,6 +62068,7 @@ static ssize_t gsp_phys_gr_rt_test_write(struct file *file,
 	return len;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_gr_rt_test_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
@@ -62055,6 +62076,7 @@ static const struct file_operations gsp_phys_gr_rt_test_fops = {
 	.write = gsp_phys_gr_rt_test_write,
 	.llseek = no_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * r125 FBO store witness (gsp-phys-va-read, 0600; read returns bytes).
@@ -62130,6 +62152,7 @@ static ssize_t gsp_phys_va_read_read(struct file *file, char __user *ubuf,
 				       gsp_phys_va_read_len);
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_va_read_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
@@ -62137,6 +62160,7 @@ static const struct file_operations gsp_phys_va_read_fops = {
 	.write = gsp_phys_va_read_write,
 	.llseek = no_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 
 /*
@@ -62197,12 +62221,14 @@ static ssize_t gsp_phys_guest_gpa_write(struct file *file,
 	return len;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_guest_gpa_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = gsp_phys_guest_gpa_write,
 	.llseek = no_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * gsp-phys-shared-bit0 (write-only, mode 0200): development-harness assist
@@ -62281,12 +62307,14 @@ static ssize_t gsp_phys_shared_bit0_write(struct file *file,
 	return len;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_shared_bit0_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = gsp_phys_shared_bit0_write,
 	.llseek = no_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 
 /*
@@ -62476,7 +62504,7 @@ static const char *gsp_phys_reg_probe_falcon_cpu(u32 cpuctl)
 static int gsp_phys_reg_probe_show(struct seq_file *m, void *unused)
 {
 	void __iomem *bar0 = gsp_phys_gpu_bar0();
-	u32 boot0, boot1, pmc_enable;
+	u32 boot0, pmc_enable;
 	u32 pgraph_status, pgraph_status1, pgraph_engine, pgraph_activity0;
 	u32 pgraph_grfifo, fe_hww_esr, fe_chip_def, fe_go_idle;
 	u32 trap_addr, trap_lo, trap_hi;
@@ -62495,7 +62523,7 @@ static int gsp_phys_reg_probe_show(struct seq_file *m, void *unused)
 	seq_puts(m, "# read-only BAR0 register-liveness snapshot (D0 only)\n");
 
 	boot0 = gsp_phys_reg_probe_line(m, bar0, "PMC_BOOT_0", 0x00000000u);
-	boot1 = gsp_phys_reg_probe_line(m, bar0, "PMC_BOOT_1", 0x00000004u);
+	gsp_phys_reg_probe_line(m, bar0, "PMC_BOOT_1", 0x00000004u);
 	pmc_enable = gsp_phys_reg_probe_line(m, bar0, "PMC_ENABLE",
 					     0x00000200u);
 	pgraph_status = gsp_phys_reg_probe_line(m, bar0, "PGRAPH_STATUS",
@@ -62713,6 +62741,7 @@ static int gsp_phys_reg_probe_open(struct inode *inode, struct file *file)
 	return single_open(file, gsp_phys_reg_probe_show, NULL);
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_reg_probe_fops = {
 	.owner = THIS_MODULE,
 	.open = gsp_phys_reg_probe_open,
@@ -62720,6 +62749,7 @@ static const struct file_operations gsp_phys_reg_probe_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * SESSION 153-CONTINUED-91: DS SPH fault spy.
@@ -62841,6 +62871,7 @@ static int gsp_phys_ds_spy_open(struct inode *inode, struct file *file)
 	return single_open(file, gsp_phys_ds_spy_show, NULL);
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_ds_spy_fops = {
 	.owner = THIS_MODULE,
 	.open = gsp_phys_ds_spy_open,
@@ -62848,6 +62879,7 @@ static const struct file_operations gsp_phys_ds_spy_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * r139 debugfs PBDMA probe (gsp-phys-pbdma, 0644). Read: the live PBDMA0/1
@@ -62917,6 +62949,7 @@ static ssize_t gsp_phys_pbdma_write(struct file *file,
 	return (ssize_t)len;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_pbdma_fops = {
 	.owner = THIS_MODULE,
 	.open = gsp_phys_pbdma_open,
@@ -62925,6 +62958,7 @@ static const struct file_operations gsp_phys_pbdma_fops = {
 	.release = single_release,
 	.write = gsp_phys_pbdma_write,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * r140 debugfs USERD progress writer (gsp-phys-userd-set, 0200). "GET [PUT]"
@@ -62975,10 +63009,12 @@ static ssize_t gsp_phys_userd_set_write(struct file *file,
 	return (ssize_t)len;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_userd_set_fops = {
 	.owner = THIS_MODULE,
 	.write = gsp_phys_userd_set_write,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * SESSION 153-CONTINUED-93: live PGRAPH register lab (debugfs
@@ -63052,6 +63088,7 @@ static ssize_t gsp_phys_pgraph_write(struct file *file,
 	return (ssize_t)len;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_pgraph_fops = {
 	.owner = THIS_MODULE,
 	.open = gsp_phys_pgraph_open,
@@ -63060,6 +63097,7 @@ static const struct file_operations gsp_phys_pgraph_fops = {
 	.release = single_release,
 	.write = gsp_phys_pgraph_write,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * SESSION 153-CONTINUED-94: gsp-phys-init-push - the first large beef push
@@ -63101,6 +63139,7 @@ static int gsp_phys_init_push_open(struct inode *inode, struct file *file)
 	return single_open(file, gsp_phys_init_push_show, NULL);
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_init_push_fops = {
 	.owner = THIS_MODULE,
 	.open = gsp_phys_init_push_open,
@@ -63108,6 +63147,7 @@ static const struct file_operations gsp_phys_init_push_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * vid120 host capture: gsp-phys-bar1 - read the emulated VRAM (BAR1) at the
@@ -63171,12 +63211,14 @@ static int gsp_phys_bar1_dbg_mmap(struct file *file, struct vm_area_struct *vma)
 	return 0;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_bar1_dbg_fops = {
 	.owner = THIS_MODULE,
 	.read = gsp_phys_bar1_dbg_read,
 	.mmap = gsp_phys_bar1_dbg_mmap,
 	.llseek = default_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * eng51 (CONT.512): gsp-phys-last-push - the most recent >=4 KiB beef push
@@ -63216,6 +63258,7 @@ static int gsp_phys_last_push_open(struct inode *inode, struct file *file)
 	return single_open(file, gsp_phys_last_push_show, NULL);
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_last_push_fops = {
 	.owner = THIS_MODULE,
 	.open = gsp_phys_last_push_open,
@@ -63223,6 +63266,7 @@ static const struct file_operations gsp_phys_last_push_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * SESSION 153-CONTINUED-95: gsp-phys-ctx-dump - raw binary readback of the
@@ -63241,11 +63285,13 @@ static ssize_t gsp_phys_ctx_dump_read(struct file *filp, char __user *ubuf,
 	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_ctx_dump_fops = {
 	.owner = THIS_MODULE,
 	.read = gsp_phys_ctx_dump_read,
 	.llseek = default_llseek,
 };
+#endif /* VGSP_DEBUG */
 
 /*
  * SESSION 153-CONTINUED-96: gsp-phys-ctx-read - write-only re-arm for the
@@ -63262,10 +63308,12 @@ static ssize_t gsp_phys_ctx_read_write(struct file *filp,
 	return count;
 }
 
+#if VGSP_DEBUG
 static const struct file_operations gsp_phys_ctx_read_fops = {
 	.owner = THIS_MODULE,
 	.write = gsp_phys_ctx_read_write,
 };
+#endif /* VGSP_DEBUG */
 
 int gsp_phys_boot_debugfs_init(void)
 {

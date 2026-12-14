@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * Driver Version Adaptation Layer
  * Handles interface differences between NVIDIA driver versions

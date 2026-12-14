@@ -2264,6 +2264,7 @@ static int svc_setup_demand_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+#if VGSP_DEBUG
 static int svc_setup_demand_open(struct inode *inode, struct file *file)
 {
 	return single_open(file, svc_setup_demand_show, NULL);
@@ -2276,6 +2277,7 @@ static const struct file_operations svc_setup_demand_fops = {
 	.llseek		= seq_lseek,
 	.release	= single_release,
 };
+#endif /* VGSP_DEBUG */
 
 /* True when this module created the vgsp debugfs root (mirrors cuda bridge). */
 static bool svc_setup_demand_root_owned;
@@ -62663,7 +62665,7 @@ static u32 svc_gr_ahead_push(struct nv_vgpu_device *vgpu, struct svc_channel *ch
 	u32 have_src_origin = 0, have_dst_origin = 0;
 	u32 last_remap = 0;
 	u32 remap_a = 0, remap_b = 0;
-	u32 src_blk_size = 0, src_w = 0, src_h = 0, src_d = 0;
+	u32 src_blk_size = 0, src_w = 0, src_h = 0;
 	u32 ce_sem_hi = 0, ce_sem_lo = 0, ce_sem_pay = 0;
 	u32 ce_sem_have = 0;
 	u32 cp_subch = ~0u;
@@ -63045,7 +63047,6 @@ static u32 svc_gr_ahead_push(struct nv_vgpu_device *vgpu, struct svc_channel *ch
 						src_h = vv[k];
 						break;
 					case CE_M_SET_SRC_DEPTH:
-						src_d = vv[k];
 						break;
 					default:
 						break;

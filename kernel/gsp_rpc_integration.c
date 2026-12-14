@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * GSP RPC Integration Layer
  * Bridges the firmware-decompiled RPC client with existing gsp_comm.c

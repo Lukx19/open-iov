@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * GSP Emulation Engine Implementation
  * Host-side GSP emulation thread that processes RPCs from guest via shared memory

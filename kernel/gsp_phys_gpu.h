@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 #ifndef GSP_PHYS_GPU_H
 #define GSP_PHYS_GPU_H
 

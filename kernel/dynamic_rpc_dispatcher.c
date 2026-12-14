@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * Dynamic RPC Dispatcher - Version-aware RPC dispatch
  * Uses discovered firmware addresses for native handlers,

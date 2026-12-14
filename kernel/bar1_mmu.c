@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * Host-side BAR1 GMMU demand-paged translation (Turing VER2).
  *

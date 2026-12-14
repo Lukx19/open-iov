@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * Real-GSP boot bring-up stage 3b: boot-argument allocation and WPR layout.
  *

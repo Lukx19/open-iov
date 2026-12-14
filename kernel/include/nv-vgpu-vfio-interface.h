@@ -1,5 +1,5 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 /* SPDX-FileCopyrightText: Copyright (c) 2016-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: MIT
  */
 
 #ifndef _NV_VGPU_VFIO_INTERFACE_H_

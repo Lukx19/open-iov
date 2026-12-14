@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * Firmware Analyzer - Runtime GSP firmware analysis
  * Auto-discovers RPC handler addresses, struct layouts, and firmware signatures

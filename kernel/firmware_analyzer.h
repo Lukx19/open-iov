@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 #ifndef _FW_ANALYZER_H_
 #define _FW_ANALYZER_H_
 

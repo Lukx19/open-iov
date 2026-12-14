@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * GSP-RM Emulation (physical-path) for Host-Side vGPU
  *

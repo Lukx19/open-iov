@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * Physical GPU ownership for the real-GSP execution backend.
  *

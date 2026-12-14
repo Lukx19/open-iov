@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 #ifndef _NVIDIA_VGPU_VFIO_H_
 #define _NVIDIA_VGPU_VFIO_H_
 
