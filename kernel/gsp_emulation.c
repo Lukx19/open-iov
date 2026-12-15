@@ -261,6 +261,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 */
 	if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
 		static const u32 dmatrfcmd_regs[] = { 0x110118, 0x840118 };
+		static const u32 bcr_ctrl_regs[] = { 0x111668, 0x841668 };
 		unsigned int i;
 
 		for (i = 0; i < ARRAY_SIZE(dmatrfcmd_regs); i++)
@@ -268,6 +269,19 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			     0x3u) != 0x2u)
 				gsp_emu_shadow_write32(ctx, dmatrfcmd_regs[i],
 						       0x00000002);
+		/*
+		 * RISCV_BCR_CTRL (GSP 0x111668, SEC2 0x841668): a core
+		 * select write (kflcnSwitchToFalcon_GA102 at driver unload)
+		 * waits for VALID (bit 0); keep it set so the switch
+		 * completes instead of timing out the teardown.
+		 */
+		for (i = 0; i < ARRAY_SIZE(bcr_ctrl_regs); i++) {
+			u32 v = gsp_emu_shadow_read32(ctx, bcr_ctrl_regs[i]);
+
+			if (!(v & 0x1u))
+				gsp_emu_shadow_write32(ctx, bcr_ctrl_regs[i],
+						       v | 0x1u);
+		}
 	}
 
 	/*
