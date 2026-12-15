@@ -256,13 +256,40 @@ design resolves all ten findings using standard mainline kernel mechanics:
     `d3d_test.exe` (`D3D11 fl=0xb100`, `cuInit rc=0`) beside host
     `nvidia-smi` with **`faults: seen=0`**, `0` event-burst caps and a quiet
     kernel log.
-  - **HDMI presentation path used for the live Win10 run:** a dedicated
-    Xorg :2 bound to `HDMI-0` with `Option "NoAccel" "true"` and
-    `Option "RenderAccel" "false"` (shadowfb, no host-client 2D/GL
-    acceleration) running Looking Glass with the Mesa software EGL renderer
-    renders the guest's native `1280x1024` desktop fullscreen onto the
-    physical HDMI monitor. The host client's hardware GL path is not yet
-    robust under a full 3D compositor: the Looking Glass EGL/OpenGL renderer
-    on the accelerated Xorg :2 triggered a host-client GR graphics exception
-    and wedged the X server; the software-EGL + shadowfb path avoids it while
-    guest D3D11/CUDA still executes on the physical GPU.
+  - **Userspace BAR0/BAR1 `mmap()` redirection, GDDR6 scanout mirroring, and
+    native 2-monitor GNOME Reverse PRIME (2026-12-15, `3c1bcc9`):**
+    - Added `nv_vgpu_bar1_resolve_page_atomic()` (`kernel/bar1_mmu.c`) and
+      `kprobe` redirection on `remap_pfn_range()` + `vmf_insert_pfn_prot()`
+      (`kernel/vgsp_host_video.c`) so host userspace `mmap(/dev/nvidia0)` and
+      `nvidia-drm` GEM fault mappings resolve `vbar0_res` (`NV_PDISP`/`NV_UDISP`
+      direct physical MMIO; non-display windows such as `NV_USERMODE` to
+      `bar0_shadow` WB) and `vbar1_res` (`bars[1].vaddr` / host SYSMEM WB)
+      instead of unclaimed PCI holes / unmapped physical BAR1 (`0xbad0acec`).
+      Multi-page RAM `remap_pfn_range()` calls map page 0 and let stock
+      `nvidia_fault()` populate pages `1..N-1` per-page via
+      `vmf_insert_pfn_prot()`. Marked host FBMEM wire USERD authoritative
+      (`bar1_wire` in `kernel/gsp_phys_verbatim.c`), fixing the earlier
+      accelerated-Xorg `USERD-MISS-DIAG` -> `Class 0x241` GR fault and Xorg
+      wedge permanently.
+    - Tracked up to 32 active `NV_UDISP` `PHYSICAL_NVM` scanout/cursor
+      Context-DMAs (`>= 16 KiB`) and mirrored authoritative `bars[1].vaddr`
+      stripes (below `gsp_phys_gddr6_min_off()` or non-GDDR6 blocks) to
+      physical GDDR6 via 4-way unrolled 64-bit stripe hashing + CE DMA
+      (`gsp_phys_gddr6_copy_to_fb()`), while leaving `>= min_off`
+      `GDDR6_BLK_GDDR6` surfaces zero-copy on physical GDDR6.
+    - **Live verified on TU104 (`570.211.01`):**
+      - Hardware-accelerated `nvidia_drv.so` (no `NoAccel`) at native
+        `2560x1440@59.95Hz` latches wire USERD on try #1, executes real GR0
+        batches at `0.0%` idle CPU, passes `NVIDIA EGL 1.5` / `OpenGL ES 3.2`
+        (`readpixel=26,51,76,255`, `window surface swap OK`), and mirrors
+        exact `15 MiB` scanout updates to physical GDDR6 with live Head 3
+        raster scanlines (`faults: seen=0`).
+      - Native 2-monitor **Reverse PRIME** (`4480x1440`: Intel `modesetting`
+        `PCI:0:2:0` primary `eDP-1` `1920x1080+0+0` + explicit `GPUDevice`
+        `nvidia` `PCI:0@32768:0:0` `NVIDIA-G0` `Sink Output` auto-bound to
+        `HDMI-1-0` `BenQ GW2765` `2560x1440+1920+0`, with `AutoAddGPU "false"`
+        so cold boots without `8000:00:00.0` fall back cleanly to Intel
+        `eDP-1` alone and keep `0000:01:00.0` isolated) verified live
+        simultaneously alongside the Windows 10 vGPU VM (`572.83`, `92 MiB /
+        4096 MiB`, `d3d_test.exe` PASS, host `nvidia-smi` `Disp.A = On`
+        `67 MiB / 2048 MiB`, **`faults: seen=0`**).
