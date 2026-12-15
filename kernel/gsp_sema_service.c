@@ -73301,6 +73301,157 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u32 pref_hvas,
  * for; correctness impact is limited to stale data in pages the guest
  * believes scrubbed.
  */
+/*
+ * GA10x: execute the physical linear copies of newly submitted CeUtils
+ * scrubber-channel entries before their progress is authored. A GA10x
+ * guest runs memmgrTestCeUtils() right after creating the channel: it
+ * writes a word to vidmem, copies it to sysmem with the CE and fails
+ * RmInitAdapter (mem_mgr.c "sysmemData == vidmemData") when the authored
+ * completion did not move the data. Memsets (REMAP / MEMORY_SCRUB) keep the
+ * authored-only behaviour; virtual-address copies are left alone.
+ *
+ * Push layout (channelFillCePb): GP entry slot i holds the PB VA of
+ * putIndex (i + 1) with its dword length; all of it sits in the channel
+ * buffer, resolved through the guest's kernel VAS like the ring itself.
+ */
+#define SVC_SCRUB_EXEC_MAX_PUSH	512u
+
+static int svc_scrub_read_va(struct nv_vgpu_device *vgpu, u64 va, void *buf,
+			     size_t len)
+{
+	u8 *p = buf;
+
+	while (len) {
+		size_t n = min_t(size_t, len,
+				 SEMA_PAGE_SIZE - (va & (SEMA_PAGE_SIZE - 1)));
+		u64 pa = 0;
+		int ap = SVC_APERTURE_SYS;
+		u32 hv = 0;
+
+		if (!svc_scrub_resolve_va(vgpu, 0, va & ~(u64)(SEMA_PAGE_SIZE - 1),
+					  &pa, &ap, &hv) || !pa)
+			return -ENOENT;
+		if (svc_read_ap(vgpu, pa + (va & (SEMA_PAGE_SIZE - 1)),
+				svc_ap_of(ap), p, n))
+			return -EIO;
+		va += n;
+		p += n;
+		len -= n;
+	}
+	return 0;
+}
+
+static u32 svc_scrub_ce_ap(u32 phys_mode)
+{
+	return (phys_mode & 0x3u) == CE_APERTURE_VID ? SVC_APERTURE_FB :
+						       SVC_APERTURE_SYS;
+}
+
+static int svc_scrub_ce_copy(struct nv_vgpu_device *vgpu, u64 dst, u32 dap,
+			     u64 src, u32 sap, u32 len)
+{
+	u8 bounce[256];
+	u32 o;
+
+	if (sap == SVC_APERTURE_FB)
+		gsp_phys_verbatim_fb_require_sysmem(vgpu, src, len, false);
+	for (o = 0; o < len; o += sizeof(bounce)) {
+		u32 n = min_t(u32, len - o, sizeof(bounce));
+
+		if (svc_read_ap(vgpu, src + o, sap, bounce, n) ||
+		    svc_write_ap(vgpu, dst + o, dap, bounce, n))
+			return -EIO;
+	}
+	return 0;
+}
+
+static void svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
+				struct svc_scrub *s, u64 pb_va, u32 len)
+{
+	u32 buf[SVC_SCRUB_EXEC_MAX_PUSH / 4];
+	u32 n = len / 4, i = 0;
+	u32 src_mode = 0, dst_mode = 0, line_len = 0;
+	u64 off_in = 0, off_out = 0;
+
+	if (!len || len > sizeof(buf) ||
+	    svc_scrub_read_va(vgpu, pb_va, buf, len))
+		return;
+	while (i < n) {
+		u32 hdr = buf[i++];
+		u32 op = hdr >> 29, cnt = (hdr >> 16) & 0x1fffu;
+		u32 m = (hdr & 0xfffu) << 2, k;
+
+		if (op == 4)		/* IMMD: data in the header */
+			continue;
+		if (op != 1 && op != 3 && op != 5)
+			break;
+		for (k = 0; k < cnt && i < n; k++, i++) {
+			u32 v = buf[i];
+
+			switch (m) {
+			case CE_M_SET_SRC_PHYS_MODE: src_mode = v; break;
+			case CE_M_SET_DST_PHYS_MODE: dst_mode = v; break;
+			case CE_M_OFFSET_IN_UPPER:
+				off_in = (off_in & 0xffffffffULL) | ((u64)v << 32);
+				break;
+			case CE_M_OFFSET_IN_LOWER:
+				off_in = (off_in & ~0xffffffffULL) | v;
+				break;
+			case CE_M_OFFSET_OUT_UPPER:
+				off_out = (off_out & 0xffffffffULL) | ((u64)v << 32);
+				break;
+			case CE_M_OFFSET_OUT_LOWER:
+				off_out = (off_out & ~0xffffffffULL) | v;
+				break;
+			case CE_M_LINE_LENGTH_IN: line_len = v; break;
+			case CE_M_LAUNCH_DMA:
+				if (!DMA_REMAP_ENABLE(v) && !(v & BIT(23)) &&
+				    !(v & BIT(9)) &&
+				    DMA_SRC_TYPE_PHYSICAL(v) &&
+				    DMA_DST_TYPE_PHYSICAL(v) && line_len &&
+				    line_len <= SZ_16M) {
+					int rc = svc_scrub_ce_copy(vgpu, off_out,
+						svc_scrub_ce_ap(dst_mode), off_in,
+						svc_scrub_ce_ap(src_mode), line_len);
+
+					if (s->log_budget < 64) {
+						s->log_budget++;
+						pr_info("sema-svc: scrub CE copy src=0x%llx/%u dst=0x%llx/%u len=%u rc=%d\n",
+							off_in, src_mode & 3u, off_out,
+							dst_mode & 3u, line_len, rc);
+					}
+				}
+				break;
+			}
+			/* INC: every word; ONE_INC: only after the first. */
+			if (op == 1 || (op == 5 && k == 0))
+				m += 4;
+		}
+	}
+}
+
+static void svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
+			       struct svc_scrub *s, u32 from, u32 to)
+{
+	u32 slot, budget = 64;
+
+	if (vgpu->arch != VGSP_ARCH_GA102 || !s->gpfifo_va || !s->entries)
+		return;
+	for (slot = from; slot != to && budget--;
+	     slot = (slot + 1) % s->entries) {
+		u32 e[2];
+		u64 va;
+		u32 len;
+
+		if (svc_scrub_read_va(vgpu, s->gpfifo_va + (u64)slot * 8u, e,
+				      sizeof(e)))
+			return;
+		va = ((u64)(e[1] & 0xffu) << 32) | (e[0] & 0xfffffffcu);
+		len = ((e[1] >> 10) & 0x1fffffu) << 2;
+		svc_scrub_exec_push(vgpu, s, va, len);
+	}
+}
+
 static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 {
 	u32 put = 0;
@@ -73569,6 +73720,14 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		}
 		return;		/* junk translation; retry next pass */
 	}
+
+	/*
+	 * GA10x: run the copies of the entries submitted since the last pass
+	 * (from slot 0 on the seeding pass) before their progress is
+	 * authored below.
+	 */
+	if (put != (s->seeded ? s->put_last : 0))
+		svc_scrub_exec_new(vgpu, s, s->seeded ? s->put_last : 0, put);
 
 	if (!s->seeded) {
 		s->seeded = true;
