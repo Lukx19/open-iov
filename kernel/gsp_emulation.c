@@ -307,6 +307,25 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	}
 
 	/*
+	 * GA10x falcon DMA auto-complete: the stock guest RM loads the
+	 * FWSEC/Booter images with falcon DMA (s_dmaTransfer_GA102), writing
+	 * DMATRFCMD (GSP 0x110118, SEC2 0x840118) per 256-byte block and
+	 * then polling IDLE (bit 1). The falcon is emulated, so report every
+	 * transfer as done (IDLE, queue not FULL); otherwise the poll times
+	 * out and RmInitAdapter fails with 0x62:0x65.
+	 */
+	if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
+		static const u32 dmatrfcmd_regs[] = { 0x110118, 0x840118 };
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(dmatrfcmd_regs); i++)
+			if ((gsp_emu_shadow_read32(ctx, dmatrfcmd_regs[i]) &
+			     0x3u) != 0x2u)
+				gsp_emu_shadow_write32(ctx, dmatrfcmd_regs[i],
+						       0x00000002);
+	}
+
+	/*
 	 * TLB invalidate auto-complete: the driver sets TRIGGER then spins
 	 * polling for it to clear (kgmmuCheckPendingInvalidates_TU102 reads
 	 * GPU_VREG_RD32(NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE) =
