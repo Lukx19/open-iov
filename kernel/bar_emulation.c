@@ -523,9 +523,14 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 		u32 foff;
 		u64 fb = nv_vgpu_fb_emul_size(ctx->vgpu);
 
-		*(u32 *)((u8 *)ctx->bar0_shadow + 0x000) = 0xb72000a1;
+		const struct vgsp_ga10x_variant *v = vgpu->ga10x ?
+			vgpu->ga10x :
+			vgsp_ga10x_variant(VGSP_PCI_DEVICE_GA102_RTX3090);
+
+		/* GA102: 0xb72000a1/0x172a1000, GA104: 0xb74000a1/0x174a1000 */
+		*(u32 *)((u8 *)ctx->bar0_shadow + 0x000) = vgsp_ga10x_boot0(v);
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x004) = 0x00000000;
-		*(u32 *)((u8 *)ctx->bar0_shadow + 0xa00) = 0x172a1000;
+		*(u32 *)((u8 *)ctx->bar0_shadow + 0xa00) = vgsp_ga10x_boot42(v);
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x1100f4) = 0x80000400;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x110118) = 0x00000002;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x111668) = 0x00000001;
@@ -759,7 +764,9 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 	{
 		const struct firmware *vbios_fw;
 		const char *vbios_name = (vgpu->arch == VGSP_ARCH_GA102) ?
-					 "ga102_vbios.bin" : NV_VGPU_VBIOS_FW_NAME;
+					 (vgpu->ga10x ? vgpu->ga10x->vbios_fw :
+					  "ga102_vbios.bin") :
+					 NV_VGPU_VBIOS_FW_NAME;
 		int fw_ret = request_firmware(&vbios_fw, vbios_name,
 					      &vgpu->pdev->dev);
 		if (fw_ret == 0) {
@@ -781,7 +788,7 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 			memcpy_fromio((u8 *)ctx->bar0_shadow + NV_VGPU_PROM_WINDOW_OFFSET,
 				      (u8 __iomem *)vgpu->bars[0].vaddr + NV_VGPU_PROM_WINDOW_OFFSET,
 				      NV_VGPU_VBIOS_MAX_SIZE);
-			nv_vgpu_info(vgpu, "GA102 VBIOS copied from physical PROM window");
+			nv_vgpu_info(vgpu, "GA10x VBIOS copied from physical PROM window");
 		} else {
 			nv_vgpu_warn(vgpu, "VBIOS firmware %s not found (%d); "
 				     "guest GSP boot will fail at ROM parse",
