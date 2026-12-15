@@ -4778,9 +4778,28 @@ static int gsp_phys_seq_execute_req(struct gsp_phys_boot *boot,
 			break;
 
 		case GSP_PHYS_SEQ_OP_CORE_RESET:
-			ret = gsp_phys_falcon_reset(bar0, GSP_PHYS_GSP_BASE);
-			if (ret)
+			/*
+			 * GA10x reports IMEM/DMEM scrubbing in HWCFG2[12] and
+			 * PRI-errors DMACTL while scrubbing, so the TU10x
+			 * DMACTL poll "completes" on the 0xbadf.... error value
+			 * and every following access hits a falcon still in
+			 * reset.  Use the GA10x reset (RESET_READY pre-wait,
+			 * falcon core select, HWCFG2 scrub wait, FALCON_RM),
+			 * as kflcnReset_TU102 does with the _GA102 HALs.
+			 */
+			if (boot_stage.arch == VGSP_ARCH_GA102)
+				ret = gsp_phys_ga10x_reset_falcon(bar0,
+						GSP_PHYS_GSP_BASE,
+						GSP_PHYS_GA102_GSP_RISCV_BASE,
+						readl(bar0 + 0x0u /* NV_PMC_BOOT_0 */));
+			else
+				ret = gsp_phys_falcon_reset(bar0,
+						GSP_PHYS_GSP_BASE);
+			if (ret) {
+				pr_err("vgsp-boot: sequencer CORE_RESET failed (%d)\n",
+				       ret);
 				return ret;
+			}
 			gsp_phys_falcon_disable_ctx_req(bar0,
 					GSP_PHYS_GSP_BASE,
 					GSP_PHYS_GSP_FBIF_BASE);
@@ -4891,15 +4910,16 @@ static int gsp_phys_seq_run_buffer(struct gsp_phys_boot *boot,
 		}
 	}
 
-	ret = gsp_phys_seq_execute_req(boot, bar0, bar0_len, payload,
-				       cmd_index, &cmds);
-	if (ret)
-		return ret;
-
+	/* Log the decoded stream before running it, so a failing command is visible. */
 	if (!boot_stage.seq_dump_logged) {
 		boot_stage.seq_dump_logged = true;
 		gsp_phys_seq_log_buffer(payload, offset, buffer_size, cmd_index);
 	}
+
+	ret = gsp_phys_seq_execute_req(boot, bar0, bar0_len, payload,
+				       cmd_index, &cmds);
+	if (ret)
+		return ret;
 
 	pr_info("vgsp-boot: stage 3e sequencer: layout=%s element+%u (bufferSizeDWord=%u cmdIndex=%u)\n",
 		legacy_layout ? "legacy" : "reference", offset, buffer_size,
