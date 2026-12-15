@@ -174,6 +174,16 @@ bad=$(grep -o 'nvidia-vgpu-ga104-[^}]*' "$REPO/kernel/main.c" | \
 [ "$bad" = 0 ] && t_ok "GA104 mdev profiles fit the RTX A4000 VRAM budget" || \
     t_not_ok "GA104 mdev profiles fit the RTX A4000 VRAM budget" "$bad profile(s) overcommit"
 
+# GA10x FRTS placement must follow kgspCalculateFbLayout_TU102: usable FB from
+# NV_USABLE_FB_SIZE_IN_MB, VGA workspace from PDISP, WPR end below MMU_LOCK.
+B="$REPO/kernel/gsp_phys_boot.c"
+grep -q 'GSP_PHYS_GA10X_USABLE_FB_SIZE_IN_MB[[:space:]]*0x001183a4' "$B" && \
+    grep -q 'GSP_PHYS_GA10X_PDISP_VGA_WS_BASE[[:space:]]*0x00625f04' "$B" && \
+    grep -q 'GSP_PHYS_GA10X_MMU_LOCK_ADDR_LO[[:space:]]*0x001fa82c' "$B" && \
+    grep -q 'gsp_phys_align_down(vbios_rsvd,' "$B" && \
+    t_ok "GA10x WPR end honours USABLE_FB_SIZE, PDISP VGA workspace and VBIOS MMU_LOCK" || \
+    t_not_ok "GA10x WPR end honours USABLE_FB_SIZE, PDISP VGA workspace and VBIOS MMU_LOCK" "missing"
+
 grep -q 'gsp_phys_gb202_boot_run' "$REPO/kernel/gsp_phys_booter.c" && \
     grep -q 'gsp_phys_gb202_quiesce' "$REPO/kernel/gsp_phys_booter.c" && \
     grep -q '0x8f2c00' "$REPO/kernel/bar_emulation.c" && \
