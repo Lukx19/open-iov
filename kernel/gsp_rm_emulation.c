@@ -8963,8 +8963,12 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u16 gpc, ltpc, lsm, gtpc = 0, nsm = 0;
 		u8 *dst = reply + ctrl_hdr;
 
-		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
-			n_gpc = 7; tpc_per = 6; sm_per = 2; /* 84 -> capped at 82 */
+		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102 &&
+		    ctx->vgpu->ga10x) {
+			/* GA102: 7x6x2 = 84 -> capped at 82; GA104: 6x4x2 = 48 */
+			n_gpc = ctx->vgpu->ga10x->n_gpc;
+			tpc_per = ctx->vgpu->ga10x->tpc_per_gpc;
+			sm_per = ctx->vgpu->ga10x->sm_per_tpc;
 		} else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202) {
 			n_gpc = 11; tpc_per = 8; sm_per = 2;
 		}
@@ -9062,7 +9066,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
 			arch = 0x170u;
-			impl = 0x2u;
+			impl = ctx->vgpu->ga10x ? ctx->vgpu->ga10x->impl : 0x2u;
 		} else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202) {
 			arch = 0x1b0u;
 			impl = 0x2u;
@@ -9204,7 +9208,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u32 flags = 0;
 
 		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102)
-			name = "NVIDIA GeForce RTX 3090";
+			name = ctx->vgpu->ga10x ? ctx->vgpu->ga10x->name :
+						  "NVIDIA GeForce RTX 3090";
 		else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202)
 			name = "NVIDIA GeForce RTX 5090";
 		else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB10B)

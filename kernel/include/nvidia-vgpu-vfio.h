@@ -49,10 +49,72 @@ enum vgsp_gpu_arch {
 	VGSP_ARCH_GB202 = 3,	/* Blackwell PCIe GB202 (RTX 5090, 0x2b85) */
 };
 
+/*
+ * Ampere GA10x variants.  VGSP_ARCH_GA102 is the GA10x *family* path: the
+ * FWSEC V3 / BROM RSA3K / Booter / RISC-V register interfaces it drives are
+ * common to GA102..GA107 (nouveau ga102_* HALs and open-gpu-kernel-modules
+ * *_GA102 HALs cover the whole family, and all of them load the same
+ * gsp_ga10x / ga102 booter images).  What differs per die is exposed to the
+ * guest: PMC_BOOT_0/BOOT_42 implementation, GPC/TPC topology, marketing name
+ * and the VRAM budget, so those come from this table.
+ */
+#define VGSP_PCI_DEVICE_GA102_RTX3090	0x2204u
+#define VGSP_PCI_DEVICE_GA104_RTXA4000	0x24b0u
+
+struct vgsp_ga10x_variant {
+	u16 pci_device;
+	u8 impl;		/* NV_PMC_BOOT_0[23:20]: 2=GA102, 4=GA104 */
+	u8 n_gpc;
+	u8 tpc_per_gpc;
+	u8 sm_per_tpc;
+	u32 vram_budget_mb;	/* guest-allocatable VRAM after GSP/WPR2 */
+	const char *name;	/* NV2080_CTRL_CMD_GPU_GET_NAME_STRING */
+	const char *vbios_fw;	/* optional /lib/firmware override */
+};
+
+static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
+{
+	static const struct vgsp_ga10x_variant ga102_rtx3090 = {
+		.pci_device = VGSP_PCI_DEVICE_GA102_RTX3090, .impl = 0x2,
+		.n_gpc = 7, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+		.vram_budget_mb = 22528,	/* 24 GiB GDDR6X */
+		.name = "NVIDIA GeForce RTX 3090",
+		.vbios_fw = "ga102_vbios.bin",
+	};
+	static const struct vgsp_ga10x_variant ga104_rtxa4000 = {
+		.pci_device = VGSP_PCI_DEVICE_GA104_RTXA4000, .impl = 0x4,
+		.n_gpc = 6, .tpc_per_gpc = 4, .sm_per_tpc = 2,	/* 48 SM */
+		/* 16 GiB GDDR6, 15 GiB usable with ECC (default on) */
+		.vram_budget_mb = 13312,
+		.name = "NVIDIA RTX A4000",
+		.vbios_fw = "ga104_vbios.bin",
+	};
+
+	switch (dev_id) {
+	case VGSP_PCI_DEVICE_GA104_RTXA4000:
+		return &ga104_rtxa4000;
+	case VGSP_PCI_DEVICE_GA102_RTX3090:
+	default:
+		return &ga102_rtx3090;
+	}
+}
+
+/* NV_PMC_BOOT_0 / NV_PMC_BOOT_42 for revision A1 of a GA10x die. */
+static inline u32 vgsp_ga10x_boot0(const struct vgsp_ga10x_variant *v)
+{
+	return 0xb70000a1u | ((u32)v->impl << 20);
+}
+
+static inline u32 vgsp_ga10x_boot42(const struct vgsp_ga10x_variant *v)
+{
+	return 0x170a1000u | ((u32)v->impl << 20);
+}
+
 static inline enum vgsp_gpu_arch vgsp_arch_from_pci_dev(u16 dev_id)
 {
 	switch (dev_id) {
-	case 0x2204u:
+	case VGSP_PCI_DEVICE_GA102_RTX3090:
+	case VGSP_PCI_DEVICE_GA104_RTXA4000:
 		return VGSP_ARCH_GA102;
 	case 0x2e12u:
 		return VGSP_ARCH_GB10B;
@@ -215,6 +277,8 @@ struct nv_vgpu_device {
 	void *bar_emul_ctx;
 	void *mm_ctx;
 	enum vgsp_gpu_arch arch;
+	/* GA10x die details; NULL unless arch == VGSP_ARCH_GA102 */
+	const struct vgsp_ga10x_variant *ga10x;
 	bool is_gb10b;
 	bool is_wddm_guest;
 #ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
