@@ -1041,6 +1041,24 @@ static ssize_t nv_vgpu_vfio_dev_read(struct vfio_device *vdev, char __user *buf,
 		return count;
 	}
 
+	/* GA10x BAR3 (guest BAR2): trapped, translated through BAR2 PTEs. */
+	if (nv_vgpu_bar2_trapped(vgpu) &&
+	    pos >= (loff_t)VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX) &&
+	    (u64)pos < VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX) +
+		       vgpu->bars[3].size && count <= 8) {
+		u64 off = (u64)pos -
+			  VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX);
+		u8 tmp[8] = { 0 };
+
+		if (off + count > vgpu->bars[3].size)
+			return -EINVAL;
+		nv_vgpu_bar2_rw(vgpu, off, tmp, count, false);
+		if (copy_to_user(buf, tmp, count))
+			return -EFAULT;
+		*ppos += count;
+		return count;
+	}
+
 	/* BAR1 region (VRAM): read through BAR1 GMMU (or flat vidmem backing). */
 	if (pos >= (1ULL << 40) &&
 	    (u64)pos < (1ULL << 40) + vgpu->bars[1].size &&
@@ -1168,6 +1186,24 @@ static ssize_t nv_vgpu_vfio_dev_write(struct vfio_device *vdev, const char __use
 		return count;
 	}
 
+	/* GA10x BAR3 (guest BAR2): trapped, translated through BAR2 PTEs. */
+	if (nv_vgpu_bar2_trapped(vgpu) &&
+	    pos >= (loff_t)VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX) &&
+	    (u64)pos < VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX) +
+		       vgpu->bars[3].size && count <= 8) {
+		u64 off = (u64)pos -
+			  VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX);
+		u8 tmp[8];
+
+		if (off + count > vgpu->bars[3].size)
+			return -EINVAL;
+		if (copy_from_user(tmp, buf, count))
+			return -EFAULT;
+		nv_vgpu_bar2_rw(vgpu, off, tmp, count, true);
+		*ppos += count;
+		return count;
+	}
+
 	/* BAR1 region (VRAM): write through BAR1 GMMU (or flat vidmem backing). */
 	if (pos >= (1ULL << 40) &&
 	    (u64)pos < (1ULL << 40) + vgpu->bars[1].size &&
@@ -1278,6 +1314,9 @@ static int nv_vgpu_fill_region_info(struct nv_vgpu_device *vgpu,
 		info->flags = info->size ?
 			(VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE |
 			 VFIO_REGION_INFO_FLAG_MMAP) : 0;
+		if (info->index == VFIO_PCI_BAR3_REGION_INDEX &&
+		    nv_vgpu_bar2_trapped(vgpu))
+			info->flags &= ~VFIO_REGION_INFO_FLAG_MMAP;
 		return 0;
 	case VFIO_PCI_ROM_REGION_INDEX:
 	case VFIO_PCI_VGA_REGION_INDEX:
@@ -1466,6 +1505,8 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 			info.size = vgpu->bars[3].size ? vgpu->bars[3].size : 0;
 			if (info.size) {
 				info.flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE | VFIO_REGION_INFO_FLAG_MMAP;
+				if (nv_vgpu_bar2_trapped(vgpu))
+					info.flags &= ~VFIO_REGION_INFO_FLAG_MMAP;
 			} else {
 				info.flags = 0;
 			}
@@ -1832,6 +1873,8 @@ static int nv_vgpu_vfio_dev_mmap(struct vfio_device *vdev, struct vm_area_struct
 
 		if (!vgpu->bars[3].vaddr || region_size == 0)
 			return -ENODEV;
+		if (nv_vgpu_bar2_trapped(vgpu))
+			return -EINVAL;	/* trapped: see nv_vgpu_bar2_rw() */
 		if (offset + size > region_base + region_size)
 			return -EINVAL;
 		/*

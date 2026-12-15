@@ -1731,3 +1731,84 @@ void nv_vgpu_bar1_mmu_cleanup(struct nv_vgpu_device *vgpu)
 	__free_page(vgpu->bar1_sparse_page);
 	vgpu->bar1_sparse_page = NULL;
 }
+
+/*
+ * ============================================================
+ * GA10x guest BAR2 (PCI BAR3) translation
+ * ============================================================
+ *
+ * The guest RM maps its RM-internal vidmem (VAS page tables, instance
+ * blocks, ...) through BAR2 and writes it with the CPU. A flat BAR3
+ * shadow keeps those bytes out of the emulated FB, so nothing that reads
+ * FB (the semaphore service's GMMU walks, CE emulation) ever sees them.
+ * Like GSP-RM, take the BAR2 root from the guest's UPDATE_BAR_PDE and
+ * translate every trapped BAR3 access through the guest's own BAR2 page
+ * tables (GMMU v2, same walker as BAR1). Offsets with no root or no
+ * mapping fall back to the shadow, so bootstrap accesses still work.
+ */
+void nv_vgpu_bar2_set_root(struct nv_vgpu_device *vgpu, u64 pd3_entry)
+{
+	int ap;
+
+	if (!vgpu)
+		return;
+	ap = gmmu_v2_pde_ap(pd3_entry);
+	if (!pd3_entry || (pd3_entry & 1ULL) || ap < 0) {
+		WRITE_ONCE(vgpu->bar2_root_valid, false);
+		pr_info("vgsp-bar2: BAR2 root cleared (pd3e=0x%llx)\n",
+			pd3_entry);
+		return;
+	}
+	vgpu->bar2_pd2_ap = (u32)ap;
+	vgpu->bar2_pd2_pa = gmmu_v2_addr_4k(pd3_entry, ap == BAR1_AP_FB);
+	smp_wmb();
+	WRITE_ONCE(vgpu->bar2_root_valid, true);
+	pr_info("vgsp-bar2: BAR2 root pd3e=0x%llx -> PD2 %s 0x%llx (BAR3 accesses now translated)\n",
+		pd3_entry, ap == BAR1_AP_FB ? "FB" : "SYS",
+		vgpu->bar2_pd2_pa);
+}
+
+void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
+		     size_t len, bool write)
+{
+	u8 *shadow = vgpu->bars[3].vaddr;
+	struct bar1_translation tr = { .kind = BAR1_TGT_SPARSE };
+
+	if (READ_ONCE(vgpu->bar2_root_valid)) {
+		smp_rmb();
+		bar1_walk_pd2(vgpu, vgpu->bar2_pd2_pa, vgpu->bar2_pd2_ap, off,
+			      true, &tr);
+	}
+	if (tr.kind == BAR1_TGT_VIDMEM &&
+	    tr.pa + len <= nv_vgpu_fb_emul_size(vgpu) && vgpu->bars[1].vaddr) {
+		gsp_phys_verbatim_fb_require_sysmem(vgpu, tr.pa, len, false);
+		if (write)
+			memcpy((u8 *)vgpu->bars[1].vaddr + tr.pa, buf, len);
+		else
+			memcpy(buf, (u8 *)vgpu->bars[1].vaddr + tr.pa, len);
+		return;
+	}
+	if (tr.kind == BAR1_TGT_SYSMEM) {
+		int ret;
+
+		if (gsp_phys_guest_ram_active_vgpu(vgpu))
+			ret = write ?
+			      gsp_phys_gpa_write_vgpu_direct(vgpu, tr.pa, buf, len) :
+			      gsp_phys_gpa_read_vgpu_direct(vgpu, tr.pa, buf, len);
+		else
+			ret = vfio_dma_rw(&vgpu->vfio_dev, tr.pa, buf, len,
+					  write);
+		if (!ret)
+			return;
+	}
+	/* No root yet, unmapped page or failed sysmem access: shadow. */
+	if (!shadow || off + len > vgpu->bars[3].size) {
+		if (!write)
+			memset(buf, 0, len);
+		return;
+	}
+	if (write)
+		memcpy(shadow + off, buf, len);
+	else
+		memcpy(buf, shadow + off, len);
+}
