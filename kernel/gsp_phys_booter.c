@@ -20234,7 +20234,7 @@ static int gsp_phys_rmcall_publish_lane_locked(void __iomem *bar0,
 		 */
 		doorbell = lane->token;
 	} else {
-		doorbell = ((runlist_id << 16) & 0x7f00000u) | (ch_id & 0xfffu);
+		doorbell = ((runlist_id << 16) & 0x007f0000u) | (ch_id & 0xfffu);
 		if (doorbell != lane->token)
 			pr_warn("vgsp-boot: rm-call: %s token 0x%x carries bits outside runlistId[22:16]|chId[11:0]; writing the recomposed doorbell 0x%x\n",
 				lane->tag, lane->token, doorbell);
@@ -22217,7 +22217,23 @@ int gsp_phys_backend_guest_ce_copy(u64 src_hpa, u32 src_off, u64 dst_hpa,
 #define GSP_PHYS_RMCALL_GR_SPA_VERSION			0x0705u
 #define GSP_PHYS_RMCALL_GR_CWD_REFCOUNT			1536u
 #define GSP_PHYS_RMCALL_GR_CWD_LEVELS			64u
-#define GSP_PHYS_RMCALL_GR_MAX_SM_COUNT			24u
+#define GSP_PHYS_RMCALL_GR_MAX_SM_COUNT			24u	/* TU104: 24 TPCs */
+
+/*
+ * SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C carries the TPC count the
+ * per-TPC local-memory budget is sized for (24 on TU104 = 48 SM / 2). On
+ * GA10x it comes from the die variant: GA104 (RTX A4000) 6x4 = 24, GA102
+ * (RTX 3090) 7x6 = 42.
+ */
+static u32 gsp_phys_rmcall_gr_tpc_count(void)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (boot_stage.arch != VGSP_ARCH_GA102 || !boot_stage.pdev)
+		return GSP_PHYS_RMCALL_GR_MAX_SM_COUNT;
+	v = vgsp_ga10x_variant(boot_stage.pdev->device);
+	return v ? v->n_gpc * v->tpc_per_gpc : GSP_PHYS_RMCALL_GR_MAX_SM_COUNT;
+}
 /*
  * r434 CWD-slot-count path: the falcon PRI write (CUDA's
  * turingFalconPRIWriteMasked: flag/data/mask through SET_MME_SHADOW_SCRATCH
@@ -22481,7 +22497,7 @@ static u32 *gsp_phys_rmcall_build_gr_init(u32 *p)
 	 * state-bearing methods remain in this block.
 	 */
 	p = gsp_phys_rmcall_push_gr(p, GSP_PHYS_RMCALL_GR_INIT_NON_THROTTLED_C,
-				    GSP_PHYS_RMCALL_GR_MAX_SM_COUNT);
+				    gsp_phys_rmcall_gr_tpc_count());
 	/*
 	 * r434 CWD-slot-count path (gsp_phys_rmcall_gr_cwd_slot >= 0): masked
 	 * PRI write of SKED_DEBUG_1.ENABLE_CWD_SLOT_COUNT (bit 11) through the
@@ -37832,7 +37848,17 @@ static bool gsp_phys_gr_fault_active(void)
 #define GSP_PHYS_GR_PFB_PRI_MMU_CTRL	0x00100C80u
 #define GSP_PHYS_GR_GPC0_MMU_CTRL	0x00500880u
 #define GSP_PHYS_GR_GPC_MMU_STRIDE	0x8000u
-#define GSP_PHYS_GR_GPC_COUNT		6u
+#define GSP_PHYS_GR_GPC_COUNT		6u	/* TU104 */
+
+static unsigned int gsp_phys_gr_gpc_count(void)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (boot_stage.arch != VGSP_ARCH_GA102 || !boot_stage.pdev)
+		return GSP_PHYS_GR_GPC_COUNT;
+	v = vgsp_ga10x_variant(boot_stage.pdev->device);
+	return v ? v->n_gpc : GSP_PHYS_GR_GPC_COUNT;
+}
 #define GSP_PHYS_GR_GPC_MMU_MATCH_MASK	0x0b00087du
 
 static void gsp_phys_rmcall_gr_gpc_mmu_init(void __iomem *bar0)
@@ -37841,7 +37867,7 @@ static void gsp_phys_rmcall_gr_gpc_mmu_init(void __iomem *bar0)
 	u32 wr = hub & GSP_PHYS_GR_GPC_MMU_MATCH_MASK;
 	unsigned int g;
 
-	for (g = 0; g < GSP_PHYS_GR_GPC_COUNT; g++) {
+	for (g = 0; g < gsp_phys_gr_gpc_count(); g++) {
 		void __iomem *reg = bar0 + GSP_PHYS_GR_GPC0_MMU_CTRL +
 				    (unsigned long)g * GSP_PHYS_GR_GPC_MMU_STRIDE;
 		u32 old = readl(reg);
@@ -38101,7 +38127,7 @@ static int gsp_phys_rmcall_gr_resched_locked(void __iomem *bar0)
 	runlist_id = (boot_stage.rmcall_token >> 16) & 0x7fu;
 	ch_id = boot_stage.rmcall_token & 0xfffu;
 	doorbell = boot_stage.is_gb10b ? boot_stage.rmcall_token :
-		(((runlist_id << 16) & 0x7f00000u) | (ch_id & 0xfffu));
+		(((runlist_id << 16) & 0x007f0000u) | (ch_id & 0xfffu));
 	/* Ensure preceding writes complete before device MMIO/doorbell */
 	wmb();
 	writel(doorbell, bar0 + GSP_PHYS_RMCALL_DOORBELL_OFF);
@@ -50543,9 +50569,9 @@ gr_page_unmapped:
 			    (req->h_object & 0xfffff000u) == 0xbeef0000u) {
 				void __iomem *vbar0 = gsp_phys_gpu_bar0();
 				u32 rtw = vbar0 ? gsp_phys_mme_shadow_read(
-						vbar0, 0xc597u, 0x0808u) : 0u;
+						vbar0, gsp_phys_rmcall_class_gr_3d(), 0x0808u) : 0u;
 				u32 rth = vbar0 ? gsp_phys_mme_shadow_read(
-						vbar0, 0xc597u, 0x080cu) : 0u;
+						vbar0, gsp_phys_rmcall_class_gr_3d(), 0x080cu) : 0u;
 				u32 fx, fy, fy_off, fz = 0x3f000000u; /* 0.5f */
 
 				if (rtw < 16u || rtw > 16384u)
@@ -54108,7 +54134,7 @@ draw_iab_done:
 			    el_ms >= READ_ONCE(gsp_phys_gr_ddx_kick_ms)) {
 				u32 rl = (boot_stage.rmcall_token >> 16) & 0x7fu;
 				u32 chid = boot_stage.rmcall_token & 0xfffu;
-				u32 db = ((rl << 16) & 0x7f00000u) |
+				u32 db = ((rl << 16) & 0x007f0000u) |
 					 (chid & 0xfffu);
 
 				ddx_kicked = true;
@@ -54180,7 +54206,7 @@ draw_iab_done:
 						  16) & 0x7fu;
 					u32 chid = boot_stage.rmcall_token &
 						   0xfffu;
-					u32 db = ((rl << 16) & 0x7f00000u) |
+					u32 db = ((rl << 16) & 0x007f0000u) |
 						 (chid & 0xfffu);
 					bool moved;
 
@@ -54235,7 +54261,7 @@ draw_iab_done:
 				     READ_ONCE(gsp_phys_gr_beef_kick_ms)) {
 				u32 rl = (boot_stage.rmcall_token >> 16) & 0x7fu;
 				u32 chid = boot_stage.rmcall_token & 0xfffu;
-				u32 db = ((rl << 16) & 0x7f00000u) |
+				u32 db = ((rl << 16) & 0x007f0000u) |
 					 (chid & 0xfffu);
 
 				beef_fetch_kicks++;
@@ -54253,7 +54279,7 @@ draw_iab_done:
 			    el_ms >= READ_ONCE(gsp_phys_gr_beef_kick_ms)) {
 				u32 rl = (boot_stage.rmcall_token >> 16) & 0x7fu;
 				u32 chid = boot_stage.rmcall_token & 0xfffu;
-				u32 db = ((rl << 16) & 0x7f00000u) |
+				u32 db = ((rl << 16) & 0x007f0000u) |
 					 (chid & 0xfffu);
 
 				beef_kicked = true;
@@ -58742,7 +58768,7 @@ static u32 gsp_phys_s0_doorbell(u32 token)
 {
 	u32 runlist_id = (token >> 16) & 0x7fu;
 
-	return ((runlist_id << 16) & 0x7f00000u) | (token & 0xfffu);
+	return ((runlist_id << 16) & 0x007f0000u) | (token & 0xfffu);
 }
 
 /* Bounded poll of one host word; returns the last value seen. */
