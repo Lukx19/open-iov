@@ -3398,6 +3398,9 @@ static_assert(GSP_PHYS_RMCALL_GR_DATA_BOUNCE_VA0 >=
 	void *ga102_booter_va;
 	dma_addr_t ga102_booter_dma;
 	u32 ga102_booter_size;
+	/* GA10x NV_PFB_NISO_FLUSH_SYSMEM_ADDR target page */
+	void *ga102_flush_va;
+	dma_addr_t ga102_flush_dma;
 	u32 ga102_pmc_boot0;
 	u32 ga102_app_ver;
 	struct gsp_phys_ga10x_brom_params ga102_brom;
@@ -64810,6 +64813,28 @@ int gsp_phys_ga102_boot_prime(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 	boot_stage.ga102_app_ver = bl.app_version;
 	gsp_phys_rmcall_reset();
 
+	/*
+	 * The sysmem flush buffer is programmed by CPU-RM
+	 * (kmemsysProgramSysmemFlushBuffer_GA100); GSP-RM only uses it. Without
+	 * this the register keeps whatever address the previous driver left
+	 * there, which is a dead IOVA, or random host memory under an identity
+	 * IOMMU domain, and L2 sysmem flushes (FECS ctxsw) fail.
+	 */
+	boot_stage.ga102_flush_va = dma_alloc_coherent(&pdev->dev,
+						       GSP_PHYS_PAGE_SIZE,
+						       &boot_stage.ga102_flush_dma,
+						       GFP_KERNEL);
+	if (!boot_stage.ga102_flush_va) {
+		ret = -ENOMEM;
+		goto err;
+	}
+	writel(((u64)boot_stage.ga102_flush_dma >> 40) & 0xffffffu,
+	       bar0 + 0x00100c40u);	/* NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI */
+	writel(lower_32_bits((u64)boot_stage.ga102_flush_dma >> 8),
+	       bar0 + 0x00100c10u);	/* NV_PFB_NISO_FLUSH_SYSMEM_ADDR */
+	pr_info("vgsp-ga102: sysmem flush buffer dma=0x%llx\n",
+		(u64)boot_stage.ga102_flush_dma);
+
 	boot_stage.ga102_booter_size = ALIGN(load_b.data_size, 256u);
 	boot_stage.ga102_booter_va = dma_alloc_coherent(&pdev->dev,
 							boot_stage.ga102_booter_size,
@@ -65517,6 +65542,10 @@ void gsp_phys_boot_staging_free(struct pci_dev *pdev)
 		dma_free_coherent(&pdev->dev, boot_stage.ga102_booter_size,
 				  boot_stage.ga102_booter_va,
 				  boot_stage.ga102_booter_dma);
+	if (boot_stage.ga102_flush_va)
+		dma_free_coherent(&pdev->dev, GSP_PHYS_PAGE_SIZE,
+				  boot_stage.ga102_flush_va,
+				  boot_stage.ga102_flush_dma);
 	gsp_phys_gb10b_sysheap_free(pdev);
 	{
 		u32 k;
