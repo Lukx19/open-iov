@@ -544,6 +544,78 @@ err:
 }
 
 /*
+ * GA10x top-of-FB inputs, as open-gpu-kernel-modules computes them in
+ * kgspCalculateFbLayout_TU102() (used for GA102+):
+ *
+ *  - fbSize: kmemsysReadUsableFbSize_GA102() reads NV_USABLE_FB_SIZE_IN_MB,
+ *    which VBIOS devinit publishes.  On ECC / row-remapper boards (RTX A-series)
+ *    this is *not* LOCAL_MEMORY_RANGE * 15/16.
+ *  - vgaWorkspaceOffset: NV_PDISP_VGA_WORKSPACE_BASE when STATUS_VALID (moved
+ *    to fbSize - 128 KiB if it sits below fbSize - 1 MiB), else fbSize - 1 MiB.
+ *  - vbiosReservedOffset: min(MMU_LOCK_LO, vgaWorkspaceOffset) when the
+ *    VBIOS-locked range is valid (bug 2974274: the row remapper's few MiB at
+ *    the end of FB are MMU-locked).  gspFwWprEnd = align_down(that, 128 KiB).
+ *
+ * Placing FRTS inside the MMU-locked range makes FWSEC-FRTS fail (observed on
+ * RTX A4000: SCRATCH_0E error 0xbf, WPR2 never raised).
+ */
+#define GSP_PHYS_GA10X_USABLE_FB_SIZE_IN_MB	0x001183a4
+#define GSP_PHYS_GA10X_PDISP_VGA_WS_BASE	0x00625f04
+#define GSP_PHYS_GA10X_PDISP_VGA_WS_VALID	BIT(3)
+#define GSP_PHYS_GA10X_MMU_LOCK_PLM		0x001fa7c8
+#define GSP_PHYS_GA10X_MMU_LOCK_ADDR_LO		0x001fa82c
+#define GSP_PHYS_GA10X_MMU_LOCK_ADDR_HI		0x001fa830
+#define GSP_PHYS_GA10X_VBIOS_WORKSPACE_SIZE	0x20000ULL
+
+static bool gsp_phys_ga10x_pri_err(u32 v)
+{
+	return (v & 0xffff0000u) == 0xbadf0000u || v == 0xffffffffu;
+}
+
+static void gsp_phys_ga10x_fb_top(void __iomem *bar0, u64 *fb_size,
+				  u64 *vga_off, u64 *vbios_rsvd)
+{
+	u32 mb = readl(bar0 + GSP_PHYS_GA10X_USABLE_FB_SIZE_IN_MB);
+	u32 vga = readl(bar0 + GSP_PHYS_GA10X_PDISP_VGA_WS_BASE);
+	u32 plm = readl(bar0 + GSP_PHYS_GA10X_MMU_LOCK_PLM);
+	u32 lo_r = readl(bar0 + GSP_PHYS_GA10X_MMU_LOCK_ADDR_LO);
+	u32 hi_r = readl(bar0 + GSP_PHYS_GA10X_MMU_LOCK_ADDR_HI);
+	u64 decoded = *fb_size, lock_lo = 0, lock_hi = 0;
+	bool lock_valid = false;
+
+	if (!gsp_phys_ga10x_pri_err(mb) && mb &&
+	    ((u64)mb << 20) >= GSP_PHYS_FB_SIZE_MIN &&
+	    ((u64)mb << 20) <= GSP_PHYS_FB_SIZE_MAX)
+		*fb_size = (u64)mb << 20;
+
+	*vga_off = *fb_size - GSP_PHYS_PRAMIN_SIZE;
+	if (!gsp_phys_ga10x_pri_err(vga) &&
+	    (vga & GSP_PHYS_GA10X_PDISP_VGA_WS_VALID)) {
+		u64 base = (u64)(vga >> 8) << 16;
+
+		if (base < *fb_size - GSP_PHYS_PRAMIN_SIZE)
+			base = *fb_size - GSP_PHYS_GA10X_VBIOS_WORKSPACE_SIZE;
+		if (base < *fb_size)
+			*vga_off = base;
+	}
+
+	*vbios_rsvd = *vga_off;
+	if (!gsp_phys_ga10x_pri_err(plm) && (plm & BIT(0)) &&
+	    !gsp_phys_ga10x_pri_err(lo_r) && !gsp_phys_ga10x_pri_err(hi_r)) {
+		lock_lo = (u64)((lo_r >> 4) & 0x0fffffffu) << 12;
+		lock_hi = (u64)((hi_r >> 4) & 0x0fffffffu) << 12;
+		lock_valid = lock_hi >= lock_lo;
+		/* Only honour a lock that sits in the top part of FB. */
+		if (lock_valid && lock_lo > (*fb_size >> 1))
+			*vbios_rsvd = min_t(u64, lock_lo, *vga_off);
+	}
+
+	pr_info("vgsp-boot: GA10x FB top: USABLE_FB_SIZE_IN_MB=0x%08x -> fb=0x%llx (LOCAL_MEMORY_RANGE decode 0x%llx) VGA_WS_BASE=0x%08x -> vga=0x%llx MMU_LOCK plm=0x%08x lo=0x%llx hi=0x%llx valid=%u -> vbiosReserved=0x%llx\n",
+		mb, *fb_size, decoded, vga, *vga_off, plm, lock_lo, lock_hi,
+		lock_valid, *vbios_rsvd);
+}
+
+/*
  * Stage 3b layout for Ampere GA102 (RTX 3090, 24 GiB GDDR6X).
  * Matches kgspInitRm / kgspGetFwHeapSize on GA102:
  *   - 22 MiB LibOS3 OS carveout + 8 MiB base + align_up(96 KiB * fb_gb, 1 MiB)
@@ -559,6 +631,7 @@ int gsp_phys_boot_layout_init_ga102(struct gsp_phys_boot *boot,
 	u64 usable_fb_size, fb_gb, per_gb, client_alloc, raw_heap;
 	u64 non_wpr_heap_size, wpr_meta_size, anterior, posterior;
 	u64 max_scrubbed, heap_cap, target_heap;
+	u64 vga_off, vbios_rsvd;
 	int ret;
 
 	if (!boot || !pdev || !bar0 || !fw_image_size)
@@ -596,11 +669,13 @@ int gsp_phys_boot_layout_init_ga102(struct gsp_phys_boot *boot,
 	memset(boot->libos_args_va, 0, boot->libos_args_size);
 	memset(boot->gsp_args_va, 0, boot->gsp_args_size);
 
+	gsp_phys_ga10x_fb_top(bar0, &usable_fb_size, &vga_off, &vbios_rsvd);
+
 	meta = boot->wpr_meta_va;
 	meta->fb_size = usable_fb_size;
-	meta->vga_workspace_offset = usable_fb_size - GSP_PHYS_PRAMIN_SIZE;
-	meta->vga_workspace_size = GSP_PHYS_PRAMIN_SIZE;
-	meta->gsp_fw_wpr_end = gsp_phys_align_down(meta->vga_workspace_offset,
+	meta->vga_workspace_offset = vga_off;
+	meta->vga_workspace_size = usable_fb_size - vga_off;
+	meta->gsp_fw_wpr_end = gsp_phys_align_down(vbios_rsvd,
 						   GSP_PHYS_WPR_END_ALIGN);
 	meta->frts_size = GSP_PHYS_FRTS_SIZE;
 	meta->frts_offset = meta->gsp_fw_wpr_end - meta->frts_size;
