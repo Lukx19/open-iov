@@ -327,6 +327,15 @@ struct nv_vgpu_device {
 	bool bar1_pd2_valid;
 	u64 bar1_pd2_pa;
 	u32 bar1_pd2_ap;
+	/*
+	 * GA10x guest BAR2 (PCI BAR3) root, installed by the guest's
+	 * UPDATE_BAR_PDE RPC. While valid, BAR3 is trapped and every access
+	 * is translated through the guest's BAR2 page tables (see
+	 * nv_vgpu_bar2_rw()).
+	 */
+	bool bar2_root_valid;
+	u64 bar2_pd2_pa;
+	u32 bar2_pd2_ap;
 	u64 bar1_pdb_bar3_off;
 	u64 *bar1_snap;
 	u32 bar1_snap_pages;
@@ -443,6 +452,19 @@ void nv_vgpu_bar1_on_mmu_invalidate(struct nv_vgpu_device *vgpu, u64 pdb_gpa,
 void nv_vgpu_bar1_unpin_for_gddr6(struct nv_vgpu_device *vgpu);
 bool nv_vgpu_bar1_mmu_active(const struct nv_vgpu_device *vgpu);
 int nv_vgpu_bar1_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
+void nv_vgpu_bar2_set_root(struct nv_vgpu_device *vgpu, u64 pd3_entry);
+void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
+		     size_t len, bool write);
+
+/*
+ * GA10x guest RM writes RM-internal vidmem (page tables, instance blocks)
+ * through BAR2. Trap BAR3 there so those writes reach the emulated FB;
+ * every other arch keeps the direct-mapped BAR3 shadow.
+ */
+static inline bool nv_vgpu_bar2_trapped(const struct nv_vgpu_device *vgpu)
+{
+	return vgpu && vgpu->arch == VGSP_ARCH_GA102;
+}
 int nv_vgpu_pramin_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
 void nv_vgpu_pramin_zap_vmas(struct nv_vgpu_device *vgpu);
 int nv_vgpu_bar1_read(struct nv_vgpu_device *vgpu, u64 bar1_off,

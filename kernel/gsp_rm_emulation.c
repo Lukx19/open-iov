@@ -10781,6 +10781,20 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm:   bar-pde payload: %s", dump);
 		}
+		/*
+		 * GA10x: the BAR2 entry (barType 1, PD3 level) is the root of
+		 * the guest's BAR2 page tables; translate BAR3 through it.
+		 */
+		if (nv_vgpu_bar2_trapped(ctx->vgpu) && hdr->length >= 16) {
+			const u8 *pl = (const u8 *)hdr + sizeof(*hdr);
+			u32 bar_type;
+			u64 entry;
+
+			memcpy(&bar_type, pl, 4);
+			memcpy(&entry, pl + 8, 8);
+			if (bar_type == 1u)
+				nv_vgpu_bar2_set_root(ctx->vgpu, entry);
+		}
 		if (gsp_rm_send(ctx, function, sequence, 0, NULL, 0))
 			nv_vgpu_err(ctx->vgpu, "vgsp-rm: UPDATE_BAR_PDE reply send failed");
 		else
