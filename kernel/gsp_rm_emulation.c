@@ -603,7 +603,8 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 	 * newer record and the client aborts with "Bad sequence number".
 	 */
 	if (function == GSPRM_RPC_EVENT_POST_EVENT) {
-		u32 cap = critical ? GSPRM_EVENT_BURST_CRIT_MAX
+		bool is_host = vgsp_is_host_client(ctx->vgpu);
+		u32 cap = critical ? (is_host ? 256u : GSPRM_EVENT_BURST_CRIT_MAX)
 				   : GSPRM_EVENT_BURST_MAX;
 
 		/*
@@ -629,7 +630,8 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 			kvfree(buf);
 			return -EAGAIN;
 		}
-		rm->event_burst_at = jiffies;
+		if (!is_host || rm->event_burst == 0)
+			rm->event_burst_at = jiffies;
 		rm->event_burst++;
 	} else {
 		rm->event_burst = 0;
@@ -1969,6 +1971,12 @@ static const char *gsp_rm_rpc_name(u32 function)
  * updates OBJGRIDDISPLAYLESS from its 1280x1024 default to full resolution
  * before display mode enumeration on NVA083_GRID_DISPLAYLESS.
  */
+static inline bool gsp_rm_vgpu_disp_enabled(const struct gsp_emu_context *ctx)
+{
+	return gsp_disp_engine_vgpu_enabled() &&
+	       !(ctx && vgsp_is_host_client(ctx->vgpu));
+}
+
 static void gsp_rm_maybe_send_grid_displayless_params(struct gsp_emu_context *ctx)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
@@ -1981,7 +1989,7 @@ static void gsp_rm_maybe_send_grid_displayless_params(struct gsp_emu_context *ct
 	} __packed gdp;
 
 	if (!rm || rm->grid_displayless_params_sent ||
-	    !gsp_disp_engine_vgpu_enabled() ||
+	    !gsp_rm_vgpu_disp_enabled(ctx) ||
 	    !ctx->vgpu || !ctx->vgpu->is_wddm_guest)
 		return;
 
@@ -2614,12 +2622,18 @@ static void gsp_rm_handle_get_static_info(struct gsp_emu_context *ctx,
 						  1792u : TU104_GSCI_SIZE);
 	/*
 	 * OpenRM 580+ (1792/1808/1592/1600) all use 40-byte control headers and
-	 * increment waitSequence on CONTINUATION_RECORD frames.
+	 * increment waitSequence on CONTINUATION_RECORD frames.  Late 570
+	 * builds (e.g. 570.211.01) backported RPC sequence tracking while
+	 * keeping the 1656-byte static-info ABI: they send monotonic sequences
+	 * (GET_GSP_STATIC_INFO arrives with seq >= 1) and expect waitSequence++
+	 * on every CONTINUATION_RECORD reply.
 	 */
 	if (dst_lay->total_size != TU104_GSCI_SIZE) {
 		rm->cont_seq_inc = true;
 		if (!rm->guest_ctrl_hdr_size)
 			rm->guest_ctrl_hdr_size = 40u;
+	} else if (sequence != 0) {
+		rm->cont_seq_inc = true;
 	}
 
 	if (ctx->vgpu && ctx->vgpu->is_gb10b) {
@@ -8540,7 +8554,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	 * (gsp_disp_vgpu), so advertise support with a one-byte TRUE.
 	 */
 	case 0x20810103:
-		if (gsp_disp_engine_vgpu_enabled()) {
+		if (gsp_rm_vgpu_disp_enabled(ctx)) {
 			u8 *rp = reply + ctrl_hdr;
 
 			rm->vdisp_binapi_client = req.hClient;
@@ -8583,7 +8597,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u8 *rp = reply + ctrl_hdr;
 
 		memset(&p, 0, sizeof(p));
-		if (gsp_disp_engine_vgpu_enabled()) {
+		if (gsp_rm_vgpu_disp_enabled(ctx)) {
 			rm->vdisp_binapi_client = req.hClient;
 			p.num_heads = 1;
 			p.max_num_heads = 1;
@@ -8613,7 +8627,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		 * an all-zero unlicensed bare-metal blob, satisfying nvdriver's
 		 * strict R620->R580 all-zero check without guest patches.
 		 */
-		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize >= 1 &&
+		if (gsp_rm_vgpu_disp_enabled(ctx) && req.paramsSize >= 1 &&
 		    rm->vdisp_binapi_client &&
 		    req.hClient == rm->vdisp_binapi_client) {
 			rp[0] = 1;
@@ -8629,7 +8643,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case 0x20810109: {
 		u8 *rp = reply + ctrl_hdr;
 
-		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize >= 4) {
+		if (gsp_rm_vgpu_disp_enabled(ctx) && req.paramsSize >= 4) {
 			/*
 			 * +0x00 currentState = 5 (licensed); +0x04 fpsValue and
 			 * +0x08 cudaSleepInterval remain 0. Leaving
@@ -8657,7 +8671,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case GSPRM_VGPU_CTRL_GET_CLASSLIST_V2: {
 		u8 *rp = reply + ctrl_hdr;
 		u32 n = 0;
-		bool vgpu_disp = gsp_disp_engine_vgpu_enabled() &&
+		bool vgpu_disp = gsp_rm_vgpu_disp_enabled(ctx) &&
 				 rm->vdisp_binapi_client &&
 				 req.hClient == rm->vdisp_binapi_client;
 
@@ -8685,7 +8699,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		 * unmodified nvdriver clients receive NONE (0) so libcuda never
 		 * allocates KEPLER_DEVICE_VGPU (0xa080) or queries 0xa0800301.
 		 */
-		if (gsp_disp_engine_vgpu_enabled() &&
+		if (gsp_rm_vgpu_disp_enabled(ctx) &&
 		    rm->vdisp_binapi_client &&
 		    req.hClient == rm->vdisp_binapi_client) {
 			mode = 2;	/* NV0080_CTRL_GPU_VIRTUALIZATION_MODE_VGX */
@@ -8703,7 +8717,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u8 *rp = reply + ctrl_hdr;
 		u32 heads[2] = { 1, 1 };
 
-		if (gsp_disp_engine_vgpu_enabled())
+		if (gsp_rm_vgpu_disp_enabled(ctx))
 			memcpy(rp, heads, min_t(u32, req.paramsSize,
 						sizeof(heads)));
 		out_status = 0;
@@ -8716,7 +8730,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		const u8 *pp = req_data + ctrl_hdr;
 		u32 r[3] = { 0, GSPRM_VGPU_MAX_H_RES, GSPRM_VGPU_MAX_V_RES };
 
-		if (gsp_disp_engine_vgpu_enabled()) {
+		if (gsp_rm_vgpu_disp_enabled(ctx)) {
 			if (req.paramsSize >= 4)
 				memcpy(&r[0], pp, 4);
 			memcpy(rp, r, min_t(u32, req.paramsSize, sizeof(r)));
@@ -8741,7 +8755,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			memcpy(&p_edid, pp, 8);
 			memcpy(&edid_size, pp + 8, 4);
 		}
-		if (gsp_disp_engine_vgpu_enabled()) {
+		if (gsp_rm_vgpu_disp_enabled(ctx)) {
 			u32 sz = sizeof(gsp_rm_vgpu_edid);
 
 			/*
@@ -8768,7 +8782,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u8 *rp = reply + ctrl_hdr;
 		u32 v = 1;
 
-		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize >= 4)
+		if (gsp_rm_vgpu_disp_enabled(ctx) && req.paramsSize >= 4)
 			memcpy(rp, &v, 4);
 		out_status = 0;
 		out_params_size = req.paramsSize;
@@ -8779,7 +8793,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u8 *rp = reply + ctrl_hdr;
 		u64 mp = GSPRM_VGPU_MAX_PIXELS;
 
-		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize >= 8)
+		if (gsp_rm_vgpu_disp_enabled(ctx) && req.paramsSize >= 8)
 			memcpy(rp, &mp, 8);
 		out_status = 0;
 		out_params_size = req.paramsSize;
@@ -8789,7 +8803,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case GSPRM_VGPU_CTRL_VGPU_GET_CONFIG: {
 		u8 *rp = reply + ctrl_hdr;
 
-		if (gsp_disp_engine_vgpu_enabled() && req.paramsSize) {
+		if (gsp_rm_vgpu_disp_enabled(ctx) && req.paramsSize) {
 			u32 one = 1u;
 			u32 caps = BIT(1); /* VGPU_DEV_CAPS_CUDA_ENABLED */
 			u32 uvm = BIT(1);  /* UVM_FEATURES_API_ENABLED */
@@ -10615,7 +10629,7 @@ static void gsp_rm_handle_vgpu_surface_rpc(struct gsp_emu_context *ctx,
 			     h_client, v[0], v[1], v[2], v[3], v[4], v[5],
 			     v[6], v[7], v[8], v[11], v[12], v[13], v[14],
 			     v[15], v[16], v[17], plen);
-		if (gsp_disp_engine_vgpu_enabled())
+		if (gsp_rm_vgpu_disp_enabled(ctx))
 			gsp_disp_engine_surface_set(ctx->vgpu, &s);
 	} else {
 		u32 head = 0;
@@ -10625,7 +10639,7 @@ static void gsp_rm_handle_vgpu_surface_rpc(struct gsp_emu_context *ctx,
 		nv_vgpu_info(ctx->vgpu,
 			     "vgsp-rm: VGPU CLEANUP_SURFACE head=%u plen=%u",
 			     head, plen);
-		if (gsp_disp_engine_vgpu_enabled())
+		if (gsp_rm_vgpu_disp_enabled(ctx))
 			gsp_disp_engine_surface_cleanup(ctx->vgpu, head);
 	}
 

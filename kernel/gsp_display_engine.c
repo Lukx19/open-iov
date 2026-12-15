@@ -1380,7 +1380,11 @@ bool gsp_disp_engine_owns_object(struct nv_vgpu_device *vgpu, u32 h_object)
 	bool owned = false;
 	int i;
 
-	if (!gsp_disp_engine || !gsp_disp_events_strict || !vgpu || !h_object)
+	if (!vgpu || !h_object)
+		return false;
+	if (vgsp_host_disp_owns_object(vgpu, h_object))
+		return true;
+	if (!gsp_disp_engine || !gsp_disp_events_strict)
 		return false;
 
 	spin_lock_irqsave(&disp.lock, flags);

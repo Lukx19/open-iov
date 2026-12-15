@@ -338,8 +338,10 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			if (!val)
 				continue;
 			if (uflush_regs[i] == GSP_EMU_REG_UFLUSH_FB_FLUSH &&
-			    vgsp_is_host_client(ctx->vgpu))
+			    vgsp_is_host_client(ctx->vgpu)) {
+				vgsp_host_sync_bar2_to_fb(ctx->vgpu);
 				vgsp_host_sync_disp_inst_mem(ctx->vgpu);
+			}
 			gsp_emu_shadow_write32(ctx, uflush_regs[i], 0);
 			gsp_phys_verbatim_note_pte_dirty();
 			pr_info_ratelimited("vgsp-boot: UFLUSH[0x%x] 0x%x auto-cleared\n",

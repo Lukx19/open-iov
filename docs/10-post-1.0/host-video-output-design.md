@@ -216,12 +216,53 @@ design resolves all ten findings using standard mainline kernel mechanics:
     concurrently while streaming full `1920x1080` desktop frames from Looking
     Glass (`KVMFR` v34) onto the physical external HDMI monitor with
     **`faults: seen=0`**.
-  - **Known experimental gaps (next work on this branch):**
-    - Physical `NV_PDISP` vblank / flip-completion event forwarding from
-      physical GSP-RM into the host client's virtual GSP-RM event queue (needed
-      to clear `nvidia-drm` `Flip event timeout on head 0` on back-to-back
-      atomic commits).
-    - Transient BAR2 PTE mirroring (or BAR2 write capture) for post-init
-      dynamic BAR1 allocations (`kbusMapFbAperture` unmaps temporary BAR2 PT
-      slots before `ioremap`, currently causing host `nvidia_uvm` channel-pool
-      USERD BAR1 mappings to miss `bars[1].vaddr`).
+  - **Xorg `nvidia_drv.so` + Reverse PRIME + host UVM hardening (built,
+    gate-verified, fresh-boot live-verified 2026-12-15):**
+    - Late-570 monotonic RPC sequence detection in `gsp_rm_handle_get_static_info()`
+      (`sequence != 0 -> cont_seq_inc = true`) fixes `Xid 119` 6 s timeouts on
+      `CONTINUATION_RECORD` (`fn 71`) replies for stock `570.211.01`.
+    - `gsp_rm_vgpu_disp_enabled(ctx)` excludes host clients from synthetic vGPU
+      `BINAPI` virtual-display responses (`0x20810103`/`0105`/`0108`/`0109`,
+      `GET_VIRT_MODE`, `0xa080`/`0xa083`) while preserving the full bare-metal
+      class list (`GET_CLASSLIST_V2` without `0xa080..0xa084`), so stock
+      `nvidia_drv.so` uses physical `NV_PDISP` (`HDMI-0`, real EDID & modes)
+      instead of capped `1920x1080` virtual `DFP-0`.
+    - Coherent `BAR2 <-> FB` PTE-remapping state machine (`bar2_sync_lock`,
+      per-slot `last_valid`/`last_fb_pa`/`last_crc`) flushes dirty bytes to old
+      `fb_pa` on slot eviction/unmap, seeds `bars[3]` from new `fb_pa` before
+      read-modify-write, and mirrors BAR1-written pages back without clobber.
+    - Physical `NV_PDISP` `WRITE_AWAKEN` flip-completion event forwarder
+      (`vgsp_host_poll_disp_events()` + `vgsp_host_disp_owns_object()` + 256/s
+      host event burst cap) monitors hardware `NV_UDISP` `GET` and completion
+      notifiers on `0xc57d`/`0xc57e` channels and delivers 1:1
+      `GSPRM_RPC_EVENT_POST_EVENT` wake-ups to `nvidia-modeset`/`nvidia-drm`.
+    - `vgsp_host_iova_to_hpa()` pins `compound_head(pg)` via
+      `get_page_unless_zero()` so `__GFP_COMP` order-N `nvidia.ko` allocations
+      and imported `i915` PRIME `dma-buf` folios pin with `pin_errs=0`.
+  - **Fresh-boot live verification (2026-12-15, `localhost`, TU104, stock
+    unmodified `570.211.01`):** after a clean boot with `vgsp.ko` loaded at
+    `vgsp_exp_host_video=1 vgsp_exp_host_vram_mb=2048` and the staged stock
+    stack (`nvidia` + `nvidia-persistenced` -> `nvidia-modeset` ->
+    `nvidia-drm modeset=1 fbdev=0`) on `8000:00:00.0`: host `nvidia-smi`
+    reports `Disp.A = On` (`8 MiB / 2048 MiB`), host `cuInit(0)` completes
+    without hanging, and `NVKMS_IOCTL_ALLOC_DEVICE` passes (570.211.01 expects
+    a 1488-byte `NvKmsAllocDeviceParams`). A standalone Xorg :2 with
+    `nvidia_drv.so` on `PCI:0@32768:0:0` and `UseDisplayDevice "HDMI-0"`
+    reports the real `BenQ GW2765` (256-byte EDID, manufacturer `BNQ`,
+    `2560x1440` / `1920x1080` / `1280x1024` modes) with `0` `Xid 119`
+    timeouts and `0` pin errors. Simultaneously, the Windows 10 vGPU VM
+    (`pci-nvidia-vgpu-turing-4g`, stock WDDM `572.83`, `4096 MiB` GDDR6
+    slice) passes guest `nvidia-smi` (`149 MiB / 4096 MiB`) and
+    `d3d_test.exe` (`D3D11 fl=0xb100`, `cuInit rc=0`) beside host
+    `nvidia-smi` with **`faults: seen=0`**, `0` event-burst caps and a quiet
+    kernel log.
+  - **HDMI presentation path used for the live Win10 run:** a dedicated
+    Xorg :2 bound to `HDMI-0` with `Option "NoAccel" "true"` and
+    `Option "RenderAccel" "false"` (shadowfb, no host-client 2D/GL
+    acceleration) running Looking Glass with the Mesa software EGL renderer
+    renders the guest's native `1280x1024` desktop fullscreen onto the
+    physical HDMI monitor. The host client's hardware GL path is not yet
+    robust under a full 3D compositor: the Looking Glass EGL/OpenGL renderer
+    on the accelerated Xorg :2 triggered a host-client GR graphics exception
+    and wedged the X server; the software-EGL + shadowfb path avoids it while
+    guest D3D11/CUDA still executes on the physical GPU.

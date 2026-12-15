@@ -7631,6 +7631,7 @@ static int svc_lookup(struct nv_vgpu_device *vgpu, u64 va, u64 *addr, int *ap)
 		 * 0x200400000 onto desktop wallpaper pixels and poisons svc.lat[].
 		 */
 		if (gsp_disp_engine_vgpu_enabled() &&
+		    !vgsp_is_host_client(vgpu) &&
 		    fboff >= 0x200000ULL && fboff < 0x1000000ULL)
 			return -ENOENT;
 		*addr = fboff;
@@ -73273,6 +73274,7 @@ static int svc_thread(void *arg)
 			if (!vgpu->is_wddm_guest) {
 				vgsp_host_sync_bar2_to_fb(vgpu);
 				vgsp_host_sync_disp_inst_mem(vgpu);
+				vgsp_host_poll_disp_events(vgpu);
 				svc_shared_hold(vgpu);	/* CONT.36: GL slot-word keeper */
 				svc_ro_tick(vgpu);
 				svc_pub_track_tick(vgpu);

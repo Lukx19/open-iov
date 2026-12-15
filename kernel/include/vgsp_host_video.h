@@ -47,6 +47,12 @@ void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu);
 /* Mirror host NV_PDISP instance memory (with FB ctxdma translation) to GDDR6. */
 void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu);
 
+/* Poll physical NV_PDISP channel GET/notifiers and post WRITE_AWAKEN events. */
+void vgsp_host_poll_disp_events(struct nv_vgpu_device *vgpu);
+
+/* True when h_object is a host-client physical display channel handle. */
+bool vgsp_host_disp_owns_object(struct nv_vgpu_device *vgpu, u32 h_object);
+
 /* Atomic-safe BAR1->VIDMEM contiguous resolver for host BAR1 ioremap redirect. */
 bool nv_vgpu_bar1_resolve_vidmem_atomic(struct nv_vgpu_device *vgpu,
 					u64 bar1_off, u64 size,
@@ -140,6 +146,19 @@ static inline void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu)
 static inline void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu)
 {
 	(void)vgpu;
+}
+
+static inline void vgsp_host_poll_disp_events(struct nv_vgpu_device *vgpu)
+{
+	(void)vgpu;
+}
+
+static inline bool vgsp_host_disp_owns_object(struct nv_vgpu_device *vgpu,
+					      u32 h_object)
+{
+	(void)vgpu;
+	(void)h_object;
+	return false;
 }
 
 static inline void vgsp_host_inject_irq(struct nv_vgpu_device *vgpu)
