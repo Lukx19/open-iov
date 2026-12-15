@@ -4675,9 +4675,12 @@ static int gsp_phys_seq_core_resume(struct gsp_phys_boot *boot,
 }
 
 /*
- * Validate the fixed sequencer request header: a single-element message whose
- * bufferSizeDWord/cmdIndex are in range and whose command stream fits in the
- * bytes available. Parse-only, so a failed layout probe never executes.
+ * Validate the fixed sequencer request header: bufferSizeDWord/cmdIndex in
+ * range and a command stream that fits in the bytes available. Multi-element
+ * records arrive coalesced (gsp_phys_status_queue_next copies the elements
+ * back to back and only the first carries the transport header), so
+ * payload_len may span several 4 KiB elements. Parse-only, so a failed
+ * layout probe never executes.
  */
 static int gsp_phys_seq_parse_req(const u8 *payload, u32 payload_len,
 				  u32 elem_count, u32 *buffer_size,
@@ -4685,11 +4688,8 @@ static int gsp_phys_seq_parse_req(const u8 *payload, u32 payload_len,
 {
 	u32 bs, ci;
 
-	if (elem_count != 1) {
-		pr_err("vgsp-boot: sequencer message spans %u elements; only single-element buffers are supported\n",
-		       elem_count);
-		return -EOPNOTSUPP;
-	}
+	if (elem_count == 0 || elem_count > GSP_PHYS_MSG_ELEMENTS_MAX)
+		return -EINVAL;
 	if (payload_len < GSP_PHYS_SEQ_REQUEST_SIZE) {
 		pr_err("vgsp-boot: sequencer payload too small (%u bytes, need %u)\n",
 		       payload_len, GSP_PHYS_SEQ_REQUEST_SIZE);
@@ -4878,7 +4878,7 @@ static int gsp_phys_seq_run_buffer(struct gsp_phys_boot *boot,
 	/* Reference semantics: rpc.length includes the 32-byte rpc header. */
 	payload = (u8 *)elem + offset;
 	payload_len = min_t(u32, rpc_len - GSP_PHYS_MSG_RPC_HEADER_SIZE,
-			    GSP_PHYS_MSG_SIZE - offset);
+			    elem_count * GSP_PHYS_MSG_SIZE - offset);
 	if (payload_len >= 4u)
 		ref_buffer_size = gsp_phys_seq_dw(payload, 0);
 	ret = gsp_phys_seq_parse_req(payload, payload_len, elem_count,
@@ -4890,8 +4890,8 @@ static int gsp_phys_seq_run_buffer(struct gsp_phys_boot *boot,
 		 * implausible enough to try the legacy layout, and the legacy
 		 * candidate must parse in range on its own.
 		 */
-		if (elem_count != 1 || ref_buffer_size == 0 ||
-		    ref_buffer_size > GSP_PHYS_SEQ_MAX_BUFFER_DWORDS) {
+		if (elem_count == 1 && (ref_buffer_size == 0 ||
+		    ref_buffer_size > GSP_PHYS_SEQ_MAX_BUFFER_DWORDS)) {
 			/*
 			 * Legacy fallback: payload at element+68, length
 			 * payload-only.
@@ -7924,13 +7924,14 @@ void gsp_phys_boot_rmwait(struct gsp_phys_boot *boot, void __iomem *bar0,
 						gsp_phys_rx_record_free(&rec);
 						goto out;
 					}
-					if (rec.rpc_length >
-					    GSP_PHYS_MSG_SIZE -
-					    GSP_PHYS_MSG_RPC_HEADER_OFF) {
-						pr_err("vgsp-boot: stage 3e incomplete: sequencer 0x%x rpc.length=%u exceeds the %u-byte element (slot %u); stage 3d done, WPR2 teardown remains valid\n",
+					if ((u64)rec.rpc_length +
+					    GSP_PHYS_MSG_RPC_HEADER_OFF >
+					    rec.buf_len) {
+						pr_err("vgsp-boot: stage 3e incomplete: sequencer 0x%x rpc.length=%u exceeds the %u-byte record (%u element(s), slot %u); stage 3d done, WPR2 teardown remains valid\n",
 						       rec.function,
 						       rec.rpc_length,
-						       GSP_PHYS_MSG_SIZE,
+						       rec.buf_len,
+						       rec.elem_count,
 						       rec.first_slot);
 						gsp_phys_rx_record_free(&rec);
 						goto out;
