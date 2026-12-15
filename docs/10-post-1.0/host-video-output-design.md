@@ -169,31 +169,59 @@ design resolves all ten findings using standard mainline kernel mechanics:
     completed cleanly without reboot.
 - **Turing (`TU104`, RTX 2080 SUPER Max-Q, `x86_64`, Ubuntu 24.04, Linux
   `6.8.0-155-generic`, stock unmodified `nvidia` `570.211.01` +
-  `nvidia-modeset.ko`, external physical HDMI monitor wired to the NVIDIA GPU)**:
+  `nvidia-modeset.ko` + `nvidia-drm.ko modeset=1 fbdev=0`, external physical
+  HDMI monitor wired to the NVIDIA GPU)**:
   - Physical GPU `0000:01:00.0` stays bound to `open-iov-gsp-phys`; virtual
     host PCI device `8000:00:00.0` (`[10de:1ed3]`, VGA `0x030000`, `BAR0 = 16
     MiB`, `BAR1 = 128 MiB`, `BAR3 = 32 MiB`) bound natively by unmodified stock
-    `nvidia.ko` + `nvidia-modeset.ko`.
+    `nvidia.ko` + `nvidia-modeset.ko` + `nvidia-drm.ko` (`modeset=1 fbdev=0`),
+    exposing `/dev/dri/card0`, `/dev/dri/renderD129`, and
+    `/sys/class/drm/card0-HDMI-A-1` (`status=connected`, 256-byte EDID) while
+    leaving the Intel iGPU desktop (`DISPLAY=:1`, `/dev/dri/card1`) and
+    `systemd-logind` completely undisturbed.
+  - **Safe staged load order (avoids Linux 6.8 `drm_dev_register()` `.load`
+    race):** load `nvidia` -> verify `nvidia-smi` succeeds on `8000:00:00.0` ->
+    load `nvidia-modeset` -> verify `NVKMS_IOCTL_ALLOC_DEVICE` succeeds ->
+    load `nvidia-drm modeset=1 fbdev=0`.
   - Single-mapping `x86_64` hybrid BAR0 `vmap()` patches the 240 `NV_PDISP` /
     `NV_UDISP` PTEs (`[0x610000, 0x700000)`) directly to physical GPU BAR0
     (`pgprot_noncached(PAGE_KERNEL)`), redirects BAR3 (virtual BAR2) to
     `bars[3].vaddr` with automatic BAR2 leaf-PTE synchronization to `bars[1]`,
     and resolves contiguous BAR1 VIDMEM `ioremap`s atomically.
+  - Host client safety & zero-spin fixes: `gsp_sema_service.c` matches
+    `(vgpu, h_client, h_object)` on all `svc.chan[]` snapshot write-backs and
+    slot allocators (eliminating infinite re-adoption/log-flood/event-storm
+    when stock `nvidia.ko` opens two concurrent `hObject=0x2` scrubber channels
+    under different internal clients); `vgsp_host_iova_to_hpa()` prevents host
+    clients from ever calling `vfio_pin_pages()` or
+    `iommu_get_domain_for_dev(NULL)` in `gsp_phys_gpu.c` /
+    `gsp_phys_verbatim.c`; `gsp_phys_chunk_alloc()` skips `> 4 MiB` contiguous
+    attempts to avoid order-14 `__alloc_pages` warnings.
   - Display instance memory (`NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM`)
     re-hashes `NV_UDISP` Context-DMA hash-table entries from the host client's
     handle to physical GSP-RM's internal client (`instmemHashFunc_v03_00`) and
     translates `NV_DMA_TARGET_NODE_PHYSICAL_NVM` base/limit offsets by
     `+host_vram_pma_base` into the host client's isolated `2048 MiB` GDDR6 slice.
   - Live physical HDMI monitor (`BenQ GW2765 (HDMI-0)`, `dpy=0x2000`, 256-byte
-    EDID, `2560x1440` / `1920x1080` / `1280x720`) brought up with
-    `NVKMS_IOCTL_SET_MODE` (`reply.status=0`, `head[0..3].status=0`), live
-    hardware raster scanline verified at both `1920x1080@60Hz` and
-    `1280x720@60Hz` (`disp_alloc_fwd=191`, `disp_alloc_fb=0`,
-    `disp_ctrl_fwd=2224`, `disp_inst_syncs=218`, `4,954` MSIs), and host
-    `nvidia-smi` (`00008000:00:00.0`, `Disp.A = On`) + host `cuInit(0)` passed.
+    EDID, `2560x1440` / `1920x1080` / `1280x720`) verified with both stock
+    `libdrm` `drmModeSetCrtc` on `/dev/dri/card0` (live hardware raster
+    scanlines `h3=1080 -> 832 -> 517`) and `NVKMS_IOCTL_SET_MODE`
+    (`1920x1080@60Hz`, live hardware scanlines `h3=161 -> 969 -> 655`,
+    `disp_alloc_fwd=308`, `disp_alloc_fb=0`, `disp_ctrl_fwd=1853`,
+    `disp_inst_syncs=282`, `3,468` MSIs, `0` dropped events) alongside host
+    `nvidia-smi` (`00008000:00:00.0`, `Disp.A = On`).
   - **Simultaneous KVM guest coexistence verified**: Windows 10 vGPU VM
-    (`nvidia-nvidia-vgpu-turing-4g`, stock WHQL `621.47`, `4096 MiB` disjoint
+    (`pci-nvidia-vgpu-turing-4g`, stock WHQL `621.47`, `4096 MiB` disjoint
     GDDR6 slice, `d3d_test.exe` D3D11 + CUDA PASS, `nvidia-smi.exe` PASS) ran
-    concurrently while streaming live `1920x1080` desktop frames from Looking
+    concurrently while streaming full `1920x1080` desktop frames from Looking
     Glass (`KVMFR` v34) onto the physical external HDMI monitor with
     **`faults: seen=0`**.
+  - **Known experimental gaps (next work on this branch):**
+    - Physical `NV_PDISP` vblank / flip-completion event forwarding from
+      physical GSP-RM into the host client's virtual GSP-RM event queue (needed
+      to clear `nvidia-drm` `Flip event timeout on head 0` on back-to-back
+      atomic commits).
+    - Transient BAR2 PTE mirroring (or BAR2 write capture) for post-init
+      dynamic BAR1 allocations (`kbusMapFbAperture` unmaps temporary BAR2 PT
+      slots before `ioremap`, currently causing host `nvidia_uvm` channel-pool
+      USERD BAR1 mappings to miss `bars[1].vaddr`).

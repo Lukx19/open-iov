@@ -2355,6 +2355,8 @@ int gsp_phys_gpa_to_hpa_vgpu(struct nv_vgpu_device *vgpu, u64 gpa,
 
 	if (!hpa_out)
 		return -EINVAL;
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_iova_to_hpa(gpa, hpa_out, NULL);
 
 	mutex_lock(&nv_vgpu_driver.lock);
 	list_for_each_entry(d, &nv_vgpu_driver.devices, list) {
@@ -2501,6 +2503,8 @@ int gsp_phys_gpa_to_hpa_pin_vgpu(struct nv_vgpu_device *vgpu, u64 gpa,
 
 	if (!vgpu || !hpa_out || !page_out)
 		return -EINVAL;
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_iova_to_hpa(gpa, hpa_out, page_out);
 
 	mutex_lock(&nv_vgpu_driver.lock);
 	list_for_each_entry(d, &nv_vgpu_driver.devices, list) {
@@ -2583,7 +2587,8 @@ static int gsp_phys_guest_ram_lookup_direct(struct nv_vgpu_device *vgpu,
 	struct gsp_phys_guest_ram_rec *rec;
 	unsigned int i;
 
-	if (!vgpu || atomic_read(&vgpu->vfio_dev_open_count) <= 0)
+	if (!vgpu || vgsp_is_host_client(vgpu) ||
+	    atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 		return -ENODEV;
 
 	mutex_lock(&guest_ram_lock);
@@ -2615,7 +2620,8 @@ bool gsp_phys_guest_ram_active_vgpu(struct nv_vgpu_device *vgpu)
 	struct gsp_phys_guest_ram_rec *rec;
 	bool active;
 
-	if (!vgpu || atomic_read(&vgpu->vfio_dev_open_count) <= 0)
+	if (!vgpu || vgsp_is_host_client(vgpu) ||
+	    atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 		return false;
 
 	mutex_lock(&guest_ram_lock);
@@ -2638,6 +2644,8 @@ int gsp_phys_gpa_pin_vgpu_direct(struct nv_vgpu_device *vgpu, u64 gpa,
 
 	if (!vgpu || !hpa_out || !page_out)
 		return -EINVAL;
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_iova_to_hpa(gpa, hpa_out, page_out);
 
 	ret = gsp_phys_guest_ram_lookup_direct(vgpu, gpa, &f, &file_off, NULL);
 	if (ret)

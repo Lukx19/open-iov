@@ -3303,7 +3303,16 @@ unsigned int gsp_sema_pool_firstrel_ms = 8000;
  * Returns 0xff when every tracked slot is live (the caller keeps the
  * historical count).
  */
-static u8 svc_ce_slot_alloc_locked(struct nv_vgpu_device *vgpu, u32 self)
+static inline bool svc_chan_same(const struct svc_channel *c,
+				 const struct nv_vgpu_device *vgpu,
+				 u32 h_client, u32 h_object)
+{
+	return c->valid && c->vgpu == vgpu && c->h_object == h_object &&
+	       (!h_client || !c->h_client || c->h_client == h_client);
+}
+
+static u8 svc_ce_slot_alloc_locked(struct nv_vgpu_device *vgpu,
+				   u32 self_client, u32 self)
 {
 	DECLARE_BITMAP(used, SVC_MAX_CHANNELS);
 	unsigned int s;
@@ -3313,7 +3322,7 @@ static u8 svc_ce_slot_alloc_locked(struct nv_vgpu_device *vgpu, u32 self)
 	for (k = 0; k < SVC_MAX_CHANNELS; k++) {
 		if (!svc.chan[k].valid || svc.chan[k].vgpu != vgpu ||
 		    !svc.chan[k].engine_type ||
-		    svc.chan[k].h_object == self ||
+		    svc_chan_same(&svc.chan[k], vgpu, self_client, self) ||
 		    svc.chan[k].ce_index >= SVC_MAX_CHANNELS)
 			continue;
 		__set_bit(svc.chan[k].ce_index, used);
@@ -3356,7 +3365,8 @@ static bool svc_chan_is_persistent_bg(const struct svc_channel *ch)
  * Caller holds svc.chan_lock.
  */
 static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
-				     u64 userd_pa, u32 userd_as, u32 skip_h)
+				     u64 userd_pa, u32 userd_as,
+				     u32 skip_client, u32 skip_h)
 {
 	u64 base_pa;
 	bool block_shared = false;
@@ -3372,7 +3382,7 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
 	base_pa = userd_pa & ~0xffffULL;
 	for (k = 0; k < SVC_MAX_CHANNELS; k++) {
 		if (!svc.chan[k].valid || svc.chan[k].vgpu != vgpu ||
-		    svc.chan[k].h_object == skip_h)
+		    svc_chan_same(&svc.chan[k], vgpu, skip_client, skip_h))
 			continue;
 		if (svc.chan[k].userd_as != SVC_APERTURE_FB)
 			continue;
@@ -3678,7 +3688,8 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 					rank++;
 			if (gsp_sema_pool_slot_model) {
 				u8 slot = svc_ce_slot_alloc_locked(desc->vgpu,
-								  desc->h_object);
+								   desc->h_client,
+								   desc->h_object);
 
 				if (slot < SVC_MAX_CHANNELS)
 					rank = slot;
@@ -3736,6 +3747,7 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		    desc->userd_pa)
 			svc_zero_fb_userd_locked(desc->vgpu, desc->userd_pa,
 						 desc->userd_as,
+						 desc->h_client,
 						 desc->h_object);
 		ch->valid = true;
 		svc_sess_active = 1;
@@ -4076,7 +4088,7 @@ void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 		svc.chan[i].valid = false;
 		svc.chan[i].verbatim_gl = false;
 		svc_zero_fb_userd_locked(vgpu, old_userd_pa, old_userd_as,
-					 old_h);
+					 svc.chan[i].h_client, old_h);
 		pr_info("sema-svc: channel 0x%x (client=0x%x) unregistered (submissions=%llu)\n",
 			svc.chan[i].h_object, svc.chan[i].h_client,
 			svc.chan[i].submissions);
@@ -24704,9 +24716,8 @@ static void svc_counter_autoreg(struct nv_vgpu_device *vgpu,
 			ch->counter_pa = ipa & ~0x3ULL;
 			ch->counter_ap = iap;
 			for (j = 0; j < SVC_MAX_CHANNELS; j++) {
-				if (svc.chan[j].valid &&
-				    svc.chan[j].vgpu == vgpu &&
-				    svc.chan[j].h_object == ch->h_object) {
+				if (svc_chan_same(&svc.chan[j], vgpu,
+						  ch->h_client, ch->h_object)) {
 					svc.chan[j].counter_pa =
 						ch->counter_pa;
 					svc.chan[j].counter_ap = iap;
@@ -24826,9 +24837,8 @@ static void svc_counter_autoreg(struct nv_vgpu_device *vgpu,
 			ch->counter_pa = pa;
 			ch->counter_ap = ap;
 			for (j = 0; j < SVC_MAX_CHANNELS; j++) {
-				if (svc.chan[j].valid &&
-				    svc.chan[j].vgpu == vgpu &&
-				    svc.chan[j].h_object == ch->h_object) {
+				if (svc_chan_same(&svc.chan[j], vgpu,
+						  ch->h_client, ch->h_object)) {
 					svc.chan[j].counter_pa = pa;
 					svc.chan[j].counter_ap = ap;
 					break;
@@ -38033,8 +38043,8 @@ static void svc_ddx_state_store(struct nv_vgpu_device *vgpu,
 
 	spin_lock_irqsave(&svc.chan_lock, flags);
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
-		if (svc.chan[i].valid && svc.chan[i].vgpu == vgpu &&
-		    svc.chan[i].h_object == ch->h_object) {
+		if (svc_chan_same(&svc.chan[i], vgpu, ch->h_client,
+				  ch->h_object)) {
 			svc.chan[i].ddx_head_at = ch->ddx_head_at;
 			svc.chan[i].ddx_anchor_at = ch->ddx_anchor_at;
 			svc.chan[i].ddx_cache_va = ch->ddx_cache_va;
@@ -44255,8 +44265,8 @@ static bool svc_gr_ram_ring_scan(struct nv_vgpu_device *vgpu,
 	 */
 	spin_lock_irqsave(&svc.chan_lock, flags);
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
-		if (svc.chan[i].valid && svc.chan[i].vgpu == vgpu &&
-		    svc.chan[i].h_object == ch->h_object) {
+		if (svc_chan_same(&svc.chan[i], vgpu, ch->h_client,
+				  ch->h_object)) {
 			svc.chan[i].gr_ram_cursor = ch->gr_ram_cursor;
 			svc.chan[i].gr_ram_passes = ch->gr_ram_passes;
 			svc.chan[i].gr_ram_logged = ch->gr_ram_logged;
@@ -44367,8 +44377,8 @@ static void svc_kick_ring_revalidate(struct nv_vgpu_device *vgpu,
 		ch->h_object, ch->gpfifo_va, e0, e1);
 	spin_lock_irqsave(&svc.chan_lock, flags);
 	for (i = 0; i < SVC_MAX_CHANNELS; i++)
-		if (svc.chan[i].valid && svc.chan[i].vgpu == vgpu &&
-		    svc.chan[i].h_object == ch->h_object) {
+		if (svc_chan_same(&svc.chan[i], vgpu, ch->h_client,
+				  ch->h_object)) {
 			svc.chan[i].gr_ram_cursor = ch->gr_ram_cursor;
 			svc.chan[i].gr_ram_passes = ch->gr_ram_passes;
 			svc.chan[i].gr_ram_logged = ch->gr_ram_logged;
@@ -45020,8 +45030,8 @@ static bool svc_gr_ram_userd_scan(struct nv_vgpu_device *vgpu,
 	 */
 	spin_lock_irqsave(&svc.chan_lock, flags);
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
-		if (svc.chan[i].valid && svc.chan[i].vgpu == vgpu &&
-		    svc.chan[i].h_object == ch->h_object) {
+		if (svc_chan_same(&svc.chan[i], vgpu, ch->h_client,
+				  ch->h_object)) {
 			u32 wj;
 
 			svc.chan[i].gr_ram_userd_cursor =
@@ -45188,8 +45198,8 @@ static bool svc_gr_anchor_scan(struct nv_vgpu_device *vgpu,
 		ch->gr_anchor_sweeps++;
 	spin_lock_irqsave(&svc.chan_lock, flags);
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
-		if (svc.chan[i].valid && svc.chan[i].vgpu == vgpu &&
-		    svc.chan[i].h_object == ch->h_object) {
+		if (svc_chan_same(&svc.chan[i], vgpu, ch->h_client,
+				  ch->h_object)) {
 			svc.chan[i].gr_anchor_cursor = ch->gr_anchor_cursor;
 			svc.chan[i].gr_anchor_va = ch->gr_anchor_va;
 			svc.chan[i].gr_anchor_sweeps = ch->gr_anchor_sweeps;
@@ -47008,10 +47018,9 @@ skip_shadow_scan:
 
 				spin_lock_irqsave(&svc.chan_lock, flags2);
 				for (i2 = 0; i2 < SVC_MAX_CHANNELS; i2++)
-					if (svc.chan[i2].valid &&
-					    svc.chan[i2].vgpu == vgpu &&
-					    svc.chan[i2].h_object ==
-						ch->h_object) {
+					if (svc_chan_same(&svc.chan[i2], vgpu,
+							  ch->h_client,
+							  ch->h_object)) {
 						svc.chan[i2].gr_ram_ring = true;
 						svc.chan[i2].gr_ram_logged = true;
 						break;
@@ -66074,6 +66083,30 @@ static void svc_verbatim_purge_drain(struct nv_vgpu_device *vgpu)
 	}
 }
 
+static void svc_persist_userd_scan(struct nv_vgpu_device *vgpu,
+				   const struct svc_channel *ch)
+{
+	unsigned long wb_flags;
+	int wb_k;
+
+	spin_lock_irqsave(&svc.chan_lock, wb_flags);
+	for (wb_k = 0; wb_k < SVC_MAX_CHANNELS; wb_k++) {
+		if (!svc_chan_same(&svc.chan[wb_k], vgpu, ch->h_client,
+				   ch->h_object))
+			continue;
+		svc.chan[wb_k].userd_scans = ch->userd_scans;
+		svc.chan[wb_k].fb_userd_scan_at = ch->fb_userd_scan_at;
+		svc.chan[wb_k].fb_userd_scan_n = ch->fb_userd_scan_n;
+		svc.chan[wb_k].head_inline_tries = ch->head_inline_tries;
+		svc.chan[wb_k].head_inline_done = ch->head_inline_done;
+		svc.chan[wb_k].gr_ram_refresh_at = ch->gr_ram_refresh_at;
+		if (ch->notify2d_va)
+			svc.chan[wb_k].notify2d_va = ch->notify2d_va;
+		break;
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, wb_flags);
+}
+
 static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 {
 	/*
@@ -66908,39 +66941,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 				 * pass and forced 512 MiB BAR1 scans per
 				 * unlatched channel on every tick.
 				 */
-				{
-					unsigned long wb_flags;
-					int wb_k;
-
-					spin_lock_irqsave(&svc.chan_lock,
-							  wb_flags);
-					for (wb_k = 0; wb_k < SVC_MAX_CHANNELS;
-					     wb_k++) {
-						if (svc.chan[wb_k].valid &&
-						    svc.chan[wb_k].vgpu == vgpu &&
-						    svc.chan[wb_k].h_object ==
-								ch->h_object) {
-							svc.chan[wb_k].userd_scans =
-								ch->userd_scans;
-							svc.chan[wb_k].fb_userd_scan_at =
-								ch->fb_userd_scan_at;
-							svc.chan[wb_k].fb_userd_scan_n =
-								ch->fb_userd_scan_n;
-							svc.chan[wb_k].head_inline_tries =
-								ch->head_inline_tries;
-							svc.chan[wb_k].head_inline_done =
-								ch->head_inline_done;
-							svc.chan[wb_k].gr_ram_refresh_at =
-								ch->gr_ram_refresh_at;
-							if (ch->notify2d_va)
-								svc.chan[wb_k].notify2d_va =
-									ch->notify2d_va;
-							break;
-						}
-					}
-					spin_unlock_irqrestore(&svc.chan_lock,
-							       wb_flags);
-				}
+				svc_persist_userd_scan(vgpu, ch);
 				stalled = true;
 				continue;
 			}
@@ -67644,10 +67645,9 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 				 */
 				spin_lock_irqsave(&svc.chan_lock, lflags);
 				for (li = 0; li < SVC_MAX_CHANNELS; li++)
-					if (svc.chan[li].valid &&
-					    svc.chan[li].vgpu == vgpu &&
-					    svc.chan[li].h_object ==
-						ch->h_object) {
+					if (svc_chan_same(&svc.chan[li], vgpu,
+							  ch->h_client,
+							  ch->h_object)) {
 						svc.chan[li].userd_ok = false;
 						svc.chan[li].userd_pa = 0;
 						svc.chan[li].userd_as = 0;
@@ -70826,8 +70826,8 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 
 		spin_lock_irqsave(&svc.chan_lock, flags);
 		for (k = 0; k < SVC_MAX_CHANNELS; k++) {
-			if (svc.chan[k].valid && svc.chan[k].vgpu == vgpu &&
-			    svc.chan[k].h_object == ch->h_object) {
+			if (svc_chan_same(&svc.chan[k], vgpu, ch->h_client,
+					  ch->h_object)) {
 				svc.chan[k].userd_pa = ch->userd_pa;
 				svc.chan[k].userd_as = ch->userd_as;
 				svc.chan[k].userd_ok = ch->userd_ok;

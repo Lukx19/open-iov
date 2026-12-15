@@ -56,6 +56,7 @@
 #include "gsp_phys_verbatim.h"
 #include "gsp_rm_emulation.h"
 #include "gsp_sema_service.h"
+#include "vgsp_host_video.h"
 
 /*
  * ============================================================
@@ -2289,7 +2290,7 @@ static int verbatim_gb10b_pin_and_map(struct nv_vgpu_device *vgpu,
 	u64 iova = guest_iova & PAGE_MASK;
 	int n;
 
-	if (!vgpu || !dma_dev || !iova)
+	if (!vgpu || vgsp_is_host_client(vgpu) || !dma_dev || !iova)
 		return -EINVAL;
 	n = vfio_pin_pages(&vgpu->vfio_dev, (dma_addr_t)iova, 1,
 			   IOMMU_READ | IOMMU_WRITE, &pg);
@@ -2313,7 +2314,7 @@ static void verbatim_gb10b_unmap_and_unpin(struct nv_vgpu_device *vgpu,
 
 	if (dma_dev && dma)
 		dma_unmap_page(dma_dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-	if (vgpu && guest_iova) {
+	if (vgpu && !vgsp_is_host_client(vgpu) && guest_iova) {
 		vfio_unpin_pages(&vgpu->vfio_dev,
 				 (dma_addr_t)(guest_iova & PAGE_MASK), 1);
 		atomic_dec(&verbatim_gb10b_pinned_pages);
@@ -2334,7 +2335,7 @@ static struct page *verbatim_pt_cache_get_locked(struct gsp_verbatim_vas *vas,
 	bool from_shmem = false;
 	int n;
 
-	if (!vas || !vas->vgpu ||
+	if (!vas || !vas->vgpu || vgsp_is_host_client(vas->vgpu) ||
 	    (!vas->vgpu->is_gb10b && !vas->vgpu->is_wddm_guest))
 		return NULL;
 	if (vas->vgpu->is_gb10b &&
@@ -2705,7 +2706,8 @@ static int verbatim_gb10b_try_map_huge_win(struct gsp_verbatim_vas *vas,
 	u32 s, pinned = 0;
 	int i, ret;
 
-	if (!vgpu || !dma_dev || !READ_ONCE(gsp_phys_verb_gb10b_huge))
+	if (!vgpu || vgsp_is_host_client(vgpu) || !dma_dev ||
+	    !READ_ONCE(gsp_phys_verb_gb10b_huge))
 		return -EOPNOTSUPP;
 
 	flags0 = eff_pte[0] & 0x0fffULL;
@@ -4933,7 +4935,8 @@ static int verbatim_lane_userd_read32(struct gsp_verbatim_lane *lane,
 {
 	struct nv_vgpu_device *vgpu = lane->vgpu;
 
-	if (vgpu && vgpu->is_gb10b && as == GSP_VERBATIM_AP_SYS &&
+	if (vgpu && !vgsp_is_host_client(vgpu) && vgpu->is_gb10b &&
+	    as == GSP_VERBATIM_AP_SYS &&
 	    atomic_read(&vgpu->vfio_dev_open_count) > 0) {
 		u64 addr = base_pa + off;
 		u64 pg_gpa = addr & ~0xfffULL;
@@ -6024,7 +6027,7 @@ static int verbatim_read_guest_ring(struct gsp_verbatim_lane *lane,
 	 * directly via kmap_local_page() without per-submit PDB walks or
 	 * vfio_dma_rw() calls.
 	 */
-	if (vgpu && vgpu->is_gb10b &&
+	if (vgpu && !vgsp_is_host_client(vgpu) && vgpu->is_gb10b &&
 	    IS_ALIGNED(lane->guest_gpfifo_va, PAGE_SIZE) &&
 	    atomic_read(&vgpu->vfio_dev_open_count) > 0) {
 		u32 ring_pages = DIV_ROUND_UP(entries * 8u, PAGE_SIZE);

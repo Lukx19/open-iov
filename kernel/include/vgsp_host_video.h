@@ -21,6 +21,7 @@
 #include "nvidia-vgpu-vfio.h"
 
 struct gsp_emu_context;
+struct page;
 
 #ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
 
@@ -34,6 +35,7 @@ static inline bool vgsp_is_host_client(const struct nv_vgpu_device *vgpu)
 
 /* Direct host physical RAM accessor (replaces vfio_dma_rw for host client). */
 int vgsp_host_mem_rw(u64 pa, void *buf, size_t len, bool write);
+int vgsp_host_iova_to_hpa(u64 iova, u64 *hpa_out, struct page **page_out);
 
 /* Borrow/release the active host vGPU client for gsp-sema-svc polling. */
 struct nv_vgpu_device *vgsp_host_vgpu_try_get(void);
@@ -108,6 +110,15 @@ static inline int vgsp_host_mem_rw(u64 pa, void *buf, size_t len, bool write)
 	(void)buf;
 	(void)len;
 	(void)write;
+	return -EOPNOTSUPP;
+}
+
+static inline int vgsp_host_iova_to_hpa(u64 iova, u64 *hpa_out,
+					struct page **page_out)
+{
+	(void)iova;
+	(void)hpa_out;
+	(void)page_out;
 	return -EOPNOTSUPP;
 }
 

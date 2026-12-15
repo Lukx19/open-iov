@@ -840,6 +840,44 @@ int vgsp_host_mem_rw(u64 iova, void *buf, size_t len, bool write)
 	return 0;
 }
 
+int vgsp_host_iova_to_hpa(u64 iova, u64 *hpa_out, struct page **page_out)
+{
+	struct vgsp_host_video_dev *hdev = READ_ONCE(g_host_dev);
+	struct iommu_domain *dom = NULL;
+	phys_addr_t phys;
+	unsigned long pfn;
+	struct page *pg;
+
+	if (!hpa_out || !iova)
+		return -EINVAL;
+
+	if (hdev && hdev->phys_pdev) {
+		dom = iommu_get_domain_for_dev(&hdev->phys_pdev->dev);
+		if (dom && dom->type == IOMMU_DOMAIN_IDENTITY)
+			dom = NULL;
+	}
+
+	phys = dom ? iommu_iova_to_phys(dom, iova) : (phys_addr_t)iova;
+	if (!phys)
+		return -ENOENT;
+
+	pfn = (unsigned long)(phys >> PAGE_SHIFT);
+	if (!pfn_valid(pfn))
+		return -ERANGE;
+
+	pg = pfn_to_page(pfn);
+	if (PageReserved(pg))
+		return -ERANGE;
+
+	if (page_out) {
+		if (!get_page_unless_zero(pg))
+			return -ENOENT;
+		*page_out = pg;
+	}
+	*hpa_out = (u64)phys;
+	return 0;
+}
+
 /*
  * ============================================================
  * 2. Software MSI IRQ Domain & Hardirq-Safe Interrupt Delivery

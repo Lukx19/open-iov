@@ -4513,7 +4513,8 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 			}
 		} else if ((h_object == 0xcu || h_object == 0xff000870u ||
 			    h_object == 0xff000850u ||
-			    ctx->vgpu->is_wddm_guest) &&
+			    ctx->vgpu->is_wddm_guest ||
+			    vgsp_is_host_client(ctx->vgpu)) &&
 			   rm->pt.levels[0].page_shift == 47 &&
 			   rm->pt.levels[0].phys != 0) {
 			/*

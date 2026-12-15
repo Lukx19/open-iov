@@ -3465,7 +3465,9 @@ static int gsp_phys_chunk_alloc(struct pci_dev *pdev,
 
 	memset(c, 0, sizeof(*c));
 
-	c->va = dma_alloc_coherent(&pdev->dev, size, &c->dma, GFP_KERNEL);
+	if (size <= (4U << 20))
+		c->va = dma_alloc_coherent(&pdev->dev, size, &c->dma,
+					   GFP_KERNEL | __GFP_NOWARN);
 	if (c->va) {
 		c->pages = pages;
 		return 0;
