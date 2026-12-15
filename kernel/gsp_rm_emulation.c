@@ -6125,12 +6125,16 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 		    class_id == 0xc9b5u || class_id == 0xcab5u ||
 		    class_id == 0xa140u || class_id == 0xcd40u ||
 		    class_id == 0xc597u || class_id == 0xce97u ||
-		    class_id == 0xc5c0u || class_id == 0xcec0u)
+		    class_id == 0xc5c0u || class_id == 0xcec0u ||
+		    /* GA10x: AMPERE_DMA_COPY_B, AMPERE_B, AMPERE_COMPUTE_B */
+		    class_id == 0xc7b5u || class_id == 0xc797u ||
+		    class_id == 0xc7c0u)
 			verbatim_promoted = gsp_phys_verbatim_on_child_alloc(
 				ctx->vgpu, hc, hp, ho, class_id,
 				params, params_size);
 
-		if (class_id == 0xc597u || class_id == 0xce97u) {
+		if (class_id == 0xc597u || class_id == 0xce97u ||
+		    class_id == 0xc797u) {
 			u32 rp[4] = { 0, 0, 0, 0 };
 
 			if (echo_len >= 4)
