@@ -46,6 +46,12 @@ the main GSP ELF if `ga102/gsp/gsp-570.144.bin` is absent. VBIOS PROM is
 automatically copied from the host GPU's physical PROM window if
 `/lib/firmware/ga102_vbios.bin` is not provided.)*
 
+### RTX A4000 (`GA104`, `10de:24b0`)
+GA104 uses the same GA10x firmware as GA102. `linux-firmware` ships
+`nvidia/ga104/gsp` as a symlink to `../ga102/gsp`, so the four
+`nvidia/ga102/gsp/*-570.144.bin` files above (`.zst` compressed is fine when
+the kernel has `CONFIG_FW_LOADER_COMPRESS_ZSTD=y`) are all it needs.
+
 ### RTX 5090 (`GB202`, `10de:2b85`)
 Verify these files exist under `/lib/firmware/nvidia/gb202/gsp/`:
 ```text
@@ -122,6 +128,24 @@ sudo dmesg -T | grep -E 'vgsp-fwsec|vgsp-boot|vgsp:' | tail -n 25
 ```
 Expected unload: `UNLOADING_GUEST_DRIVER done`, `FWSEC-SB` + `Booter Unload`, `WPR2 down`, and `nvidia-smi -L` lists your RTX 3090 cleanly without reboot.
 
+### 4.1a RTX A4000 (`GA104`)
+Use the exact 4.1 GA102 command line: GA104 runs the GA10x family path
+(FWSEC V3, BROM RSA3K Booter Load/Unload, `CORE_RESUME`), and `vgsp.ko` picks
+the GA104 variant from the PCI ID. On claim, `dmesg` must show
+`vgsp: GA10x variant NVIDIA RTX A4000 (GA104, 6x4x2 SM)`. The claim is
+refused if `NV_PMC_BOOT_0` is not GA104 (`0xb74000a1`).
+
+A4000-specific host notes:
+* **ECC is on by default.** The FB-size decode applies the 15/16 ECC factor
+  (15 GiB usable), and the guest budget is `13312 MiB`.
+* **ReBAR (32 GiB BAR1) is common** on workstation boards; guest BAR1 is clamped
+  to `256 MiB` as on GA102.
+* **Single-slot workstation cards often drive the host's monitors.** Move the
+  host desktop to an iGPU (or stop the display manager) first: the claim
+  unbinds `nvidia` and every display on the A4000 goes dark until `rmmod vgsp`.
+
+mdev profiles: `nvidia-vgpu-ga104-2g` (x6), `-4g` (x3), `-6g` (x2), `-12g` (x1).
+
 ### 4.2 RTX 5090 (`GB202`)
 ```bash
 sudo systemctl stop nvidia-persistenced 2>/dev/null || true
@@ -160,6 +184,9 @@ RM ladder), then create an mdev from `/sys/bus/pci/devices/<BDF>/mdev_supported_
 * **RTX 3090 (`GA102`, `22 GiB` guest budget):**
   `nvidia-vgpu-ga102-2g`, `nvidia-vgpu-ga102-4g`, `nvidia-vgpu-ga102-8g`,
   `nvidia-vgpu-ga102-12g`, `nvidia-vgpu-ga102-20g`
+* **RTX A4000 (`GA104`, `13 GiB` guest budget with ECC):**
+  `nvidia-vgpu-ga104-2g`, `nvidia-vgpu-ga104-4g`, `nvidia-vgpu-ga104-6g`,
+  `nvidia-vgpu-ga104-12g`
 * **RTX 5090 (`GB202`, `30 GiB` guest budget):**
   `nvidia-vgpu-gb202-4g`, `nvidia-vgpu-gb202-8g`, `nvidia-vgpu-gb202-16g`,
   `nvidia-vgpu-gb202-28g`

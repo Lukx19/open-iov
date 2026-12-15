@@ -119,8 +119,9 @@ static u64 nv_vgpu_total_vram_budget_mb(struct pci_dev *pdev)
 	switch (pdev->device) {
 	case 0x2e12:
 		return 114688ULL;	/* GB10 121 GiB unified LPDDR5X */
-	case 0x2204:
-		return 22528ULL;	/* GA102 RTX 3090 24 GiB GDDR6X (~2 GiB GSP/WPR2) */
+	case VGSP_PCI_DEVICE_GA102_RTX3090:
+	case VGSP_PCI_DEVICE_GA104_RTXA4000:
+		return vgsp_ga10x_variant(pdev->device)->vram_budget_mb;
 	case 0x2b85:
 		return 30720ULL;	/* GB202 RTX 5090 32 GiB GDDR7 (~2 GiB GSP/WPR2) */
 	default:
@@ -488,6 +489,9 @@ static struct pci_dev *nv_vgpu_find_parent_gpu(void)
 	pdev = pci_get_device(0x10de, 0x2204, NULL);
 	if (pdev)
 		return pdev;
+	pdev = pci_get_device(0x10de, VGSP_PCI_DEVICE_GA104_RTXA4000, NULL);
+	if (pdev)
+		return pdev;
 	pdev = pci_get_device(0x10de, 0x2e12, NULL);
 	if (pdev)
 		return pdev;
@@ -519,6 +523,10 @@ static void nv_vgpu_create_static_types(struct pci_dev *pdev)
 		{ .name = "nvidia-vgpu-ga102-8g", .description = "NVIDIA RTX 3090 Ampere vGPU (8 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 2, .vram_mb = 8192 },
 		{ .name = "nvidia-vgpu-ga102-12g", .description = "NVIDIA RTX 3090 Ampere vGPU (12 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 1, .vram_mb = 12288 },
 		{ .name = "nvidia-vgpu-ga102-20g", .description = "NVIDIA RTX 3090 Ampere vGPU (20 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 1, .vram_mb = 20480 },
+		{ .name = "nvidia-vgpu-ga104-2g", .description = "NVIDIA RTX A4000 Ampere vGPU (2 GiB)", .vdev_id = 0x10de24b0, .pdev_id = 0x10de24b0, .max_instances = 6, .vram_mb = 2048 },
+		{ .name = "nvidia-vgpu-ga104-4g", .description = "NVIDIA RTX A4000 Ampere vGPU (4 GiB)", .vdev_id = 0x10de24b0, .pdev_id = 0x10de24b0, .max_instances = 3, .vram_mb = 4096 },
+		{ .name = "nvidia-vgpu-ga104-6g", .description = "NVIDIA RTX A4000 Ampere vGPU (6 GiB)", .vdev_id = 0x10de24b0, .pdev_id = 0x10de24b0, .max_instances = 2, .vram_mb = 6144 },
+		{ .name = "nvidia-vgpu-ga104-12g", .description = "NVIDIA RTX A4000 Ampere vGPU (12 GiB)", .vdev_id = 0x10de24b0, .pdev_id = 0x10de24b0, .max_instances = 1, .vram_mb = 12288 },
 		{ .name = "nvidia-vgpu-gb10-4g", .description = "NVIDIA GB10 Blackwell vGPU (4 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 16, .vram_mb = 4096 },
 		{ .name = "nvidia-vgpu-gb10-8g", .description = "NVIDIA GB10 Blackwell vGPU (8 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 12, .vram_mb = 8192 },
 		{ .name = "nvidia-vgpu-gb10-16g", .description = "NVIDIA GB10 Blackwell vGPU (16 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 6, .vram_mb = 16384 },
@@ -2316,6 +2324,8 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 			     device_id, subsys_vendor, subsys_device);
 
 	vgpu->arch = vgsp_arch_from_pci_dev(device_id);
+	vgpu->ga10x = (vgpu->arch == VGSP_ARCH_GA102) ?
+		      vgsp_ga10x_variant(device_id) : NULL;
 	vgpu->is_gb10b = (vgpu->arch == VGSP_ARCH_GB10B);
 	if (vgpu->is_gb10b) {
 		/*
