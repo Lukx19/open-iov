@@ -812,6 +812,47 @@ bool nv_vgpu_bar1_resolve_vidmem_atomic(struct nv_vgpu_device *vgpu,
 	*fb_pa_out = base_pa;
 	return true;
 }
+
+bool nv_vgpu_bar1_resolve_page_atomic(struct nv_vgpu_device *vgpu,
+				      u64 bar1_off, unsigned long *pfn_out)
+{
+	struct bar1_translation tr;
+	u64 pd2_pa, fb_sz, hpa = 0;
+	u32 pd2_ap;
+
+	if (!vgpu || !vgpu->bars[1].vaddr || !pfn_out)
+		return false;
+
+	fb_sz = nv_vgpu_fb_emul_size(vgpu);
+	if (!READ_ONCE(vgpu->bar1_pd2_valid)) {
+		if (bar1_off + PAGE_SIZE <= fb_sz) {
+			*pfn_out = vmalloc_to_pfn((u8 *)vgpu->bars[1].vaddr +
+						  (bar1_off & PAGE_MASK));
+			return true;
+		}
+		if (vgpu->bar1_sparse_page)
+			*pfn_out = page_to_pfn(vgpu->bar1_sparse_page);
+		return false;
+	}
+
+	pd2_pa = READ_ONCE(vgpu->bar1_pd2_pa);
+	pd2_ap = READ_ONCE(vgpu->bar1_pd2_ap);
+	bar1_walk_pd2(vgpu, pd2_pa, pd2_ap, bar1_off & PAGE_MASK, false, &tr);
+
+	if (tr.kind == BAR1_TGT_VIDMEM &&
+	    tr.pa + PAGE_SIZE >= tr.pa && tr.pa + PAGE_SIZE <= fb_sz) {
+		*pfn_out = vmalloc_to_pfn((u8 *)vgpu->bars[1].vaddr + tr.pa);
+		return true;
+	}
+	if (tr.kind == BAR1_TGT_SYSMEM &&
+	    !vgsp_host_iova_to_hpa(tr.pa & PAGE_MASK, &hpa, NULL)) {
+		*pfn_out = (unsigned long)(hpa >> PAGE_SHIFT);
+		return true;
+	}
+	if (vgpu->bar1_sparse_page)
+		*pfn_out = page_to_pfn(vgpu->bar1_sparse_page);
+	return false;
+}
 #endif
 
 static void nv_vgpu_bar1_translate(struct nv_vgpu_device *vgpu, u64 bar1_off,

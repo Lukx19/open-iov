@@ -58,6 +58,10 @@ bool nv_vgpu_bar1_resolve_vidmem_atomic(struct nv_vgpu_device *vgpu,
 					u64 bar1_off, u64 size,
 					u64 *fb_pa_out);
 
+/* Atomic-safe single-page BAR1 resolver (VIDMEM or host SYSMEM) for mmap. */
+bool nv_vgpu_bar1_resolve_page_atomic(struct nv_vgpu_device *vgpu,
+				      u64 bar1_off, unsigned long *pfn_out);
+
 /* Inject virtual PCI MSI into stock host nvidia.ko (irq_work hardirq-safe). */
 void vgsp_host_inject_irq(struct nv_vgpu_device *vgpu);
 

@@ -8343,7 +8343,10 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			lane->guest_gpfifo_va < GSP_VERBATIM_CUDA_POOL_VA_HI;
 		bool wddm_sys_wire = vgpu->is_wddm_guest &&
 				     lane->guest_userd_wire_as == GSP_VERBATIM_AP_SYS;
-		bool bar1_wire = wddm_sys_wire ||
+		bool host_fb_wire = vgsp_is_host_client(vgpu) &&
+				    nv_vgpu_bar1_mmu_active(vgpu) &&
+				    lane->guest_userd_wire_as == GSP_VERBATIM_AP_FB;
+		bool bar1_wire = wddm_sys_wire || host_fb_wire ||
 				 (!mode2_dev && is_cuda_pool &&
 				  nv_vgpu_bar1_mmu_active(vgpu) &&
 				  lane->guest_userd_wire_as == GSP_VERBATIM_AP_FB);
