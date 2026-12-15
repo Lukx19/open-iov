@@ -1223,6 +1223,31 @@ static ssize_t nv_vgpu_vfio_dev_write(struct vfio_device *vdev, const char __use
 	return 0;
 }
 
+/*
+ * Turing/Ampere BAR0 sparse mmap. Excluded (trapped) pages:
+ *  - [0x1000..0x2000): NV_PBUS_BAR0_WINDOW (0x1700)
+ *  - [0x70000..0x71000): NV_UFLUSH_FB_FLUSH (0x70000 self-clearing)
+ *  - [0xb81000..0xb82000): CPU_INTR_LEAF/TOP (W1C/W1S)
+ * [0x700000..0x800000) (PRAMIN) is its own 1 MiB demand-paged VMA backed
+ * by vidmem and zapped on every BAR0_WINDOW switch.
+ */
+static void nv_vgpu_bar0_sparse_areas(struct vfio_region_sparse_mmap_area *a,
+				      u64 bar0_size)
+{
+	a[0].offset = 0x0;
+	a[0].size = 0x1000;
+	a[1].offset = 0x2000;
+	a[1].size = 0x70000 - 0x2000;
+	a[2].offset = 0x71000;
+	a[2].size = 0x700000 - 0x71000;
+	a[3].offset = 0x700000;
+	a[3].size = 0x100000;
+	a[4].offset = 0x800000;
+	a[4].size = 0xb81000 - 0x800000;
+	a[5].offset = 0xb82000;
+	a[5].size = bar0_size - 0xb82000;
+}
+
 static int nv_vgpu_fill_region_info(struct nv_vgpu_device *vgpu,
 				    struct vfio_region_info *info)
 {
@@ -1270,8 +1295,32 @@ static int nv_vgpu_vfio_get_region_info_caps(struct vfio_device *vdev,
 					     struct vfio_info_cap *caps)
 {
 	struct nv_vgpu_device *vgpu = container_of(vdev, struct nv_vgpu_device, vfio_dev);
+	struct {
+		struct vfio_region_info_cap_sparse_mmap sparse;
+		struct vfio_region_sparse_mmap_area areas[6];
+	} __packed cap;
+	int ret;
 
-	return nv_vgpu_fill_region_info(vgpu, info);
+	ret = nv_vgpu_fill_region_info(vgpu, info);
+	if (ret)
+		return ret;
+
+	/*
+	 * Advertise the same BAR0 sparse mmap as the legacy
+	 * VFIO_DEVICE_GET_REGION_INFO path below. Without it the VMM mmaps
+	 * all of BAR0, so NV_PBUS_BAR0_WINDOW (0x1700) never traps and the
+	 * PRAMIN window is never backed by vidmem.
+	 */
+	if (info->index != VFIO_PCI_BAR0_REGION_INDEX ||
+	    vgsp_arch_is_blackwell(vgpu->arch) || info->size <= 0xb82000ULL)
+		return 0;
+
+	memset(&cap, 0, sizeof(cap));
+	cap.sparse.header.id = VFIO_REGION_INFO_CAP_SPARSE_MMAP;
+	cap.sparse.header.version = 1;
+	cap.sparse.nr_areas = ARRAY_SIZE(cap.areas);
+	nv_vgpu_bar0_sparse_areas(cap.areas, info->size);
+	return vfio_info_add_capability(caps, &cap.sparse.header, sizeof(cap));
 }
 #endif
 
@@ -1373,27 +1422,9 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 					cap_reply.sparse.header.version = 1;
 					cap_reply.sparse.header.next = 0;
 					cap_reply.sparse.nr_areas = 6;
-					/*
-					 * Exclude:
-					 *  - [0x1000..0x2000): BAR0_WINDOW (0x1700)
-					 *  - [0x70000..0x71000): NV_UFLUSH_FB_FLUSH (0x70000 self-clearing)
-					 *  - [0xb81000..0xb82000): CPU_INTR_LEAF/TOP (W1C/W1S)
-					 * Map [0x700000..0x800000) (PRAMIN) as its own dedicated
-					 * 1 MiB demand-paged VMA backed directly by VIDMEM pages
-					 * and zapped on every BAR0_WINDOW switch.
-					 */
-					cap_reply.areas[0].offset = 0x0;
-					cap_reply.areas[0].size = 0x1000;
-					cap_reply.areas[1].offset = 0x2000;
-					cap_reply.areas[1].size = 0x70000 - 0x2000;
-					cap_reply.areas[2].offset = 0x71000;
-					cap_reply.areas[2].size = 0x700000 - 0x71000;
-					cap_reply.areas[3].offset = 0x700000;
-					cap_reply.areas[3].size = 0x100000;
-					cap_reply.areas[4].offset = 0x800000;
-					cap_reply.areas[4].size = 0xb81000 - 0x800000;
-					cap_reply.areas[5].offset = 0xb82000;
-					cap_reply.areas[5].size = info.size - 0xb82000;
+					/* Layout: see nv_vgpu_bar0_sparse_areas(). */
+					nv_vgpu_bar0_sparse_areas(cap_reply.areas,
+								  info.size);
 					return copy_to_user((void __user *)arg,
 							    &cap_reply,
 							    sizeof(cap_reply)) ?
