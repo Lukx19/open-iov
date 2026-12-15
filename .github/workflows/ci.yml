@@ -9,8 +9,6 @@ on:
     branches: [main, master, develop]
 
 env:
-  KERNEL_VERSION: ${{ matrix.kernel }}
-  GCC_VERSION: ${{ matrix.gcc }}
   GSP_VERSION: '570.144'
   FW_RAW_BASE: https://raw.githubusercontent.com/NVIDIA/linux-firmware/2237b99e29d09bebffdb706ae05005d9026fd7e4/nvidia/tu102/gsp
   FW_MD5: 13ce12a392a31eeb79a2e6ebd3a4a93a
@@ -38,6 +36,9 @@ jobs:
             gcc: '13'
             kernel_package: 'linux-headers-6.8.0-48-generic'
     timeout-minutes: 30
+    env:
+      KERNEL_VERSION: ${{ matrix.kernel }}
+      GCC_VERSION: ${{ matrix.gcc }}
 
     steps:
       - name: Checkout repository
