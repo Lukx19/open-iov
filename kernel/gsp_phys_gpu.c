@@ -88,6 +88,7 @@
 #define GSP_PHYS_VENDOR			0x10de
 #define GSP_PHYS_DEVICE			0x1ed3
 #define GSP_PHYS_DEVICE_GA102		0x2204
+#define GSP_PHYS_DEVICE_GA104		VGSP_PCI_DEVICE_GA104_RTXA4000 /* RTX A4000 */
 #define GSP_PHYS_DEVICE_GB10B		0x2e12
 #define GSP_PHYS_DEVICE_GB202		0x2b85
 
@@ -2895,6 +2896,7 @@ static struct pci_dev *gsp_phys_find_gpu(void)
 	static const u16 supported_devs[] = {
 		GSP_PHYS_DEVICE,
 		GSP_PHYS_DEVICE_GA102,
+		GSP_PHYS_DEVICE_GA104,
 		GSP_PHYS_DEVICE_GB10B,
 		GSP_PHYS_DEVICE_GB202,
 	};
@@ -3240,6 +3242,27 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		vgsp_arch_name(phys.arch), phys.is_gb10b);
 	pr_info("vgsp: BOOT0=0x%08x BOOT1=0x%08x BOOT42=0x%08x\n",
 		boot0, boot1, readl(phys.bar0 + 0xa00));
+	if (phys.arch == VGSP_ARCH_GA102) {
+		/*
+		 * The GA10x family path is selected by PCI device ID; refuse
+		 * to run FWSEC/Booter on a die other than the one the variant
+		 * table describes (e.g. a GA103/GA106 board reusing an ID).
+		 */
+		const struct vgsp_ga10x_variant *v =
+			vgsp_ga10x_variant(pdev->device);
+		u32 want = vgsp_ga10x_boot0(v) & 0x1ff00000u;
+
+		if ((boot0 & 0x1ff00000u) != want) {
+			pr_err("vgsp: %04x:%04x BOOT0=0x%08x is not GA10%x (want arch/impl 0x%03x); refusing claim\n",
+			       pdev->vendor, pdev->device, boot0, v->impl,
+			       want >> 20);
+			ret = -ENODEV;
+			goto err_unmap;
+		}
+		pr_info("vgsp: GA10x variant %s (GA10%x, %ux%ux%u SM)\n",
+			v->name, v->impl, v->n_gpc, v->tpc_per_gpc,
+			v->sm_per_tpc);
+	}
 	if (phys.is_gb10b) {
 		pr_info("vgsp: GB10B SEC2 M0=0x%08x M1=0x%08x QHEAD=0x%08x QTAIL=0x%08x GSP_HWCFG2=0x%08x\n",
 			readl(phys.bar0 + 0x00840040),
@@ -3296,6 +3319,7 @@ static void gsp_phys_remove(struct pci_dev *pdev)
 static const struct pci_device_id gsp_phys_ids[] = {
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GA102) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GA104) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GB10B) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GB202) },
 	{ }
