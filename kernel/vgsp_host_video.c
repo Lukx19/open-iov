@@ -3556,6 +3556,8 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 	struct vgsp_host_disp_handle *obj_map;
 	const u32 phys_hdr = (ctx->vgpu && ctx->vgpu->is_gb10b) ? 40U : 24U;
 	u32 phys_client, phys_obj, out_status, out_ps, rsp_len = 0;
+	u32 reply_ps;
+	bool adapt_0a01_32 = false;
 	u8 *fwd_req = NULL, *reply = NULL;
 	void *rsp = NULL;
 	int ret;
@@ -3628,7 +3630,47 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 	if (out_ps > rsp_len - phys_hdr)
 		out_ps = rsp_len - phys_hdr;
 
-	reply = kvzalloc(client_hdr_size + out_ps, GFP_KERNEL);
+	/*
+	 * 610/620+ clients removed NvBool bFbRemapperEnabled (+8..11) from
+	 * NV2080_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO_PARAMS (0x20800a01),
+	 * shrinking params_size from 36 B (570 GSP-RM) to 32 B. If physical
+	 * GSP-RM rejects 32 B with NV_ERR_INVALID_ARGUMENT (0x1f), retry at
+	 * 36 B and repack bytes [0..7] + [12..35] back into 32 B.
+	 */
+	if (cmd == 0x20800a01U && params_size == 32U && out_status == 0x1fU) {
+		void *rsp2 = NULL;
+		u32 rsp2_len = 0;
+		u8 *req2 = kvzalloc(phys_hdr + 36U, GFP_KERNEL);
+
+		if (req2) {
+			vgsp_put_le32(phys_client, req2 + 0);
+			vgsp_put_le32(phys_obj, req2 + 4);
+			vgsp_put_le32(cmd, req2 + 8);
+			vgsp_put_le32(0, req2 + 12);
+			vgsp_put_le32(36U, req2 + 16);
+			vgsp_put_le32(flags, req2 + 20);
+			ret = gsp_phys_backend_rpc(GSPRM_RPC_FUNC_GSP_RM_CONTROL,
+						   req2, phys_hdr + 36U,
+						   &rsp2, &rsp2_len, 1000);
+			kvfree(req2);
+			if (!ret && rsp2 && rsp2_len >= phys_hdr + 36U) {
+				kfree(rsp);
+				rsp = rsp2;
+				rsp_len = rsp2_len;
+				out_status = vgsp_get_le32((u8 *)rsp + 12);
+				out_ps = vgsp_get_le32((u8 *)rsp + 16);
+				if (out_ps > rsp_len - phys_hdr)
+					out_ps = rsp_len - phys_hdr;
+				if (!out_status && out_ps >= 36U)
+					adapt_0a01_32 = true;
+			} else {
+				kfree(rsp2);
+			}
+		}
+	}
+
+	reply_ps = adapt_0a01_32 ? 32U : out_ps;
+	reply = kvzalloc(client_hdr_size + reply_ps, GFP_KERNEL);
 	if (!reply) {
 		kfree(rsp);
 		goto fallback;
@@ -3637,23 +3679,37 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 	vgsp_put_le32(h_object, reply + 4);
 	vgsp_put_le32(cmd, reply + 8);
 	vgsp_put_le32(out_status, reply + 12);
-	vgsp_put_le32(out_ps, reply + 16);
+	vgsp_put_le32(reply_ps, reply + 16);
 	vgsp_put_le32(flags, reply + 20);
-	if (out_ps)
-		memcpy(reply + client_hdr_size, (u8 *)rsp + phys_hdr, out_ps);
+	if (adapt_0a01_32) {
+		memcpy(reply + client_hdr_size, (u8 *)rsp + phys_hdr, 8U);
+		memcpy(reply + client_hdr_size + 8U,
+		       (u8 *)rsp + phys_hdr + 12U, 24U);
+	} else if (reply_ps) {
+		memcpy(reply + client_hdr_size, (u8 *)rsp + phys_hdr,
+		       reply_ps);
+	}
+
+	if (out_status == 0x1fU)
+		pr_info_ratelimited("phys display ctrl EINVAL cmd=0x%x in_ps=%u out_ps=%u\n",
+				    cmd, params_size, out_ps);
 
 	if (cmd == 0x730107U || cmd == 0x730108U || cmd == 0x730245U ||
 	    cmd == 0x20800a01U) {
-		u32 w0 = (out_ps >= 4U) ? vgsp_get_le32((u8 *)rsp + phys_hdr + 0) : 0;
-		u32 w1 = (out_ps >= 8U) ? vgsp_get_le32((u8 *)rsp + phys_hdr + 4) : 0;
-		u32 w2 = (out_ps >= 12U) ? vgsp_get_le32((u8 *)rsp + phys_hdr + 8) : 0;
+		u32 w0 = (reply_ps >= 4U) ?
+			 vgsp_get_le32(reply + client_hdr_size + 0) : 0;
+		u32 w1 = (reply_ps >= 8U) ?
+			 vgsp_get_le32(reply + client_hdr_size + 4) : 0;
+		u32 w2 = (reply_ps >= 12U) ?
+			 vgsp_get_le32(reply + client_hdr_size + 8) : 0;
 
-		pr_info_ratelimited("phys display ctrl cmd=0x%x status=0x%x ps=%u w=[0x%x 0x%x 0x%x]\n",
-				    cmd, out_status, out_ps, w0, w1, w2);
+		pr_info_ratelimited("phys display ctrl cmd=0x%x status=0x%x ps=%u w=[0x%x 0x%x 0x%x]%s\n",
+				    cmd, out_status, reply_ps, w0, w1, w2,
+				    adapt_0a01_32 ? " (36B->32B)" : "");
 	}
 
 	gsp_rm_emu_send_reply(ctx, GSPRM_RPC_FUNC_GSP_RM_CONTROL, sequence, 0,
-			      reply, client_hdr_size + out_ps);
+			      reply, client_hdr_size + reply_ps);
 	kvfree(reply);
 	kfree(rsp);
 	kfree(snap);

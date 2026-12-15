@@ -44,10 +44,11 @@ while [ $# -gt 0 ]; do
 done
 
 case "$LANE" in
-    fast)    TESTS="00-static.sh 01-build.sh" ;;
-    live)    TESTS="02-host-boot.sh 03-guest-cuda.sh 04-guest-gl.sh" ;;
-    nightly) TESTS="00-static.sh 01-build.sh 02-host-boot.sh 03-guest-cuda.sh 04-guest-gl.sh 05-perf.sh 06-soak.sh" ;;
-    all)     TESTS="00-static.sh 01-build.sh 02-host-boot.sh 03-guest-cuda.sh 04-guest-gl.sh 05-perf.sh 06-soak.sh" ;;
+    fast)       TESTS="00-static.sh 01-build.sh" ;;
+    live)       TESTS="02-host-boot.sh 03-guest-cuda.sh 04-guest-gl.sh" ;;
+    host-video) TESTS="00-static.sh 01-build.sh 08-host-video.sh" ;;
+    nightly)    TESTS="00-static.sh 01-build.sh 02-host-boot.sh 03-guest-cuda.sh 04-guest-gl.sh 05-perf.sh 06-soak.sh 08-host-video.sh" ;;
+    all)        TESTS="00-static.sh 01-build.sh 02-host-boot.sh 03-guest-cuda.sh 04-guest-gl.sh 05-perf.sh 06-soak.sh 08-host-video.sh" ;;
     *) echo "invalid lane: $LANE" >&2; exit 2 ;;
 esac
 
