@@ -40137,13 +40137,19 @@ static int svc_chan_userd(struct nv_vgpu_device *vgpu, struct svc_channel *ch,
 		 * (SVC_POOL_USERD_OFF), whereas UVM CE channels use +0x10000.
 		 */
 		if (ring_ok) {
-			if (!svc_read_ap(vgpu,
-					 ring_pa + ce_uoff + SVC_USERD_GP_PUT,
-					 ring_ap, &p, sizeof(p))) {
+			bool host_decl_u = vgsp_is_host_client(vgpu) &&
+					   ch->userd_reg && ch->userd_pa;
+			u64 u_pa = host_decl_u ?
+				   (ch->userd_wire ? ch->userd_wire :
+						     ch->userd_pa) :
+				   (ring_pa + ce_uoff);
+			int u_as = host_decl_u ? ch->userd_as : ring_ap;
+
+			if (!svc_read_ap(vgpu, u_pa + SVC_USERD_GP_PUT,
+					 u_as, &p, sizeof(p))) {
 				(void)svc_read_ap(vgpu,
-						  ring_pa + ce_uoff +
-						  SVC_USERD_GP_GET,
-						  ring_ap, &g, sizeof(g));
+						  u_pa + SVC_USERD_GP_GET,
+						  u_as, &g, sizeof(g));
 				rc = p <= ch->gpfifo_entries ? 0 : -EINVAL;
 			} else {
 				rc = -ENOENT;
@@ -40223,8 +40229,14 @@ static int svc_chan_userd(struct nv_vgpu_device *vgpu, struct svc_channel *ch,
 				}
 			}
 			if (!pool_ctrl) {
-				ch->userd_pa = ring_pa + ce_uoff;
-				ch->userd_as = ring_ap;
+				if (vgsp_is_host_client(vgpu) &&
+				    ch->userd_reg && ch->userd_pa) {
+					if (ch->userd_wire)
+						ch->userd_pa = ch->userd_wire;
+				} else {
+					ch->userd_pa = ring_pa + ce_uoff;
+					ch->userd_as = ring_ap;
+				}
 			}
 			ch->userd_ok = true;
 			/*
@@ -41714,7 +41726,14 @@ static void svc_ce_init_rel_author(struct nv_vgpu_device *vgpu,
 				upa, uas, put, get, why,
 				submitted ? "" : ", no submission edge");
 	}
-	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest))
+	/*
+	 * Host clients allocate two internal scrubber CE channels in slots
+	 * 0..1 before UVM opens its pool, shifting UVM ce_index by +2; skip
+	 * speculative rank*4 writes so we never clobber an adjacent UVM
+	 * channel's tracker (host pushbuffers decode directly via BAR1/RAM).
+	 */
+	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
+		     vgsp_is_host_client(vgpu)))
 		return;
 	if (!submitted)
 		return;
@@ -72513,7 +72532,7 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u64 va,
 			continue;
 		if (svc_ap_of(wap) != SVC_APERTURE_SYS)
 			continue;
-		if (local[i].h_vaspace == 0xc) {
+		if (local[i].h_vaspace == 0xc || local[i].h_vaspace == 0xb) {
 			*pa = wpa;
 			*ap = wap;
 			*hvas = local[i].h_vaspace;

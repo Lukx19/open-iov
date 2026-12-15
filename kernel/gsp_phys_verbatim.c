@@ -3320,6 +3320,14 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		return -EAGAIN;
 	/* Pair with producer write barrier before reading shared payload */
 	smp_rmb();
+	/*
+	 * Flush any pending host BAR2 page-table writes into bars[1].vaddr
+	 * before walking the host client's GMMU hierarchy, closing the race
+	 * where a newly allocated host Xorg/GL surface is kicked before
+	 * UFLUSH/MMU_INVALIDATE mirrors its PTEs.
+	 */
+	if (vgsp_is_host_client(vas->vgpu))
+		vgsp_host_sync_bar2_to_fb(vas->vgpu);
 	if (!is_gb10b && allow_promote && vas->promote_pending) {
 		struct gsp_verbatim_win *pw;
 		u32 pbkt;
@@ -5848,14 +5856,16 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 	/*
 	 * Preserve lightweight VAS metadata on channel FREE (mid-session channel
 	 * recreate); remove VAS only on VAS FREE or client-root FREE.
-	 * Keep kernel/WDDM system VASes (0xc scrubber, 0xff000870 KMD) across
-	 * temporary SHARED_MANAGEMENT handle frees, matching gsp_rm_emulation.c.
+	 * Keep kernel/WDDM system VASes (0xc/0xb scrubber, 0xff000870 KMD)
+	 * across temporary SHARED_MANAGEMENT handle frees, matching
+	 * gsp_rm_emulation.c.
 	 */
 	list_for_each_entry_safe(vas, vtmp, &verbatim_vas_list, list) {
 		if (vas->vgpu != vgpu)
 			continue;
 		if (!client_free &&
-		    (vas->h_vaspace == 0xcu || vas->h_vaspace == 0xff000870u))
+		    (vas->h_vaspace == 0xcu || vas->h_vaspace == 0xbu ||
+		     vas->h_vaspace == 0xff000870u))
 			continue;
 		if ((client_free && vas->h_client == h_root) ||
 		    (!client_free && vas->h_vaspace == h_obj_old &&

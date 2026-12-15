@@ -4525,18 +4525,20 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 					     h_object, vdesc.pdb, vdesc.num_entries,
 					     vidmem ? "vidmem" : "sysmem");
 			}
-		} else if ((h_object == 0xcu || h_object == 0xff000870u ||
+		} else if ((h_object == 0xcu || h_object == 0xbu ||
+			    h_object == 0xff000870u ||
 			    h_object == 0xff000850u ||
 			    ctx->vgpu->is_wddm_guest ||
 			    vgsp_is_host_client(ctx->vgpu)) &&
 			   rm->pt.levels[0].page_shift == 47 &&
 			   rm->pt.levels[0].phys != 0) {
 			/*
-			 * Kernel CeUtils scrubber VAS (0xc) and Windows WDDM
-			 * KMD/process VASes (0xff000870 / 0xff000850 / any
-			 * subsequent WDDM client VAS): register the L0 page
-			 * directory directly so svc_scrub_pass and GPFIFO/
-			 * pushbuffer VA walks resolve immediately.
+			 * Kernel CeUtils scrubber VAS (0xc on R570/R580, 0xb
+			 * on R620+) and Windows WDDM KMD/process VASes
+			 * (0xff000870 / 0xff000850 / any subsequent WDDM
+			 * client VAS): register the L0 page directory directly
+			 * so svc_scrub_pass and GPFIFO/pushbuffer VA walks
+			 * resolve immediately.
 			 */
 			struct sema_vaspace_desc vdesc;
 
@@ -9193,7 +9195,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm: DMA_UNSET_PAGE_DIRECTORY hc=0x%x hVas=0x%x key=0x%x",
 				     req.hClient, hvas, vas_key);
-			if (vas_key && vas_key != 0xcu &&
+			if (vas_key && vas_key != 0xcu && vas_key != 0xbu &&
 			    vas_key != 0xff000870u &&
 			    !(ctx->vgpu && ctx->vgpu->is_wddm_guest)) {
 				gsp_sema_service_vaspace_del(ctx->vgpu, vas_key);
@@ -10310,17 +10312,17 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 	 */
 	gsp_sema_service_channel_del_client(ctx->vgpu, hRoot, hObjOld);
 	/*
-	 * On GB10B (580 0FB), kernel CeUtils scrubber (hClient=0xc1e00008,
-	 * hVas=0xc) and RC watchdog (hVas=0xcaf00000) free their temporary
+	 * Kernel CeUtils scrubber (hVas=0xc on R570/R580, 0xb on R620+) and
+	 * GB10B RC watchdog (hVas=0xcaf00000) free their temporary
 	 * SHARED_MANAGEMENT handle right after COPY_SERVER_PDES while their
 	 * channels continue using the underlying kernel PDB; keep those
 	 * kernel PDBs in svc.vas[] until UNSET_PAGE_DIRECTORY / guest reset
-	 * so svc_scrub_pass() resolves hsem_va/fin_va cleanly.
+	 * so memmgrInitCeUtils / svc_scrub_pass() resolve VAs cleanly.
 	 */
 	if (hObjOld == hRoot && ctx->vgpu && ctx->vgpu->is_wddm_guest && hRoot)
 		gsp_sema_service_vaspace_del(ctx->vgpu, hRoot ^ 0xff000850u);
 	if (hObjOld != hRoot &&
-	    !(hObjOld == 0xcu || hObjOld == 0xff000870u ||
+	    !(hObjOld == 0xcu || hObjOld == 0xbu || hObjOld == 0xff000870u ||
 	      (ctx->vgpu && ctx->vgpu->is_gb10b && hObjOld == 0xcaf00000u)))
 		gsp_sema_service_vaspace_del(ctx->vgpu,
 					     (hObjOld == 0xff000850u) ?
@@ -10566,7 +10568,8 @@ static void gsp_rm_handle_unset_page_directory(struct gsp_emu_context *ctx,
 	nv_vgpu_info(ctx->vgpu,
 		     "vgsp-rm: UNSET_PAGE_DIRECTORY hClient=0x%x hVASpace=0x%x key=0x%x len=%u",
 		     h_client, h_vas, vas_key, length);
-	if (vas_key && vas_key != 0xcu && vas_key != 0xff000870u) {
+	if (vas_key && vas_key != 0xcu && vas_key != 0xbu &&
+	    vas_key != 0xff000870u) {
 		gsp_sema_service_vaspace_del(ctx->vgpu, vas_key);
 		gsp_phys_verbatim_vas_unset(ctx->vgpu, h_client, vas_key);
 	}

@@ -332,6 +332,7 @@ struct vgsp_host_video_dev {
 	u64 bar2_pte_off;
 	bool bar2_pte_found;
 	bool bar2_state_inited;
+	bool bar2_resetting;
 	u32 bar2_n_pages;
 	u8 *bar2_last_valid;
 	u64 *bar2_last_fb_pa;
@@ -418,18 +419,28 @@ void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu)
 
 	spin_lock_irqsave(&hdev->bar2_sync_lock, flags);
 
+	if (READ_ONCE(hdev->bar2_resetting)) {
+		spin_unlock_irqrestore(&hdev->bar2_sync_lock, flags);
+		return;
+	}
+
 	if (!READ_ONCE(hdev->bar2_pte_found)) {
+		u64 scan_start = (bar3_sz >= 0x1000000ULL) ? 0xfe0000ULL : 0ULL;
 		u64 off;
 		u32 best_score = 0;
 		u64 best_off = 0;
 		u32 nz_pages = 0;
 
 		/*
-		 * Locate BAR2's 16-page (64 KiB) leaf PTE array inside bars[3]:
+		 * Locate BAR2's 16-page (64 KiB) self-mapped leaf PTE array at
+		 * the top of BAR2 (e.g. BAR3+0xfef000 in 16 MiB BAR2). Restrict
+		 * to >= 0xfe0000 when BAR3 >= 16 MiB so transient client/BAR1
+		 * page tables mapped into low BAR2 (e.g. BAR3+0x5000) can never
+		 * falsely latch as BAR2's own leaf PTE array.
 		 * Turing VER2 4-KiB VIDMEM PTEs have bit0=1 (valid), bits[2:1]=0
 		 * (VIDMEM), and PA = ((e >> 8) & 0x1ffffff) << 12 in [0..fb_sz).
 		 */
-		for (off = 0; off + 0x10000ULL <= bar3_sz; off += 0x1000ULL) {
+		for (off = scan_start; off + 0x10000ULL <= bar3_sz; off += 0x1000ULL) {
 			const __le64 *pt = (const __le64 *)(bar3 + off);
 			u32 valid_vid = 0, bad = 0, j;
 
@@ -3558,6 +3569,7 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 	u32 phys_client, phys_obj, out_status, out_ps, rsp_len = 0;
 	u32 reply_ps;
 	bool adapt_0a01_32 = false;
+	bool adapt_010c_20 = false;
 	u8 *fwd_req = NULL, *reply = NULL;
 	void *rsp = NULL;
 	int ret;
@@ -3669,7 +3681,52 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 		}
 	}
 
-	reply_ps = adapt_0a01_32 ? 32U : out_ps;
+	/*
+	 * 620+ clients extended NV0073_CTRL_SYSTEM_GET_ACTIVE_PARAMS
+	 * (0x73010c) from 16 B (570 GSP-RM) to 20 B with one trailing u32.
+	 * If physical GSP-RM rejects 20 B with NV_ERR_INVALID_ARGUMENT (0x1f),
+	 * retry at 16 B and zero-pad bytes [16..19] in the 20-byte reply.
+	 */
+	if (cmd == 0x73010cU && params_size == 20U && out_status == 0x1fU &&
+	    req_params) {
+		void *rsp2 = NULL;
+		u32 rsp2_len = 0;
+		u8 *req2 = kvzalloc(phys_hdr + 16U, GFP_KERNEL);
+
+		if (req2) {
+			vgsp_put_le32(phys_client, req2 + 0);
+			vgsp_put_le32(phys_obj, req2 + 4);
+			vgsp_put_le32(cmd, req2 + 8);
+			vgsp_put_le32(0, req2 + 12);
+			vgsp_put_le32(16U, req2 + 16);
+			vgsp_put_le32(flags, req2 + 20);
+			memcpy(req2 + phys_hdr, req_params, 16U);
+			ret = gsp_phys_backend_rpc(GSPRM_RPC_FUNC_GSP_RM_CONTROL,
+						   req2, phys_hdr + 16U,
+						   &rsp2, &rsp2_len, 1000);
+			kvfree(req2);
+			if (!ret && rsp2 && rsp2_len >= phys_hdr + 16U) {
+				kfree(rsp);
+				rsp = rsp2;
+				rsp_len = rsp2_len;
+				out_status = vgsp_get_le32((u8 *)rsp + 12);
+				out_ps = vgsp_get_le32((u8 *)rsp + 16);
+				if (out_ps > rsp_len - phys_hdr)
+					out_ps = rsp_len - phys_hdr;
+				if (!out_status && out_ps >= 16U)
+					adapt_010c_20 = true;
+			} else {
+				kfree(rsp2);
+			}
+		}
+	}
+
+	if (adapt_0a01_32)
+		reply_ps = 32U;
+	else if (adapt_010c_20)
+		reply_ps = 20U;
+	else
+		reply_ps = out_ps;
 	reply = kvzalloc(client_hdr_size + reply_ps, GFP_KERNEL);
 	if (!reply) {
 		kfree(rsp);
@@ -3685,6 +3742,8 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 		memcpy(reply + client_hdr_size, (u8 *)rsp + phys_hdr, 8U);
 		memcpy(reply + client_hdr_size + 8U,
 		       (u8 *)rsp + phys_hdr + 12U, 24U);
+	} else if (adapt_010c_20) {
+		memcpy(reply + client_hdr_size, (u8 *)rsp + phys_hdr, 16U);
 	} else if (reply_ps) {
 		memcpy(reply + client_hdr_size, (u8 *)rsp + phys_hdr,
 		       reply_ps);
@@ -3810,9 +3869,11 @@ void vgsp_host_on_reset(struct nv_vgpu_device *vgpu)
 		unsigned long bflags;
 
 		spin_lock_irqsave(&hdev->bar2_sync_lock, bflags);
+		WRITE_ONCE(hdev->bar2_resetting, true);
 		WRITE_ONCE(hdev->bar2_pte_found, false);
 		hdev->bar2_pte_off = 0;
 		hdev->bar2_state_inited = false;
+		hdev->bar2_diag_logs = 0;
 		if (hdev->bar2_last_valid && hdev->bar2_n_pages)
 			memset(hdev->bar2_last_valid, 0, hdev->bar2_n_pages);
 		if (hdev->bar2_last_fb_pa && hdev->bar2_n_pages)
@@ -3824,6 +3885,13 @@ void vgsp_host_on_reset(struct nv_vgpu_device *vgpu)
 			for (bi = 0; bi < hdev->bar2_n_pages; bi++)
 				hdev->bar2_last_crc[bi] = hdev->bar2_zero_crc;
 		}
+		spin_unlock_irqrestore(&hdev->bar2_sync_lock, bflags);
+
+		if (vgpu->bars[3].vaddr && vgpu->bars[3].size)
+			memset(vgpu->bars[3].vaddr, 0, vgpu->bars[3].size);
+
+		spin_lock_irqsave(&hdev->bar2_sync_lock, bflags);
+		WRITE_ONCE(hdev->bar2_resetting, false);
 		spin_unlock_irqrestore(&hdev->bar2_sync_lock, bflags);
 	}
 	vgsp_host_disp_clear_chans(hdev, 0, 0);

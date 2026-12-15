@@ -252,6 +252,60 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		}
 	}
 
+	if (vgsp_is_host_client(ctx->vgpu)) {
+		u32 irqsclr = gsp_emu_shadow_read32(ctx,
+						    GSP_EMU_REG_FALCON_IRQSCLR);
+
+		if (irqsclr) {
+			struct nv_vgpu_bar_emul_ctx *bctx =
+				ctx->vgpu->bar_emul_ctx;
+			unsigned long flags;
+			u32 irqstat, gsp_vec, leaf_idx, leaf_bit;
+			u32 subtree, top_idx, top_bit, lreg, treg;
+			u32 lval, lpair, tval;
+
+			if (bctx)
+				spin_lock_irqsave(&bctx->shadow_lock, flags);
+			gsp_emu_shadow_write32(ctx, GSP_EMU_REG_FALCON_IRQSCLR,
+					       0);
+			irqstat = gsp_emu_shadow_read32(
+				ctx, GSP_EMU_REG_FALCON_IRQSTAT);
+			irqstat &= ~irqsclr;
+			if (!(irqstat & GSP_EMU_FALCON_IRQSTAT_SWGEN0)) {
+				gsp_vec = (ctx->vgpu->stall_vec_gsp < 512u) ?
+					  ctx->vgpu->stall_vec_gsp :
+					  GSP_EMU_GSP_EVENT_VECTOR;
+				leaf_idx = gsp_vec / 32u;
+				leaf_bit = gsp_vec % 32u;
+				subtree  = gsp_vec / 64u;
+				top_idx  = subtree / 32u;
+				top_bit  = subtree % 32u;
+				lreg = GSP_EMU_REG_CPU_INTR_LEAF_BASE +
+				       leaf_idx * 4u;
+				lval = gsp_emu_shadow_read32(ctx, lreg) &
+				       ~(1U << leaf_bit);
+				gsp_emu_shadow_write32(ctx, lreg, lval);
+				lpair = gsp_emu_shadow_read32(
+					ctx, GSP_EMU_REG_CPU_INTR_LEAF_BASE +
+					     (leaf_idx ^ 1u) * 4u);
+				if (!lval && !lpair) {
+					treg = GSP_EMU_REG_CPU_INTR_TOP_BASE +
+					       top_idx * 4u;
+					tval = gsp_emu_shadow_read32(ctx, treg) &
+					       ~(1U << top_bit);
+					gsp_emu_shadow_write32(ctx, treg, tval);
+				}
+				/* Order LEAF/TOP clear before IRQSTAT clear. */
+				smp_wmb();
+			}
+			gsp_emu_shadow_write32(ctx, GSP_EMU_REG_FALCON_IRQSTAT,
+					       irqstat);
+			if (bctx)
+				spin_unlock_irqrestore(&bctx->shadow_lock,
+						       flags);
+		}
+	}
+
 	/*
 	 * TLB invalidate auto-complete: the driver sets TRIGGER then spins
 	 * polling for it to clear (kgmmuCheckPendingInvalidates_TU102 reads
