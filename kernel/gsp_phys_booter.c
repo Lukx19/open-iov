@@ -1080,7 +1080,19 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_RMCALL_VA_GOLDEN9_BUNDLE_CB		(GSP_PHYS_RMCALL_VA_GR_CTX + 0x260000ULL)
 #define GSP_PHYS_RMCALL_VA_GOLDEN9_PAGEPOOL		(GSP_PHYS_RMCALL_VA_GR_CTX + 0x270000ULL)
 #define GSP_PHYS_RMCALL_VA_GOLDEN9_ATTRIBUTE_CB		(GSP_PHYS_RMCALL_VA_GR_CTX + 0x2b0000ULL)
-#define GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL	(GSP_PHYS_RMCALL_VA_GR_CTX + 0xab0000ULL)
+#define GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_TU	(GSP_PHYS_RMCALL_VA_GR_CTX + 0xab0000ULL)
+/*
+ * ATTRIBUTE_CB scales with the TPC count: TU104 0x7d7400 fits the 8 MiB
+ * window above, GA104 (RTX A4000) reports 0x851200. GA10x gets a 10 MiB
+ * window with RTV at +0xcb0000; every other arch keeps the original
+ * layout. Both must end inside the verbatim per-lane 16 MiB VA slice (see
+ * the GSP_PHYS_HW_VA_SLOT_STRIDE static_assert).
+ */
+#define GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_GA10X	(GSP_PHYS_RMCALL_VA_GR_CTX + 0xcb0000ULL)
+#define GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL				\
+	(boot_stage.arch == VGSP_ARCH_GA102 ?				\
+	 GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_GA10X :		\
+	 GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_TU)
 /*
  * Mode 35 / R1: the PM ctxsw buffer has no VA in any earlier promote (the
  * ladder's lane promote is PA-only), but the construct's per-VAS ctx-buffer
@@ -1105,7 +1117,12 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_RMCALL_GR_PRIV_ACCESS_MAP_MAX		0x80000u
 #define GSP_PHYS_RMCALL_GR_BUNDLE_CB_MAX		0x10000u
 #define GSP_PHYS_RMCALL_GR_PAGEPOOL_GLOBAL_MAX		0x40000u
-#define GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX		0x800000u
+#define GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_TU		0x800000u
+#define GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_GA10X	0xa00000u
+#define GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX				\
+	(boot_stage.arch == VGSP_ARCH_GA102 ?				\
+	 GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_GA10X :			\
+	 GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_TU)
 #define GSP_PHYS_RMCALL_GR_RTV_CB_GLOBAL_MAX		0x80000u
 #define GSP_PHYS_RMCALL_GR_FECS_EVENT_ENGINE_ID		0x17u
 #define GSP_PHYS_RMCALL_GR_PRIV_ACCESS_MAP_ENGINE_ID	0x18u
@@ -11866,6 +11883,23 @@ static inline u32 gsp_phys_rmcall_class_compute(void)
 	}
 }
 
+/*
+ * Object classes for the rm-call ladder / golden replay sites, which were
+ * written against Turing and allocate the raw Turing classes. GA10x GSP-RM
+ * rejects those (rpc_result 0x22), so GA10x takes its own class; every
+ * other arch keeps the class it was validated with.
+ */
+#define GSP_PHYS_RMCALL_LADDER_CLASS(name, turing)				\
+static inline u32 gsp_phys_rmcall_ladder_class_##name(void)		\
+{									\
+	return boot_stage.arch == VGSP_ARCH_GA102 ?			\
+	       gsp_phys_rmcall_class_##name() : (turing);		\
+}
+GSP_PHYS_RMCALL_LADDER_CLASS(channel, GSP_PHYS_RMCALL_CLASS_CHANNEL)
+GSP_PHYS_RMCALL_LADDER_CLASS(ce, GSP_PHYS_RMCALL_CLASS_CE)
+GSP_PHYS_RMCALL_LADDER_CLASS(gr_3d, GSP_PHYS_RMCALL_CLASS_GR_3D)
+GSP_PHYS_RMCALL_LADDER_CLASS(compute, GSP_PHYS_RMCALL_CLASS_COMPUTE)
+
 static inline u32 gsp_phys_rmcall_pdb_num_entries(void)
 {
 	return vgsp_arch_is_blackwell(boot_stage.arch) ? 1u :
@@ -12594,7 +12628,7 @@ static void gsp_phys_rmcall_golden_3d_on_ladder(void __iomem *bar0)
 		return;
 	}
 	ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-			GSP_PHYS_RMCALL_CLASS_GR_3D,
+			gsp_phys_rmcall_ladder_class_gr_3d(),
 			GSP_PHYS_RMCALL_HANDLE_GOLDEN_GR3D_LADDER,
 			boot_stage.rmcall_channel,
 			"GOLDEN TURING_A on ladder channel", &rpc, &status);
@@ -13141,18 +13175,18 @@ static int gsp_phys_rmcall_golden_replay(void __iomem *bar0)
 	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 				    ch_parent,
 				    GSP_PHYS_RMCALL_HANDLE_GOLDEN_CHANNEL,
-				    GSP_PHYS_RMCALL_CLASS_CHANNEL,
+				    gsp_phys_rmcall_ladder_class_channel(),
 				    &ch, sizeof(ch), false, NULL,
 				    "GOLDEN TURING_CHANNEL_GPFIFO_A", true,
 				    &rpc, &status);
 	gsp_phys_rmcall_golden_log("TURING_CHANNEL_GPFIFO_A",
 				   GSP_PHYS_RMCALL_HANDLE_GOLDEN_CHANNEL,
-				   GSP_PHYS_RMCALL_CLASS_CHANNEL, status,
+				   gsp_phys_rmcall_ladder_class_channel(), status,
 				   rpc, ret);
 	if (ret) {
 		gsp_phys_rmcall_golden_fail("TURING_CHANNEL_GPFIFO_A",
 					    GSP_PHYS_RMCALL_HANDLE_GOLDEN_CHANNEL,
-					    GSP_PHYS_RMCALL_CLASS_CHANNEL,
+					    gsp_phys_rmcall_ladder_class_channel(),
 					    status, rpc, ret);
 		return ret;
 	}
@@ -13174,7 +13208,7 @@ static int gsp_phys_rmcall_golden_replay(void __iomem *bar0)
 	    (gsp_phys_rmcall_golden_exec_shape_value() &
 	     GSP_PHYS_RMCALL_GOLDEN_EXEC_SHAPE_PRE_PROMOTE_COMPUTE_OBJ)) {
 		ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-				GSP_PHYS_RMCALL_CLASS_COMPUTE,
+				gsp_phys_rmcall_ladder_class_compute(),
 				GSP_PHYS_RMCALL_HANDLE_GOLDEN_GR_OBJ,
 				GSP_PHYS_RMCALL_HANDLE_GOLDEN_CHANNEL,
 				"GOLDEN pre-promote TURING_COMPUTE_A", &rpc,
@@ -13248,18 +13282,18 @@ static int gsp_phys_rmcall_golden_replay(void __iomem *bar0)
 		return 0;
 	}
 	ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-			GSP_PHYS_RMCALL_CLASS_GR_3D,
+			gsp_phys_rmcall_ladder_class_gr_3d(),
 			GSP_PHYS_RMCALL_HANDLE_GOLDEN_GR_OBJ,
 			GSP_PHYS_RMCALL_HANDLE_GOLDEN_CHANNEL,
 			"GOLDEN TURING_A", &rpc, &status);
 	gsp_phys_rmcall_golden_log("TURING_A",
 				   GSP_PHYS_RMCALL_HANDLE_GOLDEN_GR_OBJ,
-				   GSP_PHYS_RMCALL_CLASS_GR_3D, status,
+				   gsp_phys_rmcall_ladder_class_gr_3d(), status,
 				   rpc, ret);
 	if (ret) {
 		gsp_phys_rmcall_golden_fail("TURING_A",
 					    GSP_PHYS_RMCALL_HANDLE_GOLDEN_GR_OBJ,
-					    GSP_PHYS_RMCALL_CLASS_GR_3D,
+					    gsp_phys_rmcall_ladder_class_gr_3d(),
 					    status, rpc, ret);
 		return ret;
 	}
@@ -13277,19 +13311,19 @@ static int gsp_phys_rmcall_golden_replay(void __iomem *bar0)
 	if (boot_stage.rmcall_gr_promote ==
 			GSP_PHYS_RMCALL_GR_PROMOTE_GOLDEN_CTXSHARE) {
 		ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-				GSP_PHYS_RMCALL_CLASS_COMPUTE,
+				gsp_phys_rmcall_ladder_class_compute(),
 				GSP_PHYS_RMCALL_HANDLE_GOLDEN_CTXSHARE_GR_OBJ,
 				GSP_PHYS_RMCALL_HANDLE_GOLDEN_CHANNEL,
 				"mode 34 TURING_COMPUTE_A on golden channel A",
 				&rpc, &status);
 		gsp_phys_rmcall_golden_log("TURING_COMPUTE_A on A",
 					   GSP_PHYS_RMCALL_HANDLE_GOLDEN_CTXSHARE_GR_OBJ,
-					   GSP_PHYS_RMCALL_CLASS_COMPUTE,
+					   gsp_phys_rmcall_ladder_class_compute(),
 					   status, rpc, ret);
 		if (ret) {
 			gsp_phys_rmcall_golden_fail("TURING_COMPUTE_A on A",
 						    GSP_PHYS_RMCALL_HANDLE_GOLDEN_CTXSHARE_GR_OBJ,
-						    GSP_PHYS_RMCALL_CLASS_COMPUTE,
+						    gsp_phys_rmcall_ladder_class_compute(),
 						    status, rpc, ret);
 			return ret;
 		}
@@ -15257,7 +15291,7 @@ static int gsp_phys_rmcall_golden_sibling_alloc(void __iomem *bar0)
 	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 			ch_parent,
 			GSP_PHYS_RMCALL_HANDLE_GOLDEN_SIBLING,
-			GSP_PHYS_RMCALL_CLASS_CHANNEL, &ch, sizeof(ch),
+			gsp_phys_rmcall_ladder_class_channel(), &ch, sizeof(ch),
 			false, NULL,
 			(boot_stage.rmcall_gr_promote ==
 				GSP_PHYS_RMCALL_GR_PROMOTE_GOLDEN_SIBLING_EXEC) ?
@@ -15294,7 +15328,7 @@ static int gsp_phys_rmcall_golden_sibling_alloc(void __iomem *bar0)
 			GSP_PHYS_RMCALL_GR_PROMOTE_GOLDEN_SIBLING_EXEC) {
 		pr_info("vgsp-boot: rm-call: mode 33: TURING_COMPUTE_A on sibling A (pre-promote)\n");
 		ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-				GSP_PHYS_RMCALL_CLASS_COMPUTE,
+				gsp_phys_rmcall_ladder_class_compute(),
 				GSP_PHYS_RMCALL_HANDLE_GOLDEN_SIBLING_GR_OBJ,
 				GSP_PHYS_RMCALL_HANDLE_GOLDEN_SIBLING,
 				"TURING_COMPUTE_A on sibling A (mode 33)",
@@ -16640,7 +16674,7 @@ static int gsp_phys_rmcall_gr_ctx_promote(void __iomem *bar0)
 		 * a refused one is logged and skipped (bisection style).
 		 */
 		if (mask & GSP_PHYS_RMCALL_FWCLIENT_MASK_GOLDEN9_GLOBALS) {
-			static const struct {
+			const struct {
 				u16 id;
 				u64 va;
 				const char *name;
@@ -17638,7 +17672,7 @@ static int gsp_phys_rmcall_alloc_user_lane_channel(void __iomem *bar0)
 	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 			boot_stage.rmcall_tsg,
 			GSP_PHYS_RMCALL_HANDLE_USER_LANE,
-			GSP_PHYS_RMCALL_CLASS_CHANNEL, &ch, sizeof(ch),
+			gsp_phys_rmcall_ladder_class_channel(), &ch, sizeof(ch),
 			false, NULL,
 			"mode 35 V7 real-client user lane channel", true,
 			&rpc, &status);
@@ -17854,7 +17888,7 @@ static int gsp_phys_rmcall_user_lane_main_promote(void __iomem *bar0)
  */
 static int gsp_phys_rmcall_user_lane_va_promote(void __iomem *bar0)
 {
-	static const struct {
+	const struct {
 		u16 buffer_id;
 		u64 va;
 	} entries[] = {
@@ -18607,7 +18641,7 @@ static int gsp_phys_rmcall_stage3(void __iomem *bar0)
 				u32 f3_rpc = 0, f3_status = 0;
 				int f3_ret =
 					gsp_phys_rmcall_alloc_gr_object_class(bar0,
-						GSP_PHYS_RMCALL_CLASS_GR_3D,
+						gsp_phys_rmcall_ladder_class_gr_3d(),
 						GSP_PHYS_RMCALL_HANDLE_USER_LANE_GR3D,
 						GSP_PHYS_RMCALL_HANDLE_USER_LANE,
 						"mode 35 TURING_A on V7 (lane_class 3D-first)",
@@ -18628,7 +18662,7 @@ static int gsp_phys_rmcall_stage3(void __iomem *bar0)
 			}
 			if (lane_compute_obj) {
 			ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-					GSP_PHYS_RMCALL_CLASS_COMPUTE,
+					gsp_phys_rmcall_ladder_class_compute(),
 					GSP_PHYS_RMCALL_HANDLE_USER_LANE_GR_OBJ,
 					GSP_PHYS_RMCALL_HANDLE_USER_LANE,
 					"mode 35 TURING_COMPUTE_A on V7 (after promote)",
@@ -18656,7 +18690,7 @@ static int gsp_phys_rmcall_stage3(void __iomem *bar0)
 			{
 				u32 g3_rpc = 0, g3_status = 0;
 				int g3_ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-						GSP_PHYS_RMCALL_CLASS_GR_3D,
+						gsp_phys_rmcall_ladder_class_gr_3d(),
 						GSP_PHYS_RMCALL_HANDLE_USER_LANE_GR3D,
 						GSP_PHYS_RMCALL_HANDLE_USER_LANE,
 						"mode 35 TURING_A on V7 (plan-F first 3D-lane experiment, after promote)",
@@ -20482,7 +20516,7 @@ static int gsp_phys_rmcall_ce_submit_off_locked(void __iomem *bar0,
 
 		p = gsp_phys_rmcall_push_gr_sub(p, 0u,
 				GSP_PHYS_RMCALL_GR_SET_OBJECT,
-				GSP_PHYS_RMCALL_CLASS_GR_3D);
+				gsp_phys_rmcall_ladder_class_gr_3d());
 		for (i = 0; i < gsp_phys_gr_raw_words; i++)
 			*p++ = gsp_phys_gr_raw_blob[i];
 		p = gsp_phys_rmcall_push_gr_sub(p, 0u,
@@ -22418,7 +22452,7 @@ static u32 *gsp_phys_rmcall_build_gr_init(u32 *p)
 	u32 i;
 
 	p = gsp_phys_rmcall_push_gr(p, GSP_PHYS_RMCALL_GR_SET_OBJECT,
-				    GSP_PHYS_RMCALL_CLASS_COMPUTE);
+				    gsp_phys_rmcall_ladder_class_compute());
 	p = gsp_phys_rmcall_push_gr(p, GSP_PHYS_RMCALL_GR_INIT_NO_OPERATION,
 				    0u);
 	p = gsp_phys_rmcall_push_gr(p, GSP_PHYS_RMCALL_GR_INIT_SMEM_WINDOW_A,
@@ -32519,7 +32553,7 @@ if (gsp_phys_gr_slot_kept(j, sa_mask,
 	*p++ = ((u32)GSP_PHYS_RMCALL_METHOD_IMM << 29) | (1u << 16) |
 	       (0u << 13) |
 	       (GSP_PHYS_RMCALL_GR_SET_OBJECT >> 2);
-	*p++ = GSP_PHYS_RMCALL_CLASS_GR_3D;
+	*p++ = gsp_phys_rmcall_ladder_class_gr_3d();
 		/*
 		 * SESSION 153-CONTINUED-90: SET_SHADER_EXCEPTIONS (0x1528)
 		 * <- 0, the first write of NVIDIA's own Turing 3D channel
@@ -56695,7 +56729,7 @@ static int gsp_phys_rmcall_ce_lane_bringup(void __iomem *bar0)
 	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 			boot_stage.rmcall_ce_tsg,
 			GSP_PHYS_RMCALL_HANDLE_CE_CHANNEL,
-			GSP_PHYS_RMCALL_CLASS_CHANNEL, &ch, sizeof(ch),
+			gsp_phys_rmcall_ladder_class_channel(), &ch, sizeof(ch),
 			false, NULL, "CE lane channel", true, NULL,
 			&status);
 	if (ret) {
@@ -58407,7 +58441,7 @@ static int gsp_phys_s0_lane_build_locked(void __iomem *bar0)
 	status = 0;
 	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 				    GSP_PHYS_S0_H_TSG, GSP_PHYS_S0_H_CHANNEL,
-				    GSP_PHYS_RMCALL_CLASS_CHANNEL, &ch,
+				    gsp_phys_rmcall_ladder_class_channel(), &ch,
 				    sizeof(ch), false, NULL, "S0 lane channel",
 				    true, &rpc, &status);
 	pr_info("vgsp-s0: lane channel: hObject=0x%x hParent=hTsg=0x%x flags=0x%x internalFlags=0x%x hContextShare=0x%x gpFifoOffset=0x%llx entries=%u userd=0x%llx (hUserdMemory[0]=0x%x) instance=0x%llx ramfc=0x%llx (%s) notifier=0x%llx (%s)\n",
@@ -58457,7 +58491,7 @@ static int gsp_phys_s0_lane_build_locked(void __iomem *bar0)
 
 		memset(p, 0, sizeof(*p));
 		if (do_r1) {
-			static const struct {
+			const struct {
 				u16 id;
 				u64 va;
 			} e[] = {
@@ -58511,7 +58545,7 @@ static int gsp_phys_s0_lane_build_locked(void __iomem *bar0)
 		rpc = 0;
 		status = 0;
 		ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-				GSP_PHYS_RMCALL_CLASS_COMPUTE,
+				gsp_phys_rmcall_ladder_class_compute(),
 				GSP_PHYS_S0_H_GR_COMPUTE, GSP_PHYS_S0_H_CHANNEL,
 				"S0 TURING_COMPUTE_A on the lane channel", &rpc,
 				&status);
@@ -58525,7 +58559,7 @@ static int gsp_phys_s0_lane_build_locked(void __iomem *bar0)
 		rpc = 0;
 		status = 0;
 		ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-				GSP_PHYS_RMCALL_CLASS_GR_3D,
+				gsp_phys_rmcall_ladder_class_gr_3d(),
 				GSP_PHYS_S0_H_GR_3D, GSP_PHYS_S0_H_CHANNEL,
 				"S0 TURING_A on the lane channel", &rpc, &status);
 		gsp_phys_s0_note("S0 TURING_A (0xc597) construct", status, rpc,
@@ -58787,8 +58821,8 @@ static int gsp_phys_s0_submit_ex_locked(void __iomem *bar0, bool compute,
 	u8 *userd = gsp_phys_chunk_page_va(&l->c[GSP_PHYS_S0_C_USERD], 0);
 	u8 *ring = gsp_phys_chunk_page_va(&l->c[GSP_PHYS_S0_C_RING], 0);
 	u32 subch = compute ? GSP_PHYS_RMCALL_GR_SUBCHANNEL : 0u;
-	u32 cls = compute ? GSP_PHYS_RMCALL_CLASS_COMPUTE :
-			    GSP_PHYS_RMCALL_CLASS_GR_3D;
+	u32 cls = compute ? gsp_phys_rmcall_ladder_class_compute() :
+			    gsp_phys_rmcall_ladder_class_gr_3d();
 	u32 sem_d = sem_d_override ? sem_d_override :
 		    (compute ? GSP_PHYS_RMCALL_GR_SEM_RELEASE_D :
 			       gsp_phys_rmcall_gr_3d_release_d());
@@ -66018,11 +66052,23 @@ static_assert(GSP_PHYS_HW_HANDLE_VAS_BASE +
 	      GSP_PHYS_HW_VAS_SLOT_MAX * GSP_PHYS_HW_HANDLE_VAS_STRIDE <
 	      0xcaf80000u,
 	      "verbatim host RM handles must stay below 0xcaf80000");
-static_assert((GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL -
+static_assert((GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_TU -
 	       GSP_PHYS_HW_VA_CTX_SHIFT) +
 	      GSP_PHYS_RMCALL_GR_RTV_CB_GLOBAL_MAX <=
 	      GSP_PHYS_HW_VA_SLOT_STRIDE,
 	      "verbatim host GR0 ctx layout must fit inside one lane VA slice");
+static_assert((GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_GA10X -
+	       GSP_PHYS_HW_VA_CTX_SHIFT) +
+	      GSP_PHYS_RMCALL_GR_RTV_CB_GLOBAL_MAX <=
+	      GSP_PHYS_HW_VA_SLOT_STRIDE,
+	      "verbatim host GR0 ctx layout must fit inside one lane VA slice");
+static_assert(GSP_PHYS_RMCALL_VA_GOLDEN9_ATTRIBUTE_CB +
+		      GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_TU <=
+		      GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_TU &&
+	      GSP_PHYS_RMCALL_VA_GOLDEN9_ATTRIBUTE_CB +
+		      GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_GA10X <=
+		      GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_GA10X,
+	      "the golden9 ATTRIBUTE_CB window must not overlap RTV_CB_GLOBAL");
 static_assert(GSP_PHYS_HW_VA_RESERVED_BASE +
 	      GSP_PHYS_HW_GR_VA_SLOT_LOW_MAX * GSP_PHYS_HW_VA_SLOT_STRIDE <=
 	      GSP_PHYS_HW_VA_CE_BASE,
@@ -67419,7 +67465,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 
 				memset(p, 0, sizeof(*p));
 				if (do_r1) {
-					static const struct {
+					const struct {
 						u16 id;
 						u64 va;
 					} e[] = {
