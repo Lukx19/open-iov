@@ -4430,6 +4430,94 @@ static inline u32 gsp_rm_vas_key(struct nv_vgpu_device *vgpu, u32 h_client,
 	return h_object;
 }
 
+#define GSPRM_VASPACE_INDEX_GPU_DEVICE	3u
+
+/* VA-space key of a device's default VAS; the real handle is always 0. */
+static u32 gsp_rm_dev_vas_key(const struct gsp_rm_dev_vas *d)
+{
+	return d->h_client ^ d->h_device;
+}
+
+static struct gsp_rm_dev_vas *gsp_rm_dev_vas_find(struct gsp_rm_emu *rm,
+						  u32 h_client, u32 h_device)
+{
+	u32 i;
+
+	for (i = 0; h_client && i < ARRAY_SIZE(rm->dev_vas); i++)
+		if (rm->dev_vas[i].h_client == h_client &&
+		    rm->dev_vas[i].h_device == h_device)
+			return &rm->dev_vas[i];
+	return NULL;
+}
+
+/* FERMI_VASPACE_A with index GPU_DEVICE: a handle to the default VAS. */
+static void gsp_rm_dev_vas_note(struct gsp_emu_context *ctx, u32 h_client,
+				u32 h_device, u32 h_temp, const u8 *params,
+				u32 params_size)
+{
+	struct gsp_rm_emu *rm = ctx->rm_emu;
+	struct gsp_rm_dev_vas *d;
+	u32 index = 0, i;
+
+	if (!ctx->vgpu || ctx->vgpu->arch != VGSP_ARCH_GA102 ||
+	    ctx->vgpu->is_wddm_guest || !h_client || params_size < 4)
+		return;
+	memcpy(&index, params, 4);
+	if (index != GSPRM_VASPACE_INDEX_GPU_DEVICE)
+		return;
+	d = gsp_rm_dev_vas_find(rm, h_client, h_device);
+	for (i = 0; !d && i < ARRAY_SIZE(rm->dev_vas); i++)
+		if (!rm->dev_vas[i].h_client)
+			d = &rm->dev_vas[i];
+	if (!d)
+		d = &rm->dev_vas[rm->dev_vas_next++ % ARRAY_SIZE(rm->dev_vas)];
+	if (d->h_client != h_client || d->h_device != h_device)
+		memset(d, 0, sizeof(*d));
+	d->h_client = h_client;
+	d->h_device = h_device;
+	d->h_temp = h_temp;
+}
+
+static void gsp_rm_dev_vas_publish(struct gsp_rm_emu *rm, u32 h_client,
+				   u32 h_temp, u64 pdb, u32 entries,
+				   bool vidmem)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(rm->dev_vas); i++) {
+		struct gsp_rm_dev_vas *d = &rm->dev_vas[i];
+
+		if (!h_client || d->h_client != h_client ||
+		    d->h_temp != h_temp)
+			continue;
+		d->pdb = pdb;
+		d->entries = entries;
+		d->vidmem = vidmem;
+	}
+}
+
+/* The client's device, or the whole client, was freed. */
+static void gsp_rm_dev_vas_retire(struct gsp_emu_context *ctx, u32 h_client,
+				  u32 h_object)
+{
+	struct gsp_rm_emu *rm = ctx->rm_emu;
+	u32 i;
+
+	for (i = 0; h_client && i < ARRAY_SIZE(rm->dev_vas); i++) {
+		struct gsp_rm_dev_vas *d = &rm->dev_vas[i];
+		u32 key = gsp_rm_dev_vas_key(d);
+
+		if (d->h_client != h_client ||
+		    (h_object != h_client && h_object != d->h_device))
+			continue;
+		if (d->pdb) {
+			gsp_phys_verbatim_on_free(ctx->vgpu, h_client, key);
+			gsp_sema_service_vaspace_del(ctx->vgpu, key);
+		}
+		memset(d, 0, sizeof(*d));
+	}
+}
+
 static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 					   u32 h_client, u32 h_object,
 					   const u8 *params, u32 params_size)
@@ -4513,6 +4601,12 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 			      (rm->pt.levels[0].aperture == 0 &&
 			       rm->pt.levels[0].phys <
 			       nv_vgpu_fb_emul_size(ctx->vgpu));
+
+		if (rm->pt.levels[0].page_shift == 47)
+			gsp_rm_dev_vas_publish(rm, h_client, h_object,
+					       rm->pt.levels[0].phys,
+					       (u32)(rm->pt.levels[0].size / 8),
+					       vidmem);
 
 		if (vgsp_arch_is_blackwell(ctx->vgpu->arch)) {
 			/*
@@ -5401,6 +5495,38 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 		   (desc.h_vaspace == 0xbu || desc.h_vaspace == 0xcu)) {
 		desc.h_vaspace = h_client ^ desc.h_vaspace;
 	}
+	/*
+	 * GA10x: copy engine channels of user clients may live in their
+	 * device's default VAS (libnvidia-encode does this). Kernel CeUtils
+	 * channels also pass 0 here, but they are tied to VAS handle 0xc.
+	 */
+	if (!desc.h_vaspace && !desc.h_tsg &&
+	    desc.raw_engine_type >= 9u && desc.raw_engine_type <= 13u) {
+		struct gsp_rm_dev_vas *d =
+			gsp_rm_dev_vas_find(ctx->rm_emu, h_client, h_parent);
+
+		if (d && d->pdb) {
+			struct sema_vaspace_desc vdesc = {
+				.vgpu = ctx->vgpu,
+				.h_vaspace = gsp_rm_dev_vas_key(d),
+				.pdb = d->pdb,
+				.num_entries = d->entries,
+				.b_vidmem = d->vidmem,
+				.verified = true,
+			};
+
+			desc.h_vaspace = vdesc.h_vaspace;
+			desc.device_vas = true;
+			gsp_sema_service_vaspace_add(&vdesc);
+			gsp_phys_verbatim_vas_note(ctx->vgpu, h_client,
+						   vdesc.h_vaspace, vdesc.pdb,
+						   vdesc.num_entries,
+						   vdesc.b_vidmem);
+			pr_info("vgsp-rm: chan hObject=0x%x client=0x%x uses device 0x%x default VAS key=0x%x pdb=0x%llx\n",
+				h_object, h_client, h_parent, vdesc.h_vaspace,
+				vdesc.pdb);
+		}
+	}
 	memcpy(&desc.cid, params + GSPRM_CHAN_CID + sh, 4);
 	memcpy(&desc.instance_pa, params + GSPRM_CHAN_INSTANCE_MEM + sh, 8);
 	memcpy(&desc.userd_pa, params + GSPRM_CHAN_USERD_MEM + sh, 8);
@@ -6027,6 +6153,9 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 		if (h_vaspace)
 			gsp_rm_ctxshare_vas_note(ctx->vgpu, hc, ho, h_vaspace);
 	}
+
+	if (class_id == 0x90f1)
+		gsp_rm_dev_vas_note(ctx, hc, hp, ho, params, params_size);
 
 	if (gsp_rm_is_channel_class(class_id))
 		gsp_rm_register_channel(ctx, hc, hp, ho, class_id,
@@ -10421,6 +10550,7 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 		gsp_sema_service_vaspace_del(ctx->vgpu,
 					     (hObjOld == 0xff000850u) ?
 					     (hRoot ^ hObjOld) : hObjOld);
+	gsp_rm_dev_vas_retire(ctx, hRoot, hObjOld);
 	gsp_rm_tsg_vas_retire(ctx->vgpu, hRoot, hObjOld);
 	gsp_rm_ctxshare_vas_retire(ctx->vgpu, hRoot, hObjOld);
 	gsp_rm_chan_obj_retire(rm, hRoot, hObjOld);
@@ -11764,6 +11894,7 @@ void gsp_rm_emu_reset(struct gsp_emu_context *ctx)
 	}
 	memset(rm->chan_objs, 0, sizeof(rm->chan_objs));
 	rm->chan_objs_next = 0;
+	memset(rm->dev_vas, 0, sizeof(rm->dev_vas));
 	if (stale)
 		nv_vgpu_info(ctx->vgpu,
 			     "vgsp-rm: reset dropped %u stale event record(s)",
