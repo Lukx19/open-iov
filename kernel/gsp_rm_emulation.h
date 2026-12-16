@@ -188,7 +188,6 @@ struct gsp_rm_emu {
 		u64	pdb;		/* 0 = not published yet */
 		bool	vidmem;
 	} dev_vas[64];
-	u32		dev_vas_next;
 
 	unsigned long	last_parse_retry;	/* jiffies of last on_booter_done retry */
 
