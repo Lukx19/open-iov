@@ -274,6 +274,8 @@ struct nv_vgpu_device {
 	u32 stall_vec_gsp;
 	u32 nonstall_vec_gr0;
 	u32 nonstall_vec_ce[20];
+	u32 nonstall_vec_nvenc0;
+	u32 nonstall_vec_nvdec0;
 	u32 nonstall_vec_ce_any;
 	void *irq_ctx;
 
@@ -479,6 +481,14 @@ int nv_vgpu_register_type_info(struct nv_vgpu_type_info *info);
 struct nv_vgpu_type_info *nv_vgpu_find_type_info(const char *name);
 int nv_vgpu_create_mdev_types(void);
 void nv_vgpu_free_type_info(void);
+
+/* A Linux guest on the RTX A4000, the only GA104 board validated so far. */
+static inline bool nv_vgpu_is_a4000_linux(const struct nv_vgpu_device *vgpu)
+{
+	return vgpu && !vgpu->is_wddm_guest &&
+	       vgpu->arch == VGSP_ARCH_GA102 && vgpu->pdev &&
+	       vgpu->pdev->device == VGSP_PCI_DEVICE_GA104_RTXA4000;
+}
 
 /*
  * NULL-tolerant logging: emulation paths may run with a NULL vgpu
