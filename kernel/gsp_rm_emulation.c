@@ -4170,6 +4170,7 @@ static void gsp_rm_handle_fb_get_info_v2(struct gsp_emu_context *ctx,
 					 u32 req_params_size,
 					 u32 *out_status,
 					 u8 *out_params,
+					 u32 out_capacity,
 					 u32 *out_params_size)
 {
 	struct tu104_fb_get_info_v2_params *reply =
@@ -4177,28 +4178,23 @@ static void gsp_rm_handle_fb_get_info_v2(struct gsp_emu_context *ctx,
 	u32 count = 0;
 	u32 i;
 
-	if (req_params_size >= sizeof(count))
-		memcpy(&count, req_params, sizeof(count));
-	if (count > TU104_FB_INFO_MAX_LIST_SIZE)
-		count = TU104_FB_INFO_MAX_LIST_SIZE;
-
-	memset(out_params, 0, sizeof(*reply));
-	reply->fbInfoListSize = count;
+	if (!tu104_fb_info_v2_prepare(req_params, req_params_size,
+				      out_params, out_capacity, &count)) {
+		*out_params_size = 0;
+		*out_status = 0x1fu; /* NV_ERR_INVALID_ARGUMENT */
+		return;
+	}
 
 	for (i = 0; i < count; i++) {
-		const u8 *in = req_params + sizeof(count) +
-			       i * sizeof(struct tu104_fb_info_entry);
-		u32 index = 0;
+		u32 index;
 
-		if (sizeof(count) + (i + 1) * sizeof(struct tu104_fb_info_entry) <=
-		    req_params_size)
-			memcpy(&index, in, sizeof(index));
-
+		memcpy(&index, req_params + sizeof(count) +
+		       i * sizeof(struct tu104_fb_info_entry), sizeof(index));
 		reply->fbInfoList[i].index = index;
 		reply->fbInfoList[i].data = tu104_fb_info_data(ctx, index);
 	}
 
-	*out_params_size = sizeof(*reply);
+	*out_params_size = out_capacity;
 	*out_status = 0;
 
 	nv_vgpu_info(ctx->vgpu, "vgsp-rm: FB_GET_INFO_V2 -> %u entries populated (first idx=0x%x)",
@@ -8242,11 +8238,10 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			}
 			memset(reply + hdr_sz, 0, out_params_size);
 		} else if (req.cmd == 0x20801303u && ctx->vgpu && !ctx->vgpu->is_gb10b) {
-			u32 fb_out_sz = out_params_size;
-
 			gsp_rm_handle_fb_get_info_v2(ctx, req_data + hdr_sz, copy_in,
 						     &out_status, reply + hdr_sz,
-						     &fb_out_sz);
+						     req.paramsSize, &out_params_size);
+			memcpy(reply + 16, &out_params_size, 4);
 			memcpy(reply + 12, &out_status, 4);
 		} else if (req.cmd == 0x20800a6cu && ctx->vgpu && !ctx->vgpu->is_gb10b) {
 			u32 l2_out_sz = 0;
@@ -9580,7 +9575,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		gsp_rm_handle_fb_get_info_v2(ctx,
 			req_data + ctrl_hdr, req.paramsSize,
 			&out_status,
-			reply + ctrl_hdr, &out_params_size);
+			reply + ctrl_hdr, req.paramsSize, &out_params_size);
 		break;
 
 	case TU104_CTRL_BUS_GET_INFO_V2:
