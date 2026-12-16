@@ -257,12 +257,12 @@ vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_MAX_VAS		63u	/* slots 0..62 (slot 63 = GDDR6 mig) */
 #define GSP_VERBATIM_MAX_VAS_ALIASES	512u	/* DUP_OBJECT / WDDM VAS alias pairs */
 #define GSP_VERBATIM_HW_GR_MAX		128u	/* global GR0 HW RM slots 0..127 */
-#define GSP_VERBATIM_HW_CE_MAX		63u	/* slots 0..62 (slot 63 = GDDR6 mig) */
+#define GSP_VERBATIM_HW_CE_MAX		GSP_PHYS_GDDR6_MIG_CE_SLOT	/* the last one is GDDR6 mig */
 #define GSP_VERBATIM_GR_VA_SLOTS	128u	/* per-VAS GR0 VA slices 0..127 (0..27 @4GiB, 28..127 @1008GiB) */
 #define GSP_VERBATIM_CE_VA_SLOTS	32u	/* per-VAS CE  VA slices 0..31 */
 #define GSP_VERBATIM_HW_SLOT_NONE	(~0u)
 #define GSP_VERBATIM_MAX_GR_LANES	128u	/* logical GR0 lanes (lazy HW) */
-#define GSP_VERBATIM_MAX_CE_LANES	128u	/* logical CE  lanes (lazy HW) */
+#define GSP_VERBATIM_MAX_CE_LANES	192u	/* logical CE  lanes (lazy HW) */
 #define GSP_VERBATIM_MAX_LANES		(GSP_VERBATIM_MAX_GR_LANES + GSP_VERBATIM_MAX_CE_LANES)
 #define GSP_VERBATIM_MAX_CANDS		512u	/* tracked pre-promotion channels */
 #define GSP_VERBATIM_RING_ENT		4096u	/* 8-page (32 KiB) host ring */

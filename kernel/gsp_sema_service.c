@@ -184,7 +184,11 @@ struct sema_map_entry {
 /* registered channels (GPFIFO-driven execution)                       */
 /* ------------------------------------------------------------------ */
 
-#define SVC_MAX_CHANNELS	128
+/*
+ * A CUDA process opens 17 channels, so 128 held only seven of them. A rank is
+ * a u8 with 0xff for "none": stay below 255.
+ */
+#define SVC_MAX_CHANNELS	248
 /*
  * Fixed GR completion-counter pool total for the emulated device profile:
  * the client allocates this many GR channels and zips them in ascending

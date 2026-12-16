@@ -66066,7 +66066,7 @@ static_assert(offsetof(struct gsp_phys_packed_registry_table, num_entries) == 4,
 #define GSP_PHYS_HW_GR_VA_SLOT_MAX		128u
 #define GSP_PHYS_HW_VA_GR_EXT_BASE		0x000000fc00000000ULL	/* 1008 GiB */
 #define GSP_PHYS_HW_VA_GR_EXT_END		0x000000fc64000000ULL	/* +100 x 16 MiB */
-#define GSP_PHYS_HW_CE_SLOT_MAX			64u
+#define GSP_PHYS_HW_CE_SLOT_MAX			192u
 #define GSP_PHYS_HW_CE_VA_SLOT_MAX		32u
 #define GSP_PHYS_HW_VA_CE_BASE			0x11c000000ULL
 #define GSP_PHYS_HW_VA_CE_SLOT_STRIDE		0x00200000ULL	/* 2 MiB */
@@ -66159,6 +66159,7 @@ static_assert(GSP_PHYS_HW_HANDLE_LANE_BASE +
 	      GSP_PHYS_HW_LANE_SLOT_MAX * GSP_PHYS_HW_HANDLE_LANE_STRIDE <=
 	      GSP_PHYS_HW_HANDLE_CE_BASE,
 	      "verbatim host GR0 and CE handles must be disjoint");
+static_assert(GSP_PHYS_GDDR6_MIG_CE_SLOT < GSP_PHYS_HW_CE_SLOT_MAX);
 static_assert(GSP_PHYS_HW_HANDLE_CE_BASE +
 	      GSP_PHYS_HW_CE_SLOT_MAX * GSP_PHYS_HW_HANDLE_LANE_STRIDE <=
 	      0xcaf80000u,
