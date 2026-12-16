@@ -428,7 +428,8 @@ struct gsp_verbatim_sync_scratch {
 	u64 pt4k[512];
 	u64 pt64k[32];
 	u64 eff_pte[512];
-	u32 want_blk[512];
+	u32 want_blk[512];	/* blocks checked for running users */
+	u32 want_n;		/* U32_MAX: all of them */
 	u32 ops_cap;
 	struct gsp_phys_hw_pde2_op *new_ops;
 	struct gsp_verbatim_win **new_wins;
@@ -1250,6 +1251,79 @@ static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 	return any_gddr6;
 }
 
+#define GSP_VERBATIM_PROMOTE_WAIT_US	2000u
+#define GSP_VERBATIM_DEMOTE_WAIT_US	(500u * USEC_PER_MSEC)
+
+/* Wait up to @us for the batches of every VAS marked promote_busy. */
+static bool verbatim_fb_wait_users_locked(u32 us)
+{
+	ktime_t deadline = ktime_add_us(ktime_get(), us);
+	u32 i;
+
+	for (;;) {
+		bool busy = false;
+
+		for (i = 0; i < GSP_VERBATIM_MAX_LANES && !busy; i++) {
+			struct gsp_verbatim_lane *lane = &verbatim_lanes[i];
+
+			busy = lane->state == VERBATIM_LANE_READY &&
+			       lane->inflight && lane->vas &&
+			       lane->vas->promote_busy &&
+			       (lane->pipe_cnt ||
+				!lane->hw.c[GSP_PHYS_HW_C_SEM].va ||
+				READ_ONCE(*(u32 *)lane->hw.c[GSP_PHYS_HW_C_SEM].va) !=
+				lane->inflight_seq);
+		}
+		if (!busy)
+			return true;
+		if (ktime_after(ktime_get(), deadline))
+			return false;
+		cpu_relax();
+	}
+}
+
+/* True if @vas maps a block of [b0..b1] that lives in GDDR6. */
+static bool verbatim_fb_vas_maps_gddr6_locked(struct gsp_verbatim_vas *vas,
+					      u32 b0, u32 b1)
+{
+	struct gsp_verbatim_win *w;
+	u32 bkt, s;
+
+	hash_for_each(vas->win_ht, bkt, w, node) {
+		for (s = 0; s < 512u; s++) {
+			u32 b = (u32)(w->pinned_pa[s] >> GSP_GDDR6_BLK_SHIFT);
+
+			if (w->pinned_ap[s] == GSP_VERBATIM_AP_GDDR6 &&
+			    b >= b0 && b <= b1)
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * RTX A4000: wait up to @us for the batches that can reach the GDDR6 blocks
+ * [b0..b1], not for every lane. Returns false if they are still running.
+ * Caller holds verbatim_lock and no mirror_lock.
+ */
+static bool verbatim_fb_quiesce_range_locked(struct nv_vgpu_device *vgpu,
+					     u32 b0, u32 b1, u32 us)
+{
+	struct gsp_verbatim_vas *v;
+	bool any = false;
+
+	list_for_each_entry(v, &verbatim_vas_list, list) {
+		v->promote_busy = false;
+		if (v->vgpu != vgpu || !atomic_read(&v->inflight_lanes))
+			continue;
+		mutex_lock(&v->mirror_lock);
+		v->promote_busy = verbatim_fb_vas_maps_gddr6_locked(v, b0, b1);
+		mutex_unlock(&v->mirror_lock);
+		any |= v->promote_busy;
+	}
+	return !any || verbatim_fb_wait_users_locked(us);
+}
+
 /*
  * Ensure every 64 KiB block overlapping [fb_off, fb_off+len) is authoritative
  * in vgpu->bars[1].vaddr.
@@ -1302,8 +1376,13 @@ static void verbatim_fb_ensure_sysmem_locked(
 				}
 			}
 		}
-		if (need_quiesce)
+		if (need_quiesce && !nv_vgpu_is_a4000_linux(vgpu))
 			verbatim_fb_quiesce_gpu_locked(vgpu);
+		else if (need_quiesce &&
+			 !verbatim_fb_quiesce_range_locked(vgpu, b0, b1,
+							   GSP_VERBATIM_DEMOTE_WAIT_US))
+			pr_warn_ratelimited("vgsp-gddr6: demote blks [%u..%u] while a batch still uses them\n",
+					    b0, b1);
 	}
 
 	demoted = verbatim_fb_pull_blocks_l2b(vgpu, b0, b1, min_state,
@@ -1324,7 +1403,6 @@ static void verbatim_fb_ensure_sysmem_locked(
 	}
 }
 
-#define GSP_VERBATIM_PROMOTE_WAIT_US	2000u
 #define GSP_VERBATIM_PROMOTE_RETRY_NS	(50ULL * NSEC_PER_MSEC)
 
 /* Collect the blocks of @eff_pte that are still in sysmem. */
@@ -1345,6 +1423,22 @@ static u32 verbatim_fb_promote_list(const u64 *eff_pte, const u8 *blk,
 		want[n++] = b;
 	}
 	return n;
+}
+
+/*
+ * A block that became movable after the users of the others were checked may
+ * have users of its own: leave it for the next attempt.
+ */
+static bool verbatim_fb_blk_checked(const struct gsp_verbatim_vas *vas, u32 b)
+{
+	u32 n = vas->scratch->want_n, k;
+
+	if (n == U32_MAX)
+		return true;
+	for (k = 0; k < n; k++)
+		if (vas->scratch->want_blk[k] == b)
+			return true;
+	return false;
 }
 
 /* True if @vas has a host mapping of a block in @want. */
@@ -1376,7 +1470,7 @@ static bool verbatim_fb_vas_maps_locked(struct gsp_verbatim_vas *vas,
 }
 
 /*
- * GA10x: wait for the batches that may use the blocks of @eff_pte. A batch can
+ * RTX A4000: wait for the batches that may use the blocks of @eff_pte. A batch can
  * reach them only through a mapping in its own VAS, so the other lanes do not
  * matter. One may be parked on a semaphore that another lane releases, and
  * that lane needs verbatim_lock to be submitted: do not wait long. Returns
@@ -1390,19 +1484,21 @@ static bool verbatim_fb_quiesce_users_locked(struct gsp_verbatim_vas *vas,
 	const u8 *blk = READ_ONCE(vgpu->gddr6_blk);
 	u32 blk_count = READ_ONCE(vgpu->gddr6_blk_count);
 	struct gsp_verbatim_vas *v;
-	ktime_t deadline;
 	u32 *want = vas->scratch->want_blk;
 	bool any = false;
-	u32 i, n;
+	u32 n;
 
-	if (!blk || !blk_count)
-		return true;	/* no residency table yet */
-	n = verbatim_fb_promote_list(eff_pte, blk, blk_count, want);
+	/* Without a residency table, any running lane may use the blocks. */
+	n = blk && blk_count ?
+	    verbatim_fb_promote_list(eff_pte, blk, blk_count, want) : 0;
+	vas->scratch->want_n = blk && blk_count ? n : U32_MAX;
 	list_for_each_entry(v, &verbatim_vas_list, list) {
 		v->promote_busy = false;
 		if (v->vgpu != vgpu || !atomic_read(&v->inflight_lanes))
 			continue;
-		if (v == vas) {
+		if (!blk || !blk_count) {
+			v->promote_busy = true;
+		} else if (v == vas) {
 			v->promote_busy = verbatim_fb_vas_maps_locked(
 				v, want, n);
 		} else if (mutex_trylock(&v->mirror_lock)) {
@@ -1417,27 +1513,7 @@ static bool verbatim_fb_quiesce_users_locked(struct gsp_verbatim_vas *vas,
 	if (!any)
 		return true;
 
-	deadline = ktime_add_us(ktime_get(), GSP_VERBATIM_PROMOTE_WAIT_US);
-	for (;;) {
-		bool busy = false;
-
-		for (i = 0; i < GSP_VERBATIM_MAX_LANES && !busy; i++) {
-			struct gsp_verbatim_lane *lane = &verbatim_lanes[i];
-
-			busy = lane->state == VERBATIM_LANE_READY &&
-			       lane->inflight && lane->vas &&
-			       lane->vas->promote_busy &&
-			       (lane->pipe_cnt ||
-				!lane->hw.c[GSP_PHYS_HW_C_SEM].va ||
-				READ_ONCE(*(u32 *)lane->hw.c[GSP_PHYS_HW_C_SEM].va) !=
-				lane->inflight_seq);
-		}
-		if (!busy)
-			return true;
-		if (ktime_after(ktime_get(), deadline))
-			return false;
-		cpu_relax();
-	}
+	return verbatim_fb_wait_users_locked(GSP_VERBATIM_PROMOTE_WAIT_US);
 }
 
 /*
@@ -1453,6 +1529,7 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 	struct nv_vgpu_device *vgpu = vas->vgpu;
 	u64 min_off, max_off, fb_size;
 	u32 run_b = 0, run_cnt = 0, promoted = 0;
+	bool only_checked = false, skipped = false;
 	u8 *blk;
 	u32 blk_count, s;
 
@@ -1546,7 +1623,7 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 		}
 		if (!need_promote)
 			return false;
-		if (vgpu->arch == VGSP_ARCH_GA102 && !vgpu->is_wddm_guest) {
+		if (nv_vgpu_is_a4000_linux(vgpu)) {
 			if (ktime_get_ns() < vas->promote_retry_ns)
 				return true;
 			if (!verbatim_fb_quiesce_users_locked(vas, eff_pte)) {
@@ -1554,6 +1631,7 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 					GSP_VERBATIM_PROMOTE_RETRY_NS;
 				return true;
 			}
+			only_checked = true;
 		} else {
 			verbatim_fb_quiesce_gpu_locked(vgpu);
 		}
@@ -1582,6 +1660,10 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 			goto flush_run;
 		if (blk[b] != GDDR6_BLK_SYSMEM)
 			goto flush_run;
+		if (only_checked && !verbatim_fb_blk_checked(vas, b)) {
+			skipped = true;
+			goto flush_run;
+		}
 
 		if (!run_cnt) {
 			run_b = b;
@@ -1666,7 +1748,7 @@ flush_run:
 		gsp_phys_verbatim_note_pte_dirty();
 	}
 	mutex_unlock(&verbatim_gddr6_lock);
-	return false;
+	return skipped;
 }
 
 bool gsp_phys_verbatim_fb_needs_sysmem_epoch(struct nv_vgpu_device *vgpu,
@@ -1722,6 +1804,30 @@ bool gsp_phys_verbatim_fb_needs_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 						       pin_bar1, 0);
 }
 
+/*
+ * RTX A4000: let the batches that use the GDDR6 blocks of [fb_off, fb_off+len)
+ * finish before a demotion. One may be parked on a semaphore that another lane
+ * releases, and that lane needs verbatim_lock: drop it between the attempts.
+ */
+static void verbatim_fb_wait_unused(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    size_t len)
+{
+	ktime_t deadline = ktime_add_us(ktime_get(),
+					GSP_VERBATIM_DEMOTE_WAIT_US);
+	u32 b0 = (u32)(fb_off >> GSP_GDDR6_BLK_SHIFT);
+	u32 b1 = (u32)((fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
+	bool idle;
+
+	while (gsp_phys_verbatim_fb_needs_sysmem(vgpu, fb_off, len, false)) {
+		mutex_lock(&verbatim_lock);
+		idle = verbatim_fb_quiesce_range_locked(vgpu, b0, b1, 50u);
+		mutex_unlock(&verbatim_lock);
+		if (idle || ktime_after(ktime_get(), deadline))
+			return;
+		usleep_range(50, 100);
+	}
+}
+
 void gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
 					       u64 fb_off, size_t len,
 					       bool pin_bar1, u64 bar1_epoch)
@@ -1729,6 +1835,8 @@ void gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
 	if (!gsp_phys_verbatim_fb_needs_sysmem_epoch(vgpu, fb_off, len,
 						     pin_bar1, bar1_epoch))
 		return;
+	if (nv_vgpu_is_a4000_linux(vgpu))
+		verbatim_fb_wait_unused(vgpu, fb_off, len);
 	mutex_lock(&verbatim_lock);
 	verbatim_fb_ensure_sysmem_locked(vgpu, fb_off, len,
 					 pin_bar1 ? GDDR6_BLK_BAR1_PIN :
@@ -1828,7 +1936,14 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 			return false;
 	}
 
+	if (nv_vgpu_is_a4000_linux(vgpu))
+		verbatim_fb_wait_unused(vgpu, fb_off, len);
 	mutex_lock(&verbatim_lock);
+	if (nv_vgpu_is_a4000_linux(vgpu) &&
+	    !verbatim_fb_quiesce_range_locked(vgpu, b0, b1, 0)) {
+		mutex_unlock(&verbatim_lock);
+		return false;
+	}
 	mutex_lock(&verbatim_gddr6_lock);
 	blk = vgpu->gddr6_blk;
 	if (!blk || !vgpu->gddr6_slice_valid || b1 >= vgpu->gddr6_blk_count)
@@ -1837,7 +1952,8 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 		if (blk[b] != GDDR6_BLK_GDDR6)
 			goto out_unlock;
 	}
-	verbatim_fb_quiesce_gpu_locked(vgpu);
+	if (!nv_vgpu_is_a4000_linux(vgpu))
+		verbatim_fb_quiesce_gpu_locked(vgpu);
 	if (!gsp_phys_gddr6_zero_fb(vgpu->gddr6_slice_off,
 				    vgpu->gddr6_slice_bytes, fb_off,
 				    (u32)len)) {
