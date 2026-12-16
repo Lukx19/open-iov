@@ -7186,7 +7186,7 @@ static void gsp_phys_gr_pb_dec_dump_line(void __iomem *bar0, u32 chid);
  * decoder's data words and the channel's host-side bound class object and
  * engine. Bounded per boot so a fault storm cannot flood dmesg.
  */
-#define GSP_PHYS_HW_LANE_REG_MAX	256u
+#define GSP_PHYS_HW_LANE_REG_MAX	320u	/* all GR and CE lane slots */
 #define GSP_PHYS_CE_METHOD_DUMP_MAX	24u
 #define GSP_PHYS_PBDMA_WIN_MAX		12u
 #define GSP_PHYS_PBDMA_WIN_STRIDE	0x2000u
@@ -11959,6 +11959,16 @@ static inline u32 gsp_phys_rmcall_pdb_aperture_flag(void)
 	return GSP_PHYS_RMCALL_PDB_FLAG_APERTURE_SYSMEM_NONCOH;
 }
 
+/* Method buffers need the full size on the A4000; the rest is one page. */
+static u32 gsp_phys_rmcall_buf_pages(u32 index)
+{
+	if (gsp_phys_rmcall_is_a4000() &&
+	    (index == GSP_PHYS_RMCALL_BUF_MTHDBUF ||
+	     index == GSP_PHYS_RMCALL_BUF_CE_MTHDBUF))
+		return GSP_PHYS_A4000_FAULT_BUF_SIZE / GSP_PHYS_PAGE_SIZE;
+	return 1u;
+}
+
 static int gsp_phys_rmcall_alloc_chunks(void)
 {
 	u32 i;
@@ -11973,9 +11983,15 @@ static int gsp_phys_rmcall_alloc_chunks(void)
 			       i);
 			return -EINVAL;
 		}
-		if (gsp_phys_chunk_alloc(boot_stage.pdev, c, 1u)) {
+		if (gsp_phys_chunk_alloc(boot_stage.pdev, c,
+					 gsp_phys_rmcall_buf_pages(i))) {
 			pr_err("vgsp-boot: rm-call: buffer %u allocation failed\n",
 			       i);
+			return -ENOMEM;
+		}
+		if (c->page_dma && c->pages > 1u) {
+			/* The channel takes one base address. */
+			gsp_phys_chunk_free(boot_stage.pdev, c);
 			return -ENOMEM;
 		}
 	}
@@ -12011,7 +12027,9 @@ static int gsp_phys_rmcall_stage2(void __iomem *bar0)
 	memset(gsp_phys_chunk_page_va(src, 0), 0xa5, GSP_PHYS_RMCALL_COPY_SIZE);
 
 	for (i = 0; i < GSP_PHYS_RMCALL_BUF_COUNT; i++) {
-		if (boot_stage.rmcall_mem_registered[i])
+		/* Only the channel uses the larger ones, by address. */
+		if (boot_stage.rmcall_mem_registered[i] ||
+		    gsp_phys_rmcall_buf_pages(i) > 1u)
 			continue;
 		ret = gsp_phys_rmcall_register_mem(bar0, i);
 		if (ret) {
@@ -12033,7 +12051,8 @@ gsp_phys_rmcall_mem_desc(u32 index)
 
 	d.base = cpu_to_le64((u64)gsp_phys_chunk_page_dma(
 			&boot_stage.rmcall_chunks[index], 0));
-	d.size = cpu_to_le64(GSP_PHYS_RMCALL_COPY_SIZE);
+	d.size = cpu_to_le64((u64)gsp_phys_rmcall_buf_pages(index) *
+			     GSP_PHYS_RMCALL_COPY_SIZE);
 	d.address_space = cpu_to_le32(GSP_PHYS_RMCALL_ADDR_SYSMEM);
 	d.cache_attrib = cpu_to_le32(boot_stage.is_gb10b ? 0u :
 				     GSP_PHYS_RMCALL_CACHE_UNCACHED);
@@ -17423,14 +17442,14 @@ static int gsp_phys_rmcall_tsg_fault_buffers(void __iomem *bar0)
 
 		ret = gsp_phys_rmcall_faultbuf_sys_value() ? -EOPNOTSUPP :
 			gsp_phys_rmcall_alloc_fb_mem(bar0, fb_handles[i],
-				GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE, &fb,
+				gsp_phys_tsg_fault_buf_size(), &fb,
 				"TSG fault buffer");
 		if (!ret) {
 			p.memdesc[i].base = cpu_to_le64(fb);
 			p.memdesc[i].address_space =
 				cpu_to_le32(GSP_PHYS_RMCALL_ADDR_FBMEM);
 			pr_info("vgsp-boot: rm-call: mode 35 TSG fault buffer %u: server FBMEM base=0x%llx size=0x%x\n",
-				i, fb, GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE);
+				i, fb, gsp_phys_tsg_fault_buf_size());
 		} else {
 			struct gsp_phys_boot_chunk *c =
 				&boot_stage.rmcall_user_lane_fault[i];
@@ -17439,7 +17458,7 @@ static int gsp_phys_rmcall_tsg_fault_buffers(void __iomem *bar0)
 				return -EINVAL;
 			if (!c->pages) {
 				ret = gsp_phys_chunk_alloc(boot_stage.pdev, c,
-						GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE /
+						gsp_phys_tsg_fault_buf_size() /
 						GSP_PHYS_PAGE_SIZE);
 				if (ret) {
 					pr_err("vgsp-boot: rm-call: mode 35 TSG fault buffer %u sysmem fallback allocation failed (%d); no fault-buffer promote is sent and the ladder aborts with no retry\n",
@@ -17459,10 +17478,10 @@ static int gsp_phys_rmcall_tsg_fault_buffers(void __iomem *bar0)
 				cpu_to_le32(GSP_PHYS_RMCALL_ADDR_SYSMEM);
 			pr_info("vgsp-boot: rm-call: mode 35 TSG fault buffer %u: sysmem fallback pa=0x%llx size=0x%x (capture used as=1; FBMEM was tried first)\n",
 				i, (u64)gsp_phys_chunk_page_dma(c, 0),
-				GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE);
+				gsp_phys_tsg_fault_buf_size());
 		}
 		p.memdesc[i].size =
-			cpu_to_le64(GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE);
+			cpu_to_le64(gsp_phys_tsg_fault_buf_size());
 		p.memdesc[i].alignment = cpu_to_le64(1);
 		p.memdesc[i].cpu_cache_attrib = cpu_to_le32(0);
 		p.bar2_addr[i] = cpu_to_le64(0);
