@@ -6362,8 +6362,14 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 						"mode2 chan-alloc direct promote; lazy HW build queued");
 			} else if (is_ce_cand &&
 				   (desc->vgpu->is_wddm_guest ||
+				    desc->device_vas ||
 				    (mode == 2u && !desc->h_tsg &&
 				     !desc->h_ctxshare && vas_has_gr))) {
+				/*
+				 * A device default VAS has no GR0 lane to wait
+				 * for, and its clients may never allocate an
+				 * engine object.
+				 */
 				c->ce_ready = true;
 				direct_promoted =
 					verbatim_promote_ce_cand_locked(c);
