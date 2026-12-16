@@ -7188,7 +7188,7 @@ static void gsp_phys_gr_pb_dec_dump_line(void __iomem *bar0, u32 chid);
  * decoder's data words and the channel's host-side bound class object and
  * engine. Bounded per boot so a fault storm cannot flood dmesg.
  */
-#define GSP_PHYS_HW_LANE_REG_MAX	64u
+#define GSP_PHYS_HW_LANE_REG_MAX	256u
 #define GSP_PHYS_CE_METHOD_DUMP_MAX	24u
 #define GSP_PHYS_PBDMA_WIN_MAX		12u
 #define GSP_PHYS_PBDMA_WIN_STRIDE	0x2000u
