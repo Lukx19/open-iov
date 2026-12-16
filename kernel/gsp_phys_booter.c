@@ -67570,12 +67570,14 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		out->h_obj_ce = hb + 0x1cu;
 	}
 
-	/* (13) Post-construct PDE_2 re-install + leaf PTE refill */
+	/* (13) Post-construct PDE_2 re-install + leaf PTE refill + TLB inval */
 	ret = gsp_phys_hw_lane_install_windows_locked(bar0, out,
 						      "post-construct");
 	if (ret)
 		goto err_rm;
 	gsp_phys_hw_lane_fill_ptes(out);
+	gsp_phys_hw_inval_tlb_locked(bar0, out->h_vas,
+				     "verbatim lane post-construct TLB inval");
 
 	/* (14) BIND(GR0) -> GPFIFO_SCHEDULE -> TSG_GPFIFO_SCHEDULE -> TIMESLICE (NO CILP!) */
 	rpc = 0;
@@ -68319,12 +68321,14 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		}
 	}
 
-	/* (7) Post-construct ctl PDE_2 re-install + leaf PTE refill. */
+	/* (7) Post-construct ctl PDE_2 re-install + leaf PTE refill + TLB inval. */
 	ret = gsp_phys_hw_lane_install_windows_locked(bar0, out,
 						      "ce post-construct");
 	if (ret)
 		goto err_rm;
 	gsp_phys_hw_lane_fill_ptes(out);
+	gsp_phys_hw_inval_tlb_locked(bar0, out->h_vas,
+				     "verbatim CE lane post-construct TLB inval");
 
 	/* (8) BIND -> GPFIFO_SCHEDULE -> TSG_GPFIFO_SCHEDULE -> token. */
 	rpc = 0;

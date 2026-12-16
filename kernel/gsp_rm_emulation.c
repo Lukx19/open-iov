@@ -4931,7 +4931,7 @@ static void gsp_rm_resolve_channel_userd(struct gsp_emu_context *ctx,
  * a UVM CAF channel then reads a zero page for a page-table push and the
  * inline PTE copy that initializes its page tree never runs.
  */
-#define GSPRM_TSG_VAS_MAX	32
+#define GSPRM_TSG_VAS_MAX	128
 struct gsp_rm_tsg_vas {
 	struct nv_vgpu_device *vgpu;
 	u32 h_client;
@@ -4940,17 +4940,23 @@ struct gsp_rm_tsg_vas {
 	/* r33: NV2080_ENGINE_TYPE_* the channel group runs on (@12). */
 	u32 engine_type;
 };
+static DEFINE_SPINLOCK(gsp_rm_vas_tab_lock);
 static struct gsp_rm_tsg_vas gsp_rm_tsg_vas_tab[GSPRM_TSG_VAS_MAX];
 static u32 gsp_rm_tsg_vas_next;
 
 static void gsp_rm_tsg_vas_note(struct nv_vgpu_device *vgpu, u32 h_client,
 				u32 h_tsg, u32 h_vaspace, u32 engine_type)
 {
+	unsigned long flags;
+	int free_slot = -1;
 	u32 i;
 
 	if (!h_tsg || (!h_vaspace && !engine_type))
 		return;
+	spin_lock_irqsave(&gsp_rm_vas_tab_lock, flags);
 	for (i = 0; i < GSPRM_TSG_VAS_MAX; i++) {
+		if (!gsp_rm_tsg_vas_tab[i].vgpu && free_slot < 0)
+			free_slot = (int)i;
 		if (gsp_rm_tsg_vas_tab[i].vgpu == vgpu &&
 		    gsp_rm_tsg_vas_tab[i].h_client == h_client &&
 		    gsp_rm_tsg_vas_tab[i].h_tsg == h_tsg) {
@@ -4959,29 +4965,37 @@ static void gsp_rm_tsg_vas_note(struct nv_vgpu_device *vgpu, u32 h_client,
 			if (engine_type)
 				gsp_rm_tsg_vas_tab[i].engine_type =
 					engine_type;
+			spin_unlock_irqrestore(&gsp_rm_vas_tab_lock, flags);
 			return;
 		}
 	}
-	i = gsp_rm_tsg_vas_next++ % GSPRM_TSG_VAS_MAX;
+	i = free_slot >= 0 ? (u32)free_slot :
+		(gsp_rm_tsg_vas_next++ % GSPRM_TSG_VAS_MAX);
 	gsp_rm_tsg_vas_tab[i].vgpu = vgpu;
 	gsp_rm_tsg_vas_tab[i].h_client = h_client;
 	gsp_rm_tsg_vas_tab[i].h_tsg = h_tsg;
 	gsp_rm_tsg_vas_tab[i].h_vaspace = h_vaspace;
 	gsp_rm_tsg_vas_tab[i].engine_type = engine_type;
+	spin_unlock_irqrestore(&gsp_rm_vas_tab_lock, flags);
 }
 
 static u32 gsp_rm_tsg_vas_lookup(struct nv_vgpu_device *vgpu, u32 h_client,
 				 u32 h_tsg)
 {
-	u32 i;
+	unsigned long flags;
+	u32 i, ret = 0;
 
+	spin_lock_irqsave(&gsp_rm_vas_tab_lock, flags);
 	for (i = 0; i < GSPRM_TSG_VAS_MAX; i++) {
 		if (gsp_rm_tsg_vas_tab[i].vgpu == vgpu &&
 		    gsp_rm_tsg_vas_tab[i].h_client == h_client &&
-		    gsp_rm_tsg_vas_tab[i].h_tsg == h_tsg)
-			return gsp_rm_tsg_vas_tab[i].h_vaspace;
+		    gsp_rm_tsg_vas_tab[i].h_tsg == h_tsg) {
+			ret = gsp_rm_tsg_vas_tab[i].h_vaspace;
+			break;
+		}
 	}
-	return 0;
+	spin_unlock_irqrestore(&gsp_rm_vas_tab_lock, flags);
+	return ret;
 }
 
 /*
@@ -4999,22 +5013,29 @@ static u32 gsp_rm_tsg_vas_lookup(struct nv_vgpu_device *vgpu, u32 h_client,
 static u32 gsp_rm_tsg_engine_lookup(struct nv_vgpu_device *vgpu, u32 h_client,
 				    u32 h_tsg)
 {
-	u32 i;
+	unsigned long flags;
+	u32 i, ret = 0;
 
+	spin_lock_irqsave(&gsp_rm_vas_tab_lock, flags);
 	for (i = 0; i < GSPRM_TSG_VAS_MAX; i++) {
 		if (gsp_rm_tsg_vas_tab[i].vgpu == vgpu &&
 		    gsp_rm_tsg_vas_tab[i].h_client == h_client &&
-		    gsp_rm_tsg_vas_tab[i].h_tsg == h_tsg)
-			return gsp_rm_tsg_vas_tab[i].engine_type;
+		    gsp_rm_tsg_vas_tab[i].h_tsg == h_tsg) {
+			ret = gsp_rm_tsg_vas_tab[i].engine_type;
+			break;
+		}
 	}
-	return 0;
+	spin_unlock_irqrestore(&gsp_rm_vas_tab_lock, flags);
+	return ret;
 }
 
 static void gsp_rm_tsg_vas_retire(struct nv_vgpu_device *vgpu, u32 h_client,
 				  u32 h_object)
 {
+	unsigned long flags;
 	u32 i;
 
+	spin_lock_irqsave(&gsp_rm_vas_tab_lock, flags);
 	for (i = 0; i < GSPRM_TSG_VAS_MAX; i++) {
 		if (gsp_rm_tsg_vas_tab[i].vgpu == vgpu &&
 		    gsp_rm_tsg_vas_tab[i].h_client == h_client &&
@@ -5022,6 +5043,7 @@ static void gsp_rm_tsg_vas_retire(struct nv_vgpu_device *vgpu, u32 h_client,
 			memset(&gsp_rm_tsg_vas_tab[i], 0,
 			       sizeof(gsp_rm_tsg_vas_tab[i]));
 	}
+	spin_unlock_irqrestore(&gsp_rm_vas_tab_lock, flags);
 }
 
 /*
@@ -5036,7 +5058,7 @@ static void gsp_rm_tsg_vas_retire(struct nv_vgpu_device *vgpu, u32 h_client,
  * never reaches the kernel launch (no DEVICE line). Record the context
  * share's VAS so the hVASpace==0 channel inheritance below can use it.
  */
-#define GSPRM_CTXSHARE_VAS_MAX	32
+#define GSPRM_CTXSHARE_VAS_MAX	128
 struct gsp_rm_ctxshare_vas {
 	struct nv_vgpu_device *vgpu;
 	u32 h_client;
@@ -5049,44 +5071,59 @@ static u32 gsp_rm_ctxshare_vas_next;
 static void gsp_rm_ctxshare_vas_note(struct nv_vgpu_device *vgpu, u32 h_client,
 				     u32 h_ctxshare, u32 h_vaspace)
 {
+	unsigned long flags;
+	int free_slot = -1;
 	u32 i;
 
 	if (!h_ctxshare || !h_vaspace)
 		return;
+	spin_lock_irqsave(&gsp_rm_vas_tab_lock, flags);
 	for (i = 0; i < GSPRM_CTXSHARE_VAS_MAX; i++) {
+		if (!gsp_rm_ctxshare_vas_tab[i].vgpu && free_slot < 0)
+			free_slot = (int)i;
 		if (gsp_rm_ctxshare_vas_tab[i].vgpu == vgpu &&
 		    gsp_rm_ctxshare_vas_tab[i].h_client == h_client &&
 		    gsp_rm_ctxshare_vas_tab[i].h_ctxshare == h_ctxshare) {
 			gsp_rm_ctxshare_vas_tab[i].h_vaspace = h_vaspace;
+			spin_unlock_irqrestore(&gsp_rm_vas_tab_lock, flags);
 			return;
 		}
 	}
-	i = gsp_rm_ctxshare_vas_next++ % GSPRM_CTXSHARE_VAS_MAX;
+	i = free_slot >= 0 ? (u32)free_slot :
+		(gsp_rm_ctxshare_vas_next++ % GSPRM_CTXSHARE_VAS_MAX);
 	gsp_rm_ctxshare_vas_tab[i].vgpu = vgpu;
 	gsp_rm_ctxshare_vas_tab[i].h_client = h_client;
 	gsp_rm_ctxshare_vas_tab[i].h_ctxshare = h_ctxshare;
 	gsp_rm_ctxshare_vas_tab[i].h_vaspace = h_vaspace;
+	spin_unlock_irqrestore(&gsp_rm_vas_tab_lock, flags);
 }
 
 static u32 gsp_rm_ctxshare_vas_lookup(struct nv_vgpu_device *vgpu, u32 h_client,
 				      u32 h_ctxshare)
 {
-	u32 i;
+	unsigned long flags;
+	u32 i, ret = 0;
 
+	spin_lock_irqsave(&gsp_rm_vas_tab_lock, flags);
 	for (i = 0; i < GSPRM_CTXSHARE_VAS_MAX; i++) {
 		if (gsp_rm_ctxshare_vas_tab[i].vgpu == vgpu &&
 		    gsp_rm_ctxshare_vas_tab[i].h_client == h_client &&
-		    gsp_rm_ctxshare_vas_tab[i].h_ctxshare == h_ctxshare)
-			return gsp_rm_ctxshare_vas_tab[i].h_vaspace;
+		    gsp_rm_ctxshare_vas_tab[i].h_ctxshare == h_ctxshare) {
+			ret = gsp_rm_ctxshare_vas_tab[i].h_vaspace;
+			break;
+		}
 	}
-	return 0;
+	spin_unlock_irqrestore(&gsp_rm_vas_tab_lock, flags);
+	return ret;
 }
 
 static void gsp_rm_ctxshare_vas_retire(struct nv_vgpu_device *vgpu,
 				       u32 h_client, u32 h_object)
 {
+	unsigned long flags;
 	u32 i;
 
+	spin_lock_irqsave(&gsp_rm_vas_tab_lock, flags);
 	for (i = 0; i < GSPRM_CTXSHARE_VAS_MAX; i++) {
 		if (gsp_rm_ctxshare_vas_tab[i].vgpu == vgpu &&
 		    gsp_rm_ctxshare_vas_tab[i].h_client == h_client &&
@@ -5094,6 +5131,28 @@ static void gsp_rm_ctxshare_vas_retire(struct nv_vgpu_device *vgpu,
 			memset(&gsp_rm_ctxshare_vas_tab[i], 0,
 			       sizeof(gsp_rm_ctxshare_vas_tab[i]));
 	}
+	spin_unlock_irqrestore(&gsp_rm_vas_tab_lock, flags);
+}
+
+static void gsp_rm_vas_tab_cleanup_vgpu(struct nv_vgpu_device *vgpu)
+{
+	unsigned long flags;
+	u32 i;
+
+	if (!vgpu)
+		return;
+	spin_lock_irqsave(&gsp_rm_vas_tab_lock, flags);
+	for (i = 0; i < GSPRM_TSG_VAS_MAX; i++) {
+		if (gsp_rm_tsg_vas_tab[i].vgpu == vgpu)
+			memset(&gsp_rm_tsg_vas_tab[i], 0,
+			       sizeof(gsp_rm_tsg_vas_tab[i]));
+	}
+	for (i = 0; i < GSPRM_CTXSHARE_VAS_MAX; i++) {
+		if (gsp_rm_ctxshare_vas_tab[i].vgpu == vgpu)
+			memset(&gsp_rm_ctxshare_vas_tab[i], 0,
+			       sizeof(gsp_rm_ctxshare_vas_tab[i]));
+	}
+	spin_unlock_irqrestore(&gsp_rm_vas_tab_lock, flags);
 }
 
 /*
@@ -11616,6 +11675,8 @@ void gsp_rm_emu_fini(struct gsp_emu_context *ctx)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
 
+	if (ctx->vgpu)
+		gsp_rm_vas_tab_cleanup_vgpu(ctx->vgpu);
 	if (!rm)
 		return;
 	mutex_lock(&rm->stat_lock);
@@ -11640,6 +11701,7 @@ void gsp_rm_emu_reset(struct gsp_emu_context *ctx)
 	if (!ctx)
 		return;
 	if (ctx->vgpu) {
+		gsp_rm_vas_tab_cleanup_vgpu(ctx->vgpu);
 		gsp_phys_verbatim_vgpu_cleanup(ctx->vgpu);
 		nv_vgpu_bar1_reset(ctx->vgpu);
 	}

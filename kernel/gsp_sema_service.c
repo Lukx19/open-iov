@@ -3216,7 +3216,7 @@ bool gsp_sema_service_vaspace_alias(struct nv_vgpu_device *vgpu, u32 h_dst,
  * the parked-candidate promote skip its walk. A directory that exists but is
  * only UNVERIFIED (bounded age-out) must still be upgraded by content.
  */
-static bool svc_vaspace_verified(u32 h_vaspace)
+static bool svc_vaspace_verified(struct nv_vgpu_device *vgpu, u32 h_vaspace)
 {
 	unsigned long flags;
 	bool found = false;
@@ -3227,6 +3227,7 @@ static bool svc_vaspace_verified(u32 h_vaspace)
 	spin_lock_irqsave(&svc.vas_lock, flags);
 	for (i = 0; i < SVC_MAX_VASPACES; i++)
 		if (svc.vas[i].valid && svc.vas[i].verified &&
+		    svc_vgpu_match(svc.vas[i].vgpu, vgpu) &&
 		    svc.vas[i].h_vaspace == h_vaspace) {
 			found = true;
 			break;
@@ -4466,7 +4467,8 @@ bool gsp_sema_service_vaspace_pdb_for_va(struct nv_vgpu_device *vgpu,
  * candidate names a different directory for this handle, i.e. the stored
  * verified directory is stale.
  */
-static bool svc_vaspace_stale_candidate(u32 h_vaspace)
+static bool svc_vaspace_stale_candidate(struct nv_vgpu_device *vgpu,
+					u32 h_vaspace)
 {
 	unsigned long flags;
 	u64 stored = 0, fb_sys = 0;
@@ -4478,6 +4480,7 @@ static bool svc_vaspace_stale_candidate(u32 h_vaspace)
 	spin_lock_irqsave(&svc.vas_lock, flags);
 	for (i = 0; i < SVC_MAX_VASPACES; i++)
 		if (svc.vas[i].valid && svc.vas[i].verified &&
+		    svc_vgpu_match(svc.vas[i].vgpu, vgpu) &&
 		    svc.vas[i].h_vaspace == h_vaspace) {
 			stored = svc.vas[i].pdb;
 			fb_sys = svc.vas[i].fb_sys_pdb;
@@ -4486,6 +4489,7 @@ static bool svc_vaspace_stale_candidate(u32 h_vaspace)
 	if (stored)
 		for (i = 0; i < SVC_VAS_CAND_MAX; i++)
 			if (svc_vas_cand[i].valid &&
+			    svc_vgpu_match(svc_vas_cand[i].vgpu, vgpu) &&
 			    svc_vas_cand[i].h_vaspace == h_vaspace &&
 			    svc_vas_cand[i].pdb != stored &&
 			    (!fb_sys || svc_vas_cand[i].pdb != fb_sys)) {
@@ -4496,19 +4500,23 @@ static bool svc_vaspace_stale_candidate(u32 h_vaspace)
 	return stale;
 }
 
+static void svc_lat_flush_vgpu_locked(struct nv_vgpu_device *vgpu);
+
 /* CONT.401: drop the verified mark so a rebuilt directory can install. */
-static void svc_vaspace_demote(u32 h_vaspace)
+static void svc_vaspace_demote(struct nv_vgpu_device *vgpu, u32 h_vaspace)
 {
 	unsigned long flags;
 	int i;
 
 	spin_lock_irqsave(&svc.vas_lock, flags);
 	for (i = 0; i < SVC_MAX_VASPACES; i++)
-		if (svc.vas[i].valid && svc.vas[i].h_vaspace == h_vaspace) {
+		if (svc.vas[i].valid &&
+		    svc_vgpu_match(svc.vas[i].vgpu, vgpu) &&
+		    svc.vas[i].h_vaspace == h_vaspace) {
 			svc.vas[i].verified = false;
 			break;
 		}
-	memset(svc.lat, 0, sizeof(svc.lat));
+	svc_lat_flush_vgpu_locked(vgpu);
 	spin_unlock_irqrestore(&svc.vas_lock, flags);
 }
 
@@ -4698,7 +4706,8 @@ static bool svc_pdb_l0_sane(struct nv_vgpu_device *vgpu, u64 pdb, int ap)
  * push walks regressed to rc=-2. Detect the all-zero page and demote it so
  * the promotion pass can install the freshest content-verified directory.
  */
-static bool svc_vas_registered_pdb(u32 h_vaspace, u64 *pdb, int *ap)
+static bool svc_vas_registered_pdb(struct nv_vgpu_device *vgpu, u32 h_vaspace,
+				   u64 *pdb, int *ap)
 {
 	unsigned long flags;
 	bool ok = false;
@@ -4709,6 +4718,7 @@ static bool svc_vas_registered_pdb(u32 h_vaspace, u64 *pdb, int *ap)
 	spin_lock_irqsave(&svc.vas_lock, flags);
 	for (i = 0; i < SVC_MAX_VASPACES; i++)
 		if (svc.vas[i].valid && svc.vas[i].verified &&
+		    svc_vgpu_match(svc.vas[i].vgpu, vgpu) &&
 		    svc.vas[i].h_vaspace == h_vaspace) {
 			*pdb = svc.vas[i].pdb;
 			*ap = svc.vas[i].ap;
@@ -10210,7 +10220,11 @@ static void svc_rebuild(struct nv_vgpu_device *vgpu)
 	 */
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
 		     vgsp_is_host_client(vgpu))) {
-		memset(svc.lat, 0, sizeof(svc.lat));
+		unsigned long lflags;
+
+		spin_lock_irqsave(&svc.vas_lock, lflags);
+		svc_lat_flush_vgpu_locked(vgpu);
+		spin_unlock_irqrestore(&svc.vas_lock, lflags);
 		svc.last_build = jiffies;
 		return;
 	}
@@ -45765,7 +45779,7 @@ static void svc_chan_vas_candidate_promote(struct nv_vgpu_device *vgpu,
 		}
 		return;
 	}
-	if (svc_vaspace_verified(h)) {
+	if (svc_vaspace_verified(vgpu, h)) {
 		/*
 		 * CONT.401: see svc_vaspace_stale_candidate(). Only a verified
 		 * directory with no contradicting parked candidate lets us
@@ -45776,7 +45790,7 @@ static void svc_chan_vas_candidate_promote(struct nv_vgpu_device *vgpu,
 		 * the ring mapping lands late, so "verified" is not a
 		 * sufficient proof that the ring VA is resolvable NOW.
 		 */
-		if (!svc_vaspace_stale_candidate(h) &&
+		if (!svc_vaspace_stale_candidate(vgpu, h) &&
 		    !(beef && gsp_sema_vas_client_ring)) {
 			if (beef &&
 			    time_after(jiffies, svc_promote_diag_at)) {
@@ -45796,11 +45810,11 @@ static void svc_chan_vas_candidate_promote(struct nv_vgpu_device *vgpu,
 		 * different-pdb candidate would re-trigger demote (and the
 		 * svc.lat reset) on every sweep. Other clients keep CONT.401.
 		 */
-		if (svc_vaspace_stale_candidate(h) &&
+		if (svc_vaspace_stale_candidate(vgpu, h) &&
 		    !(beef && gsp_sema_vas_client_ring)) {
 			pr_info("sema-svc: VAS 0x%x verified directory is stale (rebuilt pdb parked); demoting for re-validation\n",
 				h);
-			svc_vaspace_demote(h);
+			svc_vaspace_demote(vgpu, h);
 		}
 		/*
 		 * r1780 (V35): beef-family dead-directory demote. The guest
@@ -45814,14 +45828,14 @@ static void svc_chan_vas_candidate_promote(struct nv_vgpu_device *vgpu,
 			u64 rpdb = 0;
 			int rap = 0;
 
-			if (svc_vas_registered_pdb(h, &rpdb, &rap) &&
+			if (svc_vas_registered_pdb(vgpu, h, &rpdb, &rap) &&
 			    svc_pdb_reads_zero(vgpu, rpdb, rap) &&
 			    time_after(jiffies, beef_demote_at)) {
 				beef_demote_at = jiffies +
 						 msecs_to_jiffies(2000);
 				pr_info("sema-svc: VAS 0x%x verified directory pdb=0x%llx reads all-zero (guest rebuilt); demoting for re-validation\n",
 					h, rpdb);
-				svc_vaspace_demote(h);
+				svc_vaspace_demote(vgpu, h);
 			}
 		}
 		/*
@@ -45838,14 +45852,14 @@ static void svc_chan_vas_candidate_promote(struct nv_vgpu_device *vgpu,
 			u64 rpdb = 0;
 			int rap = 0;
 
-			if (svc_vas_registered_pdb(h, &rpdb, &rap) &&
+			if (svc_vas_registered_pdb(vgpu, h, &rpdb, &rap) &&
 			    svc_pdb_reads_zero(vgpu, rpdb, rap) &&
 			    time_after(jiffies, ddx_demote_at)) {
 				ddx_demote_at = jiffies +
 						msecs_to_jiffies(2000);
 				pr_info("sema-svc: VAS 0x%x verified directory pdb=0x%llx reads all-zero (DDX rebuild); demoting for re-validation\n",
 					h, rpdb);
-				svc_vaspace_demote(h);
+				svc_vaspace_demote(vgpu, h);
 			}
 		}
 	}

@@ -1087,8 +1087,12 @@ static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 	}
 
 	val = ctx->ptimer_base + (now - ctx->ptimer_t0);
-	gsp_emu_shadow_write32(ctx, 0x9400, (u32)val);
+	gsp_emu_shadow_write32(ctx, 0x9400, (u32)val & ~0x1fu);
 	gsp_emu_shadow_write32(ctx, 0x9410, (u32)(val >> 32));
+	if (ctx->vgpu && ctx->vgpu->is_gb10b) {
+		gsp_emu_shadow_write32(ctx, 0xbb0080, (u32)val & ~0x1fu);
+		gsp_emu_shadow_write32(ctx, 0xbb0084, (u32)(val >> 32));
+	}
 }
 
 static int gsp_emu_thread_fn(void *data)

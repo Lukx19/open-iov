@@ -2708,9 +2708,51 @@ static void vgsp_host_cfg_init(struct vgsp_host_video_dev *hdev)
 
 	vgsp_put_le16(pdev->subsystem_vendor, c + PCI_SUBSYSTEM_VENDOR_ID);
 	vgsp_put_le16(pdev->subsystem_device, c + PCI_SUBSYSTEM_ID);
-	c[PCI_CAPABILITY_LIST] = 0x60;
 	c[PCI_INTERRUPT_LINE] = 0x0b;
 	c[PCI_INTERRUPT_PIN] = 0x01;		/* INTA# */
+
+	if (hdev->vgpu && vgsp_arch_is_blackwell(hdev->vgpu->arch)) {
+		u32 msix_tbl = hdev->vgpu->is_gb10b ? 0x00b90000U :
+			       GSP_EMU_MSIX_TABLE_OFFSET;
+		u32 msix_pba = hdev->vgpu->is_gb10b ? 0x00ba0000U :
+			       GSP_EMU_MSIX_PBA_OFFSET;
+
+		/*
+		 * Blackwell (dev_xtl_ep_pcfg_gpu.h): PCIe capability MUST sit
+		 * at 0x60 so NV_EP_PCFG_GPU_LINK_CAPABILITIES (0x6c) and
+		 * LINK_CONTROL_STATUS (0x70) resolve in kbifGetGpuLinkCapabilities.
+		 */
+		c[PCI_CAPABILITY_LIST] = 0x40;
+
+		/* Capability 0x40: Power Management v3 -> next 0x48 */
+		c[0x40] = PCI_CAP_ID_PM;
+		c[0x41] = 0x48;
+		vgsp_put_le16(0x0003, c + 0x42);
+
+		/* Capability 0x48: MSI (64-bit, 1 vector) -> next 0x60 */
+		c[0x48] = PCI_CAP_ID_MSI;
+		c[0x49] = 0x60;
+		vgsp_put_le16(PCI_MSI_FLAGS_64BIT, c + 0x4a);
+
+		/* Capability 0x60: PCI Express Endpoint v2 -> next 0xb0 */
+		c[0x60] = PCI_CAP_ID_EXP;
+		c[0x61] = 0xb0;
+		vgsp_put_le16(0x0002, c + 0x62);	/* PCIe v2 Endpoint */
+		vgsp_put_le32(0x00008022, c + 0x64);	/* DEVCAP */
+		vgsp_put_le16(0x2810, c + 0x68);	/* DEVCTL */
+		vgsp_put_le32(0x00040503, c + 0x6c);	/* LNKCAP: x16 Gen3 */
+		vgsp_put_le16(0x1103, c + 0x72);	/* LNKSTA: x16 Gen3 */
+
+		/* Capability 0xb0: MSI-X (1 vector) */
+		c[0xb0] = PCI_CAP_ID_MSIX;
+		c[0xb1] = 0x00;
+		vgsp_put_le16(0x0000, c + 0xb2);
+		vgsp_put_le32(msix_tbl, c + 0xb4);
+		vgsp_put_le32(msix_pba, c + 0xb8);
+		return;
+	}
+
+	c[PCI_CAPABILITY_LIST] = 0x60;
 
 	/* Capability 0x60: Power Management v3 -> next 0x68 */
 	c[0x60] = PCI_CAP_ID_PM;

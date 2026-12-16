@@ -2347,8 +2347,24 @@ static int verbatim_gb10b_pin_and_map(struct nv_vgpu_device *vgpu,
 	u64 iova = guest_iova & PAGE_MASK;
 	int n;
 
-	if (!vgpu || vgsp_is_host_client(vgpu) || !dma_dev || !iova)
+	if (!vgpu || !dma_dev || !iova)
 		return -EINVAL;
+	if (vgsp_is_host_client(vgpu)) {
+		u64 hpa = 0;
+
+		n = vgsp_host_iova_to_hpa(iova, &hpa, &pg);
+		if (n || !pg)
+			return n ? n : -EFAULT;
+		dma = dma_map_page(dma_dev, pg, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+		if (dma_mapping_error(dma_dev, dma)) {
+			put_page(pg);
+			return -ENOMEM;
+		}
+		atomic_inc(&verbatim_gb10b_pinned_pages);
+		*dma_out = dma;
+		*pg_out = pg;
+		return 0;
+	}
 	n = vfio_pin_pages(&vgpu->vfio_dev, (dma_addr_t)iova, 1,
 			   IOMMU_READ | IOMMU_WRITE, &pg);
 	if (n != 1 || !pg)
@@ -2365,13 +2381,19 @@ static int verbatim_gb10b_pin_and_map(struct nv_vgpu_device *vgpu,
 }
 
 static void verbatim_gb10b_unmap_and_unpin(struct nv_vgpu_device *vgpu,
-					   u64 guest_iova, dma_addr_t dma)
+					   u64 guest_iova, dma_addr_t dma,
+					   struct page *pg)
 {
 	struct device *dma_dev = gsp_phys_hw_dma_dev();
 
 	if (dma_dev && dma)
 		dma_unmap_page(dma_dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-	if (vgpu && !vgsp_is_host_client(vgpu) && guest_iova) {
+	if (vgpu && vgsp_is_host_client(vgpu)) {
+		if (pg) {
+			put_page(pg);
+			atomic_dec(&verbatim_gb10b_pinned_pages);
+		}
+	} else if (vgpu && guest_iova) {
 		vfio_unpin_pages(&vgpu->vfio_dev,
 				 (dma_addr_t)(guest_iova & PAGE_MASK), 1);
 		atomic_dec(&verbatim_gb10b_pinned_pages);
@@ -2476,12 +2498,24 @@ static int verbatim_pt_cache_cmp_locked(struct gsp_verbatim_vas *vas,
 					u64 pa, const void *expected,
 					size_t len)
 {
-	struct page *pg;
+	struct page *pg = NULL;
 	void *kptr;
 	int diff;
 
 	if (!vas || !len || ((pa & ~PAGE_MASK) + len) > PAGE_SIZE)
 		return -EINVAL;
+	if (vas->vgpu && vgsp_is_host_client(vas->vgpu)) {
+		u64 hpa = 0;
+
+		if (vgsp_host_iova_to_hpa(pa, &hpa, &pg) || !pg)
+			return -ENOENT;
+		kptr = kmap_local_page(pg);
+		diff = memcmp(expected, (const u8 *)kptr + (pa & ~PAGE_MASK),
+			      len);
+		kunmap_local(kptr);
+		put_page(pg);
+		return diff ? 1 : 0;
+	}
 	pg = verbatim_pt_cache_get_locked(vas, pa);
 	if (!pg)
 		return -ENOENT;
@@ -2623,6 +2657,8 @@ static u32 verbatim_gb10b_unmap_huge_sgt(struct nv_vgpu_device *vgpu,
 		       base_pa + ((u64)run << PAGE_SHIFT))
 			run++;
 		for (u32 k = 0; k < run; k++) {
+			struct page *pg = w->pinned[s + k];
+
 			if (w->pinned_ap[s + k])
 				verbatim_page_own_del(vgpu, w->pinned_pa[s + k],
 						      w->pinned_ap[s + k]);
@@ -2632,8 +2668,12 @@ static u32 verbatim_gb10b_unmap_huge_sgt(struct nv_vgpu_device *vgpu,
 			w->pinned_ap[s + k] = 0;
 			w->guest_pte[s + k] = 0;
 			w->host_pte[s + k] = 0;
+			if (vgpu && vgsp_is_host_client(vgpu) && pg)
+				put_page(pg);
 		}
-		if (vgpu && base_pa) {
+		if (vgpu && vgsp_is_host_client(vgpu)) {
+			atomic_sub((int)run, &verbatim_gb10b_pinned_pages);
+		} else if (vgpu && base_pa) {
 			vfio_unpin_pages(&vgpu->vfio_dev,
 					 (dma_addr_t)base_pa, run);
 			atomic_sub((int)run, &verbatim_gb10b_pinned_pages);
@@ -2763,8 +2803,7 @@ static int verbatim_gb10b_try_map_huge_win(struct gsp_verbatim_vas *vas,
 	u32 s, pinned = 0;
 	int i, ret;
 
-	if (!vgpu || vgsp_is_host_client(vgpu) || !dma_dev ||
-	    !READ_ONCE(gsp_phys_verb_gb10b_huge))
+	if (!vgpu || !dma_dev || !READ_ONCE(gsp_phys_verb_gb10b_huge))
 		return -EOPNOTSUPP;
 
 	flags0 = eff_pte[0] & 0x0fffULL;
@@ -2792,28 +2831,42 @@ static int verbatim_gb10b_try_map_huge_win(struct gsp_verbatim_vas *vas,
 	for (s = 0; s < 512u; s++)
 		gpas[s] = eff_pte[s] & 0x000ffffffffff000ULL;
 
-	/* Batch-pin contiguous guest IOVA runs via vfio_pin_pages. */
-	for (s = 0; s < 512u; ) {
-		u32 run = 1u;
-		u32 done = 0;
+	if (vgsp_is_host_client(vgpu)) {
+		for (s = 0; s < 512u; s++) {
+			u64 hpa = 0;
 
-		while (s + run < 512u &&
-		       gpas[s + run] == gpas[s] + ((u64)run << PAGE_SHIFT))
-			run++;
-		while (done < run) {
-			int n = vfio_pin_pages(&vgpu->vfio_dev,
-					       (dma_addr_t)(gpas[s + done]),
-					       run - done,
-					       IOMMU_READ | IOMMU_WRITE,
-					       &pages[s + done]);
-			if (n <= 0) {
-				ret = (n < 0) ? n : -EFAULT;
+			ret = vgsp_host_iova_to_hpa(gpas[s], &hpa, &pages[s]);
+			if (ret || !pages[s]) {
+				ret = ret ? ret : -EFAULT;
 				goto err_unpin;
 			}
-			done += (u32)n;
-			pinned += (u32)n;
+			pinned++;
 		}
-		s += run;
+	} else {
+		/* Batch-pin contiguous guest IOVA runs via vfio_pin_pages. */
+		for (s = 0; s < 512u; ) {
+			u32 run = 1u;
+			u32 done = 0;
+
+			while (s + run < 512u &&
+			       gpas[s + run] ==
+			       gpas[s] + ((u64)run << PAGE_SHIFT))
+				run++;
+			while (done < run) {
+				int n = vfio_pin_pages(&vgpu->vfio_dev,
+						       (dma_addr_t)(gpas[s + done]),
+						       run - done,
+						       IOMMU_READ | IOMMU_WRITE,
+						       &pages[s + done]);
+				if (n <= 0) {
+					ret = (n < 0) ? n : -EFAULT;
+					goto err_unpin;
+				}
+				done += (u32)n;
+				pinned += (u32)n;
+			}
+			s += run;
+		}
 	}
 
 	ret = sg_alloc_table_from_pages(&w->huge_sgt, pages, 512u, 0,
@@ -2888,14 +2941,23 @@ static int verbatim_gb10b_try_map_huge_win(struct gsp_verbatim_vas *vas,
 	return 0;
 
 err_unpin:
-	for (s = 0; s < pinned; ) {
-		u32 run = 1u;
+	if (vgsp_is_host_client(vgpu)) {
+		for (s = 0; s < pinned; s++) {
+			if (pages[s])
+				put_page(pages[s]);
+		}
+	} else {
+		for (s = 0; s < pinned; ) {
+			u32 run = 1u;
 
-		while (s + run < pinned &&
-		       gpas[s + run] == gpas[s] + ((u64)run << PAGE_SHIFT))
-			run++;
-		vfio_unpin_pages(&vgpu->vfio_dev, (dma_addr_t)gpas[s], run);
-		s += run;
+			while (s + run < pinned &&
+			       gpas[s + run] ==
+			       gpas[s] + ((u64)run << PAGE_SHIFT))
+				run++;
+			vfio_unpin_pages(&vgpu->vfio_dev, (dma_addr_t)gpas[s],
+					 run);
+			s += run;
+		}
 	}
 	kfree(pages);
 	kfree(gpas);
@@ -3069,7 +3131,8 @@ static void verbatim_unpin_flush(struct nv_vgpu_device *vgpu,
 		if (vgpu && vgpu->is_gb10b) {
 			verbatim_gb10b_unmap_and_unpin(vgpu,
 						       vec->items[i].page_base,
-						       vec->items[i].dma);
+						       vec->items[i].dma,
+						       vec->items[i].pg);
 		} else if (vec->items[i].pg) {
 			put_page(vec->items[i].pg);
 		}
@@ -3120,7 +3183,7 @@ static void verbatim_unpin_push(struct gsp_verbatim_vas *vas,
 				if (vas->vgpu && vas->vgpu->is_gb10b)
 					verbatim_gb10b_unmap_and_unpin(vas->vgpu,
 								       page_base,
-								       dma);
+								       dma, pg);
 				else
 					put_page(pg);
 				return;
@@ -3305,7 +3368,8 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 					if (vas->vgpu && vas->vgpu->is_gb10b)
 						verbatim_gb10b_unmap_and_unpin(vas->vgpu,
 									       w->pinned_pa[s],
-									       w->pinned_dma[s]);
+									       w->pinned_dma[s],
+									       w->pinned[s]);
 					else
 						put_page(w->pinned[s]);
 					w->pinned[s] = NULL;
