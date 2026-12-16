@@ -5367,12 +5367,13 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 			desc.h_vaspace = h_client ^ 0xff000850u;
 	}
 	/*
-	 * GA10x: copy engine channels of user clients may live in their
+	 * GA10x: copy and encoder channels of user clients may live in their
 	 * device's default VAS (libnvidia-encode does this). Kernel CeUtils
 	 * channels also pass 0 here, but they are tied to VAS handle 0xc.
 	 */
 	if (!desc.h_vaspace && !desc.h_tsg &&
-	    desc.raw_engine_type >= 9u && desc.raw_engine_type <= 13u) {
+	    ((desc.raw_engine_type >= 9u && desc.raw_engine_type <= 13u) ||
+	     desc.raw_engine_type == GSP_PHYS_ENGINE_NVENC0)) {
 		struct gsp_rm_dev_vas *d =
 			gsp_rm_dev_vas_find(ctx->rm_emu, h_client, h_parent);
 
@@ -6255,7 +6256,7 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 		    class_id == 0xc5c0u || class_id == 0xcec0u ||
 		    /* GA10x: AMPERE_DMA_COPY_B, AMPERE_B, AMPERE_COMPUTE_B */
 		    class_id == 0xc7b5u || class_id == 0xc797u ||
-		    class_id == 0xc7c0u)
+		    class_id == 0xc7c0u || class_id == GSP_PHYS_CLASS_NVENC_AMP)
 			verbatim_promoted = gsp_phys_verbatim_on_child_alloc(
 				ctx->vgpu, hc, hp, ho, class_id,
 				params, params_size);

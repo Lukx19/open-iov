@@ -2906,6 +2906,8 @@ struct gsp_phys_radix3 {
 	u32 l2_pages;
 };
 
+#define A4000_LANE_ENGINES	6	/* COPY0..COPY4, NVENC0 */
+
 static struct gsp_phys_boot_stage {
 	bool primed;
 	bool kicked;		/* a Booter Load STARTCPU was issued (may have run) */
@@ -3097,8 +3099,8 @@ static struct gsp_phys_boot_stage {
 	 */
 	u32 rmcall_ce_tsg;		/* KEPLER_CHANNEL_GROUP_A handle */
 	u32 rmcall_ce_channel;		/* TURING_CHANNEL_GPFIFO_A handle */
-	u8 a4000_ce_runlist[5];
-	bool a4000_ce_table_valid;
+	u8 a4000_runlist[A4000_LANE_ENGINES];
+	bool a4000_runlist_valid;
 	u32 rmcall_ce_token;		/* its GET_WORK_SUBMIT_TOKEN result */
 	bool rmcall_ce_lane_valid;	/* alloc + BIND/schedules + token done */
 	bool rmcall_perf_boosted;	/* P0 boost active on physical subdevice */
@@ -3995,7 +3997,7 @@ static void gsp_phys_rmcall_reset(void)
 	boot_stage.rmcall_token = 0;
 	boot_stage.rmcall_ce_tsg = 0;
 	boot_stage.rmcall_ce_channel = 0;
-	boot_stage.a4000_ce_table_valid = false;
+	boot_stage.a4000_runlist_valid = false;
 	boot_stage.rmcall_ce_token = 0;
 	boot_stage.rmcall_ce_lane_valid = false;
 	boot_stage.rmcall_perf_boosted = false;
@@ -5831,7 +5833,7 @@ static u32 gsp_phys_engine_type_from_name(const char *name)
 		return 0x13;	/* NV2080_ENGINE_TYPE_NVDEC0 / BSP */
 	} else if (!strncasecmp(p, "NVENC", 5) ||
 		   !strncasecmp(p, "MSENC", 5)) {
-		return 0x1b;	/* NV2080_ENGINE_TYPE_NVENC0 / MSENC */
+		return GSP_PHYS_ENGINE_NVENC0;
 	} else if (!strncasecmp(p, "PMU", 3)) {
 		return 0x29;	/* NV2080_ENGINE_TYPE_PMU */
 	} else if (!strncasecmp(p, "FBFLCN", 6)) {
@@ -66833,6 +66835,11 @@ static void gsp_phys_hw_lane_fill_ptes(struct gsp_phys_hw_lane *hw)
 			   ctl + ((hw->va_pb_tail >> 12) & 0x1ffu) * 8);
 	put_unaligned_le64(gsp_phys_rmcall_pte((u64)hw->c[GSP_PHYS_HW_C_SEM].dma),
 			   ctl + ((hw->va_sem >> 12) & 0x1ffu) * 8);
+	for (k = 0; k < hw->flcn_ctx_pages; k++)
+		put_unaligned_le64(
+			gsp_phys_rmcall_pte((u64)hw->flcn_ctx.dma +
+					    (u64)k * GSP_PHYS_PAGE_SIZE),
+			ctl + (((hw->va_flcn_ctx >> 12) & 0x1ffu) + k) * 8);
 
 	if (vgsp_arch_is_blackwell(boot_stage.arch) && hw->ctxpt_pages) {
 		gsp_phys_hw_gb10b_map_chunk(hw, hw->va_base + GSP_PHYS_GB10B_OFF_UNR,
@@ -66953,6 +66960,7 @@ static void gsp_phys_hw_lane_free_chunks(struct gsp_phys_hw_lane *hw)
 
 		gsp_phys_hw_pages_free(&hw->c[i], pages);
 	}
+	gsp_phys_hw_pages_free(&hw->flcn_ctx, hw->flcn_ctx_pages);
 	for (i = 0; i < GSP_PHYS_HW_LANE_CTX_PT_MAX; i++)
 		gsp_phys_hw_pt_free(&hw->ctxpt[i]);
 	gsp_phys_hw_pages_free(&hw->gb10b_fault[0],
@@ -68160,16 +68168,27 @@ void gsp_phys_hw_fe_sem_read(u32 *addr_hi, u32 *addr_lo, u32 *payload,
  * Look it up on the physical subdevice, never in the guest FIFO table.
  * Called with gsp_phys_rm_lock held. The A4000 fits in one R570 page.
  */
-static int gsp_phys_a4000_ce_token(void __iomem *bar0, u32 engine, u32 *token)
+static int gsp_phys_a4000_token(void __iomem *bar0, u32 engine, u32 *token)
 {
+	static const struct {
+		u32 nv2080, rm;	/* channel and FIFO-table engine numbers */
+	} eng[A4000_LANE_ENGINES] = {
+		{ 9, TU104_RM_ENGINE_CE0 }, { 10, TU104_RM_ENGINE_CE1 },
+		{ 11, TU104_RM_ENGINE_CE2 }, { 12, TU104_RM_ENGINE_CE3 },
+		{ 13, TU104_RM_ENGINE_CE4 },
+		{ GSP_PHYS_ENGINE_NVENC0, TU104_RM_ENGINE_NVENC0 },
+	};
 	struct tu104_fifo_get_device_info_params *table;
-	u32 rpc, status, i, idx = engine - GSP_PHYS_RMCALL_ENGINE_COPY0;
+	u32 rpc, status, i, idx, e;
 	u32 runlist, raw = *token;
 	int ret;
 
-	if (idx >= ARRAY_SIZE(boot_stage.a4000_ce_runlist))
+	for (idx = 0; idx < ARRAY_SIZE(eng); idx++)
+		if (eng[idx].nv2080 == engine)
+			break;
+	if (idx == ARRAY_SIZE(eng))
 		return -EINVAL;
-	if (!boot_stage.a4000_ce_table_valid) {
+	if (!boot_stage.a4000_runlist_valid) {
 		table = kzalloc(sizeof(*table), GFP_KERNEL);
 		if (!table)
 			return -ENOMEM;
@@ -68185,40 +68204,133 @@ static int gsp_phys_a4000_ce_token(void __iomem *bar0, u32 engine, u32 *token)
 			ret = -EPROTO;
 			goto free_table;
 		}
-		memset(boot_stage.a4000_ce_runlist, 0xff,
-		       sizeof(boot_stage.a4000_ce_runlist));
+		memset(boot_stage.a4000_runlist, 0xff,
+		       sizeof(boot_stage.a4000_runlist));
 		for (i = 0; i < table->numEntries; i++) {
 			const u32 *data = table->entries[i].engineData;
-			u32 ce = data[EI_RM_ENGINE_TYPE] - GSP_PHYS_RMCALL_ENGINE_COPY0;
 
-			if (ce >= ARRAY_SIZE(boot_stage.a4000_ce_runlist))
+			for (e = 0; e < ARRAY_SIZE(eng); e++)
+				if (eng[e].rm == data[EI_RM_ENGINE_TYPE])
+					break;
+			if (e == ARRAY_SIZE(eng))
 				continue;
 			runlist = data[EI_RUNLIST];
-			if (runlist > 0x7f || boot_stage.a4000_ce_runlist[ce] != 0xff) {
+			if (runlist > 0x7f || boot_stage.a4000_runlist[e] != 0xff) {
 				ret = -EPROTO;
 				goto free_table;
 			}
-			boot_stage.a4000_ce_runlist[ce] = runlist;
-			pr_info("vgsp: A4000 COPY%u physical runlist=%u\n", ce, runlist);
+			boot_stage.a4000_runlist[e] = runlist;
+			pr_info("vgsp: A4000 engine %u physical runlist=%u\n",
+				eng[e].nv2080, runlist);
 		}
-		boot_stage.a4000_ce_table_valid = true;
+		boot_stage.a4000_runlist_valid = true;
 free_table:
 		kfree(table);
 		if (ret)
 			return ret;
 	}
 
-	runlist = boot_stage.a4000_ce_runlist[idx];
+	runlist = boot_stage.a4000_runlist[idx];
 	if (runlist > 0x7f || (raw & ~0x007f0fffu) ||
 	    ((raw >> 16) && (raw >> 16) != runlist)) {
-		pr_err("vgsp: A4000 COPY%u invalid token 0x%x for runlist %u\n",
-		       idx, raw, runlist);
+		pr_err("vgsp: A4000 engine %u invalid token 0x%x for runlist %u\n",
+		       engine, raw, runlist);
 		return -EINVAL;
 	}
 	*token = raw | (runlist << 16);
-	pr_info("vgsp: A4000 COPY%u GSP token=0x%x doorbell=0x%x\n",
-		idx, raw, *token);
+	pr_info("vgsp: A4000 engine %u GSP token=0x%x doorbell=0x%x\n",
+		engine, raw, *token);
 	return 0;
+}
+
+/* The falcon context follows the semaphore page in the lane's 2 MiB slice. */
+#define GSP_PHYS_HW_FLCN_CTX_OFF	0x20000ULL
+#define GSP_PHYS_HW_FLCN_CTX_MAX	\
+	((u32)(GSP_PHYS_HW_VA_CE_SLOT_STRIDE - GSP_PHYS_HW_FLCN_CTX_OFF))
+
+/*
+ * NVENC runs on a falcon that saves its state in a per-channel context
+ * buffer. GSP-RM reports the size, and leaves the allocation to its client.
+ */
+static int gsp_phys_hw_nvenc_ctx_size(u32 *size)
+{
+	static u32 cached;
+	struct tu104_get_constructed_falcon_info_params *info;
+	void __iomem *bar0;
+	u32 rpc = 0, status = 0, i, n;
+	int ret;
+
+	info = kzalloc(sizeof(*info), GFP_KERNEL);
+	if (!info)
+		return -ENOMEM;
+	mutex_lock(&gsp_phys_rm_lock);
+	ret = 0;
+	if (cached)
+		goto out;
+	bar0 = gsp_phys_gpu_bar0();
+	if (!bar0 || !gsp_phys_hw_verbatim_ready()) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				      TU104_CTRL_GPU_GET_CONSTRUCTED_FALCON_INFO,
+				      info, sizeof(*info), 24 + sizeof(*info),
+				      info, sizeof(*info), &rpc, &status,
+				      "GET_CONSTRUCTED_FALCON_INFO");
+	if (ret)
+		goto out;
+	n = min_t(u32, info->numConstructedFalcons,
+		  TU104_MAX_CONSTRUCTED_FALCONS);
+	for (i = 0; i < n; i++) {
+		const struct tu104_constructed_falcon_info *f =
+			&info->constructedFalconsTable[i];
+
+		if (f->engDesc != TU104_ENG_NVENC0)
+			continue;
+		pr_info("vgsp-verbatim: NVENC0 falcon context size=0x%x attr=0x%x aspaces=0x%x base=0x%x\n",
+			f->ctxBufferSize, f->ctxAttr, f->addrSpaceList,
+			f->registerBase);
+		if (f->ctxBufferSize &&
+		    f->ctxBufferSize <= GSP_PHYS_HW_FLCN_CTX_MAX)
+			cached = f->ctxBufferSize;
+		break;
+	}
+	if (!cached) {
+		pr_err("vgsp-verbatim: no usable NVENC0 context size in %u falcon entries\n",
+		       n);
+		ret = -ENODEV;
+	}
+out:
+	*size = cached;
+	mutex_unlock(&gsp_phys_rm_lock);
+	kfree(info);
+	return ret;
+}
+
+/* Give GSP-RM the context address, as stock _kflcnPromoteContext() does. */
+static int gsp_phys_hw_nvenc_promote_locked(void __iomem *bar0,
+					    struct gsp_phys_hw_lane *hw,
+					    u32 size)
+{
+	struct gsp_phys_rmcall_promote_params *p;
+	u32 rpc = 0, status = 0;
+	int ret;
+
+	p = kzalloc(sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	p->engine_type = cpu_to_le32(GSP_PHYS_ENGINE_NVENC0);
+	p->h_client = cpu_to_le32(boot_stage.rmcall_client);
+	p->h_chan_client = cpu_to_le32(boot_stage.rmcall_client);
+	p->h_object = cpu_to_le32(hw->h_channel);
+	p->virt_address = cpu_to_le64(hw->va_flcn_ctx);
+	p->size = cpu_to_le64(size);
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				      GSP_PHYS_RMCALL_CTRL_GPU_PROMOTE_CTX,
+				      p, sizeof(*p), 24, NULL, 0, &rpc,
+				      &status, "verbatim NVENC0 PROMOTE_CTX");
+	kfree(p);
+	return ret;
 }
 
 /*
@@ -68246,13 +68358,22 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	u32 entries, ch_flags, int_flags;
 	bool notif_sys = vgsp_arch_is_blackwell(boot_stage.arch) ||
 			 (gsp_phys_rmcall_gr_notifier_sys_value() != 0);
+	u32 flcn_size = 0;
+	bool nvenc;
 	int ret;
 
 	if (!cfg || !out || cfg->lane_slot >= GSP_PHYS_HW_CE_SLOT_MAX ||
-	    cfg->va_slot >= GSP_PHYS_HW_CE_VA_SLOT_MAX ||
-	    !cfg->h_vas || cfg->ce_engine_type < GSP_PHYS_RMCALL_ENGINE_COPY0 ||
-	    cfg->ce_engine_type > (vgsp_arch_is_blackwell(boot_stage.arch) ? 18u : 13u))
+	    cfg->va_slot >= GSP_PHYS_HW_CE_VA_SLOT_MAX || !cfg->h_vas)
 		return -EINVAL;
+	nvenc = cfg->ce_engine_type == GSP_PHYS_ENGINE_NVENC0;
+	if (nvenc) {
+		if (!gsp_phys_rmcall_is_a4000() || !cfg->user_auth ||
+		    cfg->child_mask != GSP_PHYS_HW_CHILD_NVENC)
+			return -EINVAL;
+	} else if (cfg->ce_engine_type < GSP_PHYS_RMCALL_ENGINE_COPY0 ||
+		   cfg->ce_engine_type > (vgsp_arch_is_blackwell(boot_stage.arch) ? 18u : 13u)) {
+		return -EINVAL;
+	}
 	if (!gsp_phys_hw_verbatim_ready())
 		return -EAGAIN;
 
@@ -68291,6 +68412,18 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		}
 		if (ret)
 			goto err_chunks;
+	}
+	if (nvenc) {
+		ret = gsp_phys_hw_nvenc_ctx_size(&flcn_size);
+		if (ret)
+			goto err_chunks;
+		ret = gsp_phys_hw_pages_alloc(&out->flcn_ctx,
+				DIV_ROUND_UP(flcn_size, GSP_PHYS_PAGE_SIZE));
+		if (ret)
+			goto err_chunks;
+		out->flcn_ctx_pages = DIV_ROUND_UP(flcn_size,
+						   GSP_PHYS_PAGE_SIZE);
+		out->va_flcn_ctx = out->va_base + GSP_PHYS_HW_FLCN_CTX_OFF;
 	}
 
 	hb = GSP_PHYS_HW_HANDLE_CE_BASE +
@@ -68426,19 +68559,36 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		goto err_rm;
 	out->h_channel = hb + 0x0cu;
 
-	/* (6) Child CE class (0xc5b5 / 0xc7b5 / 0xcab5) matching guest engineType. */
-	ce_p.version = cpu_to_le32(1u);
-	ce_p.engine_type = cpu_to_le32(cfg->ce_engine_type);
+	/* (6) The guest never supplies a host handle or a raw allocation. */
 	rpc = 0;
 	status = 0;
-	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
-				    out->h_channel, hb + 0x1cu,
-				    gsp_phys_rmcall_class_ce(), &ce_p,
-				    sizeof(ce_p), false, NULL,
-				    vgsp_arch_is_blackwell(boot_stage.arch) ?
-					"verbatim CE BLACKWELL_DMA_COPY_B" :
-					"verbatim CE DMA_COPY",
-				    true, &rpc, &status);
+	if (nvenc) {
+		/* NV_MSENC_ALLOCATION_PARAMETERS, encoder instance 0. */
+		__le32 enc[3] = { cpu_to_le32(sizeof(enc)), 0, 0 };
+
+		ret = gsp_phys_hw_nvenc_promote_locked(bar0, out, flcn_size);
+		if (ret)
+			goto err_rm;
+		rpc = 0;
+		status = 0;
+		ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
+					    out->h_channel, hb + 0x1cu,
+					    GSP_PHYS_CLASS_NVENC_AMP, enc,
+					    sizeof(enc), false, NULL,
+					    "verbatim NVENC0 NVC7B7", true,
+					    &rpc, &status);
+	} else {
+		ce_p.version = cpu_to_le32(1u);
+		ce_p.engine_type = cpu_to_le32(cfg->ce_engine_type);
+		ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
+					    out->h_channel, hb + 0x1cu,
+					    gsp_phys_rmcall_class_ce(), &ce_p,
+					    sizeof(ce_p), false, NULL,
+					    vgsp_arch_is_blackwell(boot_stage.arch) ?
+						"verbatim CE BLACKWELL_DMA_COPY_B" :
+						"verbatim CE DMA_COPY",
+					    true, &rpc, &status);
+	}
 	if (ret)
 		goto err_rm;
 	out->h_obj_ce = hb + 0x1cu;
@@ -68579,10 +68729,8 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				      "verbatim CE GET_WORK_SUBMIT_TOKEN");
 	if (ret && token && !gsp_phys_rmcall_is_a4000())
 		ret = 0;
-	if (!ret && gsp_phys_rmcall_is_a4000() &&
-	    cfg->ce_engine_type >= GSP_PHYS_RMCALL_ENGINE_COPY0 &&
-	    cfg->ce_engine_type <= GSP_PHYS_RMCALL_ENGINE_COPY0 + 4)
-		ret = gsp_phys_a4000_ce_token(bar0, cfg->ce_engine_type, &token);
+	if (!ret && gsp_phys_rmcall_is_a4000())
+		ret = gsp_phys_a4000_token(bar0, cfg->ce_engine_type, &token);
 	if (!ret && !token)
 		ret = -EIO;
 	if (ret)

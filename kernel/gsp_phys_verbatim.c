@@ -68,6 +68,11 @@ module_param_named(gsp_phys_verbatim_gl, gsp_phys_verbatim_gl, uint, 0644);
 MODULE_PARM_DESC(gsp_phys_verbatim_gl,
 	"M0.1: enable verbatim replay of qualifying guest GR0 channels on USER host lanes (0 = off [default], 1 = TSG-parented 3D clients, 2 = also Device-parented GR0)");
 
+static bool gsp_phys_verbatim_nvenc;
+module_param_named(gsp_phys_verbatim_nvenc, gsp_phys_verbatim_nvenc, bool, 0444);
+MODULE_PARM_DESC(gsp_phys_verbatim_nvenc,
+	"Experimental RTX A4000 Linux NVENC0 user channels (default off)");
+
 uint gsp_phys_verbatim_ce = 1u;
 module_param_named(gsp_phys_verbatim_ce, gsp_phys_verbatim_ce, uint, 0644);
 MODULE_PARM_DESC(gsp_phys_verbatim_ce,
@@ -5300,6 +5305,24 @@ static bool verbatim_vas_has_gr_lane_locked(struct nv_vgpu_device *vgpu,
 	return false;
 }
 
+static bool verbatim_nvenc_allowed(const struct nv_vgpu_device *vgpu)
+{
+	return gsp_phys_verbatim_nvenc && vgpu && !vgpu->is_wddm_guest &&
+	       vgpu->arch == VGSP_ARCH_GA102 && vgpu->pdev &&
+	       vgpu->pdev->device == VGSP_PCI_DEVICE_GA104_RTXA4000;
+}
+
+/* NV_MSENC_ALLOCATION_PARAMETERS is optional. Only NVENC0 exists here. */
+static bool verbatim_nvenc_params_valid(const void *params, u32 size)
+{
+	const u8 *p = params;
+
+	if (!size)
+		return true;
+	return p && size == 12 && get_unaligned_le32(p) == size &&
+	       get_unaligned_le32(p + 8) == 0;
+}
+
 static bool verbatim_promote_ce_cand_locked(struct gsp_verbatim_cand *cand)
 {
 	struct gsp_verbatim_lane *lane = NULL;
@@ -5310,9 +5333,15 @@ static bool verbatim_promote_ce_cand_locked(struct gsp_verbatim_cand *cand)
 
 	ce_eng = cand->ce_engine_type ? cand->ce_engine_type :
 					cand->raw_engine_type;
-	if (ce_eng < 9u ||
-	    ce_eng > (cand->vgpu && vgsp_arch_is_blackwell(cand->vgpu->arch) ? 18u : 13u))
+	if (ce_eng == GSP_PHYS_ENGINE_NVENC0) {
+		if (!verbatim_nvenc_allowed(cand->vgpu) ||
+		    cand->raw_engine_type != ce_eng ||
+		    cand->child_mask != GSP_PHYS_HW_CHILD_NVENC)
+			return false;
+	} else if (ce_eng < 9u ||
+		   ce_eng > (cand->vgpu && vgsp_arch_is_blackwell(cand->vgpu->arch) ? 18u : 13u)) {
 		return false;
+	}
 
 	for (i = GSP_VERBATIM_MAX_GR_LANES; i < GSP_VERBATIM_MAX_LANES; i++) {
 		if (verbatim_lanes[i].state == VERBATIM_LANE_FREE) {
@@ -5353,7 +5382,8 @@ static bool verbatim_promote_ce_cand_locked(struct gsp_verbatim_cand *cand)
 	 * (normally only 0xc5b5) plus the CE class itself. The lane build's
 	 * gsp_phys_verb_ce_objs knob decides whether the extras are allocated.
 	 */
-	lane->child_mask = cand->child_mask | GSP_PHYS_HW_CHILD_CE;
+	lane->child_mask = ce_eng == GSP_PHYS_ENGINE_NVENC0 ?
+		GSP_PHYS_HW_CHILD_NVENC : cand->child_mask | GSP_PHYS_HW_CHILD_CE;
 	lane->ce_engine_type = ce_eng;
 	lane->guest_gpfifo_va = cand->gpfifo_va;
 	lane->guest_gpfifo_entries = cand->gpfifo_entries;
@@ -5562,6 +5592,11 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 			(desc->raw_engine_type >= 12u &&
 			 desc->raw_engine_type <= 13u &&
 			 desc->gpfifo_entries >= 16384u))));
+	/* NVENC shares the async slot pool, never the copy engine object. */
+	if (ce_mode && desc->h_vaspace && verbatim_nvenc_allowed(desc->vgpu) &&
+	    desc->ch_class == GSP_VERBATIM_CLASS_CH_AMPERE &&
+	    desc->raw_engine_type == GSP_PHYS_ENGINE_NVENC0)
+		is_ce_cand = true;
 	if (!is_gr_cand && !is_ce_cand)
 		return;
 
@@ -5638,6 +5673,8 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 			 * A device default VAS has no GR0 lane to wait for, and
 			 * its clients may never allocate an engine object.
 			 */
+			if (desc->raw_engine_type == GSP_PHYS_ENGINE_NVENC0)
+				c->child_mask = GSP_PHYS_HW_CHILD_NVENC;
 			c->ce_ready = true;
 			direct_promoted = verbatim_promote_ce_cand_locked(c);
 		}
@@ -5660,6 +5697,8 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 static u32 verbatim_child_bit(u32 class_id)
 {
 	switch (class_id) {
+	case GSP_PHYS_CLASS_NVENC_AMP:
+		return GSP_PHYS_HW_CHILD_NVENC;
 	case GSP_VERBATIM_CLASS_2D:
 		return GSP_PHYS_HW_CHILD_2D;
 	case GSP_VERBATIM_CLASS_CE:
@@ -5699,6 +5738,11 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 	if (!mode || !vgpu || !h_parent || !bit)
 		return false;
 
+	if (bit == GSP_PHYS_HW_CHILD_NVENC &&
+	    (!verbatim_nvenc_allowed(vgpu) ||
+	     !verbatim_nvenc_params_valid(params, params_size)))
+		return false;
+
 	if (verbatim_is_ce_class(class_id) && params && params_size >= 8u)
 		ce_eng = get_unaligned_le32((const u8 *)params + 4);
 
@@ -5707,6 +5751,9 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 	/* Already promoted lane? Record late child classes and GR3D handle. */
 	lane = verbatim_lane_find_locked(vgpu, h_client, h_parent);
 	if (lane) {
+		if ((lane->raw_engine_type == GSP_PHYS_ENGINE_NVENC0) !=
+		    (bit == GSP_PHYS_HW_CHILD_NVENC))
+			goto out_unlock;
 		lane->child_mask |= bit;
 		if (verbatim_is_gr3d_class(class_id) && h_object)
 			lane->h_gr3d = h_object;
@@ -5721,6 +5768,17 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 	cand = verbatim_cand_find_locked(vgpu, h_client, h_parent);
 	if (!cand)
 		goto out_unlock;
+
+	if ((cand->raw_engine_type == GSP_PHYS_ENGINE_NVENC0) !=
+	    (bit == GSP_PHYS_HW_CHILD_NVENC))
+		goto out_unlock;
+	if (bit == GSP_PHYS_HW_CHILD_NVENC) {
+		cand->child_mask = bit;
+		cand->ce_ready = true;
+		if (verbatim_vas_has_gr_lane_locked(vgpu, h_client, cand->h_vaspace))
+			promoted = verbatim_promote_ce_cand_locked(cand);
+		goto out_unlock;
+	}
 
 	cand->child_mask |= bit;
 	if (cand->is_ce && ce_eng >= 9u && ce_eng <= max_ce_eng)
