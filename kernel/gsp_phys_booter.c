@@ -68708,7 +68708,7 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				      &token, sizeof(token), 28, &token,
 				      sizeof(token), &rpc, &status,
 				      "verbatim CE GET_WORK_SUBMIT_TOKEN");
-	if (ret && token)
+	if (ret && token && !gsp_phys_rmcall_is_a4000())
 		ret = 0;
 	if (!ret && gsp_phys_rmcall_is_a4000() &&
 	    cfg->ce_engine_type >= GSP_PHYS_RMCALL_ENGINE_COPY0 &&
