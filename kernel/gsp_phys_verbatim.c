@@ -8802,7 +8802,9 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			if (lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
 			    gsp_phys_gddr6_enabled())
 				verbatim_fb_ensure_sysmem_locked(
-					vgpu, lane->guest_userd_pa, PAGE_SIZE,
+					vgpu, lane->guest_userd_pa,
+					nv_vgpu_is_a4000_linux(vgpu) ?
+					GSP_VERBATIM_USERD_SIZE : PAGE_SIZE,
 					GDDR6_BLK_PT_PIN, 0, NULL);
 			/*
 			 * The RM cleared the USERD in system memory, and the
