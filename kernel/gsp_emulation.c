@@ -342,6 +342,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			all_pdb = !!(val & (1U << 1));
 
 			vgsp_host_sync_bar2_to_fb(ctx->vgpu);
+			vgsp_host_sync_disp_inst_mem(ctx->vgpu);
 			nv_vgpu_bar1_on_mmu_invalidate(ctx->vgpu, pdb_gpa,
 						       pdb_sys, all_pdb, val);
 			if (gsp_phys_verbatim_active()) {
@@ -1117,6 +1118,13 @@ static int gsp_emu_thread_fn(void *data)
 
 		/* Drive the guest's physical GSP boot to completion */
 		gsp_emu_poll_boot(ctx);
+
+		/* Forward physical NV_PDISP VBlank/AWAKEN IRQs & sync disp inst_mem */
+		if (vgsp_is_host_client(ctx->vgpu)) {
+			vgsp_host_poll_vblank(ctx->vgpu);
+			if (ctx->poll_count == 0)
+				vgsp_host_sync_disp_inst_mem(ctx->vgpu);
+		}
 
 		/* GSP-RM msgq emulation (physical path: sysmem cmd/status queues) */
 		bool rm_handled = gsp_rm_emu_poll(ctx);

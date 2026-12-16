@@ -809,6 +809,7 @@ bool nv_vgpu_bar1_resolve_vidmem_atomic(struct nv_vgpu_device *vgpu,
 
 	if (base_pa + size > fb_sz)
 		return false;
+	gsp_phys_verbatim_fb_pin_bar1_atomic(vgpu, base_pa, size);
 	*fb_pa_out = base_pa;
 	return true;
 }
@@ -826,8 +827,12 @@ bool nv_vgpu_bar1_resolve_page_atomic(struct nv_vgpu_device *vgpu,
 	fb_sz = nv_vgpu_fb_emul_size(vgpu);
 	if (!READ_ONCE(vgpu->bar1_pd2_valid)) {
 		if (bar1_off + PAGE_SIZE <= fb_sz) {
+			u64 pa = bar1_off & PAGE_MASK;
+
+			gsp_phys_verbatim_fb_pin_bar1_atomic(vgpu, pa,
+							     PAGE_SIZE);
 			*pfn_out = vmalloc_to_pfn((u8 *)vgpu->bars[1].vaddr +
-						  (bar1_off & PAGE_MASK));
+						  pa);
 			return true;
 		}
 		if (vgpu->bar1_sparse_page)
@@ -841,6 +846,7 @@ bool nv_vgpu_bar1_resolve_page_atomic(struct nv_vgpu_device *vgpu,
 
 	if (tr.kind == BAR1_TGT_VIDMEM &&
 	    tr.pa + PAGE_SIZE >= tr.pa && tr.pa + PAGE_SIZE <= fb_sz) {
+		gsp_phys_verbatim_fb_pin_bar1_atomic(vgpu, tr.pa, PAGE_SIZE);
 		*pfn_out = vmalloc_to_pfn((u8 *)vgpu->bars[1].vaddr + tr.pa);
 		return true;
 	}

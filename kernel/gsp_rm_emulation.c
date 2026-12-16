@@ -4414,6 +4414,24 @@ static void gsp_rm_handle_bus_get_info_v2(struct gsp_emu_context *ctx,
 #define GSPRM_COPY_PDES_LEVEL_SIZE	24
 #define GSPRM_COPY_PDES_MAX_LEVELS	6
 
+/*
+ * Namespace per-client VAS handles that multiple RM clients allocate with the
+ * same numeric handle: R620+ creates two separate kernel CeUtils clients
+ * (PMA objScrubber + kmemmgr pCeUtils) that both use hVas=0xb (0xc on
+ * R570/R580), and Windows WDDM creates per-process VASes at 0xff000850.
+ * XORing with h_client keeps every client's PDB isolated in svc.vas[].
+ */
+static inline u32 gsp_rm_vas_key(struct nv_vgpu_device *vgpu, u32 h_client,
+				 u32 h_object)
+{
+	if (h_client && (h_object == 0xbu || h_object == 0xcu))
+		return h_client ^ h_object;
+	if (vgpu && vgpu->is_wddm_guest && h_client && h_object &&
+	    h_object != 0xff000870u)
+		return h_client ^ h_object;
+	return h_object;
+}
+
 static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 					   u32 h_client, u32 h_object,
 					   const u8 *params, u32 params_size)
@@ -4546,9 +4564,8 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 				ctx->vgpu->is_wddm_guest = true;
 			memset(&vdesc, 0, sizeof(vdesc));
 			vdesc.vgpu = ctx->vgpu;
-			vdesc.h_vaspace = (ctx->vgpu->is_wddm_guest &&
-					   h_object != 0xff000870u) ?
-				(h_client ^ h_object) : h_object;
+			vdesc.h_vaspace = gsp_rm_vas_key(ctx->vgpu, h_client,
+							 h_object);
 			vdesc.pdb = rm->pt.levels[0].phys;
 			vdesc.num_entries = (u32)(rm->pt.levels[0].size / 8);
 			vdesc.b_vidmem = vidmem;
@@ -5310,6 +5327,22 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 		if (desc.h_vaspace == 0xff000850u ||
 		    (!desc.h_vaspace && h_client))
 			desc.h_vaspace = h_client ^ 0xff000850u;
+	} else if (!desc.h_vaspace && h_client) {
+		/*
+		 * Kernel CeUtils channels (hObject=0x2) pass hVASpace=0 to
+		 * attach to their client's own 0xb (R620+) or 0xc (R570/R580)
+		 * VAS; bind the per-client keyed handle so PMA objScrubber and
+		 * kmemmgr pCeUtils never walk each other's PDB.
+		 */
+		if (gsp_sema_service_vaspace_known_vgpu(ctx->vgpu,
+							h_client ^ 0xbu))
+			desc.h_vaspace = h_client ^ 0xbu;
+		else if (gsp_sema_service_vaspace_known_vgpu(ctx->vgpu,
+							     h_client ^ 0xcu))
+			desc.h_vaspace = h_client ^ 0xcu;
+	} else if (h_client &&
+		   (desc.h_vaspace == 0xbu || desc.h_vaspace == 0xcu)) {
+		desc.h_vaspace = h_client ^ desc.h_vaspace;
 	}
 	memcpy(&desc.cid, params + GSPRM_CHAN_CID + sh, 4);
 	memcpy(&desc.instance_pa, params + GSPRM_CHAN_INSTANCE_MEM + sh, 8);
@@ -9153,9 +9186,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			memcpy(&hvas, pp + 16, 4);
 			if (!hvas && ctx->vgpu && ctx->vgpu->is_wddm_guest)
 				hvas = 0xff000850u;
-			vas_key = (ctx->vgpu && ctx->vgpu->is_wddm_guest &&
-				   req.hClient && hvas && hvas != 0xff000870u) ?
-				(req.hClient ^ hvas) : hvas;
+			vas_key = gsp_rm_vas_key(ctx->vgpu, req.hClient, hvas);
 			vidmem = (fl & 0x3u) == 0;
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm: DMA_SET_PAGE_DIRECTORY hc=0x%x hVas=0x%x key=0x%x pdb=0x%llx entries=%u flags=0x%x (%s)",
@@ -9189,13 +9220,11 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			memcpy(&hvas, pp + 0, 4);
 			if (!hvas && ctx->vgpu && ctx->vgpu->is_wddm_guest)
 				hvas = 0xff000850u;
-			vas_key = (ctx->vgpu && ctx->vgpu->is_wddm_guest &&
-				   req.hClient && hvas && hvas != 0xff000870u) ?
-				(req.hClient ^ hvas) : hvas;
+			vas_key = gsp_rm_vas_key(ctx->vgpu, req.hClient, hvas);
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm: DMA_UNSET_PAGE_DIRECTORY hc=0x%x hVas=0x%x key=0x%x",
 				     req.hClient, hvas, vas_key);
-			if (vas_key && vas_key != 0xcu && vas_key != 0xbu &&
+			if (vas_key && hvas != 0xcu && hvas != 0xbu &&
 			    vas_key != 0xff000870u &&
 			    !(ctx->vgpu && ctx->vgpu->is_wddm_guest)) {
 				gsp_sema_service_vaspace_del(ctx->vgpu, vas_key);
@@ -10234,12 +10263,10 @@ static void gsp_rm_handle_dup_object(struct gsp_emu_context *ctx,
 	 * Non-VAS dups simply return false and stay a pure handle echo.
 	 */
 	{
-		u32 dst_vas_key = (ctx->vgpu && ctx->vgpu->is_wddm_guest &&
-				   hDstClient && hDstObject != 0xff000870u) ?
-			(hDstClient ^ hDstObject) : hDstObject;
-		u32 src_vas_key = (ctx->vgpu && ctx->vgpu->is_wddm_guest &&
-				   hSrcClient && hSrcObject != 0xff000870u) ?
-			(hSrcClient ^ hSrcObject) : hSrcObject;
+		u32 dst_vas_key = gsp_rm_vas_key(ctx->vgpu, hDstClient,
+						 hDstObject);
+		u32 src_vas_key = gsp_rm_vas_key(ctx->vgpu, hSrcClient,
+						 hSrcObject);
 
 		if (gsp_sema_service_vaspace_alias(ctx->vgpu, dst_vas_key,
 						   src_vas_key))
@@ -10319,8 +10346,13 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 	 * kernel PDBs in svc.vas[] until UNSET_PAGE_DIRECTORY / guest reset
 	 * so memmgrInitCeUtils / svc_scrub_pass() resolve VAs cleanly.
 	 */
-	if (hObjOld == hRoot && ctx->vgpu && ctx->vgpu->is_wddm_guest && hRoot)
-		gsp_sema_service_vaspace_del(ctx->vgpu, hRoot ^ 0xff000850u);
+	if (hObjOld == hRoot && ctx->vgpu && hRoot) {
+		if (ctx->vgpu->is_wddm_guest)
+			gsp_sema_service_vaspace_del(ctx->vgpu,
+						     hRoot ^ 0xff000850u);
+		gsp_sema_service_vaspace_del(ctx->vgpu, hRoot ^ 0xbu);
+		gsp_sema_service_vaspace_del(ctx->vgpu, hRoot ^ 0xcu);
+	}
 	if (hObjOld != hRoot &&
 	    !(hObjOld == 0xcu || hObjOld == 0xbu || hObjOld == 0xff000870u ||
 	      (ctx->vgpu && ctx->vgpu->is_gb10b && hObjOld == 0xcaf00000u)))
@@ -10487,9 +10519,7 @@ static void gsp_rm_handle_set_page_directory(struct gsp_emu_context *ctx,
 		     length);
 
 	if (phys && num_entries) {
-		u32 vas_key = (ctx->vgpu && ctx->vgpu->is_wddm_guest &&
-			       h_client && h_vas != 0xff000870u) ?
-			(h_client ^ h_vas) : h_vas;
+		u32 vas_key = gsp_rm_vas_key(ctx->vgpu, h_client, h_vas);
 
 		memset(&desc, 0, sizeof(desc));
 		desc.vgpu = ctx->vgpu;
@@ -10561,14 +10591,12 @@ static void gsp_rm_handle_unset_page_directory(struct gsp_emu_context *ctx,
 		memcpy(&h_vas, p, 4);
 	}
 
-	vas_key = (ctx->vgpu && ctx->vgpu->is_wddm_guest &&
-		   h_client && h_vas && h_vas != 0xff000870u) ?
-		(h_client ^ h_vas) : h_vas;
+	vas_key = gsp_rm_vas_key(ctx->vgpu, h_client, h_vas);
 
 	nv_vgpu_info(ctx->vgpu,
 		     "vgsp-rm: UNSET_PAGE_DIRECTORY hClient=0x%x hVASpace=0x%x key=0x%x len=%u",
 		     h_client, h_vas, vas_key, length);
-	if (vas_key && vas_key != 0xcu && vas_key != 0xbu &&
+	if (vas_key && h_vas != 0xcu && h_vas != 0xbu &&
 	    vas_key != 0xff000870u) {
 		gsp_sema_service_vaspace_del(ctx->vgpu, vas_key);
 		gsp_phys_verbatim_vas_unset(ctx->vgpu, h_client, vas_key);

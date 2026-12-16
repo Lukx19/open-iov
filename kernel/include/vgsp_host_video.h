@@ -50,6 +50,9 @@ void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu);
 /* Poll physical NV_PDISP channel GET/notifiers and post WRITE_AWAKEN events. */
 void vgsp_host_poll_disp_events(struct nv_vgpu_device *vgpu);
 
+/* Poll physical NV_PDISP RM VBlank/AWAKEN status and raise MC_ENGINE_IDX_DISP. */
+void vgsp_host_poll_vblank(struct nv_vgpu_device *vgpu);
+
 /* True when h_object is a host-client physical display channel handle. */
 bool vgsp_host_disp_owns_object(struct nv_vgpu_device *vgpu, u32 h_object);
 
@@ -153,6 +156,11 @@ static inline void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu)
 }
 
 static inline void vgsp_host_poll_disp_events(struct nv_vgpu_device *vgpu)
+{
+	(void)vgpu;
+}
+
+static inline void vgsp_host_poll_vblank(struct nv_vgpu_device *vgpu)
 {
 	(void)vgpu;
 }

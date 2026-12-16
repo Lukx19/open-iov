@@ -159,6 +159,8 @@ struct sema_vaspace_desc {
 
 void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc);
 void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace);
+bool gsp_sema_service_vaspace_known_vgpu(struct nv_vgpu_device *vgpu,
+					 u32 h_vaspace);
 /*
  * eng23 (CONT.483): RM-record 3D-class attachment. The X lane carries its
  * C597 SET_OBJECT inline in the init push, but the direct-GL client's

@@ -1478,6 +1478,8 @@ struct svc_scrub {
 	struct nv_vgpu_device *vgpu;	/* owning mdev (NULL = free slot) */
 	bool	registered;	/* PA came from the guest scanner (vmap) */
 	bool	userd_ok;	/* a 4096-entry channel was registered */
+	u32	h_client;	/* owning RM client handle (R620 has 2 CeUtils) */
+	u32	h_vaspace;	/* keyed VAS handle for this scrubber client */
 	u32	h_object;	/* handle of the registered scrubber channel */
 	u64	userd_pa;
 	u32	userd_as;
@@ -1605,11 +1607,14 @@ static u32 svc_scrub_fin_next(struct svc_scrub *s, u32 cur)
 }
 
 /*
- * First record of this guest for the CeUtils stash path: prefer the record
- * that already owns a stashed 4096-entry channel, else a non-registered
- * slot, so a scanner registration is never clobbered by the stash.
+ * Per-client CeUtils stash slot lookup: R620+ creates two separate internal
+ * CeUtils clients (PMA objScrubber and kmemmgr pCeUtils) that both allocate a
+ * 4096-entry channel with hObject=0x2 and gpfifo=0x120064000. Matching by
+ * (vgpu, h_client) keeps both records independent instead of letting the
+ * second client clobber the PMA scrubber's USERD/VAS geometry.
  */
-static struct svc_scrub *svc_scrub_get(struct nv_vgpu_device *vgpu, bool create)
+static struct svc_scrub *svc_scrub_get(struct nv_vgpu_device *vgpu,
+				       u32 h_client, bool create)
 {
 	struct svc_scrub *s = NULL;
 	struct svc_scrub *any = NULL;
@@ -1620,9 +1625,11 @@ static struct svc_scrub *svc_scrub_get(struct nv_vgpu_device *vgpu, bool create)
 	for (i = 0; i < SVC_MAX_GUESTS * SVC_SCRUB_RECS; i++) {
 		if (svc_scrubs[i].vgpu != vgpu)
 			continue;
-		if (svc_scrubs[i].userd_ok)
+		if (svc_scrubs[i].userd_ok &&
+		    (!h_client || !svc_scrubs[i].h_client ||
+		     svc_scrubs[i].h_client == h_client))
 			return &svc_scrubs[i];
-		if (!svc_scrubs[i].registered && !any)
+		if (!svc_scrubs[i].registered && !svc_scrubs[i].userd_ok && !any)
 			any = &svc_scrubs[i];
 	}
 	if (any)
@@ -2729,8 +2736,8 @@ static int svc_write_ap(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 static u64 *svc_scrub_ring_snap[SVC_MAX_GUESTS * SVC_SCRUB_RECS];
 
 /* Defined with the stash geometry resolver below; reused for the GPFIFO VA. */
-static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u64 va,
-				 u64 *pa, int *ap, u32 *hvas);
+static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u32 pref_hvas,
+				 u64 va, u64 *pa, int *ap, u32 *hvas);
 
 static inline bool svc_scrub_push_lo(u32 lo)
 {
@@ -2781,7 +2788,8 @@ static bool svc_scrub_ring_page(struct nv_vgpu_device *vgpu,
 
 	if (!s->gpfifo_va)
 		return false;
-	if (!svc_scrub_resolve_va(vgpu, s->gpfifo_va, &wpa, &wap, &hv) || !wpa)
+	if (!svc_scrub_resolve_va(vgpu, s->h_vaspace, s->gpfifo_va, &wpa, &wap,
+				  &hv) || !wpa)
 		return false;
 	if (svc_ap_of(wap) != SVC_APERTURE_SYS)
 		return false;
@@ -3103,6 +3111,26 @@ static bool svc_vaspace_known(u32 h_vaspace)
 	spin_lock_irqsave(&svc.vas_lock, flags);
 	for (i = 0; i < SVC_MAX_VASPACES; i++)
 		if (svc.vas[i].valid && svc.vas[i].h_vaspace == h_vaspace) {
+			found = true;
+			break;
+		}
+	spin_unlock_irqrestore(&svc.vas_lock, flags);
+	return found;
+}
+
+bool gsp_sema_service_vaspace_known_vgpu(struct nv_vgpu_device *vgpu,
+					 u32 h_vaspace)
+{
+	unsigned long flags;
+	bool found = false;
+	int i;
+
+	if (!h_vaspace)
+		return false;
+	spin_lock_irqsave(&svc.vas_lock, flags);
+	for (i = 0; i < SVC_MAX_VASPACES; i++)
+		if (svc.vas[i].valid && svc.vas[i].h_vaspace == h_vaspace &&
+		    svc_vgpu_match(svc.vas[i].vgpu, vgpu)) {
 			found = true;
 			break;
 		}
@@ -3877,13 +3905,16 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		if (!(desc->vgpu && desc->vgpu->is_wddm_guest) &&
 		    desc->gpfifo_entries == 4096 && desc->gpfifo_va &&
 		    desc->userd_pa) {
-			struct svc_scrub *s = svc_scrub_get(desc->vgpu, true);
+			struct svc_scrub *s = svc_scrub_get(desc->vgpu,
+							    desc->h_client,
+							    true);
 
 			if (!s)
 				goto scrub_done;	/* table full: max guests */
-			pr_info("sema-svc: scrub stash bind vgpu=%p slot=%d h=0x%x entries=%u\n",
+			pr_info("sema-svc: scrub stash bind vgpu=%p slot=%d hc=0x%x h=0x%x vas=0x%x entries=%u\n",
 				(void *)desc->vgpu, (int)(s - svc_scrubs),
-				desc->h_object, desc->gpfifo_entries);
+				desc->h_client, desc->h_object,
+				desc->h_vaspace, desc->gpfifo_entries);
 			/*
 			 * Re-seed the counting on a fresh scrubber object or a
 			 * new client session (m176: the counter/submitted state
@@ -3893,6 +3924,8 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 			 */
 			if (!s->userd_ok ||
 			    s->session_gen != svc_sess_gen ||
+			    s->h_client != desc->h_client ||
+			    s->h_vaspace != desc->h_vaspace ||
 			    s->h_object != desc->h_object ||
 			    s->gpfifo_va != desc->gpfifo_va) {
 				s->seeded = false;
@@ -3908,6 +3941,8 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 			}
 			s->session_gen = svc_sess_gen;
 			s->userd_ok = true;
+			s->h_client = desc->h_client;
+			s->h_vaspace = desc->h_vaspace;
 			s->h_object = desc->h_object;
 			s->userd_pa = desc->userd_pa;
 			s->userd_as = desc->userd_as ? desc->userd_as
@@ -21949,6 +21984,7 @@ src_page_done:
 static u32 svc_channel_owner_vas(struct nv_vgpu_device *vgpu, u32 h_object)
 {
 	unsigned long flags;
+	u32 cur_vas = READ_ONCE(svc_cur_vas);
 	u32 i, group, vas = 0;
 
 	if (!h_object)
@@ -21956,12 +21992,15 @@ static u32 svc_channel_owner_vas(struct nv_vgpu_device *vgpu, u32 h_object)
 	spin_lock_irqsave(&svc.chan_lock, flags);
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
 		if (!svc.chan[i].valid || svc.chan[i].vgpu != vgpu ||
-		    svc.chan[i].h_object != h_object)
+		    svc.chan[i].h_object != h_object ||
+		    !svc.chan[i].h_vaspace)
 			continue;
-		if (svc.chan[i].h_vaspace) {
-			vas = svc.chan[i].h_vaspace;
+		if (cur_vas && svc.chan[i].h_vaspace == cur_vas) {
+			vas = cur_vas;
 			break;
 		}
+		if (!vas)
+			vas = svc.chan[i].h_vaspace;
 	}
 	if (!vas) {
 		group = h_object & ~0xffu;
@@ -24983,7 +25022,10 @@ static bool svc_rel_apply_906f(struct nv_vgpu_device *vgpu,
 				(op == HOST_SEM_OP_REDUCTION) ? 1u : 0u);
 		return false;
 	}
-	if (payload > cur) {
+	if (payload > cur ||
+	    (ch && ch->gpfifo_entries == 4096 && ch->gpfifo_va &&
+	     va == ch->gpfifo_va + (u64)ch->gpfifo_entries * 8ULL &&
+	     op != HOST_SEM_OP_REDUCTION && payload != cur)) {
 		svc.pushes_pending++;
 		cur = (op == HOST_SEM_OP_REDUCTION) ? cur + payload : payload;
 		if (!svc_sem_write(vgpu, ch->h_object, va, cur)) {
@@ -25000,6 +25042,10 @@ static bool svc_rel_apply_reportsem(struct nv_vgpu_device *vgpu,
 				    u32 payload)
 {
 	u32 cur = 0;
+	bool ceutils_hsem = ch && ch->gpfifo_entries == 4096 &&
+			    ch->gpfifo_va &&
+			    va == ch->gpfifo_va +
+				  (u64)ch->gpfifo_entries * 8ULL;
 
 	if (ch->h_object && svc_counter_va(va)) {
 		svc_counter_learn(vgpu, ch->h_object, va);
@@ -25011,7 +25057,7 @@ static bool svc_rel_apply_reportsem(struct nv_vgpu_device *vgpu,
 		svc_pending_add(va, payload, 0);
 		return false;
 	}
-	if (payload <= cur)
+	if (payload <= cur && !(ceutils_hsem && payload != cur))
 		return false;
 	svc.pushes_pending++;
 	if (!svc_sem_write(vgpu, ch->h_object, va, payload)) {
@@ -72501,8 +72547,8 @@ int gsp_sema_service_scrubbuf_add(u64 fin_pa, u64 hsem_pa)
  * walk success (newest VAS first) therefore picked a vidmem page and the
  * authored finish word never reached the guest. Returns true on a RAM hit.
  */
-static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u64 va,
-				 u64 *pa, int *ap, u32 *hvas)
+static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u32 pref_hvas,
+				 u64 va, u64 *pa, int *ap, u32 *hvas)
 {
 	struct svc_vaspace local[SVC_LOCAL_VASPACES];
 	unsigned long flags;
@@ -72532,7 +72578,14 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u64 va,
 			continue;
 		if (svc_ap_of(wap) != SVC_APERTURE_SYS)
 			continue;
-		if (local[i].h_vaspace == 0xc || local[i].h_vaspace == 0xb) {
+		if (pref_hvas && local[i].h_vaspace == pref_hvas) {
+			*pa = wpa;
+			*ap = wap;
+			*hvas = local[i].h_vaspace;
+			return true;
+		}
+		if (!pref_hvas &&
+		    (local[i].h_vaspace == 0xc || local[i].h_vaspace == 0xb)) {
 			*pa = wpa;
 			*ap = wap;
 			*hvas = local[i].h_vaspace;
@@ -72699,7 +72752,8 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		 * froze the status-queue consumer (the pump's event posts then
 		 * blocked for 200 ms each, starving this very pass).
 		 */
-		if (svc_scrub_resolve_va(vgpu, hva, &pa, &ap, &hv) && pa) {
+		if (svc_scrub_resolve_va(vgpu, s->h_vaspace, hva, &pa, &ap,
+					 &hv) && pa) {
 			/*
 			 * CONT.409: a scanner-registered PA is the page the
 			 * guest RM actually polls; never replace it with a
