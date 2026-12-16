@@ -764,6 +764,8 @@ static int nv_vgpu_mdev_create(struct mdev_device *mdev)
 	vgpu->phys_backend_ref = false;
 	vgpu->nonstall_vec_gr0 = U32_MAX;
 	vgpu->nonstall_vec_ce_any = U32_MAX;
+	vgpu->nonstall_vec_nvenc0 = U32_MAX;
+	vgpu->nonstall_vec_nvdec0 = U32_MAX;
 	{
 		unsigned int ci;
 
