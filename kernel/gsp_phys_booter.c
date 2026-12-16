@@ -11909,11 +11909,23 @@ static inline u32 gsp_phys_rmcall_pdb_num_entries(void)
 	       GSP_PHYS_RMCALL_PDB_NUM_ENTRIES;
 }
 
+static bool gsp_phys_rmcall_is_a4000(void)
+{
+	return boot_stage.arch == VGSP_ARCH_GA102 && boot_stage.pdev &&
+	       boot_stage.pdev->device == VGSP_PCI_DEVICE_GA104_RTXA4000;
+}
+
+/*
+ * The A4000's host ladder shares dma_alloc_coherent pages with the CPU.
+ * With direct DMA, use SYS_COH throughout the walk, including the probe
+ * pushbuffer and the CPU-polled semaphore. Keep VOL set for those pages,
+ * as in the verbatim host mirror.
+ */
 static inline u32 gsp_phys_rmcall_pdb_aperture_flag(void)
 {
-	/* GB20B is 0FB coherent unified sysmem (NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_FLAGS_APERTURE_SYSMEM_COH = BIT(0)). */
-	return boot_stage.is_gb10b ? BIT(0) :
-		GSP_PHYS_RMCALL_PDB_FLAG_APERTURE_SYSMEM_NONCOH;
+	if (boot_stage.is_gb10b || gsp_phys_rmcall_is_a4000())
+		return BIT(0); /* NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_FLAGS_APERTURE_SYSMEM_COH */
+	return GSP_PHYS_RMCALL_PDB_FLAG_APERTURE_SYSMEM_NONCOH;
 }
 
 static int gsp_phys_rmcall_alloc_chunks(void)
@@ -13383,7 +13395,7 @@ static int gsp_phys_rmcall_pte_coh_param;
 vgsp_dbg_param_named(gsp_phys_rmcall_pte_coh, gsp_phys_rmcall_pte_coh_param,
 		   int, 0444);
 vgsp_dbg_param_desc(gsp_phys_rmcall_pte_coh,
-		 "r436: sysmem leaf-PTE aperture/VOL mode: 0=0xf (aperture3+VOL, historical), 1=0xd (aperture2+VOL, r431), 2=0x5 (aperture2, non-volatile), 3=0x7 (aperture3, non-volatile)");
+		 "r436: sysmem leaf-PTE aperture/VOL mode: 0=auto (0xd on RTX A4000, 0xf otherwise), 1=0xd (aperture2+VOL, r431), 2=0x5 (aperture2, non-volatile), 3=0x7 (aperture3, non-volatile)");
 
 static u64 gsp_phys_rmcall_sysmem_base_low(void)
 {
@@ -13395,7 +13407,7 @@ static u64 gsp_phys_rmcall_sysmem_base_low(void)
 	case 3:
 		return 0x7ull;	/* aperture 3, VOL 0 */
 	default:
-		return 0xfull;	/* aperture 3, VOL 1 (historical) */
+		return gsp_phys_rmcall_is_a4000() ? 0xdull : 0xfull;
 	}
 }
 
@@ -20393,7 +20405,9 @@ static int gsp_phys_rmcall_publish_locked(void __iomem *bar0, u64 pb_gpu_va,
 	const struct gsp_phys_rmcall_lane lane = {
 		.ring = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_GPFIFO],
 		.userd = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_USERD],
-		.pb = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_PB],
+		.pb = pb_gpu_va == GSP_PHYS_RMCALL_VA_GR_PROBE ?
+			&boot_stage.rmcall_gr_probe :
+			&boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_PB],
 		.sem = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_SEM],
 		.src = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_SRC],
 		.dst = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_DST],
@@ -21079,8 +21093,8 @@ static int gsp_phys_rmcall_gr_sem_push_locked(void __iomem *bar0)
 	userd = gsp_phys_chunk_page_va(userd_c, 0);
 
 	pr_info("vgsp-boot: rm-call: GR submitted: pb=0x%llx pbVa=0x%llx gpFifoVa=0x%llx vaSem=0x%llx vaSrc=0x%llx vaDst=0x%llx userd=sysmem (host-writable) words=%u slot=%u (was GPGet=%u GPPut=%u) e0=0x%08x e1=0x%08x token=0x%08x (runlistId=%u chId=0x%x) doorbell=0x%08x @0x%x; polling sem=0x%llx for 0x%08x (<=%u ms)\n",
-		sub.pb_dma, GSP_PHYS_RMCALL_VA_PB, GSP_PHYS_RMCALL_VA_GPFIFO,
-		GSP_PHYS_RMCALL_VA_SEM, GSP_PHYS_RMCALL_VA_SRC,
+		sub.pb_dma, ((u64)(sub.e1 & 0xffu) << 32) | (sub.e0 & ~3u),
+		GSP_PHYS_RMCALL_VA_GPFIFO, GSP_PHYS_RMCALL_VA_SEM, GSP_PHYS_RMCALL_VA_SRC,
 		GSP_PHYS_RMCALL_VA_DST, sub.words, sub.slot, sub.gpget,
 		sub.gpput, sub.e0, sub.e1, boot_stage.rmcall_token,
 		sub.runlist_id, sub.ch_id, sub.doorbell,
@@ -21101,7 +21115,7 @@ static int gsp_phys_rmcall_gr_sem_push_locked(void __iomem *bar0)
 						   GSP_PHYS_RMCALL_USERD_GPGET_OFF);
 			gpput = get_unaligned_le32((u8 *)userd + off +
 						   GSP_PHYS_RMCALL_USERD_GPPUT_OFF);
-			pr_err("vgsp-boot: rm-call: REAL GR SEM FAILED: no release within %u ms (sem=0x%08x want=0x%08x GPGet=%u GPPut=%u engine=%s); the channel did not execute the GR block (ctl=0x%x GPGet=%u GPPut=%u | alt ctl=0x%x GPGet=%u GPPut=%u)\n",
+			pr_err("vgsp-boot: rm-call: REAL GR SEM FAILED: no release within %u ms (sem=0x%08x want=0x%08x GPGet=%u GPPut=%u engine=%s); release not observed by CPU (ctl=0x%x GPGet=%u GPPut=%u | alt ctl=0x%x GPGet=%u GPPut=%u)\n",
 			       GSP_PHYS_RMCALL_TIMEOUT_MS, poll,
 			       GSP_PHYS_RMCALL_SEM_PAYLOAD, gpget, gpput,
 			       gsp_phys_rmcall_engine_name(),
@@ -64713,28 +64727,6 @@ int gsp_phys_ga102_boot_prime(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 	boot_stage.ga102_app_ver = bl.app_version;
 	gsp_phys_rmcall_reset();
 
-	/*
-	 * The sysmem flush buffer is programmed by CPU-RM
-	 * (kmemsysProgramSysmemFlushBuffer_GA100); GSP-RM only uses it. Without
-	 * this the register keeps whatever address the previous driver left
-	 * there, which is a dead IOVA, or random host memory under an identity
-	 * IOMMU domain, and L2 sysmem flushes (FECS ctxsw) fail.
-	 */
-	boot_stage.ga102_flush_va = dma_alloc_coherent(&pdev->dev,
-						       GSP_PHYS_PAGE_SIZE,
-						       &boot_stage.ga102_flush_dma,
-						       GFP_KERNEL);
-	if (!boot_stage.ga102_flush_va) {
-		ret = -ENOMEM;
-		goto err;
-	}
-	writel(((u64)boot_stage.ga102_flush_dma >> 40) & 0xffffffu,
-	       bar0 + 0x00100c40u);	/* NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI */
-	writel(lower_32_bits((u64)boot_stage.ga102_flush_dma >> 8),
-	       bar0 + 0x00100c10u);	/* NV_PFB_NISO_FLUSH_SYSMEM_ADDR */
-	pr_info("vgsp-ga102: sysmem flush buffer dma=0x%llx\n",
-		(u64)boot_stage.ga102_flush_dma);
-
 	boot_stage.ga102_booter_size = ALIGN(load_b.data_size, 256u);
 	boot_stage.ga102_booter_va = dma_alloc_coherent(&pdev->dev,
 							boot_stage.ga102_booter_size,
@@ -64832,6 +64824,46 @@ err_fw:
 	return ret;
 }
 
+/* GA100 dev_fb.h: eight implicit low bits and seven implemented high bits. */
+#define GA10X_FLUSH_SYSMEM_ADDR    0x00100c10u
+#define GA10X_FLUSH_SYSMEM_ADDR_HI 0x00100c40u
+
+static int ga10x_program_sysmem_flush(struct pci_dev *pdev, void __iomem *bar0)
+{
+	u64 addr;
+	u32 hi, lo;
+
+	/*
+	 * CPU-RM owns this address. An IOVA left by the previous driver may
+	 * no longer be mapped, especially after an IOMMU domain change.
+	 * Keep the page through falcon shutdown, even on a failed boot.
+	 */
+	if (!boot_stage.ga102_flush_va) {
+		boot_stage.ga102_flush_va = dma_alloc_coherent(&pdev->dev,
+				GSP_PHYS_PAGE_SIZE, &boot_stage.ga102_flush_dma,
+				GFP_KERNEL);
+		if (!boot_stage.ga102_flush_va)
+			return -ENOMEM;
+	}
+	addr = boot_stage.ga102_flush_dma;
+	if (!IS_ALIGNED(addr, 256) || addr >> 47) {
+		pr_err("vgsp-ga102: unrepresentable sysmem flush DMA address\n");
+		return -ERANGE;
+	}
+
+	hi = addr >> 40;
+	lo = lower_32_bits(addr >> 8);
+	writel(hi, bar0 + GA10X_FLUSH_SYSMEM_ADDR_HI);
+	writel(lo, bar0 + GA10X_FLUSH_SYSMEM_ADDR);
+	if ((readl(bar0 + GA10X_FLUSH_SYSMEM_ADDR_HI) & 0x00ffffffu) != hi ||
+	    readl(bar0 + GA10X_FLUSH_SYSMEM_ADDR) != lo) {
+		pr_err("vgsp-ga102: sysmem flush address readback failed\n");
+		return -EIO;
+	}
+	pr_info("vgsp-ga102: sysmem flush buffer verified\n");
+	return 0;
+}
+
 int gsp_phys_ga102_boot_run(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 			    void __iomem *bar0)
 {
@@ -64846,6 +64878,10 @@ int gsp_phys_ga102_boot_run(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 		pr_err("vgsp-ga102: WPR2 not up; refusing Booter Load\n");
 		return -EBUSY;
 	}
+
+	ret = ga10x_program_sysmem_flush(pdev, bar0);
+	if (ret)
+		return ret;
 
 	if (!boot_stage.preinit_submitted) {
 		ret = gsp_phys_preinit_rpcs(bar0, pdev);
