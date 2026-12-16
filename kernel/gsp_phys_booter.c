@@ -3111,6 +3111,7 @@ static struct gsp_phys_boot_stage {
 	u32 rmcall_ce_channel;		/* TURING_CHANNEL_GPFIFO_A handle */
 	u8 a4000_runlist[A4000_LANE_ENGINES];
 	bool a4000_runlist_valid;
+	u32 nvenc_ctx_size;		/* falcon context buffer, 0 = not asked yet */
 	u32 rmcall_ce_token;		/* its GET_WORK_SUBMIT_TOKEN result */
 	bool rmcall_ce_lane_valid;	/* alloc + BIND/schedules + token done */
 	bool rmcall_perf_boosted;	/* P0 boost active on physical subdevice */
@@ -4010,6 +4011,7 @@ static void gsp_phys_rmcall_reset(void)
 	boot_stage.rmcall_ce_tsg = 0;
 	boot_stage.rmcall_ce_channel = 0;
 	boot_stage.a4000_runlist_valid = false;
+	boot_stage.nvenc_ctx_size = 0;
 	boot_stage.rmcall_ce_token = 0;
 	boot_stage.rmcall_ce_lane_valid = false;
 	boot_stage.rmcall_perf_boosted = false;
@@ -56913,7 +56915,7 @@ static int gsp_phys_rmcall_ce_lane_bringup(void __iomem *bar0)
 			GSP_PHYS_RMCALL_CTRL_GET_WORK_SUBMIT_TOKEN,
 			&token, sizeof(token), 28, &token, sizeof(token),
 			&rpc_result, &status, "CE lane GET_WORK_SUBMIT_TOKEN");
-	if (ret && token != 0) {
+	if (ret && token != 0 && !gsp_phys_rmcall_is_a4000()) {
 		pr_warn("vgsp-boot: rm-call: CE lane: GET_WORK_SUBMIT_TOKEN failed (rpc_result=0x%x status=0x%x) but the echoed params carry token=0x%x; proceeding\n",
 			rpc_result, status, token);
 		ret = 0;
@@ -57097,7 +57099,7 @@ static int gsp_phys_rmcall_stage4(void __iomem *bar0)
 				      &token, sizeof(token), 28, &token,
 				      sizeof(token), &rpc_result, &status,
 				      "GET_WORK_SUBMIT_TOKEN");
-	if (ret && token != 0) {
+	if (ret && token != 0 && !gsp_phys_rmcall_is_a4000()) {
 		pr_warn("vgsp-boot: rm-call: GET_WORK_SUBMIT_TOKEN failed (rpc_result=0x%x status=0x%x) but the echoed params carry token=0x%x; the server wrote it before the notifier update, proceeding to submission\n",
 			rpc_result, status, token);
 		ret = 0;
@@ -58774,7 +58776,7 @@ static int gsp_phys_s0_lane_build_locked(void __iomem *bar0)
 				      sizeof(token), &rpc, &status,
 				      "S0 GET_WORK_SUBMIT_TOKEN");
 	gsp_phys_s0_note("S0 GET_WORK_SUBMIT_TOKEN", status, rpc, ret);
-	if (ret && token) {
+	if (ret && token && !gsp_phys_rmcall_is_a4000()) {
 		pr_warn("vgsp-s0: GET_WORK_SUBMIT_TOKEN failed but the echoed params carry token=0x%x; proceeding (ladder rule)\n",
 			token);
 		ret = 0;
@@ -67900,7 +67902,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				      &token, sizeof(token), 28, &token,
 				      sizeof(token), &rpc, &status,
 				      "verbatim GET_WORK_SUBMIT_TOKEN");
-	if (ret && token)
+	if (ret && token && !gsp_phys_rmcall_is_a4000())
 		ret = 0;
 	if (!ret && !token)
 		ret = -EIO;
@@ -68383,19 +68385,20 @@ free_table:
  */
 static int gsp_phys_hw_nvenc_ctx_size(u32 *size)
 {
-	static u32 cached;
+	u32 found = READ_ONCE(boot_stage.nvenc_ctx_size);
 	struct tu104_get_constructed_falcon_info_params *info;
 	void __iomem *bar0;
 	u32 rpc = 0, status = 0, i, n;
-	int ret;
+	int ret = 0;
 
+	if (found) {
+		*size = found;
+		return 0;
+	}
 	info = kzalloc(sizeof(*info), GFP_KERNEL);
 	if (!info)
 		return -ENOMEM;
 	mutex_lock(&gsp_phys_rm_lock);
-	ret = 0;
-	if (cached)
-		goto out;
 	bar0 = gsp_phys_gpu_bar0();
 	if (!bar0 || !gsp_phys_hw_verbatim_ready()) {
 		ret = -EAGAIN;
@@ -68421,16 +68424,17 @@ static int gsp_phys_hw_nvenc_ctx_size(u32 *size)
 			f->registerBase);
 		if (f->ctxBufferSize &&
 		    f->ctxBufferSize <= GSP_PHYS_HW_FLCN_CTX_MAX)
-			cached = f->ctxBufferSize;
+			found = f->ctxBufferSize;
 		break;
 	}
-	if (!cached) {
+	if (!found) {
 		pr_err("vgsp-verbatim: no usable NVENC0 context size in %u falcon entries\n",
 		       n);
 		ret = -ENODEV;
 	}
+	WRITE_ONCE(boot_stage.nvenc_ctx_size, found);
+	*size = found;
 out:
-	*size = cached;
 	mutex_unlock(&gsp_phys_rm_lock);
 	kfree(info);
 	return ret;
