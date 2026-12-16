@@ -299,6 +299,8 @@ static int gsp_rm_write_buf(struct gsp_emu_context *ctx, u64 off,
 	const u8 *p = buf;
 	int ret;
 
+	if (rm->stopped)
+		return -ESHUTDOWN;
 	while (len) {
 		u64 gpa = gsp_rm_off_to_gpa(rm, off);
 		size_t chunk = min_t(size_t, len, 0x1000 - (off & 0xfff));
@@ -11535,6 +11537,27 @@ void gsp_rm_emu_fini(struct gsp_emu_context *ctx)
 }
 
 /*
+ * The guest shut its GSP down: no guest memory named by the old boot may be
+ * read or written any more. A stale queue is not just noise: once the guest
+ * reuses the header page, old records with a valid signature look new again,
+ * get executed and their replies land in somebody else's pages.
+ * gsp_rm_emu_reset() releases the rest of the state.
+ */
+void gsp_rm_emu_stop(struct gsp_emu_context *ctx)
+{
+	struct gsp_rm_emu *rm = ctx ? ctx->rm_emu : NULL;
+
+	if (!rm)
+		return;
+	mutex_lock(&rm->stat_lock);
+	rm->active = false;
+	rm->stopped = true;
+	mutex_unlock(&rm->stat_lock);
+	if (ctx->vgpu)
+		gsp_sema_service_vgpu_cleanup(ctx->vgpu);
+}
+
+/*
  * Reset the GSP-RM emulation state on GSP ENGINE reset (guest driver reboots
  * the GSP on every probe/unload). The queue buffer GPAs from the previous
  * boot are stale (freed by the guest) - drop all parsed state so the next
@@ -11667,6 +11690,7 @@ static void gsp_rm_emu_start_with_gpa(struct gsp_emu_context *ctx,
 		return;
 	}
 
+	rm->stopped = false;
 	ret = gsp_rm_link_status_queue(ctx);
 	if (ret)
 		return;
