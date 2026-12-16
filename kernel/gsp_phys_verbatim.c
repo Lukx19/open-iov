@@ -309,6 +309,7 @@ enum gsp_gddr6_blk_state {
 };
 
 #define GSP_VERBATIM_USERD_GPGET_OFF	0x88u
+#define GSP_VERBATIM_USERD_SIZE		0x200u
 #define GSP_VERBATIM_USERD_GPPUT_OFF	0x8cu
 #define GSP_VERBATIM_USERD_SCAN_LIM	0x20000000ULL     /* 512 MiB */
 
@@ -581,6 +582,7 @@ struct gsp_verbatim_lane {
 	bool userd_put_advanced;
 	u32 userd_recycled_put;		/* logged GP_PUT + 1 of a cleared USERD */
 	u32 userd_get;			/* GP_GET that the guest's USERD holds */
+	bool userd_lost;		/* the guest cleared or reused the USERD */
 	unsigned long userd_last_adv_at;
 	u64 userd_latched_pokes;
 	u32 userd_relatch_count;
@@ -5925,9 +5927,11 @@ static bool verbatim_lane_userd_lost_locked(struct gsp_verbatim_lane *lane,
 	    verbatim_lane_userd_read32(lane, lane->guest_userd_pa,
 				       lane->guest_userd_as,
 				       GSP_VERBATIM_USERD_GPPUT_OFF, &put))
-		return true;
-	return get != lane->userd_get || put >= n ||
-	       (put + n - start) % n < (end + n - start) % n;
+		return true;	/* not readable now: try again later */
+	if (get != lane->userd_get || put >= n ||
+	    (put + n - start) % n < (end + n - start) % n)
+		lane->userd_lost = true;
+	return lane->userd_lost;
 }
 
 /*
@@ -5958,13 +5962,14 @@ static bool verbatim_lane_userd_recycled_locked(struct gsp_verbatim_lane *lane,
 	if (!nv_vgpu_is_a4000_linux(lane->vgpu) || !lane->batches_submitted ||
 	    !lane->guest_userd_latched || lane->inflight || lane->burst_active)
 		return false;
-	/* A failed write is retried here. */
-	if (lane->userd_get != lane->guest_get)
-		verbatim_lane_publish_get_locked(lane, lane->guest_get,
-						 lane->guest_get);
+	/* A failed write is retried here, with the range it was for. */
+	if (!lane->userd_lost && lane->userd_get != lane->guest_get)
+		verbatim_lane_publish_get_locked(lane,
+			lane->userd_get < lane->guest_gpfifo_entries ?
+			lane->userd_get : 0, lane->guest_get);
 	if (guest_put == lane->guest_get)
 		return false;
-	if (lane->userd_get == lane->guest_get &&
+	if (!lane->userd_lost && lane->userd_get == lane->guest_get &&
 	    !verbatim_lane_userd_lost_locked(lane, lane->guest_get,
 					     lane->guest_get))
 		return false;
@@ -9648,8 +9653,8 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			restore = nv_vgpu_is_a4000_linux(vgpu) &&
 				  lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
 				  gsp_phys_verbatim_fb_needs_sysmem(
-					vgpu, lane->guest_userd_pa, PAGE_SIZE,
-					false);
+					vgpu, lane->guest_userd_pa,
+					GSP_VERBATIM_USERD_SIZE, false);
 			if (lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
 			    gsp_phys_gddr6_enabled())
 				verbatim_fb_ensure_sysmem_locked(
@@ -9693,6 +9698,7 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 					GSP_VERBATIM_USERD_GPGET_OFF,
 					&lane->userd_get))
 				lane->userd_get = wg;
+			lane->userd_lost = false;
 			lane->userd_initial_put = wp;
 			lane->userd_last_put = wp;
 			lane->userd_put_advanced = upgraded;
