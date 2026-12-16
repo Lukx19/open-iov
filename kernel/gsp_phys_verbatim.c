@@ -6540,6 +6540,15 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 		return;
 
 	/*
+	 * GA10x CeUtils record first: it waits for a running scrub pass, and
+	 * no pass may take the USERD cleared below for a ring wrap. Not under
+	 * verbatim_lock, which a scrub pass takes under svc_scrub_lock. Only
+	 * the channel's alloc creates a record, and the guest cannot reuse the
+	 * handle before this FREE is answered.
+	 */
+	gsp_sema_service_scrub_release(vgpu, h_root, h_obj_old);
+
+	/*
 	 * Channel removal clears FB USERD. Serialize it with tick() through
 	 * lane retirement: a poll between the clear and retirement sees a
 	 * valid wrap to GP_PUT=0 and replays stale descriptors. Take L1 before

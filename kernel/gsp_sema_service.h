@@ -62,6 +62,8 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc);
 void gsp_sema_service_channel_del(struct nv_vgpu_device *vgpu, u32 h_object);
 void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 					 u32 h_client, u32 h_object);
+void gsp_sema_service_scrub_release(struct nv_vgpu_device *vgpu, u32 h_client,
+				    u32 h_object);
 void gsp_sema_service_channel_mark_verbatim(struct nv_vgpu_device *vgpu,
 					    u32 h_client, u32 h_object,
 					    bool verbatim);
