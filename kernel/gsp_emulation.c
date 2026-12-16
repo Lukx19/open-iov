@@ -711,11 +711,24 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_CPUCTL,
 				       GSP_EMU_CPUCTL_HALTED);
 	if (sec2_cpuctl & GSP_EMU_CPUCTL_STARTCPU) {
+		bool unload = ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102 &&
+			      ctx->boot_stage == GSP_BOOT_STAGE_BOOTER_DONE;
+
 		if (ctx->boot_stage >= GSP_BOOT_STAGE_FWSEC_DONE)
 			gsp_emu_clear_boot_state(ctx, "Booter unload/reload kick");
+		/*
+		 * GA10x: the guest frees its queues and channel buffers once
+		 * it sees HALTED, so stop using them before that. The slow part
+		 * of the reset (framebuffer scrub) runs after the guest is
+		 * released; the guest allows the kick only a few seconds.
+		 */
+		if (unload)
+			gsp_rm_emu_stop(ctx);
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_SEC2_MAILBOX0, 0);
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_SEC2_CPUCTL,
 				       GSP_EMU_CPUCTL_HALTED);
+		if (unload)
+			gsp_rm_emu_reset(ctx);
 	}
 }
 
