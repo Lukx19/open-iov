@@ -2589,6 +2589,12 @@ static void *svc_bar0_shadow(struct nv_vgpu_device *vgpu, size_t *size)
 	return bctx->bar0_shadow;
 }
 
+/* [addr, addr + len) lies within [0, size); guest addresses may wrap u64. */
+static bool svc_span_ok(u64 addr, u64 len, u64 size)
+{
+	return len <= size && addr <= size - len;
+}
+
 /*
  * Aperture-aware access: channels describe their USERD/instance blocks with an
  * address-space tag, and "frame buffer" addresses are offsets into the
@@ -2601,7 +2607,7 @@ static int svc_read_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 		u8 *base = vgpu->bars[1].vaddr;
 		size_t size = svc_fb_shadow_size(vgpu);
 
-		if (!base || addr + len > size)
+		if (!base || !svc_span_ok(addr, len, size))
 			return -EINVAL;
 		memcpy(buf, base + addr, len);
 		return 0;
@@ -2611,7 +2617,7 @@ static int svc_read_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 		size_t size = 0;
 		u8 *base = svc_bar0_shadow(vgpu, &size);
 
-		if (!base || addr + len > size)
+		if (!base || !svc_span_ok(addr, len, size))
 			return -EINVAL;
 		memcpy(buf, base + addr, len);
 		return 0;
@@ -2639,7 +2645,7 @@ static int svc_write_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 		u8 *base = vgpu->bars[1].vaddr;
 		size_t size = svc_fb_shadow_size(vgpu);
 
-		if (!base || addr + len > size)
+		if (!base || !svc_span_ok(addr, len, size))
 			return -EINVAL;
 		memcpy(base + addr, buf, len);
 		return 0;
@@ -2649,7 +2655,7 @@ static int svc_write_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 		size_t size = 0;
 		u8 *base = svc_bar0_shadow(vgpu, &size);
 
-		if (!base || addr + len > size)
+		if (!base || !svc_span_ok(addr, len, size))
 			return -EINVAL;
 		memcpy(base + addr, buf, len);
 		return 0;
@@ -72603,10 +72609,26 @@ static int svc_scrub_read_va(struct nv_vgpu_device *vgpu, u64 va, void *buf,
 	return 0;
 }
 
+/* 0 = not an aperture this emulation can copy (peer memory). */
 static u32 svc_scrub_ce_ap(u32 phys_mode)
 {
-	return (phys_mode & 0x3u) == CE_APERTURE_VID ? SVC_APERTURE_FB :
-						       SVC_APERTURE_SYS;
+	switch (phys_mode & 0x3u) {
+	case CE_APERTURE_VID:
+		return SVC_APERTURE_FB;
+	case CE_APERTURE_SYS:
+	case CE_APERTURE_SYS_NC:
+		return SVC_APERTURE_SYS;
+	default:
+		return 0;
+	}
+}
+
+static bool svc_scrub_ce_span_ok(struct nv_vgpu_device *vgpu, u64 addr,
+				 u32 ap, u32 len)
+{
+	if (ap == SVC_APERTURE_FB)
+		return svc_span_ok(addr, len, svc_fb_shadow_size(vgpu));
+	return ap == SVC_APERTURE_SYS && svc_span_ok(addr, len, svc_pa_max());
 }
 
 static int svc_scrub_ce_copy(struct nv_vgpu_device *vgpu, u64 dst, u32 dap,
@@ -72615,6 +72637,9 @@ static int svc_scrub_ce_copy(struct nv_vgpu_device *vgpu, u64 dst, u32 dap,
 	u8 bounce[256];
 	u32 o;
 
+	if (!svc_scrub_ce_span_ok(vgpu, src, sap, len) ||
+	    !svc_scrub_ce_span_ok(vgpu, dst, dap, len))
+		return -ERANGE;
 	if (sap == SVC_APERTURE_FB)
 		gsp_phys_verbatim_fb_require_sysmem(vgpu, src, len, false);
 	for (o = 0; o < len; o += sizeof(bounce)) {
@@ -72692,13 +72717,17 @@ static void svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 	}
 }
 
-static void svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
-			       struct svc_scrub *s, u32 from, u32 to)
+/*
+ * Returns the put position whose progress may be authored: `to`, or the first
+ * unexecuted slot when the budget ran out (the next pass resumes there).
+ */
+static u32 svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
+			      struct svc_scrub *s, u32 from, u32 to)
 {
 	u32 slot, budget = 64;
 
 	if (vgpu->arch != VGSP_ARCH_GA102 || !s->gpfifo_va || !s->entries)
-		return;
+		return to;
 	for (slot = from; slot != to && budget--;
 	     slot = (slot + 1) % s->entries) {
 		u32 e[2];
@@ -72707,11 +72736,12 @@ static void svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
 
 		if (svc_scrub_read_va(vgpu, s->gpfifo_va + (u64)slot * 8u, e,
 				      sizeof(e)))
-			return;
+			return to;
 		va = ((u64)(e[1] & 0xffu) << 32) | (e[0] & 0xfffffffcu);
 		len = ((e[1] >> 10) & 0x1fffffu) << 2;
 		svc_scrub_exec_push(vgpu, s, va, len);
 	}
+	return slot;
 }
 
 static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
@@ -72988,7 +73018,8 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 	 * authored below.
 	 */
 	if (put != (s->seeded ? s->put_last : 0))
-		svc_scrub_exec_new(vgpu, s, s->seeded ? s->put_last : 0, put);
+		put = svc_scrub_exec_new(vgpu, s,
+					 s->seeded ? s->put_last : 0, put);
 
 	if (!s->seeded) {
 		s->seeded = true;

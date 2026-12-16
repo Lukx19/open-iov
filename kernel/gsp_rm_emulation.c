@@ -10765,8 +10765,9 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 			     function, sequence, hdr->length);
 		{
 			const u8 *pl = (const u8 *)hdr + sizeof(*hdr);
-			u32 n = min_t(u32, hdr->length, 64);
-			char dump[256];
+			u32 n = hdr->length > sizeof(*hdr) ?
+				min_t(u32, hdr->length - sizeof(*hdr), 64) & ~3u : 0;
+			char dump[256] = "";
 			int o = 0;
 			u32 i;
 
@@ -10784,7 +10785,8 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 		 * GA10x: the BAR2 entry (barType 1, PD3 level) is the root of
 		 * the guest's BAR2 page tables; translate BAR3 through it.
 		 */
-		if (nv_vgpu_bar2_trapped(ctx->vgpu) && hdr->length >= 16) {
+		if (nv_vgpu_bar2_trapped(ctx->vgpu) &&
+		    hdr->length >= sizeof(*hdr) + 16) {
 			const u8 *pl = (const u8 *)hdr + sizeof(*hdr);
 			u32 bar_type;
 			u64 entry;
@@ -10841,8 +10843,9 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 		 */
 		if (rm->unknown_rpcs <= 96 && hdr->length) {
 			const u8 *pl = (const u8 *)hdr + sizeof(*hdr);
-			u32 n = min_t(u32, hdr->length, 64);
-			char dump[256];
+			u32 n = hdr->length > sizeof(*hdr) ?
+				min_t(u32, hdr->length - sizeof(*hdr), 64) & ~3u : 0;
+			char dump[256] = "";
 			int o = 0;
 			u32 i;
 
