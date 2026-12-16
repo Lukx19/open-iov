@@ -2075,6 +2075,8 @@ bool gsp_phys_boot_requested(void)
 	GSP_PHYS_RMCALL_GPFIFO_ENTRIES
 #define GSP_PHYS_RMCALL_CHANNEL_INTERNALFLAGS_USER_LANE	0x1du
 #define GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE		0x2000u
+#define GSP_PHYS_A4000_FAULT_BUF_SIZE			0x5000u
+#define GSP_PHYS_GB10B_FAULT_SIZE	0x3000u
 #define GSP_PHYS_RMCALL_USER_LANE_PM_RAW_SIZE		0xd100u
 
 /*
@@ -11924,6 +11926,26 @@ static bool gsp_phys_rmcall_is_a4000(void)
 {
 	return boot_stage.arch == VGSP_ARCH_GA102 && boot_stage.pdev &&
 	       boot_stage.pdev->device == VGSP_PCI_DEVICE_GA104_RTXA4000;
+}
+
+/*
+ * The copy engine saves its state here when it is switched out. The guest's
+ * own RM declares 0x5000 bytes on the RTX A4000; with less, the engine writes
+ * into the next allocation, which can be the buffer of another client.
+ */
+static u32 gsp_phys_tsg_fault_buf_size(void)
+{
+	return gsp_phys_rmcall_is_a4000() ? GSP_PHYS_A4000_FAULT_BUF_SIZE :
+	       GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE;
+}
+
+/* Size of the method buffer that a hardware lane gives to its channel. */
+static u32 gsp_phys_hw_mthdbuf_size(bool is_ce)
+{
+	if (gsp_phys_rmcall_is_a4000())
+		return GSP_PHYS_A4000_FAULT_BUF_SIZE;
+	return !is_ce && vgsp_arch_is_blackwell(boot_stage.arch) ?
+	       GSP_PHYS_GB10B_FAULT_SIZE : GSP_PHYS_PAGE_SIZE;
 }
 
 /*
@@ -59941,7 +59963,6 @@ static const struct file_operations gsp_phys_s0_lane_fops = {
  *                   +0x150000 BUNDLE, +0x160000 PAGEPOOL, +0x180000 RTV
  *   wins 1..7 (ctxpt[0..6]): +0x200000 MAIN (0x158000), +0x360000 ATTR (0xc30000)
  */
-#define GSP_PHYS_GB10B_FAULT_SIZE	0x3000u
 #define GSP_PHYS_GB10B_MAIN_SIZE	0x158000u
 #define GSP_PHYS_GB10B_PM_SIZE		0xb000u
 #define GSP_PHYS_GB10B_PATCH_SIZE	0x4000u
@@ -66978,9 +66999,8 @@ static void gsp_phys_hw_lane_free_chunks(struct gsp_phys_hw_lane *hw)
 	for (i = 0; i < GSP_PHYS_HW_LANE_C_COUNT; i++) {
 		u32 pages = (i == GSP_PHYS_HW_C_RING && hw->ring_pages) ?
 			    hw->ring_pages :
-			    (i == GSP_PHYS_HW_C_MTHDBUF && !hw->is_ce &&
-			     vgsp_arch_is_blackwell(boot_stage.arch)) ?
-			    DIV_ROUND_UP(GSP_PHYS_GB10B_FAULT_SIZE,
+			    i == GSP_PHYS_HW_C_MTHDBUF ?
+			    DIV_ROUND_UP(gsp_phys_hw_mthdbuf_size(hw->is_ce),
 					 GSP_PHYS_PAGE_SIZE) : 1u;
 
 		gsp_phys_hw_pages_free(&hw->c[i], pages);
@@ -67194,9 +67214,9 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				ret = gsp_phys_hw_pages_alloc(&out->c[i], 1u);
 			}
 		} else if (i == GSP_PHYS_HW_C_MTHDBUF &&
-			   vgsp_arch_is_blackwell(boot_stage.arch)) {
+			   gsp_phys_hw_mthdbuf_size(false) > GSP_PHYS_PAGE_SIZE) {
 			ret = gsp_phys_hw_pages_alloc(&out->c[i],
-				DIV_ROUND_UP(GSP_PHYS_GB10B_FAULT_SIZE,
+				DIV_ROUND_UP(gsp_phys_hw_mthdbuf_size(false),
 					     GSP_PHYS_PAGE_SIZE));
 		} else {
 			ret = gsp_phys_hw_pt_alloc(&out->c[i]);
@@ -67258,7 +67278,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		if (i == GSP_PHYS_HW_C_CTLPT ||
 		    i == GSP_PHYS_HW_C_RING ||
 		    (i == GSP_PHYS_HW_C_MTHDBUF &&
-		     vgsp_arch_is_blackwell(boot_stage.arch)) ||
+		     gsp_phys_hw_mthdbuf_size(false) > GSP_PHYS_PAGE_SIZE) ||
 		    (i == GSP_PHYS_HW_C_NOTIF && !notif_sys))
 			continue;
 		scnprintf(what, sizeof(what), "verbatim slot%u %s",
@@ -67304,14 +67324,14 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				u64 fb = 0;
 
 				ret = gsp_phys_rmcall_alloc_fb_mem(bar0, fh,
-						GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE, &fb,
+						gsp_phys_tsg_fault_buf_size(), &fb,
 						"verbatim TSG fault buffer");
 				if (ret)
 					goto err_rm;
 				out->h_fb_fault[i] = fh;
 				fbp.memdesc[i].base = cpu_to_le64(fb);
 				fbp.memdesc[i].size =
-					cpu_to_le64(GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE);
+					cpu_to_le64(gsp_phys_tsg_fault_buf_size());
 				fbp.memdesc[i].alignment = cpu_to_le64(1);
 				fbp.memdesc[i].address_space =
 					cpu_to_le32(GSP_PHYS_RMCALL_ADDR_FBMEM);
@@ -67477,9 +67497,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	ch.h_userd_memory[0] = cpu_to_le32(vgsp_arch_is_blackwell(boot_stage.arch) ? 0u :
 					   out->h_mem[GSP_PHYS_HW_C_USERD]);
 	ch.mthdbuf_mem = gsp_phys_hw_sys_mem_desc(&out->c[GSP_PHYS_HW_C_MTHDBUF],
-						  vgsp_arch_is_blackwell(boot_stage.arch) ?
-							GSP_PHYS_GB10B_FAULT_SIZE :
-							GSP_PHYS_PAGE_SIZE);
+						  gsp_phys_hw_mthdbuf_size(false));
 	ch.error_notifier_mem.base = cpu_to_le64(out->notif_pa);
 	ch.error_notifier_mem.size = cpu_to_le64(GSP_PHYS_RMCALL_NOTIFIER_SIZE);
 	ch.error_notifier_mem.address_space = cpu_to_le32(aspace);
@@ -68461,6 +68479,11 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				out->gp_fifo_entries = 512u;
 				ret = gsp_phys_hw_pages_alloc(&out->c[i], 1u);
 			}
+		} else if (i == GSP_PHYS_HW_C_MTHDBUF &&
+			   gsp_phys_hw_mthdbuf_size(true) > GSP_PHYS_PAGE_SIZE) {
+			ret = gsp_phys_hw_pages_alloc(&out->c[i],
+				DIV_ROUND_UP(gsp_phys_hw_mthdbuf_size(true),
+					     GSP_PHYS_PAGE_SIZE));
 		} else {
 			ret = gsp_phys_hw_pt_alloc(&out->c[i]);
 		}
@@ -68501,6 +68524,8 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 
 		if (i == GSP_PHYS_HW_C_CTLPT ||
 		    i == GSP_PHYS_HW_C_RING ||
+		    (i == GSP_PHYS_HW_C_MTHDBUF &&
+		     gsp_phys_hw_mthdbuf_size(true) > GSP_PHYS_PAGE_SIZE) ||
 		    (i == GSP_PHYS_HW_C_NOTIF && !notif_sys))
 			continue;
 		scnprintf(what, sizeof(what), "verbatim CE slot%u %s",
@@ -68593,7 +68618,7 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	ch.h_userd_memory[0] = cpu_to_le32(vgsp_arch_is_blackwell(boot_stage.arch) ? 0u :
 					   out->h_mem[GSP_PHYS_HW_C_USERD]);
 	ch.mthdbuf_mem = gsp_phys_hw_sys_mem_desc(&out->c[GSP_PHYS_HW_C_MTHDBUF],
-						  GSP_PHYS_PAGE_SIZE);
+						  gsp_phys_hw_mthdbuf_size(true));
 	ch.error_notifier_mem.base = cpu_to_le64(out->notif_pa);
 	ch.error_notifier_mem.size = cpu_to_le64(GSP_PHYS_RMCALL_NOTIFIER_SIZE);
 	ch.error_notifier_mem.address_space = cpu_to_le32(aspace);
