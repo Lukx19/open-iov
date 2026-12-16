@@ -3916,6 +3916,8 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		ch->hw_only = nv_vgpu_is_a4000_linux(desc->vgpu) &&
 			      READ_ONCE(gsp_phys_verbatim_cuda) &&
 			      READ_ONCE(gsp_phys_verbatim_gl) &&
+			      (desc->engine_type < 9u ||
+			       READ_ONCE(gsp_phys_verbatim_ce)) &&
 			      (desc->internal_flags & 0x3u) != 2u &&
 			      !svc_ce_uvm_pool_channel(ch);
 		ch->verbatim_gl |= ch->hw_only;
@@ -9716,8 +9718,12 @@ static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
 	 * Bounded: exactly one re-resolve; its result is read back but never
 	 * re-resolved again, so a hopeless VA costs one extra attempt.
 	 */
-	if (is_pool && nv_vgpu_is_a4000_linux(vgpu))
-		return rc;	/* the owner's own directory cannot be stale */
+	/* A4000: the owner's own directory cannot be stale. */
+	if (is_pool && nv_vgpu_is_a4000_linux(vgpu)) {
+		if (rc)
+			return rc;
+		return rb_ok && back > val ? 0 : -EIO;
+	}
 	if (is_pool)
 		svc_pool_pa_forget(va);	/* stale: rebuild from the live record */
 	if (!svc_targeted_resolve(vgpu, va, &addr)) {
@@ -36403,8 +36409,10 @@ static bool svc_walk_vas_by_handle(struct nv_vgpu_device *vgpu, u32 h_vas,
 
 		if (!svc_gmmu_walk(vgpu, local[i].pdb, local[i].entries, va,
 				   local[i].ap, pa, ap, false) ||
-		    !svc_gmmu_walk(vgpu, local[i].pdb, local[i].entries, va,
-				   alt, pa, ap, false) ||
+		    /* A4000: the RM names the aperture; do not try the other. */
+		    (!nv_vgpu_is_a4000_linux(vgpu) &&
+		     !svc_gmmu_walk(vgpu, local[i].pdb, local[i].entries, va,
+				    alt, pa, ap, false)) ||
 		    (local[i].fb_sys_pdb &&
 		     !svc_gmmu_walk(vgpu, local[i].fb_sys_pdb,
 				    local[i].fb_sys_entries, va,
