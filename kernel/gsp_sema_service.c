@@ -3408,6 +3408,13 @@ static bool svc_chan_is_persistent_bg(const struct svc_channel *ch)
 		return true;
 	if (ch->verbatim_gl)
 		return true;
+	/*
+	 * The guest RM's own CeUtils channel. In persistence mode it outlives
+	 * every client, and the flush after the last client must still run:
+	 * the next UVM start reuses the same VAs for other pages.
+	 */
+	if (ch->h_object == 0x2u && nv_vgpu_is_a4000_linux(ch->vgpu))
+		return true;
 	if (ch->h_object >= 0x01000000u && ch->h_object <= 0x010000ffu)
 		return true;
 	if (ch->h_object >= 0xbfef0000u && ch->h_object <= 0xbfef00ffu)
@@ -7886,6 +7893,12 @@ static inline bool svc_pool_hold_active(void)
 
 	if (!hold_ms)
 		return false;
+	/*
+	 * The hold guards against a stale translation. The A4000 resolves in
+	 * the channel's own VAS, and any client's new channel would rearm it.
+	 */
+	if (nv_vgpu_is_a4000_linux(READ_ONCE(svc_cur_vgpu)))
+		return false;
 	return svc.last_chan_reg &&
 	       time_before(jiffies,
 			   svc.last_chan_reg + msecs_to_jiffies(hold_ms));
@@ -8303,6 +8316,9 @@ static void svc_pool_boot_store(struct nv_vgpu_device *vgpu, u64 va, u64 pa,
 	if (svc_ap_of(ap) != SVC_APERTURE_SYS)
 		return;
 	if (svc_pool_pa_identity(page, pa))
+		return;
+	/* A page cached by VA alone can belong to another client. */
+	if (nv_vgpu_is_a4000_linux(vgpu))
 		return;
 	for (i = 0; i < svc_pool_boot_n; i++) {
 		if (svc_pool_boot[i].va_page == page &&
@@ -8876,6 +8892,26 @@ static void svc_pool_firstrel_note(u32 h, u64 va, u64 pa, u32 cur)
 		h, va, pa, cur);
 }
 
+/* Find a live channel and the VAS it was registered with. */
+static bool svc_chan_live_vas(struct nv_vgpu_device *vgpu, u32 h, u32 *h_vas)
+{
+	unsigned long flags;
+	bool live = false;
+	u32 i;
+
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (i = 0; h && i < SVC_MAX_CHANNELS; i++) {
+		if (svc.chan[i].valid && svc.chan[i].h_object == h &&
+		    svc.chan[i].vgpu == vgpu) {
+			*h_vas = svc.chan[i].h_vaspace;
+			live = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
+	return live;
+}
+
 /*
  * Resolve one pool-semaphore target the way the successful deferred apply did:
  * injected pin (host-verified ground truth), the verified cache, then the
@@ -8897,6 +8933,29 @@ static int svc_pool_pa_resolve(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	u32 probe = 0;
 	u64 wpa = 0;
 	int wap = SVC_APERTURE_SYS;
+
+	/*
+	 * A4000: every kernel channel's VAS is registered when the RM publishes
+	 * it, so only that VAS may answer. NVENC and NVDEC clients map their own
+	 * pages at UVM's pool VA: any other source can send this release into
+	 * another client's memory.
+	 */
+	if (nv_vgpu_is_a4000_linux(vgpu)) {
+		u32 h_vas = READ_ONCE(svc_cur_vas);
+
+		if (h && !svc_chan_live_vas(vgpu, h, &h_vas))
+			return -ENOENT;
+		if (h_vas) {
+			if (svc_vas_lookup_h(vgpu, h_vas, va, &wpa, &wap) ||
+			    svc_ap_of(wap) != SVC_APERTURE_SYS)
+				return -ENOENT;
+			if (src)
+				*src = "own-vas";
+			*addr = wpa;
+			*ap = SVC_APERTURE_SYS;
+			return 0;
+		}
+	}
 
 	/*
 	 * GB10B 0FB: the guest publishes its live 5-level Blackwell GMMU v3
@@ -9364,6 +9423,14 @@ static void svc_pool_tracker_apply(struct nv_vgpu_device *vgpu, u32 h,
 
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest))
 		return;
+	/*
+	 * A4000: ce_index counts every live CE channel, also the RM's own and
+	 * other clients', so it is not the UVM slot. The guess would put this
+	 * channel's count into another channel's tracker, and UVM would take
+	 * pending page-table writes for done. The decoded address is exact.
+	 */
+	if (nv_vgpu_is_a4000_linux(vgpu))
+		return;
 	if (va < SVC_UVM_POOL_MAP_BASE ||
 	    va >= SVC_UVM_POOL_MAP_BASE + SEMA_PAGE_SIZE)
 		return;
@@ -9724,7 +9791,11 @@ static int svc_ce_pool_slot_write(struct nv_vgpu_device *vgpu, u32 h,
 		 * filtered to SVC_APERTURE_SYS: UVM's 0x121000000 tracking
 		 * pool is always host-CPU-polled SYSMEM, whereas Xorg can
 		 * map 0x121000000 to its display framebuffer (SVC_APERTURE_FB).
+		 * The A4000 registers the channel's own directory, and another
+		 * client can map other memory at this VA.
 		 */
+		if (nv_vgpu_is_a4000_linux(vgpu))
+			return -ENOENT;
 		ppa = 0;
 		ap = SVC_APERTURE_SYS;
 		if (svc_walk_discovered(vgpu, page, &ppa, &ap) ||
@@ -24269,6 +24340,9 @@ static void svc_gr_init_sem_author(struct nv_vgpu_device *vgpu)
 	unsigned long flags;
 	int n = 0, i, k;
 
+	/* The GPU runs the A4000's CUDA channels and releases these itself. */
+	if (nv_vgpu_is_a4000_linux(vgpu) && READ_ONCE(gsp_phys_verbatim_cuda))
+		return;
 	if (!gsp_sema_dbg && !gsp_sema_counter_derive)
 		return;
 	if (time_before(jiffies, last + HZ))
@@ -34254,6 +34328,10 @@ static void svc_pending_add(u64 va, u32 payload, u32 op)
 	for (i = 0; i < svc_pending_n; i++) {
 		if (svc_pending[i].va != va || svc_pending[i].vgpu != vgpu)
 			continue;
+		/* Clients use the same pool VAs, each in its own VAS. */
+		if (nv_vgpu_is_a4000_linux(vgpu) &&
+		    svc_pending[i].h != svc.cur_ch)
+			continue;
 		/*
 		 * Stall-class fix (R1): only an EXACT duplicate may be
 		 * dropped. The old rule dropped every release behind an
@@ -34637,7 +34715,11 @@ static void svc_session_flush(void)
 			for (k = 0; !preserve && k < keep_vas_n; k++)
 				if (keep_vas[k] == h)
 					preserve = true;
-			if (preserve)
+			/*
+			 * The RM frees each of these explicitly, and the next
+			 * client may have added its own before this flush ran.
+			 */
+			if (preserve || nv_vgpu_is_a4000_linux(svc.vas[i].vgpu))
 				continue;
 		}
 		svc.vas[i].valid = false;
@@ -34829,6 +34911,16 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 			i++;
 			continue;
 		}
+		/* The client is gone: nobody waits, and its pages are free. */
+		if (p->h && svc_pool_sem_va(p->va) &&
+		    nv_vgpu_is_a4000_linux(vgpu)) {
+			u32 h_vas;
+
+			if (!svc_chan_live_vas(vgpu, p->h, &h_vas)) {
+				*p = svc_pending[--svc_pending_n];
+				continue;
+			}
+		}
 
 		/*
 		 * r22: the client's copy fence is a low-aperture semaphore
@@ -34920,7 +35012,9 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 			i++;
 			continue;
 		}
-		if (!svc_sem_write(vgpu, 0, p->va,
+		if (!svc_sem_write(vgpu,
+				   nv_vgpu_is_a4000_linux(vgpu) ? p->h : 0,
+				   p->va,
 				   p->op ? cur + p->payload : p->payload)) {
 			svc.releases_applied++;
 			svc.post_hint_until = jiffies + msecs_to_jiffies(SVC_POST_HINT_MS);
@@ -40213,6 +40307,31 @@ static int svc_chan_userd(struct nv_vgpu_device *vgpu, struct svc_channel *ch,
 	}
 
 	/*
+	 * A4000: the RM names the exact USERD of each UVM channel. The layout
+	 * rule below (ring + 0x10000) only holds while one client allocates;
+	 * with several, that block is another client's and GP_PUT is missed.
+	 */
+	if (nv_vgpu_is_a4000_linux(vgpu) && ring_pa && ch->userd_wire &&
+	    svc_ce_uvm_pool_channel(ch)) {
+		u32 p = 0, g = 0;
+
+		if (!svc_read_ap(vgpu, ch->userd_wire + SVC_USERD_GP_PUT,
+				 SVC_APERTURE_FB, &p, sizeof(p)) &&
+		    p <= ch->gpfifo_entries) {
+			(void)svc_read_ap(vgpu, ch->userd_wire + SVC_USERD_GP_GET,
+					  SVC_APERTURE_FB, &g, sizeof(g));
+			ch->userd_pa = ch->userd_wire;
+			ch->userd_as = SVC_APERTURE_FB;
+			ch->userd_ok = true;
+			ch->userd_wait_fresh = p >= 1;
+			ch->last_get = 0;
+			*put = p;
+			*get = g;
+			return 0;
+		}
+	}
+
+	/*
 	 * ISSUE-0002 (r40): prefer the layout-derived CE USERD and accept it
 	 * while it is still idle. In a second session the registered userdMem
 	 * offset (pool-relative, see below) aliases a DIFFERENT rank's real
@@ -41569,7 +41688,9 @@ static bool svc_ce_uvm_pool_channel(const struct svc_channel *ch)
 {
 	if (ch && ch->vgpu && ch->vgpu->is_wddm_guest)
 		return false;
-	return ch && ch->engine_type && ch->ce_index < 32 &&
+	/* With several clients on the A4000, UVM's channels get higher ranks. */
+	return ch && ch->engine_type &&
+	       (ch->ce_index < 32 || nv_vgpu_is_a4000_linux(ch->vgpu)) &&
 	       ch->gpfifo_va >= 0x121000000ULL &&
 	       ch->gpfifo_va < 0x121800000ULL;
 }
@@ -41846,6 +41967,9 @@ static void svc_ce_init_rel_author(struct nv_vgpu_device *vgpu,
 	}
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest))
 		return;
+	/* ce_index is not the UVM slot: see svc_pool_tracker_apply(). */
+	if (nv_vgpu_is_a4000_linux(vgpu))
+		return;
 	if (!submitted)
 		return;
 	if (test_and_set_bit(ch->ce_index, svc_ce_initrel_done))
@@ -41899,6 +42023,9 @@ static void svc_ce_firstsub_capture(struct nv_vgpu_device *vgpu,
 	if (ch->engine_type == 0 || ch->ce_index >= 32)
 		return;
 	if (READ_ONCE(ch->rm_ceutils))
+		return;
+	/* Ring and USERD are exact here; the scan could take another's block. */
+	if (nv_vgpu_is_a4000_linux(vgpu) && svc_ce_uvm_pool_channel(ch))
 		return;
 	/*
 	 * r33: a content-pinned pool channel's ring/userd are already known;
@@ -73961,7 +74088,8 @@ static int svc_thread(void *arg)
 			 * Windows WDDM where all VASes are registered directly
 			 * via COPY_SERVER_PDES.
 			 */
-			if (!gb10b_verb_idle && !vgpu->is_wddm_guest)
+			if (!gb10b_verb_idle && !vgpu->is_wddm_guest &&
+			    !nv_vgpu_is_a4000_linux(vgpu))
 				svc_pb_discover(vgpu);
 
 			/*
