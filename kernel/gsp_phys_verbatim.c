@@ -72,7 +72,7 @@ MODULE_PARM_DESC(gsp_phys_verbatim_gl,
 static bool gsp_phys_verbatim_nvenc;
 module_param_named(gsp_phys_verbatim_nvenc, gsp_phys_verbatim_nvenc, bool, 0444);
 MODULE_PARM_DESC(gsp_phys_verbatim_nvenc,
-	"Experimental RTX A4000 Linux NVENC0 user channels (default off)");
+	"Experimental RTX A4000 Linux NVENC0 user channels; needs gsp_phys_verbatim_gl and gsp_phys_verbatim_ce (default off)");
 
 uint gsp_phys_verbatim_ce = 1u;
 module_param_named(gsp_phys_verbatim_ce, gsp_phys_verbatim_ce, uint, 0644);
@@ -11797,19 +11797,12 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 	}
 }
 
-void gsp_phys_verbatim_vgpu_cleanup(struct nv_vgpu_device *vgpu)
+/* Tear down every lane and unpin every page of this guest. */
+static void verbatim_vgpu_drop_locked(struct nv_vgpu_device *vgpu)
 {
 	struct gsp_verbatim_vas *vas, *vtmp;
 	u32 i;
 
-	if (!vgpu)
-		return;
-	if (!atomic_read(&verbatim_state_refs) &&
-	    !READ_ONCE(vgpu->gddr6_blk) && !READ_ONCE(vgpu->gddr6_slice_valid))
-		return;
-
-	down_write(&verbatim_vgpu_rwsem);
-	mutex_lock(&verbatim_lock);
 	for (i = 0; i < GSP_VERBATIM_MAX_CANDS; i++) {
 		if (verbatim_cands[i].used && verbatim_cands[i].vgpu == vgpu) {
 			verbatim_cand_exempt_clear(i);
@@ -11838,6 +11831,34 @@ void gsp_phys_verbatim_vgpu_cleanup(struct nv_vgpu_device *vgpu)
 			memset(&verbatim_vas_aliases[i], 0,
 			       sizeof(verbatim_vas_aliases[i]));
 	}
+}
+
+/*
+ * Stop the hardware from using this guest's pages. The framebuffer slice,
+ * whose scrub is slow, is left to gsp_phys_verbatim_vgpu_cleanup().
+ */
+void gsp_phys_verbatim_vgpu_stop(struct nv_vgpu_device *vgpu)
+{
+	if (!vgpu || !atomic_read(&verbatim_state_refs))
+		return;
+	down_write(&verbatim_vgpu_rwsem);
+	mutex_lock(&verbatim_lock);
+	verbatim_vgpu_drop_locked(vgpu);
+	mutex_unlock(&verbatim_lock);
+	up_write(&verbatim_vgpu_rwsem);
+}
+
+void gsp_phys_verbatim_vgpu_cleanup(struct nv_vgpu_device *vgpu)
+{
+	if (!vgpu)
+		return;
+	if (!atomic_read(&verbatim_state_refs) &&
+	    !READ_ONCE(vgpu->gddr6_blk) && !READ_ONCE(vgpu->gddr6_slice_valid))
+		return;
+
+	down_write(&verbatim_vgpu_rwsem);
+	mutex_lock(&verbatim_lock);
+	verbatim_vgpu_drop_locked(vgpu);
 	/* Release ONLY this tenant's GDDR6 slice (with CE zero-scrub) & tables. */
 	mutex_lock(&verbatim_gddr6_lock);
 	verbatim_gddr6_vgpu_release_l2b(vgpu);
