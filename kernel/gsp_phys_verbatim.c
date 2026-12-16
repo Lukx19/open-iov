@@ -8643,9 +8643,11 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 		/*
 		 * With BAR1 GMMU active, wire_pa IS the authoritative FB slot;
 		 * never fall through to a 512 MiB BAR1 scan that can hijack an
-		 * unrelated channel's USERD (e.g. 0xc0000).
+		 * unrelated channel's USERD (e.g. 0xc0000). The RTX A4000
+		 * always declares its USERD: with many clients the scan found
+		 * another client's USERD and this channel never ran again.
 		 */
-		if (bar1_wire) {
+		if (bar1_wire || nv_vgpu_is_a4000_linux(vgpu)) {
 			lane->userd_scan_at = jiffies;
 			lane->userd_scan_pokes = pokes_now;
 			lane->userd_scan_tries++;
@@ -9234,7 +9236,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		} else if (!lane->inflight && !lane->burst_active &&
 			   !(vgpu->is_wddm_guest &&
 			     lane->guest_userd_as == GSP_VERBATIM_AP_SYS) &&
-			   !(nv_vgpu_bar1_mmu_active(vgpu) &&
+			   !((nv_vgpu_bar1_mmu_active(vgpu) ||
+			      nv_vgpu_is_a4000_linux(vgpu)) &&
 			     lane->guest_userd_pa == lane->guest_userd_wire_pa) &&
 			   guest_put == lane->guest_get &&
 			   !lane->userd_put_advanced &&
