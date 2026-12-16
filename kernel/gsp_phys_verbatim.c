@@ -1245,6 +1245,36 @@ static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 #define GSP_VERBATIM_PROMOTE_WAIT_US	2000u
 #define GSP_VERBATIM_DEMOTE_WAIT_US	(500u * USEC_PER_MSEC)
 
+/*
+ * True if the GPU may still run work of @lane. The first parts of a long
+ * burst have no semaphore of their own, so they count until the burst ends.
+ */
+static bool verbatim_lane_running_locked(const struct gsp_verbatim_lane *lane)
+{
+	if (lane->state != VERBATIM_LANE_READY || !lane->vas)
+		return false;
+	if (lane->burst_active && lane->burst_cursor != lane->guest_get)
+		return true;
+	return lane->inflight &&
+	       (lane->pipe_cnt || !lane->hw.c[GSP_PHYS_HW_C_SEM].va ||
+		READ_ONCE(*(u32 *)lane->hw.c[GSP_PHYS_HW_C_SEM].va) !=
+		lane->inflight_seq);
+}
+
+/* Set promote_busy of each VAS of @vgpu that has a running lane. */
+static void verbatim_fb_mark_running_locked(struct nv_vgpu_device *vgpu)
+{
+	struct gsp_verbatim_vas *v;
+	u32 i;
+
+	list_for_each_entry(v, &verbatim_vas_list, list)
+		v->promote_busy = false;
+	for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++)
+		if (verbatim_lanes[i].vgpu == vgpu &&
+		    verbatim_lane_running_locked(&verbatim_lanes[i]))
+			verbatim_lanes[i].vas->promote_busy = true;
+}
+
 /* Wait up to @us for the batches of every VAS marked promote_busy. */
 static bool verbatim_fb_wait_users_locked(u32 us)
 {
@@ -1257,13 +1287,8 @@ static bool verbatim_fb_wait_users_locked(u32 us)
 		for (i = 0; i < GSP_VERBATIM_MAX_LANES && !busy; i++) {
 			struct gsp_verbatim_lane *lane = &verbatim_lanes[i];
 
-			busy = lane->state == VERBATIM_LANE_READY &&
-			       lane->inflight && lane->vas &&
-			       lane->vas->promote_busy &&
-			       (lane->pipe_cnt ||
-				!lane->hw.c[GSP_PHYS_HW_C_SEM].va ||
-				READ_ONCE(*(u32 *)lane->hw.c[GSP_PHYS_HW_C_SEM].va) !=
-				lane->inflight_seq);
+			busy = verbatim_lane_running_locked(lane) &&
+			       lane->vas->promote_busy;
 		}
 		if (!busy)
 			return true;
@@ -1303,9 +1328,9 @@ static bool verbatim_fb_quiesce_range_locked(struct nv_vgpu_device *vgpu,
 	struct gsp_verbatim_vas *v;
 	bool any = false;
 
+	verbatim_fb_mark_running_locked(vgpu);
 	list_for_each_entry(v, &verbatim_vas_list, list) {
-		v->promote_busy = false;
-		if (v->vgpu != vgpu || !atomic_read(&v->inflight_lanes))
+		if (!v->promote_busy)
 			continue;
 		mutex_lock(&v->mirror_lock);
 		v->promote_busy = verbatim_fb_vas_maps_gddr6_locked(v, b0, b1);
@@ -1483,9 +1508,9 @@ static bool verbatim_fb_quiesce_users_locked(struct gsp_verbatim_vas *vas,
 	n = blk && blk_count ?
 	    verbatim_fb_promote_list(eff_pte, blk, blk_count, want) : 0;
 	vas->scratch->want_n = blk && blk_count ? n : U32_MAX;
+	verbatim_fb_mark_running_locked(vgpu);
 	list_for_each_entry(v, &verbatim_vas_list, list) {
-		v->promote_busy = false;
-		if (v->vgpu != vgpu || !atomic_read(&v->inflight_lanes))
+		if (!v->promote_busy)
 			continue;
 		if (!blk || !blk_count) {
 			v->promote_busy = true;
