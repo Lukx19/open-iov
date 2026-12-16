@@ -45,9 +45,8 @@ help:
 	@echo ""
 
 # Kernel module build (firmware is loaded from /lib/firmware/nvidia/ at runtime)
-kernel: $(KERNEL_MODULE_SRC)
-
-$(KERNEL_MODULE_SRC):
+# Always let Kbuild check source dependencies, even when vgsp.ko exists.
+kernel $(KERNEL_MODULE_SRC):
 	$(MAKE) -C $(KERNEL_DIR)
 
 # Userspace library build
