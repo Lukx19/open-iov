@@ -1127,7 +1127,9 @@ static int gsp_emu_thread_fn(void *data)
 			} else if (ctx->poll_count < GSP_EMU_POLL_BUSY_US) {
 				udelay(1);
 				ctx->poll_count++;
-			} else if (ctx->vgpu && vgsp_arch_is_blackwell(ctx->vgpu->arch)) {
+			} else if (ctx->vgpu &&
+				   (vgsp_arch_is_blackwell(ctx->vgpu->arch) ||
+				    nv_vgpu_is_a4000_linux(ctx->vgpu))) {
 				if (ktime_get_ns() - ctx->gb10b_last_rm_ns < 50000000ULL)
 					usleep_range(50, 150);
 				else
