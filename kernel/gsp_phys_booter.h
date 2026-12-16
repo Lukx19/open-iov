@@ -1045,7 +1045,7 @@ void gsp_phys_hw_fe_sem_read(u32 *addr_hi, u32 *addr_lo, u32 *payload,
  * compute workloads.
  */
 #define GSP_PHYS_GDDR6_MIG_VAS_SLOT	63u
-#define GSP_PHYS_GDDR6_MIG_CE_SLOT	63u
+#define GSP_PHYS_GDDR6_MIG_CE_SLOT	191u
 
 bool gsp_phys_gddr6_enabled(void);
 u64 gsp_phys_gddr6_min_off(void);
