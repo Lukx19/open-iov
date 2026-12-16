@@ -580,6 +580,7 @@ struct gsp_verbatim_lane {
 	u32 userd_last_put;
 	bool userd_put_advanced;
 	u32 userd_recycled_put;		/* logged GP_PUT + 1 of a cleared USERD */
+	u32 userd_get;			/* GP_GET that the guest's USERD holds */
 	unsigned long userd_last_adv_at;
 	u64 userd_latched_pokes;
 	u32 userd_relatch_count;
@@ -5884,30 +5885,69 @@ static int verbatim_lane_userd_write32(struct gsp_verbatim_lane *lane,
 }
 
 /*
+ * RTX A4000: true if the guest has cleared or reused the USERD. GP_GET is
+ * written only by this lane, so another value there is not ours. GP_PUT must
+ * not be inside [@start..@end), which the guest had submitted already.
+ */
+static bool verbatim_lane_userd_lost_locked(struct gsp_verbatim_lane *lane,
+					    u32 start, u32 end)
+{
+	u32 n = lane->guest_gpfifo_entries, get = 0, put = 0;
+
+	if (verbatim_lane_userd_read32(lane, lane->guest_userd_pa,
+				       lane->guest_userd_as,
+				       GSP_VERBATIM_USERD_GPGET_OFF, &get) ||
+	    verbatim_lane_userd_read32(lane, lane->guest_userd_pa,
+				       lane->guest_userd_as,
+				       GSP_VERBATIM_USERD_GPPUT_OFF, &put))
+		return true;
+	return get != lane->userd_get || put >= n ||
+	       (put + n - start) % n < (end + n - start) % n;
+}
+
+/*
+ * Tell the guest that the entries from @start to @get are done. On the RTX
+ * A4000, do not write to a USERD that is no longer ours.
+ */
+static void verbatim_lane_publish_get_locked(struct gsp_verbatim_lane *lane,
+					     u32 start, u32 get)
+{
+	if (nv_vgpu_is_a4000_linux(lane->vgpu) &&
+	    verbatim_lane_userd_lost_locked(lane, start, get))
+		return;
+	if (!verbatim_lane_userd_write32(lane, lane->guest_userd_pa,
+					 lane->guest_userd_as,
+					 GSP_VERBATIM_USERD_GPGET_OFF, get))
+		lane->userd_get = get;
+	dma_wmb();
+}
+
+/*
  * The guest clears USERD when it frees a channel. A cleared GP_PUT looks like
  * a ring wrap to 0, and the old entries up to the end of the ring would run
- * again on memory that the guest has already unmapped. GP_GET is written only
- * by this lane, so an idle lane with a different GP_GET has lost its USERD.
+ * again on memory that the guest has already unmapped.
  */
 static bool verbatim_lane_userd_recycled_locked(struct gsp_verbatim_lane *lane,
 						u32 guest_put)
 {
-	u32 get;
-
 	if (!nv_vgpu_is_a4000_linux(lane->vgpu) || !lane->batches_submitted ||
-	    lane->inflight || lane->burst_active || guest_put == lane->guest_get)
+	    !lane->guest_userd_latched || lane->inflight || lane->burst_active)
 		return false;
-	if (verbatim_lane_userd_read32(lane, lane->guest_userd_pa,
-				       lane->guest_userd_as,
-				       GSP_VERBATIM_USERD_GPGET_OFF, &get))
-		return true;
-	if (get == lane->guest_get)
+	/* A failed write is retried here. */
+	if (lane->userd_get != lane->guest_get)
+		verbatim_lane_publish_get_locked(lane, lane->guest_get,
+						 lane->guest_get);
+	if (guest_put == lane->guest_get)
+		return false;
+	if (lane->userd_get == lane->guest_get &&
+	    !verbatim_lane_userd_lost_locked(lane, lane->guest_get,
+					     lane->guest_get))
 		return false;
 	if (lane->userd_recycled_put != guest_put + 1u) {
 		lane->userd_recycled_put = guest_put + 1u;
 		pr_info("vgsp-verbatim: USERD cleared slot=%u hc=0x%x hChan=0x%x get=%u/%u put=%u, ignored\n",
-			lane->slot, lane->h_client, lane->h_channel, get,
-			lane->guest_get, guest_put);
+			lane->slot, lane->h_client, lane->h_channel,
+			lane->userd_get, lane->guest_get, guest_put);
 	}
 	return true;
 }
@@ -9539,6 +9579,7 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 	/* Step 1: Try wire-declared USERD offset/aperture first. */
 	if (lane->guest_userd_wire_pa) {
 		u32 wp = 0, wg = 0;
+		bool restore;
 		/*
 		 * Only CUDA channel-pool channels (gpfifo in [8 GiB, 12 GiB))
 		 * have an authoritative BAR1-direct wire USERD that can safely
@@ -9579,11 +9620,32 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			upgraded = lane->ring_frontier_active;
 			lane->guest_userd_pa = lane->guest_userd_wire_pa;
 			lane->guest_userd_as = lane->guest_userd_wire_as;
+			restore = nv_vgpu_is_a4000_linux(vgpu) &&
+				  lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
+				  gsp_phys_verbatim_fb_needs_sysmem(
+					vgpu, lane->guest_userd_pa, PAGE_SIZE,
+					false);
 			if (lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
 			    gsp_phys_gddr6_enabled())
 				verbatim_fb_ensure_sysmem_locked(
 					vgpu, lane->guest_userd_pa, PAGE_SIZE,
 					GDDR6_BLK_PT_PIN, 0, NULL);
+			/*
+			 * The RM cleared the USERD in system memory, and the
+			 * move out of GDDR6 brought back what was there
+			 * before. The CPU cannot have written it since: that
+			 * needs the same move first.
+			 */
+			if (restore) {
+				verbatim_lane_userd_write32(lane,
+					lane->guest_userd_pa,
+					lane->guest_userd_as,
+					GSP_VERBATIM_USERD_GPPUT_OFF, wp);
+				verbatim_lane_userd_write32(lane,
+					lane->guest_userd_pa,
+					lane->guest_userd_as,
+					GSP_VERBATIM_USERD_GPGET_OFF, wg);
+			}
 			/* Publish preceding stores before advancing shared index/flag */
 			smp_wmb();
 			WRITE_ONCE(lane->guest_userd_latched, true);
@@ -9600,6 +9662,12 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 					sizeof(lane->guest_get));
 				dma_wmb();
 			}
+			if (verbatim_lane_userd_read32(lane,
+					lane->guest_userd_pa,
+					lane->guest_userd_as,
+					GSP_VERBATIM_USERD_GPGET_OFF,
+					&lane->userd_get))
+				lane->userd_get = wg;
 			lane->userd_initial_put = wp;
 			lane->userd_last_put = wp;
 			lane->userd_put_advanced = upgraded;
@@ -9615,16 +9683,27 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 		/*
 		 * With BAR1 GMMU active, wire_pa IS the authoritative FB slot;
 		 * never fall through to a 512 MiB BAR1 scan that can hijack an
-		 * unrelated channel's USERD (e.g. 0xc0000). The RTX A4000
-		 * always declares its USERD: with many clients the scan found
-		 * another client's USERD and this channel never ran again.
+		 * unrelated channel's USERD (e.g. 0xc0000).
 		 */
-		if (bar1_wire || nv_vgpu_is_a4000_linux(vgpu)) {
+		if (bar1_wire) {
 			lane->userd_scan_at = jiffies;
 			lane->userd_scan_pokes = pokes_now;
 			lane->userd_scan_tries++;
 			return false;
 		}
+	}
+	/*
+	 * The RTX A4000 always declares its USERD: with many clients the scan
+	 * found another client's USERD and this channel never ran again.
+	 */
+	if (nv_vgpu_is_a4000_linux(vgpu)) {
+		if (!lane->guest_userd_wire_pa && !lane->userd_scan_tries)
+			pr_warn("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x has no USERD, not started\n",
+				lane->slot, lane->h_client, lane->h_channel);
+		lane->userd_scan_at = jiffies;
+		lane->userd_scan_pokes = pokes_now;
+		lane->userd_scan_tries++;
+		return false;
 	}
 
 	/*
@@ -10281,7 +10360,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				}
 			}
 		}
-	} else if (verbatim_lane_is_mode2_dev_gr(lane)) {
+	} else if (verbatim_lane_is_mode2_dev_gr(lane) &&
+		   !nv_vgpu_is_a4000_linux(vgpu)) {
 		/*
 		 * Fix B: zero-stall ring-frontier fallback for mode=2
 		 * Device-parented GR0 channels while real USERD has not
@@ -10344,7 +10424,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		u32 sem_val = READ_ONCE(*(u32 *)lane->hw.c[GSP_PHYS_HW_C_SEM].va);
 		u32 hmask = lane->hw.gp_fifo_entries - 1u;
 		bool completed = false;
-		u32 gget = lane->guest_get;
+		u32 start = lane->guest_get;
+		u32 gget = start;
 		u64 now_ns = 0;
 
 		dma_rmb();
@@ -10394,12 +10475,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			now_ns = ktime_get_ns();
 			WRITE_ONCE(lane->last_activity_ns, now_ns);
 			if (lane->guest_userd_latched) {
-				verbatim_lane_userd_write32(lane,
-					lane->guest_userd_pa,
-					lane->guest_userd_as,
-					GSP_VERBATIM_USERD_GPGET_OFF,
-					gget);
-				dma_wmb();
+				verbatim_lane_publish_get_locked(lane, start,
+								 gget);
 			}
 			if (lane->is_ce) {
 				gsp_sema_service_verbatim_ce_witness(vgpu,
@@ -10753,6 +10830,12 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				lane->vas &&
 				!READ_ONCE(lane->vas->unmap_deferred));
 
+	/* The USERD may have been cleared while the last batch ran. */
+	if (can_sub && verbatim_lane_userd_recycled_locked(lane, guest_put)) {
+		mutex_unlock(&verbatim_lock);
+		goto post_unlock;
+	}
+
 	if (can_sub &&
 	    (lane->burst_active || guest_put != cur_sub)) {
 		u32 entries = lane->guest_gpfifo_entries;
@@ -10963,18 +11046,16 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			 * in-pushbuffer fences order the real work.
 			 */
 			if (READ_ONCE(gsp_phys_verbatim_no_tail)) {
+				u32 start = lane->guest_get;
 				u32 gget = lane->burst_target_put;
 
 				lane->guest_get = gget;
 				lane->guest_submitted = gget;
 				lane->burst_cursor = gget;
 				if (lane->guest_userd_latched) {
-					verbatim_lane_userd_write32(lane,
-						lane->guest_userd_pa,
-						lane->guest_userd_as,
-						GSP_VERBATIM_USERD_GPGET_OFF,
-						gget);
-					dma_wmb();
+					verbatim_lane_publish_get_locked(lane,
+									 start,
+									 gget);
 				}
 				do_drain = true;
 				do_wake_event = true;
