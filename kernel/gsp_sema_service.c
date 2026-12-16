@@ -10621,9 +10621,11 @@ static void svc_rebuild(struct nv_vgpu_device *vgpu)
 	 * GB10B and Windows WDDM provide authoritative PDBs via
 	 * DMA_SET_PAGE_DIRECTORY / COPY_SERVER_PDES. Scanning linear guest RAM
 	 * 0..8 GiB for Linux nv_uvm structs yields nothing and wastes a host core.
+	 * On the A4000 the scan held this thread for seconds at each CUDA start.
 	 */
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
-		     vgsp_is_host_client(vgpu))) {
+		     vgsp_is_host_client(vgpu) ||
+		     nv_vgpu_is_a4000_linux(vgpu))) {
 		unsigned long lflags;
 
 		spin_lock_irqsave(&svc.vas_lock, lflags);
@@ -35752,8 +35754,10 @@ static void svc_apply_pushes(struct nv_vgpu_device *vgpu)
 	u64 gpa;
 
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
-		     vgsp_is_host_client(vgpu))) {
-		if (!vgpu->is_wddm_guest && !vgsp_is_host_client(vgpu))
+		     vgsp_is_host_client(vgpu) ||
+		     nv_vgpu_is_a4000_linux(vgpu))) {
+		if (!vgpu->is_wddm_guest && !vgsp_is_host_client(vgpu) &&
+		    !nv_vgpu_is_a4000_linux(vgpu))
 			svc_apply_hot(vgpu);
 		return;
 	}
@@ -35821,10 +35825,12 @@ static void svc_apply_sweep_slice(struct nv_vgpu_device *vgpu)
 	 * channel pumping; linear 256 MiB RAM scans fault every unmapped IOVA
 	 * and stall UVM CE progress for 20+ seconds on 112 GiB VMs. Linux
 	 * guests with live COPY_SERVER_PDES VASes under verbatim mode likewise
-	 * do not need brute-force RAM sweeps.
+	 * do not need brute-force RAM sweeps. The A4000 reads every push
+	 * through its channel's own page directory.
 	 */
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
-		     vgsp_is_host_client(vgpu)))
+		     vgsp_is_host_client(vgpu) ||
+		     nv_vgpu_is_a4000_linux(vgpu)))
 		return;
 	if (gs && gs->seen_pool_vas && gsp_phys_verbatim_active())
 		return;
@@ -74490,12 +74496,14 @@ static int svc_thread(void *arg)
 					sess->seen_pool_vas &&
 					gsp_phys_verbatim_active();
 			hold_rebuild = hold_ddx || hold_verb || skip_periodic;
-			if (vgpu->is_wddm_guest || vgsp_is_host_client(vgpu)) {
+			if (vgpu->is_wddm_guest || vgsp_is_host_client(vgpu) ||
+			    nv_vgpu_is_a4000_linux(vgpu)) {
 				/*
 				 * Windows WDDM and host video client publish
 				 * VASes directly via COPY_SERVER_PDES; never
 				 * stall the service thread scanning guest/host
-				 * RAM for Linux direct_base.
+				 * RAM for Linux direct_base. The A4000
+				 * registers every VAS as well.
 				 */
 			} else if (svc_sess_flush ||
 				   (!vgpu->is_gb10b && !svc.direct_base) ||
@@ -74632,6 +74640,26 @@ static int svc_thread(void *arg)
 
 		if (gsp_phys_verbatim_active())
 			gsp_phys_status_drain_tick();
+
+		/*
+		 * A4000: UVM waits for each page-table push before it sends the
+		 * next, and one CUDA start makes hundreds. Stay on a short
+		 * cadence for 50 ms after the last one; discovery can wait.
+		 */
+		if (n_vgpus && nv_vgpu_is_a4000_linux(vgpus[0])) {
+			static u64 a4000_last_pumped_ns;
+			u64 now_ns = ktime_get_ns();
+
+			if (pumped) {
+				a4000_last_pumped_ns = now_ns;
+				cond_resched();
+				goto pass_put;
+			}
+			if (now_ns - a4000_last_pumped_ns < 50000000ULL) {
+				usleep_range(50, 100);
+				goto pass_put;
+			}
+		}
 
 		/*
 		 * Verbatim fast-poll path: while a verbatim lane has a batch
@@ -74774,8 +74802,9 @@ static int svc_thread(void *arg)
 			/*
 			 * Push-buffer base discovery: skip once verbatim lanes
 			 * and live COPY_SERVER_PDES VASes are active (and on
-			 * GB10B, Windows WDDM, and host clients) so idle pauses
-			 * never sweep guest RAM or stall sibling tenants.
+			 * GB10B, Windows WDDM, host clients and the A4000) so
+			 * idle pauses never sweep guest RAM or stall sibling
+			 * tenants.
 			 */
 			if (!verb_idle_skip && !vgpu->is_wddm_guest &&
 			    !vgsp_is_host_client(vgpu) &&
