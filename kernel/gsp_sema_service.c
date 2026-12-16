@@ -42268,6 +42268,24 @@ static void svc_ce_init_rel_author(struct nv_vgpu_device *vgpu,
 				   (wrc == -ENOENT ? "queued" : "failed")), why);
 }
 
+/*
+ * GA10x: a kernel RM CeUtils channel (PMA scrubber, memmgr CeUtils). Its ring
+ * is in guest RAM, its USERD is declared, and svc_scrub_pass() runs its copies
+ * and authors its progress. Nothing else may service it:
+ *  - the FB ring guesses describe UVM's CE pool, and in a later client session
+ *    they match the rings an earlier client left in FB, so this channel would
+ *    consume UVM's submissions;
+ *  - the pump re-adopts the idle channel from slot 0 again and again, which
+ *    repeats the memmgrTestCeUtils() copy after the guest freed its target.
+ */
+static bool svc_ce_rm_ceutils(const struct svc_channel *ch)
+{
+	return ch->vgpu && ch->vgpu->arch == VGSP_ARCH_GA102 &&
+	       !ch->vgpu->is_wddm_guest && ch->engine_type && ch->userd_reg &&
+	       ch->gpfifo_entries == 4096 && !svc_ce_uvm_pool_channel(ch) &&
+	       !svc_ce_pool_va(ch->gpfifo_va);
+}
+
 static void svc_ce_firstsub_capture(struct nv_vgpu_device *vgpu,
 				    struct svc_channel *ch)
 {
@@ -42282,6 +42300,8 @@ static void svc_ce_firstsub_capture(struct nv_vgpu_device *vgpu,
 	int rrc = -1, wrc = -1;
 
 	if (ch->engine_type == 0 || ch->ce_index >= 32)
+		return;
+	if (svc_ce_rm_ceutils(ch))
 		return;
 	/*
 	 * r33: a content-pinned pool channel's ring/userd are already known;
@@ -66825,7 +66845,8 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 	 */
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
 		if (svc.chan[i].valid && svc.chan[i].vgpu == vgpu &&
-		    svc.chan[i].engine_type)
+		    svc.chan[i].engine_type &&
+		    !svc_ce_rm_ceutils(&svc.chan[i]))
 			local[n++] = svc.chan[i];
 	}
 	/*
