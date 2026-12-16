@@ -11685,8 +11685,10 @@ void gsp_rm_emu_stop(struct gsp_emu_context *ctx)
 	rm->active = false;
 	rm->stopped = true;
 	mutex_unlock(&rm->stat_lock);
-	if (ctx->vgpu)
+	if (ctx->vgpu) {
 		gsp_sema_service_vgpu_cleanup(ctx->vgpu);
+		gsp_phys_verbatim_vgpu_stop(ctx->vgpu);
+	}
 }
 
 /*
@@ -11745,7 +11747,8 @@ void gsp_rm_emu_reset(struct gsp_emu_context *ctx)
 	if (!rm->parsed)
 		return;
 
-	if (ctx->vgpu)
+	/* gsp_rm_emu_stop() has done this already. */
+	if (ctx->vgpu && !rm->stopped)
 		gsp_sema_service_vgpu_cleanup(ctx->vgpu);
 
 	nv_vgpu_info(ctx->vgpu, "vgsp-rm: reset (rpcs=%llu replied=%llu unknown=%llu)",
