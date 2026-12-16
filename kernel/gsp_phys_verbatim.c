@@ -567,6 +567,7 @@ struct gsp_verbatim_lane {
 	u32 userd_initial_put;
 	u32 userd_last_put;
 	bool userd_put_advanced;
+	u32 userd_recycled_put;		/* logged GP_PUT + 1 of a cleared USERD */
 	unsigned long userd_last_adv_at;
 	u64 userd_latched_pokes;
 	u32 userd_relatch_count;
@@ -5135,6 +5136,35 @@ static int verbatim_lane_userd_write32(struct gsp_verbatim_lane *lane,
 					    &val, sizeof(val));
 }
 
+/*
+ * The guest clears USERD when it frees a channel. A cleared GP_PUT looks like
+ * a ring wrap to 0, and the old entries up to the end of the ring would run
+ * again on memory that the guest has already unmapped. GP_GET is written only
+ * by this lane, so an idle lane with a different GP_GET has lost its USERD.
+ */
+static bool verbatim_lane_userd_recycled_locked(struct gsp_verbatim_lane *lane,
+						u32 guest_put)
+{
+	u32 get;
+
+	if (!nv_vgpu_is_a4000_linux(lane->vgpu) || !lane->batches_submitted ||
+	    lane->inflight || lane->burst_active || guest_put == lane->guest_get)
+		return false;
+	if (verbatim_lane_userd_read32(lane, lane->guest_userd_pa,
+				       lane->guest_userd_as,
+				       GSP_VERBATIM_USERD_GPGET_OFF, &get))
+		return true;
+	if (get == lane->guest_get)
+		return false;
+	if (lane->userd_recycled_put != guest_put + 1u) {
+		lane->userd_recycled_put = guest_put + 1u;
+		pr_info("vgsp-verbatim: USERD cleared slot=%u hc=0x%x hChan=0x%x get=%u/%u put=%u, ignored\n",
+			lane->slot, lane->h_client, lane->h_channel, get,
+			lane->guest_get, guest_put);
+	}
+	return true;
+}
+
 static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 {
 	struct gsp_verbatim_vas *vas;
@@ -9181,6 +9211,10 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		if (guest_put >= lane->guest_gpfifo_entries) {
 			mutex_unlock(&verbatim_lock);
 			return lane->inflight || lane->burst_active;
+		}
+		if (verbatim_lane_userd_recycled_locked(lane, guest_put)) {
+			mutex_unlock(&verbatim_lock);
+			return false;
 		}
 
 		/*
