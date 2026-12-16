@@ -2906,7 +2906,8 @@ struct gsp_phys_radix3 {
 	u32 l2_pages;
 };
 
-#define A4000_LANE_ENGINES	6	/* COPY0..COPY4, NVENC0 */
+#define A4000_LANE_ENGINES	7	/* COPY0..COPY4, NVENC0, NVDEC0 */
+#define A4000_VIDEO_ENGINES	2	/* NVENC0, NVDEC0 */
 
 static struct gsp_phys_boot_stage {
 	bool primed;
@@ -3101,7 +3102,7 @@ static struct gsp_phys_boot_stage {
 	u32 rmcall_ce_channel;		/* TURING_CHANNEL_GPFIFO_A handle */
 	u8 a4000_runlist[A4000_LANE_ENGINES];
 	bool a4000_runlist_valid;
-	u32 nvenc_ctx_size;		/* falcon context buffer, 0 = not asked yet */
+	u32 video_ctx_size[A4000_VIDEO_ENGINES]; /* falcon context, 0 = not asked yet */
 	u32 rmcall_ce_token;		/* its GET_WORK_SUBMIT_TOKEN result */
 	bool rmcall_ce_lane_valid;	/* alloc + BIND/schedules + token done */
 	bool rmcall_perf_boosted;	/* P0 boost active on physical subdevice */
@@ -4001,7 +4002,8 @@ static void gsp_phys_rmcall_reset(void)
 	boot_stage.rmcall_ce_tsg = 0;
 	boot_stage.rmcall_ce_channel = 0;
 	boot_stage.a4000_runlist_valid = false;
-	boot_stage.nvenc_ctx_size = 0;
+	memset(boot_stage.video_ctx_size, 0,
+	       sizeof(boot_stage.video_ctx_size));
 	boot_stage.rmcall_ce_token = 0;
 	boot_stage.rmcall_ce_lane_valid = false;
 	boot_stage.rmcall_perf_boosted = false;
@@ -68201,6 +68203,7 @@ static int gsp_phys_a4000_token(void __iomem *bar0, u32 engine, u32 *token)
 		{ 11, TU104_RM_ENGINE_CE2 }, { 12, TU104_RM_ENGINE_CE3 },
 		{ 13, TU104_RM_ENGINE_CE4 },
 		{ GSP_PHYS_ENGINE_NVENC0, TU104_RM_ENGINE_NVENC0 },
+		{ GSP_PHYS_ENGINE_NVDEC0, TU104_RM_ENGINE_NVDEC0 },
 	};
 	struct tu104_fifo_get_device_info_params *table;
 	u32 rpc, status, i, idx, e;
@@ -68273,12 +68276,36 @@ free_table:
 	((u32)(GSP_PHYS_HW_VA_CE_SLOT_STRIDE - GSP_PHYS_HW_FLCN_CTX_OFF))
 
 /*
- * NVENC runs on a falcon that saves its state in a per-channel context
- * buffer. GSP-RM reports the size, and leaves the allocation to its client.
+ * The video engines run on falcons that save their state in a per-channel
+ * context buffer. GSP-RM reports the size, and leaves the allocation to its
+ * client.
  */
-static int gsp_phys_hw_nvenc_ctx_size(u32 *size)
+static const struct gsp_phys_hw_video {
+	u32 engine, desc, class_id;
+	const char *name;
+} gsp_phys_hw_videos[] = {
+	{ GSP_PHYS_ENGINE_NVENC0, TU104_ENG_NVENC0, GSP_PHYS_CLASS_NVENC_AMP,
+	  "NVENC0" },
+	{ GSP_PHYS_ENGINE_NVDEC0, TU104_ENG_NVDEC0, GSP_PHYS_CLASS_NVDEC_AMP,
+	  "NVDEC0" },
+};
+static_assert(ARRAY_SIZE(gsp_phys_hw_videos) == A4000_VIDEO_ENGINES);
+
+static const struct gsp_phys_hw_video *gsp_phys_hw_video_find(u32 engine)
 {
-	u32 found = READ_ONCE(boot_stage.nvenc_ctx_size);
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(gsp_phys_hw_videos); i++)
+		if (gsp_phys_hw_videos[i].engine == engine)
+			return &gsp_phys_hw_videos[i];
+	return NULL;
+}
+
+static int gsp_phys_hw_video_ctx_size(const struct gsp_phys_hw_video *v,
+				      u32 *size)
+{
+	u32 *known = &boot_stage.video_ctx_size[v - gsp_phys_hw_videos];
+	u32 found = READ_ONCE(*known);
 	struct tu104_get_constructed_falcon_info_params *info;
 	void __iomem *bar0;
 	u32 rpc = 0, status = 0, i, n;
@@ -68310,10 +68337,10 @@ static int gsp_phys_hw_nvenc_ctx_size(u32 *size)
 		const struct tu104_constructed_falcon_info *f =
 			&info->constructedFalconsTable[i];
 
-		if (f->engDesc != TU104_ENG_NVENC0)
+		if (f->engDesc != v->desc)
 			continue;
-		pr_info("vgsp-verbatim: NVENC0 falcon context size=0x%x attr=0x%x aspaces=0x%x base=0x%x\n",
-			f->ctxBufferSize, f->ctxAttr, f->addrSpaceList,
+		pr_info("vgsp-verbatim: %s falcon context size=0x%x attr=0x%x aspaces=0x%x base=0x%x\n",
+			v->name, f->ctxBufferSize, f->ctxAttr, f->addrSpaceList,
 			f->registerBase);
 		if (f->ctxBufferSize &&
 		    f->ctxBufferSize <= GSP_PHYS_HW_FLCN_CTX_MAX)
@@ -68321,11 +68348,11 @@ static int gsp_phys_hw_nvenc_ctx_size(u32 *size)
 		break;
 	}
 	if (!found) {
-		pr_err("vgsp-verbatim: no usable NVENC0 context size in %u falcon entries\n",
-		       n);
+		pr_err("vgsp-verbatim: no usable %s context size in %u falcon entries\n",
+		       v->name, n);
 		ret = -ENODEV;
 	}
-	WRITE_ONCE(boot_stage.nvenc_ctx_size, found);
+	WRITE_ONCE(*known, found);
 	*size = found;
 out:
 	mutex_unlock(&gsp_phys_rm_lock);
@@ -68334,7 +68361,7 @@ out:
 }
 
 /* Give GSP-RM the context address, as stock _kflcnPromoteContext() does. */
-static int gsp_phys_hw_nvenc_promote_locked(void __iomem *bar0,
+static int gsp_phys_hw_video_promote_locked(void __iomem *bar0,
 					    struct gsp_phys_hw_lane *hw,
 					    u32 size)
 {
@@ -68345,7 +68372,7 @@ static int gsp_phys_hw_nvenc_promote_locked(void __iomem *bar0,
 	p = kzalloc(sizeof(*p), GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
-	p->engine_type = cpu_to_le32(GSP_PHYS_ENGINE_NVENC0);
+	p->engine_type = cpu_to_le32(hw->engine_type);
 	p->h_client = cpu_to_le32(boot_stage.rmcall_client);
 	p->h_chan_client = cpu_to_le32(boot_stage.rmcall_client);
 	p->h_object = cpu_to_le32(hw->h_channel);
@@ -68354,7 +68381,7 @@ static int gsp_phys_hw_nvenc_promote_locked(void __iomem *bar0,
 	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
 				      GSP_PHYS_RMCALL_CTRL_GPU_PROMOTE_CTX,
 				      p, sizeof(*p), 24, NULL, 0, &rpc,
-				      &status, "verbatim NVENC0 PROMOTE_CTX");
+				      &status, "verbatim video PROMOTE_CTX");
 	kfree(p);
 	return ret;
 }
@@ -68385,16 +68412,16 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	bool notif_sys = vgsp_arch_is_blackwell(boot_stage.arch) ||
 			 (gsp_phys_rmcall_gr_notifier_sys_value() != 0);
 	u32 flcn_size = 0;
-	bool nvenc;
+	const struct gsp_phys_hw_video *video;
 	int ret;
 
 	if (!cfg || !out || cfg->lane_slot >= GSP_PHYS_HW_CE_SLOT_MAX ||
 	    cfg->va_slot >= GSP_PHYS_HW_CE_VA_SLOT_MAX || !cfg->h_vas)
 		return -EINVAL;
-	nvenc = cfg->ce_engine_type == GSP_PHYS_ENGINE_NVENC0;
-	if (nvenc) {
+	video = gsp_phys_hw_video_find(cfg->ce_engine_type);
+	if (video) {
 		if (!gsp_phys_rmcall_is_a4000() || !cfg->user_auth ||
-		    cfg->child_mask != GSP_PHYS_HW_CHILD_NVENC)
+		    cfg->child_mask != gsp_phys_hw_video_child(video->engine))
 			return -EINVAL;
 	} else if (cfg->ce_engine_type < GSP_PHYS_RMCALL_ENGINE_COPY0 ||
 		   cfg->ce_engine_type > (vgsp_arch_is_blackwell(boot_stage.arch) ? 18u : 13u)) {
@@ -68439,8 +68466,8 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		if (ret)
 			goto err_chunks;
 	}
-	if (nvenc) {
-		ret = gsp_phys_hw_nvenc_ctx_size(&flcn_size);
+	if (video) {
+		ret = gsp_phys_hw_video_ctx_size(video, &flcn_size);
 		if (ret)
 			goto err_chunks;
 		ret = gsp_phys_hw_pages_alloc(&out->flcn_ctx,
@@ -68588,20 +68615,23 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	/* (6) The guest never supplies a host handle or a raw allocation. */
 	rpc = 0;
 	status = 0;
-	if (nvenc) {
-		/* NV_MSENC_ALLOCATION_PARAMETERS, encoder instance 0. */
-		__le32 enc[3] = { cpu_to_le32(sizeof(enc)), 0, 0 };
+	if (video) {
+		/*
+		 * NV_MSENC_ALLOCATION_PARAMETERS and NV_BSP_ALLOCATION_PARAMETERS
+		 * have the same layout: size, exclusive flag, engine instance.
+		 */
+		__le32 vp[3] = { cpu_to_le32(sizeof(vp)), 0, 0 };
 
-		ret = gsp_phys_hw_nvenc_promote_locked(bar0, out, flcn_size);
+		ret = gsp_phys_hw_video_promote_locked(bar0, out, flcn_size);
 		if (ret)
 			goto err_rm;
 		rpc = 0;
 		status = 0;
 		ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 					    out->h_channel, hb + 0x1cu,
-					    GSP_PHYS_CLASS_NVENC_AMP, enc,
-					    sizeof(enc), false, NULL,
-					    "verbatim NVENC0 NVC7B7", true,
+					    video->class_id, vp,
+					    sizeof(vp), false, NULL,
+					    "verbatim video engine object", true,
 					    &rpc, &status);
 	} else {
 		ce_p.version = cpu_to_le32(1u);
