@@ -3097,6 +3097,8 @@ static struct gsp_phys_boot_stage {
 	 */
 	u32 rmcall_ce_tsg;		/* KEPLER_CHANNEL_GROUP_A handle */
 	u32 rmcall_ce_channel;		/* TURING_CHANNEL_GPFIFO_A handle */
+	u8 a4000_ce_runlist[5];
+	bool a4000_ce_table_valid;
 	u32 rmcall_ce_token;		/* its GET_WORK_SUBMIT_TOKEN result */
 	bool rmcall_ce_lane_valid;	/* alloc + BIND/schedules + token done */
 	bool rmcall_perf_boosted;	/* P0 boost active on physical subdevice */
@@ -3995,6 +3997,7 @@ static void gsp_phys_rmcall_reset(void)
 	boot_stage.rmcall_token = 0;
 	boot_stage.rmcall_ce_tsg = 0;
 	boot_stage.rmcall_ce_channel = 0;
+	boot_stage.a4000_ce_table_valid = false;
 	boot_stage.rmcall_ce_token = 0;
 	boot_stage.rmcall_ce_lane_valid = false;
 	boot_stage.rmcall_perf_boosted = false;
@@ -68174,6 +68177,73 @@ void gsp_phys_hw_fe_sem_read(u32 *addr_hi, u32 *addr_lo, u32 *payload,
 }
 
 /*
+ * GA10x GSP-RM can return just the internal ChID. The host doorbell
+ * also needs the physical runlist in bits 22:16 (GA100 FIFO HAL).
+ * Look it up on the physical subdevice, never in the guest FIFO table.
+ * Called with gsp_phys_rm_lock held. The A4000 fits in one R570 page.
+ */
+static int gsp_phys_a4000_ce_token(void __iomem *bar0, u32 engine, u32 *token)
+{
+	struct tu104_fifo_get_device_info_params *table;
+	u32 rpc, status, i, idx = engine - GSP_PHYS_RMCALL_ENGINE_COPY0;
+	u32 runlist, raw = *token;
+	int ret;
+
+	if (idx >= ARRAY_SIZE(boot_stage.a4000_ce_runlist))
+		return -EINVAL;
+	if (!boot_stage.a4000_ce_table_valid) {
+		table = kzalloc(sizeof(*table), GFP_KERNEL);
+		if (!table)
+			return -ENOMEM;
+		ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				TU104_CTRL_FIFO_GET_DEVICE_INFO_TABLE,
+				table, sizeof(*table), 24u + sizeof(*table),
+				table, sizeof(*table), &rpc, &status,
+				"A4000 physical FIFO table");
+		if (ret)
+			goto free_table;
+		if (table->baseIndex || table->bMore ||
+		    table->numEntries > ARRAY_SIZE(table->entries)) {
+			ret = -EPROTO;
+			goto free_table;
+		}
+		memset(boot_stage.a4000_ce_runlist, 0xff,
+		       sizeof(boot_stage.a4000_ce_runlist));
+		for (i = 0; i < table->numEntries; i++) {
+			const u32 *data = table->entries[i].engineData;
+			u32 ce = data[EI_RM_ENGINE_TYPE] - GSP_PHYS_RMCALL_ENGINE_COPY0;
+
+			if (ce >= ARRAY_SIZE(boot_stage.a4000_ce_runlist))
+				continue;
+			runlist = data[EI_RUNLIST];
+			if (runlist > 0x7f || boot_stage.a4000_ce_runlist[ce] != 0xff) {
+				ret = -EPROTO;
+				goto free_table;
+			}
+			boot_stage.a4000_ce_runlist[ce] = runlist;
+			pr_info("vgsp: A4000 COPY%u physical runlist=%u\n", ce, runlist);
+		}
+		boot_stage.a4000_ce_table_valid = true;
+free_table:
+		kfree(table);
+		if (ret)
+			return ret;
+	}
+
+	runlist = boot_stage.a4000_ce_runlist[idx];
+	if (runlist > 0x7f || (raw & ~0x007f0fffu) ||
+	    ((raw >> 16) && (raw >> 16) != runlist)) {
+		pr_err("vgsp: A4000 COPY%u invalid token 0x%x for runlist %u\n",
+		       idx, raw, runlist);
+		return -EINVAL;
+	}
+	*token = raw | (runlist << 16);
+	pr_info("vgsp: A4000 COPY%u GSP token=0x%x doorbell=0x%x\n",
+		idx, raw, *token);
+	return 0;
+}
+
+/*
  * M1b USER-privilege async-CE host lane builder: reuses an existing host
  * FERMI_VASPACE_A handle (sharing the 128 TiB mirrored VAS 1:1 with GR0) and
  * allocates only the minimal CE control window (1 ctlpt PDE_2 for ring/tail/sem)
@@ -68533,6 +68603,10 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				      "verbatim CE GET_WORK_SUBMIT_TOKEN");
 	if (ret && token)
 		ret = 0;
+	if (!ret && gsp_phys_rmcall_is_a4000() &&
+	    cfg->ce_engine_type >= GSP_PHYS_RMCALL_ENGINE_COPY0 &&
+	    cfg->ce_engine_type <= GSP_PHYS_RMCALL_ENGINE_COPY0 + 4)
+		ret = gsp_phys_a4000_ce_token(bar0, cfg->ce_engine_type, &token);
 	if (!ret && !token)
 		ret = -EIO;
 	if (ret)
