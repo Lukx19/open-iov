@@ -932,8 +932,18 @@ struct gsp_phys_hw_vas {
 #define GSP_PHYS_HW_CHILD_COMPUTE	BIT(4)	/* 0xc5c0 */
 
 #define GSP_PHYS_HW_CHILD_NVENC		BIT(5)
+#define GSP_PHYS_HW_CHILD_NVDEC		BIT(6)
+#define GSP_PHYS_ENGINE_NVDEC0		0x13u /* NV2080_ENGINE_TYPE_BSP */
 #define GSP_PHYS_ENGINE_NVENC0		0x1bu /* NV2080_ENGINE_TYPE_MSENC */
+#define GSP_PHYS_CLASS_NVDEC_AMP	0xc7b0u /* NVC7B0_VIDEO_DECODER */
 #define GSP_PHYS_CLASS_NVENC_AMP	0xc7b7u /* NVC7B7_VIDEO_ENCODER */
+
+/* The engine object of a video channel, or 0 for any other engine. */
+static inline u32 gsp_phys_hw_video_child(u32 engine)
+{
+	return engine == GSP_PHYS_ENGINE_NVENC0 ? GSP_PHYS_HW_CHILD_NVENC :
+	       engine == GSP_PHYS_ENGINE_NVDEC0 ? GSP_PHYS_HW_CHILD_NVDEC : 0;
+}
 
 struct gsp_phys_hw_lane_cfg {
 	u32 lane_slot;		/* 0..127 global host RM handle slot */
@@ -942,7 +952,7 @@ struct gsp_phys_hw_lane_cfg {
 	u32 shared_h_tsg;	/* optional existing host TSG to join */
 	u32 shared_h_ctxshare;	/* optional existing host ContextShare to join */
 	u32 child_mask;		/* GSP_PHYS_HW_CHILD_* bitmask */
-	u32 ce_engine_type;	/* COPY engine or NVENC0 on shared async slots */
+	u32 ce_engine_type;	/* COPYn, NVENC0 or NVDEC0 on shared async slots */
 	u32 gp_fifo_entries;	/* 4096 (8-page ring = 32 KiB; 512 fallback) */
 	bool user_auth;		/* true -> USER privilege + DENY_PHYS_CE */
 };
@@ -966,7 +976,7 @@ struct gsp_phys_hw_lane {
 	u32 lane_slot;
 	bool is_ce;
 	bool shared_tsg;	/* joined another lane's h_tsg/h_ctxshare */
-	u32 engine_type;	/* GR0, COPYn or NVENC0 */
+	u32 engine_type;	/* GR0, COPYn, NVENC0 or NVDEC0 */
 	u32 h_vas, h_tsg, h_ctxshare, h_channel;
 	u32 h_obj_2d, h_obj_ce, h_obj_i2m, h_obj_3d, h_obj_compute;
 	u32 h_fb_main, h_fb_pm, h_fb_patch, h_fb_fault[2], h_fb_notif, h_fb_inst;
@@ -979,7 +989,7 @@ struct gsp_phys_hw_lane {
 	struct gsp_phys_hw_pt gb10b_pm;		/* 0xb000 (11 pages) SYSMEM PM */
 	struct gsp_phys_hw_pt gb10b_patch;	/* 0x4000 (4 pages) SYSMEM PATCH */
 	u32 ring_pages;		/* contiguous coherent pages backing c[RING] */
-	struct gsp_phys_hw_pt flcn_ctx;	/* NVENC falcon context, sysmem */
+	struct gsp_phys_hw_pt flcn_ctx;	/* video falcon context, sysmem */
 	u32 flcn_ctx_pages;
 	u32 ctxpt_pages, ctx_first_win;
 	u64 main_pa, pm_pa, patch_pa, notif_pa, inst_fb;
