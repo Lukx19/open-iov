@@ -4646,7 +4646,10 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 			    h_object == 0xff000870u ||
 			    h_object == 0xff000850u ||
 			    ctx->vgpu->is_wddm_guest ||
-			    vgsp_is_host_client(ctx->vgpu)) &&
+			    vgsp_is_host_client(ctx->vgpu) ||
+			    /* RM-generated handle: UVM's internal channel VAS. */
+			    (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
+			     (h_object & 0xfff00000u) == 0xcaf00000u)) &&
 			   rm->pt.levels[0].page_shift == 47 &&
 			   rm->pt.levels[0].phys != 0) {
 			/*
@@ -4655,7 +4658,9 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 			 * (0xff000870 / 0xff000850 / any subsequent WDDM
 			 * client VAS): register the L0 page directory directly
 			 * so svc_scrub_pass and GPFIFO/pushbuffer VA walks
-			 * resolve immediately.
+			 * resolve immediately. A UVM channel on the A4000 needs
+			 * that too: if the content scan misses its ring, the
+			 * guest spins in UVM_REGISTER_GPU.
 			 */
 			struct sema_vaspace_desc vdesc;
 
