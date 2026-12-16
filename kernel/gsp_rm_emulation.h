@@ -175,6 +175,21 @@ struct gsp_rm_emu {
 	bool		active;
 	bool		stopped;	/* guest shut the GSP down; its queues are gone */
 
+	/*
+	 * GA10x: page directory of each client device's default VA space. The
+	 * guest RM publishes it once, through a temporary VA-space handle it
+	 * frees right away; channels then name it only as hVASpace == 0.
+	 */
+	struct gsp_rm_dev_vas {
+		u32	h_client;
+		u32	h_device;
+		u32	h_temp;
+		u32	entries;
+		u64	pdb;		/* 0 = not published yet */
+		bool	vidmem;
+	} dev_vas[64];
+	u32		dev_vas_next;
+
 	unsigned long	last_parse_retry;	/* jiffies of last on_booter_done retry */
 
 	u64		libos_args_gpa;	/* from GSP MAILBOX0/1 */
