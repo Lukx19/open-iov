@@ -12,6 +12,45 @@
 #include <stdio.h>
 #include <string.h>
 
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#include "../../kernel/gsp_rm_tu104.h"
+
+static void test_fb_info_reply_bounds(void)
+{
+	u8 in[sizeof(struct tu104_fb_get_info_v2_params)] = {0};
+	u8 out[sizeof(in) + 1];
+	const u32 sizes[] = {4, 12, 36, 0x1cc, sizeof(in)};
+	u32 n, count, i, j;
+
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+		u32 len = sizes[i];
+
+		n = (len - 4) / 8;
+		memcpy(in, &n, 4);
+		memset(out, 0xa5, sizeof(out));
+		assert(tu104_fb_info_v2_prepare(in, len, out, len, &count));
+		assert(count == n && !memcmp(in, out, 4));
+		for (j = 4; j < len; ++j)
+			assert(out[j] == 0);
+		for (j = len; j < sizeof(out); ++j)
+			assert(out[j] == 0xa5);
+		assert(!tu104_fb_info_v2_prepare(in, len - 1, out, len, &count));
+		assert(!tu104_fb_info_v2_prepare(in, len, out, len - 1, &count));
+	}
+
+	n = 4;
+	memcpy(in, &n, 4);
+	memset(out, 0xa5, sizeof(out));
+	assert(tu104_fb_info_v2_prepare(in, 0x1cc, out, 0x1cc, &count));
+	assert(count == 4 && out[0x1cb] == 0 && out[0x1cc] == 0xa5);
+	n = UINT32_MAX;
+	memcpy(in, &n, 4);
+	assert(!tu104_fb_info_v2_prepare(in, sizeof(in), out, sizeof(out), &count));
+}
+
 /* ---- 1. Turing GMMU v2 PTE kind sanitization contract ------------------- */
 static uint32_t sanitize_kind(uint32_t kind)
 {
@@ -679,6 +718,7 @@ static void test_exp_host_video_contracts(void)
 
 int main(void)
 {
+	test_fb_info_reply_bounds();
 	test_turing_pte_kinds();
 	test_hw_slot_layout();
 	test_nv902d_zeta_splice();
