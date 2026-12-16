@@ -574,7 +574,8 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 	 * display passthrough always keeps bit 0 cleared (display enabled)
 	 * even when guest mdevs use vdisp_display_fuse=1 (WDDM A083).
 	 */
-	if (vgsp_is_host_client(vgpu) && vgsp_host_disp_passthrough_enabled()) {
+	if (vgsp_is_host_client(vgpu) && !vgpu->is_gb10b &&
+	    vgsp_host_disp_passthrough_enabled()) {
 		u32 v = *(u32 *)((u8 *)ctx->bar0_shadow + 0x21c04);
 
 		v &= ~1u;

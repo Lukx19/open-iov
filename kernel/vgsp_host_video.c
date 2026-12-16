@@ -227,6 +227,10 @@ struct vgsp_host_disp_chan {
 	bool notif_is_vidmem;
 	bool notif_last_inited;
 	unsigned long notif_poll_jiffies;
+	u64 notif_group_pa;
+	u32 notif_finished_mask;
+	bool notif_group_valid;
+	unsigned long notif_group_jiffies;
 	bool post_retry;
 	u8 post_retries;
 	unsigned long post_retry_at;
@@ -1350,6 +1354,10 @@ static void vgsp_host_disp_snoop_method(struct vgsp_host_video_dev *hdev,
 				   VGSP_HOST_DISP_M_WIN_CTRL;
 
 	if (addr == m_dma) {
+		if (val != ch->notif_handle) {
+			ch->notif_group_valid = false;
+			ch->notif_finished_mask = 0;
+		}
 		ch->notif_handle = val;
 		if (val) {
 			u64 pa = 0;
@@ -1376,6 +1384,13 @@ static void vgsp_host_disp_snoop_method(struct vgsp_host_video_dev *hdev,
 		return;
 	}
 	if (addr == m_ctrl) {
+		u32 old_group = ((ch->notif_ctrl >> 4) & 0xffU) & ~3U;
+		u32 new_group = ((val >> 4) & 0xffU) & ~3U;
+
+		if (!val || old_group != new_group) {
+			ch->notif_group_valid = false;
+			ch->notif_finished_mask = 0;
+		}
 		ch->notif_ctrl = val;
 		return;
 	}
@@ -1737,6 +1752,71 @@ static bool vgsp_host_poll_vidmem_notif(struct vgsp_host_video_dev *hdev,
 	return false;
 }
 
+/*
+ * Window-channel completion notifier group (four 16-byte slots in one
+ * 64-byte group). The EVO window channel marks a slot FINISHED only when
+ * the next flip replaces it, and the X driver's headSurface handler scans
+ * for FINISHED slots (resetting each one it consumes). Poll the group and
+ * report every new FINISHED transition regardless of whether the UPDATE
+ * method was parsed in time, so a missed ring wrap can never stall the
+ * 60 Hz Reverse PRIME flip loop.
+ */
+static bool vgsp_host_poll_notif_slots(struct vgsp_host_video_dev *hdev,
+				       struct vgsp_host_disp_chan *ch,
+				       bool *changed)
+{
+	u8 slots[64];
+	bool fire = false;
+	u32 s;
+
+	if (!ch->notif_group_valid) {
+		u64 pa = 0;
+		u32 target = 0;
+		u32 off_b;
+
+		if (!ch->notif_handle || !ch->notif_ctrl)
+			return false;
+		if (!vgsp_host_disp_lookup_ctxdma(hdev, ch->notif_handle,
+						   &pa, &target))
+			return false;
+		if (target != 2U && target != 3U)
+			return false;
+		off_b = ((ch->notif_ctrl >> 4) & 0xffU) * 16U;
+		ch->notif_group_pa = pa + (off_b & ~0x3fU);
+		ch->notif_group_valid = true;
+		ch->awaken_has_pa = true;
+		ch->awaken_pa = pa + off_b;
+		ch->awaken_target = target;
+		*changed = true;
+	}
+
+	if (time_before(jiffies, ch->notif_group_jiffies))
+		return false;
+	ch->notif_group_jiffies = jiffies + msecs_to_jiffies(1);
+	*changed = true;
+
+	if (vgsp_host_mem_rw(ch->notif_group_pa, slots, sizeof(slots), false))
+		return false;
+
+	for (s = 0; s < 4U; s++) {
+		u32 w = vgsp_get_le32(slots + s * 16U);
+		u32 status = w & 0xc0000000U;
+
+		if (status == 0x80000000U) {
+			if (!(ch->notif_finished_mask & BIT(s))) {
+				ch->notif_finished_mask |= BIT(s);
+				*changed = true;
+				fire = true;
+			}
+		} else if (status == 0U &&
+			   (ch->notif_finished_mask & BIT(s))) {
+			ch->notif_finished_mask &= ~BIT(s);
+			*changed = true;
+		}
+	}
+	return fire;
+}
+
 void vgsp_host_poll_disp_events(struct nv_vgpu_device *vgpu)
 {
 	struct vgsp_host_video_dev *hdev;
@@ -1817,6 +1897,9 @@ void vgsp_host_poll_disp_events(struct nv_vgpu_device *vgpu)
 			if (vgsp_host_poll_vidmem_notif(hdev, vgpu, i, &ch,
 							changed, &changed))
 				fire_now = true;
+		} else if (!ch.is_core && ch.notif_handle) {
+			if (vgsp_host_poll_notif_slots(hdev, &ch, &changed))
+				fire_now = true;
 		} else if (ch.awaken_pending) {
 			bool ready = false;
 			bool read_ok = false;
@@ -1869,8 +1952,9 @@ void vgsp_host_poll_disp_events(struct nv_vgpu_device *vgpu)
 				fire_now = true;
 				changed = true;
 			}
-		} else if (ch.post_retry &&
-			   time_after_eq(jiffies, ch.post_retry_at)) {
+		}
+		if (!fire_now && ch.post_retry &&
+		    time_after_eq(jiffies, ch.post_retry_at)) {
 			ch.post_retry = false;
 			fire_now = true;
 			changed = true;
@@ -2880,7 +2964,7 @@ static int vgsp_host_build_hybrid_bar0(struct vgsp_host_video_dev *hdev)
 	 * (NV_PDISP + NV_UDISP) as uncached device MMIO so nvidia-modeset's
 	 * sub-range channel mappings hit real HDMI/DP/eDP hardware directly.
 	 */
-	if (vgsp_exp_host_disp_passthrough &&
+	if (vgsp_exp_host_disp_passthrough && !vgpu->is_gb10b &&
 	    hdev->phys_bar0_len >= VGSP_HOST_PDISP_END) {
 		hdev->pdisp_iomap = ioremap(hdev->phys_bar0_start +
 					    VGSP_HOST_PDISP_BASE,
@@ -2898,7 +2982,7 @@ static int vgsp_host_build_hybrid_bar0(struct vgsp_host_video_dev *hdev)
 	 * real physical GPU BAR0 (UC- MMIO) so even inlined full-BAR0 accesses
 	 * in stock nvidia.ko hit real NV_PDISP/NV_UDISP hardware zero-trap.
 	 */
-	if (vgsp_exp_host_disp_passthrough &&
+	if (vgsp_exp_host_disp_passthrough && !vgpu->is_gb10b &&
 	    hdev->phys_bar0_len >= VGSP_HOST_PDISP_END) {
 		unsigned long nr_pages = hdev->vbar0_size >> PAGE_SHIFT;
 		struct page **pages = kvcalloc(nr_pages, sizeof(*pages), GFP_KERNEL);
@@ -4126,7 +4210,8 @@ bool vgsp_host_disp_forward_alloc(struct gsp_emu_context *ctx,
 	void *rsp = NULL;
 	int ret;
 
-	if (!ctx || !ctx->vgpu || !ctx->vgpu->is_host_client)
+	if (!ctx || !ctx->vgpu || !ctx->vgpu->is_host_client ||
+	    ctx->vgpu->is_gb10b)
 		return false;
 
 	hdev = ctx->vgpu->host_priv;
@@ -4330,7 +4415,8 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 	void *rsp = NULL;
 	int ret;
 
-	if (!ctx || !ctx->vgpu || !ctx->vgpu->is_host_client)
+	if (!ctx || !ctx->vgpu || !ctx->vgpu->is_host_client ||
+	    ctx->vgpu->is_gb10b)
 		return false;
 
 	hdev = ctx->vgpu->host_priv;

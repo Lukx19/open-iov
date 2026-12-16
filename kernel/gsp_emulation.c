@@ -1122,6 +1122,7 @@ static int gsp_emu_thread_fn(void *data)
 		/* Forward physical NV_PDISP VBlank/AWAKEN IRQs & sync disp inst_mem */
 		if (vgsp_is_host_client(ctx->vgpu)) {
 			vgsp_host_poll_vblank(ctx->vgpu);
+			vgsp_host_poll_disp_events(ctx->vgpu);
 			if (ctx->poll_count == 0)
 				vgsp_host_sync_disp_inst_mem(ctx->vgpu);
 		}

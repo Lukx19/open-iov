@@ -829,21 +829,20 @@ static int gsp_disp_find_block_ram(struct nv_vgpu_device *vgpu, u32 handle,
 {
 	u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
 	const size_t chunk = 1 << 20;
-	u8 *buf = kmalloc(chunk, GFP_KERNEL);
+	u8 *buf;
 	u64 off;
 	int ret = -ENOENT;
 
+	if (vgsp_is_host_client(vgpu))
+		return -ENOENT;
+	buf = kmalloc(chunk, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 	for (off = 0; off + chunk <= fb_size; off += chunk) {
 		size_t i;
 
-		if (vgsp_is_host_client(vgpu)) {
-			if (vgsp_host_mem_rw(off, buf, chunk, false))
-				continue;
-		} else if (vfio_dma_rw(&vgpu->vfio_dev, off, buf, chunk, false)) {
+		if (vfio_dma_rw(&vgpu->vfio_dev, off, buf, chunk, false))
 			continue;
-		}
 		for (i = 0; i + 8 <= chunk; i += 8) {
 			u32 a;
 

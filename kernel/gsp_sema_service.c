@@ -1231,16 +1231,18 @@ struct svc_vaspace {
 	u32	entries;	/* root entry count */
 	int	ap;		/* SVC_APERTURE_* of the directory itself */
 	/*
-	 * Preserved sysmem bootstrap PDB (from COPY_SERVER_PDES) when
-	 * SET_PAGE_DIRECTORY switches the same VAS from sysmem -> vidmem
-	 * (e.g. UVM PDB at FB 0x1400000) before the guest's CE copy that
-	 * populates vidmem[0..3] has executed. Walking primary first and
-	 * falling back to fb_sys_pdb eliminates the chicken-and-egg deadlock
-	 * where va=0x120600000 (the push carrying the dst=0x1400000 copy)
-	 * becomes untranslatable the instant SET_PAGE_DIRECTORY lands.
+	 * Preserved bootstrap PDB (from COPY_SERVER_PDES) when
+	 * SET_PAGE_DIRECTORY switches the same VAS to a new vidmem PDB
+	 * (sysmem -> vidmem OR vidmem -> vidmem, e.g. R620 UVM 0x101000 ->
+	 * 0x200000) before the client's CE copy that populates the new PDB has
+	 * executed. Walking primary first and falling back to fb_sys_pdb using
+	 * fb_sys_ap eliminates the chicken-and-egg deadlock where pushes
+	 * carrying the PDB-init copy become untranslatable the instant
+	 * SET_PAGE_DIRECTORY lands.
 	 */
 	u64	fb_sys_pdb;
 	u32	fb_sys_entries;
+	int	fb_sys_ap;
 	unsigned long stamp;	/* r459: last registration/use; LRU evict
 				 * when the table is full (a stale entry from
 				 * a dead client otherwise blocks every new
@@ -4941,18 +4943,20 @@ void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 			return;
 		}
 		if (vs->valid && vs->h_vaspace == desc->h_vaspace &&
-		    vs->ap == SVC_APERTURE_SYS && desc->b_vidmem &&
-		    vs->pdb && vs->pdb != desc->pdb) {
+		    desc->b_vidmem && vs->pdb && vs->pdb != desc->pdb) {
 			vs->fb_sys_pdb = vs->pdb;
 			vs->fb_sys_entries = vs->entries;
+			vs->fb_sys_ap = vs->ap;
 		} else if (!vs->valid || vs->h_vaspace != desc->h_vaspace ||
 			   !desc->b_vidmem) {
 			vs->fb_sys_pdb = 0;
 			vs->fb_sys_entries = 0;
+			vs->fb_sys_ap = 0;
 		}
 		if (desc->b_vidmem && !vs->fb_sys_pdb && cand_sys_pdb) {
 			vs->fb_sys_pdb = cand_sys_pdb;
 			vs->fb_sys_entries = cand_sys_entries;
+			vs->fb_sys_ap = SVC_APERTURE_SYS;
 		}
 		vs->vgpu = vgpu;
 		vs->valid = true;
@@ -5054,6 +5058,7 @@ void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace)
 			svc.vas[i].vgpu = NULL;
 			svc.vas[i].fb_sys_pdb = 0;
 			svc.vas[i].fb_sys_entries = 0;
+			svc.vas[i].fb_sys_ap = 0;
 			svc_lat_flush_vgpu_locked(vgpu);
 			pr_info("sema-svc: VA space 0x%x page directory dropped\n",
 				h_vaspace);
@@ -5660,6 +5665,7 @@ static int svc_walk_vaspaces_collect(struct nv_vgpu_device *vgpu, u64 va,
 		else if (local[i].fb_sys_pdb &&
 			 !svc_gmmu_walk(vgpu, local[i].fb_sys_pdb,
 					local[i].fb_sys_entries, va,
+					local[i].fb_sys_ap ? local[i].fb_sys_ap :
 					SVC_APERTURE_SYS, &wpa, &wap, false))
 			hit = true;
 		if (!hit || (!wpa && svc_ap_of(wap) != SVC_APERTURE_FB))
@@ -5796,6 +5802,7 @@ static int svc_walk_vaspaces_ex(struct nv_vgpu_device *vgpu, u64 va,
 		    (local[i].fb_sys_pdb &&
 		     !svc_gmmu_walk(vgpu, local[i].fb_sys_pdb,
 				    local[i].fb_sys_entries, va,
+				    local[i].fb_sys_ap ? local[i].fb_sys_ap :
 				    SVC_APERTURE_SYS, &wpa, &wap, trace))) {
 			/*
 			 * Xorg-UVM coexistence: sys_only callers (UVM SYSMEM
@@ -5906,6 +5913,8 @@ static void svc_pd_discover(struct nv_vgpu_device *vgpu)
 	u8 *buf;
 	int pass;
 
+	if (vgsp_is_host_client(vgpu))
+		return;
 	if (svc_pd_found || svc_pd_attempts >= SVC_PD_ATTEMPTS_MAX)
 		return;
 
@@ -7183,6 +7192,8 @@ static int svc_targeted_resolve(struct nv_vgpu_device *vgpu, u64 gpu_va,
 	u64 page_va = gpu_va & ~(u64)(SEMA_PAGE_SIZE - 1);
 	u64 direct_base = svc.direct_base;
 
+	if (vgsp_is_host_client(vgpu))
+		return -ENOENT;
 	if (!direct_base)
 		return -ENOENT;
 	/*
@@ -7353,6 +7364,7 @@ static int svc_vas_lookup_h(struct nv_vgpu_device *vgpu, u32 h_vaspace,
 		     svc_gmmu_walk(vgpu, svc.vas[i].fb_sys_pdb,
 				   svc.vas[i].fb_sys_entries,
 				   va & ~(u64)(SEMA_PAGE_SIZE - 1),
+				   svc.vas[i].fb_sys_ap ? svc.vas[i].fb_sys_ap :
 				   SVC_APERTURE_SYS, &pa, &a, false)))
 			continue;
 		*addr = pa + (va & (SEMA_PAGE_SIZE - 1));
@@ -7927,6 +7939,8 @@ static void svc_pool_alt_apply(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	u32 back = 0;
 	int ap;
 
+	if (vgsp_is_host_client(vgpu))
+		return;
 	if (svc_ipin_alt_lookup(va, &pa, &ap))
 		return;
 	if (svc_ap_of(ap) != SVC_APERTURE_SYS)
@@ -8164,9 +8178,10 @@ static void svc_pool_page_merge(struct nv_vgpu_device *vgpu, u64 va,
 	u32 *old_buf;
 	u32 *new_buf;
 	u32 words = 0;
+	u32 nonz = 0;
 	u32 i;
 
-	if (!vgpu)
+	if (!vgpu || vgsp_is_host_client(vgpu) || vgpu->is_gb10b)
 		return;
 	if ((old_pa & ~(u64)(SEMA_PAGE_SIZE - 1)) ==
 	    (new_pa & ~(u64)(SEMA_PAGE_SIZE - 1)))
@@ -8181,6 +8196,22 @@ static void svc_pool_page_merge(struct nv_vgpu_device *vgpu, u64 va,
 	if (svc_read_ap(vgpu, new_pa, svc_ap_of(new_ap), new_buf,
 			SEMA_PAGE_SIZE))
 		goto out;
+	/*
+	 * Validate old_buf before copying a single word: if the OS freed and
+	 * reused old_pa (e.g. page cache or slab containing ASCII/pointers),
+	 * merging it over new_pa corrupts live UVM tracking semaphores and
+	 * trips UVM_GPU_SEMAPHORE_MAX_JUMP. Real tracking pools carry small
+	 * monotonic counters in a bounded number of slots.
+	 */
+	for (i = 0; i < SEMA_PAGE_SIZE / sizeof(u32); i++) {
+		if (!old_buf[i])
+			continue;
+		if (old_buf[i] > 0x100000U || ++nonz > 256U) {
+			pr_warn_ratelimited("vgsp-sema: pool-merge aborted va=0x%llx old_pa=0x%llx (reused non-sema page: word[%u]=0x%x nonz=%u)\n",
+					    va, old_pa, i, old_buf[i], nonz);
+			goto out;
+		}
+	}
 	for (i = 0; i < SEMA_PAGE_SIZE / sizeof(u32); i++) {
 		if (old_buf[i] <= new_buf[i])
 			continue;
@@ -8203,6 +8234,8 @@ static void svc_pool_boot_store(struct nv_vgpu_device *vgpu, u64 va, u64 pa,
 	u64 pa_page = pa & ~(u64)(SEMA_PAGE_SIZE - 1);
 	u32 i;
 
+	if (!vgpu || vgsp_is_host_client(vgpu) || vgpu->is_gb10b)
+		return;
 	if (svc_ap_of(ap) != SVC_APERTURE_SYS)
 		return;
 	if (svc_pool_pa_identity(page, pa))
@@ -8219,47 +8252,63 @@ static void svc_pool_boot_store(struct nv_vgpu_device *vgpu, u64 va, u64 pa,
 				/*
 				 * The previously-secondary page is the
 				 * freshest proof: promote it, demote the
-				 * old primary. No conflict line: both
-				 * candidates stay live and both receive
-				 * the fan-out.
+				 * old primary if still fresh within TTL.
 				 */
 				u64 op = svc_pool_boot[i].pa_page;
 				int oap = svc_pool_boot[i].ap;
 				unsigned long oseen = svc_pool_boot[i].seen;
+				bool fresh = oseen &&
+					!time_after(jiffies, oseen +
+						    msecs_to_jiffies(SVC_POOL_DUAL_TTL_MS));
 
 				svc_pool_boot[i].pa_page = pa_page;
 				svc_pool_boot[i].ap = ap;
 				svc_pool_boot[i].seen = jiffies;
-				svc_pool_boot[i].pa2_page = op;
-				svc_pool_boot[i].ap2 = oap;
-				svc_pool_boot[i].seen2 = oseen;
-				svc_pool_page_merge(vgpu, page, op, oap,
-						    pa_page, ap);
+				if (fresh) {
+					svc_pool_boot[i].pa2_page = op;
+					svc_pool_boot[i].ap2 = oap;
+					svc_pool_boot[i].seen2 = oseen;
+					svc_pool_page_merge(vgpu, page, op, oap,
+							    pa_page, ap);
+				} else {
+					svc_pool_boot[i].pa2_page = 0;
+					svc_pool_boot[i].ap2 = 0;
+					svc_pool_boot[i].seen2 = 0;
+				}
 				return;
 			}
 			/*
 			 * r539: a second, DIFFERENT page. Keep the old
-			 * primary as the secondary candidate instead of
-			 * discarding it - the r538 init-stall boot had the
-			 * pin and the walk flapping forever, and the client
-			 * polls whichever page its own mapping names.
+			 * primary as secondary ONLY while it is fresh within
+			 * SVC_POOL_DUAL_TTL_MS; an expired old primary belongs
+			 * to a previous UVM session whose page may have been
+			 * freed and reused by the OS.
 			 */
 			svc_pool_boot_conflicts++;
-			pr_info_ratelimited("sema-svc: pool-boot second candidate va=0x%llx primary=0x%llx -> 0x%llx (old primary kept as secondary)\n",
+			pr_info_ratelimited("sema-svc: pool-boot second candidate va=0x%llx primary=0x%llx -> 0x%llx\n",
 				page, svc_pool_boot[i].pa_page, pa_page);
 			{
 				u64 op = svc_pool_boot[i].pa_page;
 				int oap = svc_pool_boot[i].ap;
+				unsigned long oseen = svc_pool_boot[i].seen;
+				bool fresh = oseen &&
+					!time_after(jiffies, oseen +
+						    msecs_to_jiffies(SVC_POOL_DUAL_TTL_MS));
 
-				svc_pool_boot[i].pa2_page =
-					svc_pool_boot[i].pa_page;
-				svc_pool_boot[i].ap2 = svc_pool_boot[i].ap;
-				svc_pool_boot[i].seen2 = svc_pool_boot[i].seen;
 				svc_pool_boot[i].pa_page = pa_page;
 				svc_pool_boot[i].ap = ap;
 				svc_pool_boot[i].seen = jiffies;
-				svc_pool_page_merge(vgpu, page, op, oap,
-						    pa_page, ap);
+				if (fresh) {
+					svc_pool_boot[i].pa2_page = op;
+					svc_pool_boot[i].ap2 = oap;
+					svc_pool_boot[i].seen2 = oseen;
+					svc_pool_page_merge(vgpu, page, op, oap,
+							    pa_page, ap);
+				} else {
+					svc_pool_boot[i].pa2_page = 0;
+					svc_pool_boot[i].ap2 = 0;
+					svc_pool_boot[i].seen2 = 0;
+				}
 			}
 			return;
 		}
@@ -8297,6 +8346,8 @@ static void svc_pool_boot_fanout(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	u32 back = 0;
 	u32 i;
 
+	if (!vgpu || vgsp_is_host_client(vgpu) || vgpu->is_gb10b)
+		return;
 	for (i = 0; i < svc_pool_boot_n; i++)
 		if (svc_pool_boot[i].va_page == page &&
 		    svc_vgpu_match(svc_pool_boot[i].vgpu, vgpu))
@@ -8802,6 +8853,32 @@ static int svc_pool_pa_resolve(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	int wap = SVC_APERTURE_SYS;
 
 	/*
+	 * Host bare-metal client: stock host nvidia/nvidia-uvm always publishes
+	 * live GMMU page directories via COPY_SERVER_PDES / DMA_SET_PAGE_DIRECTORY.
+	 * Walk them directly and NEVER fall back to stale bootcache/pin/RAM-scan
+	 * entries whose freed host physical pages may have been reused by the
+	 * host Linux kernel (page cache, slab, etc.).
+	 */
+	if (vgsp_is_host_client(vgpu)) {
+		if (!svc_walk_vaspaces_sys(vgpu, page, &wpa, &wap) &&
+		    svc_ap_of(wap) == SVC_APERTURE_SYS) {
+			u64 exact = (wpa & ~(u64)(SEMA_PAGE_SIZE - 1)) |
+				    (va & (SEMA_PAGE_SIZE - 1));
+
+			if (!svc_pool_pa_identity(va, exact) &&
+			    !svc_read_ap(vgpu, exact, SVC_APERTURE_SYS, &probe,
+					 sizeof(probe))) {
+				if (src)
+					*src = "host-vas";
+				*addr = exact;
+				*ap = SVC_APERTURE_SYS;
+				return 0;
+			}
+		}
+		return -ENOENT;
+	}
+
+	/*
 	 * GB10B 0FB: the guest publishes its live 5-level Blackwell GMMU v3
 	 * page directory for every UVM/kernel VAS via COPY_SERVER_PDES /
 	 * DMA_SET_PAGE_DIRECTORY. Walking it directly avoids stale bootcache
@@ -9265,7 +9342,8 @@ static void svc_pool_tracker_apply(struct nv_vgpu_device *vgpu, u32 h,
 	u32 cur = 0, back = 0;
 	int i;
 
-	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest))
+	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
+		     vgsp_is_host_client(vgpu)))
 		return;
 	if (va < SVC_UVM_POOL_MAP_BASE ||
 	    va >= SVC_UVM_POOL_MAP_BASE + SEMA_PAGE_SIZE)
@@ -10130,7 +10208,8 @@ static void svc_rebuild(struct nv_vgpu_device *vgpu)
 	 * DMA_SET_PAGE_DIRECTORY / COPY_SERVER_PDES. Scanning linear guest RAM
 	 * 0..8 GiB for Linux nv_uvm structs yields nothing and wastes a host core.
 	 */
-	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest)) {
+	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
+		     vgsp_is_host_client(vgpu))) {
 		memset(svc.lat, 0, sizeof(svc.lat));
 		svc.last_build = jiffies;
 		return;
@@ -34555,6 +34634,7 @@ static void svc_session_flush(void)
 		svc.vas[i].valid = false;
 		svc.vas[i].fb_sys_pdb = 0;
 		svc.vas[i].fb_sys_entries = 0;
+		svc.vas[i].fb_sys_ap = 0;
 	}
 	spin_unlock_irqrestore(&svc.vas_lock, flags);
 	/*
@@ -35117,8 +35197,9 @@ static void svc_apply_pushes(struct nv_vgpu_device *vgpu)
 	u64 end = start + SVC_SCAN_WINDOW;
 	u64 gpa;
 
-	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest)) {
-		if (!vgpu->is_wddm_guest)
+	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
+		     vgsp_is_host_client(vgpu))) {
+		if (!vgpu->is_wddm_guest && !vgsp_is_host_client(vgpu))
 			svc_apply_hot(vgpu);
 		return;
 	}
@@ -35179,7 +35260,8 @@ static void svc_apply_sweep_slice(struct nv_vgpu_device *vgpu)
 	 * channel pumping; linear 256 MiB RAM scans fault every unmapped IOVA
 	 * and stall UVM CE progress for 20+ seconds on 112 GiB VMs.
 	 */
-	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest))
+	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
+		     vgsp_is_host_client(vgpu)))
 		return;
 
 	if (end > svc_pa_max())
@@ -35322,7 +35404,8 @@ static void svc_pb_discover(struct nv_vgpu_device *vgpu)
 	bool ce = false, need = false;
 	int i;
 
-	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest))
+	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
+		     vgsp_is_host_client(vgpu)))
 		return;
 
 	spin_lock_irqsave(&svc.chan_lock, flags);
@@ -36202,6 +36285,7 @@ static bool svc_walk_vas_by_handle(struct nv_vgpu_device *vgpu, u32 h_vas,
 		    (local[i].fb_sys_pdb &&
 		     !svc_gmmu_walk(vgpu, local[i].fb_sys_pdb,
 				    local[i].fb_sys_entries, va,
+				    local[i].fb_sys_ap ? local[i].fb_sys_ap :
 				    SVC_APERTURE_SYS, pa, ap, false)))
 			return true;
 	}
@@ -43197,6 +43281,8 @@ static void svc_gr_content_discover(struct nv_vgpu_device *vgpu)
 		svc_gr_content_pair(vgpu, gva, ent);
 		return;
 	}
+	if (vgsp_is_host_client(vgpu))
+		return;
 
 	/*
 	 * Push (release-group) scan over guest RAM, descending (FORENSICS-grv3
@@ -48061,6 +48147,8 @@ static int svc_rescue_push_page(struct nv_vgpu_device *vgpu,
 	 * content scan run in that case: a validated candidate pins the push
 	 * page, the pump re-reads the entry and applies/queues the release.
 	 */
+	if (vgsp_is_host_client(vgpu))
+		return -ENOENT;
 	if (!ch->engine_type || ch->ce_index >= 32)
 		return -ENOENT;
 	if (entry_va < SEMA_VA_LO || entry_va >= SEMA_VA_HI)
@@ -48822,9 +48910,12 @@ static bool svc_pub_retired_has(u64 pa)
  */
 static void svc_pub_scan(struct nv_vgpu_device *vgpu)
 {
-	u8 *buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
+	u8 *buf;
 	u64 gpa;
 
+	if (vgsp_is_host_client(vgpu))
+		return;
+	buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 	if (!buf)
 		return;
 	svc_pub_attempts++;
@@ -54560,6 +54651,8 @@ static int svc_gr_sys_backing_walk(struct nv_vgpu_device *vgpu, u64 va,
 			    !(t == 1 && local[i].fb_sys_pdb &&
 			      !svc_gmmu_walk(vgpu, local[i].fb_sys_pdb,
 					     local[i].fb_sys_entries, page,
+					     local[i].fb_sys_ap ?
+					     local[i].fb_sys_ap :
 					     SVC_APERTURE_SYS, &pa, &ap,
 					     false)))
 				continue;
@@ -65936,7 +66029,7 @@ static void svc_ce_pool_ring_attach(struct nv_vgpu_device *vgpu,
 	 * 3. guest RAM: bounded descending rolling scan (rate-limited; the
 	 * client's allocations sit high in the 4-8 GiB band).
 	 */
-	if (!gsp_sema_ce_pool_scan)
+	if (!gsp_sema_ce_pool_scan || vgsp_is_host_client(vgpu))
 		return;
 	if (svc_cepool_scan_n >= SVC_CEPOOL_SCAN_ATTEMPTS)
 		return;
@@ -72573,6 +72666,7 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u32 pref_hvas,
 		     (!local[i].fb_sys_pdb ||
 		      svc_gmmu_walk(vgpu, local[i].fb_sys_pdb,
 				    local[i].fb_sys_entries, va,
+				    local[i].fb_sys_ap ? local[i].fb_sys_ap :
 				    SVC_APERTURE_SYS, &wpa, &wap, false))) ||
 		    !wpa)
 			continue;
@@ -73347,7 +73441,6 @@ static int svc_thread(void *arg)
 			if (!vgpu->is_wddm_guest) {
 				vgsp_host_sync_bar2_to_fb(vgpu);
 				vgsp_host_sync_disp_inst_mem(vgpu);
-				vgsp_host_poll_disp_events(vgpu);
 				svc_shared_hold(vgpu);	/* CONT.36: GL slot-word keeper */
 				svc_ro_tick(vgpu);
 				svc_pub_track_tick(vgpu);
@@ -73971,6 +74064,7 @@ void gsp_sema_service_vgpu_cleanup(struct nv_vgpu_device *vgpu)
 			svc.vas[i].vgpu = NULL;
 			svc.vas[i].fb_sys_pdb = 0;
 			svc.vas[i].fb_sys_entries = 0;
+			svc.vas[i].fb_sys_ap = 0;
 		}
 	}
 	for (i = 0; i < SVC_VAS_ALIAS_MAX; i++) {

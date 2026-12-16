@@ -3050,11 +3050,10 @@ static void gsp_phys_unmap(struct pci_dev *pdev)
 		phys.bar0 = NULL;
 	}
 	if (phys.regions) {
-		if (vgsp_exp_host_video_enabled()) {
+		if (vgsp_exp_host_video_enabled())
 			pci_release_region(pdev, 0);
-		} else {
+		else
 			pci_release_regions(pdev);
-		}
 		phys.regions = false;
 	}
 	if (phys.enabled) {
