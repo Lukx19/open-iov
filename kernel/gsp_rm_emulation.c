@@ -4432,10 +4432,13 @@ static inline u32 gsp_rm_vas_key(struct nv_vgpu_device *vgpu, u32 h_client,
 
 #define GSPRM_VASPACE_INDEX_GPU_DEVICE	3u
 
+#define GSPRM_DEV_VAS_KEY_BASE		0xdefa0000u
+
 /* VA-space key of a device's default VAS; the real handle is always 0. */
-static u32 gsp_rm_dev_vas_key(const struct gsp_rm_dev_vas *d)
+static u32 gsp_rm_dev_vas_key(const struct gsp_rm_emu *rm,
+			      const struct gsp_rm_dev_vas *d)
 {
-	return d->h_client ^ d->h_device;
+	return GSPRM_DEV_VAS_KEY_BASE + (u32)(d - rm->dev_vas);
 }
 
 static struct gsp_rm_dev_vas *gsp_rm_dev_vas_find(struct gsp_rm_emu *rm,
@@ -4469,10 +4472,11 @@ static void gsp_rm_dev_vas_note(struct gsp_emu_context *ctx, u32 h_client,
 	for (i = 0; !d && i < ARRAY_SIZE(rm->dev_vas); i++)
 		if (!rm->dev_vas[i].h_client)
 			d = &rm->dev_vas[i];
-	if (!d)
-		d = &rm->dev_vas[rm->dev_vas_next++ % ARRAY_SIZE(rm->dev_vas)];
-	if (d->h_client != h_client || d->h_device != h_device)
-		memset(d, 0, sizeof(*d));
+	if (!d) {
+		pr_warn_ratelimited("vgsp-rm: default VAS table full, client=0x%x not tracked\n",
+				    h_client);
+		return;
+	}
 	d->h_client = h_client;
 	d->h_device = h_device;
 	d->h_temp = h_temp;
@@ -4487,7 +4491,7 @@ static void gsp_rm_dev_vas_publish(struct gsp_rm_emu *rm, u32 h_client,
 	for (i = 0; i < ARRAY_SIZE(rm->dev_vas); i++) {
 		struct gsp_rm_dev_vas *d = &rm->dev_vas[i];
 
-		if (!h_client || d->h_client != h_client ||
+		if (!h_client || !h_temp || d->h_client != h_client ||
 		    d->h_temp != h_temp)
 			continue;
 		d->pdb = pdb;
@@ -4496,7 +4500,7 @@ static void gsp_rm_dev_vas_publish(struct gsp_rm_emu *rm, u32 h_client,
 	}
 }
 
-/* The client's device, or the whole client, was freed. */
+/* The temporary handle, the client's device or the whole client was freed. */
 static void gsp_rm_dev_vas_retire(struct gsp_emu_context *ctx, u32 h_client,
 				  u32 h_object)
 {
@@ -4505,10 +4509,13 @@ static void gsp_rm_dev_vas_retire(struct gsp_emu_context *ctx, u32 h_client,
 
 	for (i = 0; h_client && i < ARRAY_SIZE(rm->dev_vas); i++) {
 		struct gsp_rm_dev_vas *d = &rm->dev_vas[i];
-		u32 key = gsp_rm_dev_vas_key(d);
+		u32 key = gsp_rm_dev_vas_key(rm, d);
 
-		if (d->h_client != h_client ||
-		    (h_object != h_client && h_object != d->h_device))
+		if (d->h_client != h_client)
+			continue;
+		if (h_object == d->h_temp)
+			d->h_temp = 0;	/* the directory stays valid */
+		if (h_object != h_client && h_object != d->h_device)
 			continue;
 		if (d->pdb) {
 			gsp_phys_verbatim_on_free(ctx->vgpu, h_client, key);
@@ -4535,6 +4542,10 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 	memcpy(&num_levels, params + 32, 4);
 	if (num_levels > GSPRM_COPY_PDES_MAX_LEVELS)
 		num_levels = GSPRM_COPY_PDES_MAX_LEVELS;
+	/* A short list would mix its levels with those of the last one. */
+	if (GSPRM_COPY_PDES_LEVELS_OFF +
+	    num_levels * GSPRM_COPY_PDES_LEVEL_SIZE > params_size)
+		return;
 
 	rm->pt.va_lo = va_lo;
 	rm->pt.va_hi = va_hi;
@@ -4551,10 +4562,6 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 		u64 phys = 0, size = 0;
 		u32 aperture = 0;
 		u8 page_shift = 0;
-
-		if (GSPRM_COPY_PDES_LEVELS_OFF +
-		    (i + 1) * GSPRM_COPY_PDES_LEVEL_SIZE > params_size)
-			break;
 
 		memcpy(&phys, lv + 0, 8);
 		memcpy(&size, lv + 8, 8);
@@ -5496,9 +5503,8 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 		desc.h_vaspace = h_client ^ desc.h_vaspace;
 	}
 	/*
-	 * GA10x: copy and encoder channels of user clients may live in their
-	 * device's default VAS (libnvidia-encode does this). Kernel CeUtils
-	 * channels also pass 0 here, but they are tied to VAS handle 0xc.
+	 * GA10x: copy and encoder channels may live in their device's default
+	 * VAS. The kernel's CeUtils channels and libnvidia-encode do this.
 	 */
 	if (!desc.h_vaspace && !desc.h_tsg &&
 	    ((desc.raw_engine_type >= 9u && desc.raw_engine_type <= 13u) ||
@@ -5509,7 +5515,7 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 		if (d && d->pdb) {
 			struct sema_vaspace_desc vdesc = {
 				.vgpu = ctx->vgpu,
-				.h_vaspace = gsp_rm_dev_vas_key(d),
+				.h_vaspace = gsp_rm_dev_vas_key(ctx->rm_emu, d),
 				.pdb = d->pdb,
 				.num_entries = d->entries,
 				.b_vidmem = d->vidmem,
@@ -9080,7 +9086,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case 0x90f10106: /* NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES */
 		gsp_rm_handle_copy_server_pdes(ctx, req.hClient, req.hObject,
 					       req_data + ctrl_hdr,
-					       req.paramsSize);
+					       avail_params);
 		out_status = 0;
 		out_params_size = 0;
 		break;
