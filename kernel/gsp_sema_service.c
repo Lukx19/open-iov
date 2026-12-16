@@ -1133,7 +1133,7 @@ struct svc_channel {
 	u64	wd_sub;		/* submissions at the window start */
 	unsigned long wd_since;	/* window start (0 = no window) */
 	unsigned long wd_rewind_off_until;	/* pin-batch rewind cooldown */
-	bool	scrub_claiming;	/* CeUtils record not bound yet: hands off */
+	bool	rm_ceutils;	/* GA10x: svc_scrub_pass() owns this channel */
 };
 
 /*
@@ -1540,6 +1540,7 @@ struct svc_scrub {
 	int	vas_ap;
 	u32	exec_next;	/* first ring slot whose copy has not run */
 	u32	exec_fails;	/* consecutive passes stuck at exec_next */
+	unsigned long exec_retry_at;	/* earliest retry of a stuck slot */
 };
 /*
  * One scrubber record per guest-channel buffer: every guest's PMA has its
@@ -3521,13 +3522,30 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
 		memset((u8 *)vgpu->bars[1].vaddr + base_pa, 0, 0x200);
 }
 
+static bool svc_ce_pool_va(u64 va);
+static bool svc_ce_uvm_pool_channel(const struct svc_channel *ch);
+
 /*
- * Register a guest channel. Called from the GSP-RM emulation when the guest
- * driver allocates a channel (the allocation carries the GPFIFO GPU VA, its
- * entry count and the guest-physical USERD/instance blocks), and dropped when
- * the channel is freed.
+ * GA10x: a kernel RM CeUtils channel (PMA scrubber, memmgr CeUtils). Its ring
+ * is in guest RAM, its USERD is declared, and svc_scrub_pass() runs its copies
+ * and authors its progress. Nothing else may service it:
+ *  - the FB ring guesses describe UVM's CE pool, and in a later client session
+ *    they match the rings an earlier client left in FB, so this channel would
+ *    consume UVM's submissions;
+ *  - the pump re-adopts the idle channel from slot 0 again and again, which
+ *    repeats the memmgrTestCeUtils() copy after the guest freed its target.
+ * The kernel privilege level tells it from a user channel with an equal ring,
+ * which runs on hardware and reports its own progress.
  */
-static bool svc_ce_rm_ceutils_shape(const struct svc_channel *ch);
+static bool svc_ce_rm_ceutils(const struct sema_channel_desc *desc,
+			      const struct svc_channel *ch)
+{
+	return !desc->vgpu->is_wddm_guest &&
+	       (desc->internal_flags & 0x3u) == 2u &&
+	       desc->raw_engine_type >= 9u && desc->raw_engine_type <= 13u &&
+	       desc->gpfifo_entries == 4096 && ch->userd_reg &&
+	       !svc_ce_uvm_pool_channel(ch) && !svc_ce_pool_va(ch->gpfifo_va);
+}
 
 /*
  * Pin the directory the channel was created with. The VA-space table is keyed
@@ -3555,9 +3573,16 @@ static void svc_scrub_bind_vas(struct svc_scrub *s, u32 h_vaspace)
 		s->h_client, h_vaspace, s->vas_pdb, s->vas_entries, s->vas_ap);
 }
 
+/*
+ * Register a guest channel. Called from the GSP-RM emulation when the guest
+ * driver allocates a channel (the allocation carries the GPFIFO GPU VA, its
+ * entry count and the guest-physical USERD/instance blocks), and dropped when
+ * the channel is freed.
+ */
 void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 {
-	bool ga10x = desc->vgpu && desc->vgpu->arch == VGSP_ARCH_GA102;
+	bool ga10x = desc && desc->vgpu &&
+		     desc->vgpu->arch == VGSP_ARCH_GA102;
 	struct svc_channel *ch = NULL;
 	unsigned long flags;
 	u64 prev_notify2d_va = 0;
@@ -3946,7 +3971,7 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		ch->userd_reg = (desc->userd_as == SVC_APERTURE_FB &&
 				 desc->userd_pa != 0) ||
 				desc->userd_pa >= 0x10000000ULL;
-		ch->scrub_claiming = ga10x && svc_ce_rm_ceutils_shape(ch);
+		ch->rm_ceutils = ga10x && svc_ce_rm_ceutils(desc, ch);
 		ch->instance_pa = desc->instance_pa;
 		ch->notifier_pa = desc->notifier_pa;
 	ch->notify_cand_n = desc->notifier_cand_n;
@@ -4041,7 +4066,7 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		if (!(desc->vgpu && desc->vgpu->is_wddm_guest) &&
 		    desc->gpfifo_entries == 4096 && desc->gpfifo_va &&
 		    desc->userd_pa &&
-		    (!ga10x || svc_ce_rm_ceutils_shape(ch))) {
+		    (!ga10x || ch->rm_ceutils)) {
 			struct svc_scrub *s;
 
 			mutex_lock(&svc_scrub_lock);
@@ -4050,8 +4075,14 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 				    svc_scrub_get(desc->vgpu, desc->h_client,
 						  true);
 			if (!s) {
-				/* table full: max guests */
+				/*
+				 * Table full. A GA10x channel stays idle then:
+				 * the generic pump would replay its copies.
+				 */
 				mutex_unlock(&svc_scrub_lock);
+				if (ga10x)
+					pr_err("sema-svc: no scrub record for client=0x%x h=0x%x\n",
+					       desc->h_client, desc->h_object);
 				goto scrub_done;
 			}
 			pr_info("sema-svc: scrub stash bind vgpu=%p slot=%d hc=0x%x h=0x%x vas=0x%x entries=%u\n",
@@ -4117,7 +4148,6 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 				desc->gpfifo_va, desc->userd_pa);
 		}
 scrub_done:
-		WRITE_ONCE(ch->scrub_claiming, false);
 		/*
 		 * SESSION 153-CONTINUED-75: name the channel's declared VA
 		 * space and whether the service has a page directory for it.
@@ -42486,41 +42516,6 @@ static void svc_ce_init_rel_author(struct nv_vgpu_device *vgpu,
 				   (wrc == -ENOENT ? "queued" : "failed")), why);
 }
 
-/*
- * GA10x: a kernel RM CeUtils channel (PMA scrubber, memmgr CeUtils). Its ring
- * is in guest RAM, its USERD is declared, and svc_scrub_pass() runs its copies
- * and authors its progress. Nothing else may service it:
- *  - the FB ring guesses describe UVM's CE pool, and in a later client session
- *    they match the rings an earlier client left in FB, so this channel would
- *    consume UVM's submissions;
- *  - the pump re-adopts the idle channel from slot 0 again and again, which
- *    repeats the memmgrTestCeUtils() copy after the guest freed its target.
- */
-static bool svc_ce_rm_ceutils_shape(const struct svc_channel *ch)
-{
-	return ch->vgpu && ch->vgpu->arch == VGSP_ARCH_GA102 &&
-	       !ch->vgpu->is_wddm_guest && ch->engine_type && ch->userd_reg &&
-	       ch->gpfifo_entries == 4096 && !svc_ce_uvm_pool_channel(ch) &&
-	       !svc_ce_pool_va(ch->gpfifo_va);
-}
-
-/* True only while a scrub record really services this channel. */
-static bool svc_ce_rm_ceutils(const struct svc_channel *ch)
-{
-	int i;
-
-	if (!svc_ce_rm_ceutils_shape(ch))
-		return false;
-	if (ch->scrub_claiming)
-		return true;
-	for (i = 0; i < SVC_MAX_GUESTS * SVC_SCRUB_RECS; i++)
-		if (svc_scrubs[i].vgpu == ch->vgpu && svc_scrubs[i].userd_ok &&
-		    svc_scrubs[i].h_client == ch->h_client &&
-		    svc_scrubs[i].h_object == ch->h_object)
-			return true;
-	return false;
-}
-
 static void svc_ce_firstsub_capture(struct nv_vgpu_device *vgpu,
 				    struct svc_channel *ch)
 {
@@ -42536,7 +42531,7 @@ static void svc_ce_firstsub_capture(struct nv_vgpu_device *vgpu,
 
 	if (ch->engine_type == 0 || ch->ce_index >= 32)
 		return;
-	if (svc_ce_rm_ceutils(ch))
+	if (READ_ONCE(ch->rm_ceutils))
 		return;
 	/*
 	 * r33: a content-pinned pool channel's ring/userd are already known;
@@ -67081,7 +67076,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
 		if (svc.chan[i].valid && svc.chan[i].vgpu == vgpu &&
 		    svc.chan[i].engine_type &&
-		    !svc_ce_rm_ceutils(&svc.chan[i]))
+		    !READ_ONCE(svc.chan[i].rm_ceutils))
 			local[n++] = svc.chan[i];
 	}
 	/*
@@ -73639,9 +73634,10 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
  * Run the copies submitted up to @put. Returns the put position whose progress
  * may be authored: the first slot that has not run. That is @put, or earlier
  * when the pass budget ran out or a slot failed; a failed slot is retried on
- * later passes and never reported as complete.
+ * later passes, slowly once it looks permanent, and never reported as complete.
  */
 #define SVC_SCRUB_EXEC_LOG_FAILS	100u
+#define SVC_SCRUB_EXEC_RETRY_MS	100u
 
 static u32 svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
 			      struct svc_scrub *s, u32 put)
@@ -73650,6 +73646,9 @@ static u32 svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
 
 	if (vgpu->arch != VGSP_ARCH_GA102 || !s->gpfifo_va || !s->entries)
 		return put;
+	if (s->exec_fails >= SVC_SCRUB_EXEC_LOG_FAILS &&
+	    time_before(jiffies, s->exec_retry_at))
+		return s->exec_next;
 	while (s->exec_next != put && budget--) {
 		u32 e[2];
 		int ret;
@@ -73662,6 +73661,8 @@ static u32 svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
 					(e[0] & 0xfffffffcu),
 					((e[1] >> 10) & 0x1fffffu) << 2);
 		if (ret) {
+			s->exec_retry_at = jiffies +
+				msecs_to_jiffies(SVC_SCRUB_EXEC_RETRY_MS);
 			if (++s->exec_fails == SVC_SCRUB_EXEC_LOG_FAILS)
 				pr_err("sema-svc: scrub client=0x%x slot %u cannot run (%d); its channel stays at this entry\n",
 				       s->h_client, s->exec_next, ret);
@@ -73947,6 +73948,9 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 	 * a scanner re-registration resets: a copy must never run twice.
 	 */
 	put = svc_scrub_exec_new(vgpu, s, put);
+	/* The first copy has not run: do not author the idle release. */
+	if (s->registered && s->exec_fails && !put && !s->submitted)
+		return;
 
 	if (!s->seeded) {
 		s->seeded = true;
@@ -74064,7 +74068,9 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 				svc_read_ap(vgpu, s->fin_pa, SVC_APERTURE_SYS,
 					   &cur, sizeof(cur));
 				fin = svc_scrub_fin_next(s, cur);
-				if (!s->submitted)
+				/* GA10x counts the slots it ran: no guess. */
+				if (!s->submitted &&
+				    vgpu->arch != VGSP_ARCH_GA102)
 					fin = svc_scrub_fin_next_ring(vgpu, s,
 								      fin);
 			} else {
@@ -74094,6 +74100,8 @@ static void svc_scrub_pass(struct nv_vgpu_device *vgpu)
 	int i;
 
 	for (i = 0; i < SVC_MAX_GUESTS * SVC_SCRUB_RECS; i++) {
+		if (READ_ONCE(svc_scrubs[i].vgpu) != vgpu)
+			continue;
 		mutex_lock(&svc_scrub_lock);
 		if (svc_scrubs[i].vgpu == vgpu)
 			svc_scrub_one(vgpu, &svc_scrubs[i]);
