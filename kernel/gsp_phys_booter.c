@@ -17468,6 +17468,11 @@ static int gsp_phys_rmcall_tsg_fault_buffers(void __iomem *bar0)
 					return ret;
 				}
 			}
+			if (c->page_dma && gsp_phys_rmcall_is_a4000()) {
+				/* Only the base address is promoted. */
+				gsp_phys_chunk_free(boot_stage.pdev, c);
+				return -ENOMEM;
+			}
 			gsp_phys_chunk_zero(c);
 			ret = gsp_phys_rmcall_register_chunk(bar0, c,
 					mem_handles[i],
