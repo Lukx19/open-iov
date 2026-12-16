@@ -185,7 +185,11 @@ struct sema_map_entry {
 /* registered channels (GPFIFO-driven execution)                       */
 /* ------------------------------------------------------------------ */
 
-#define SVC_MAX_CHANNELS	128
+/*
+ * A CUDA process opens 17 channels, so 128 held only seven of them. A rank is
+ * a u8 with 0xff for "none": stay below 255.
+ */
+#define SVC_MAX_CHANNELS	248
 /*
  * Fixed GR completion-counter pool total for the emulated device profile:
  * the client allocates this many GR channels and zips them in ascending
@@ -4284,13 +4288,16 @@ void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 {
 	unsigned long flags;
 	bool client_free = (h_client != 0 && h_object == h_client);
-	u32 aborted[SVC_MAX_CHANNELS];
+	/* Off the stack (248 handles), so one deletion at a time. */
+	static DEFINE_MUTEX(del_lock);
+	static u32 aborted[SVC_MAX_CHANNELS];
 	u32 n_aborted = 0;
 	bool del_work = false;
 	int i;
 
 	if (!h_object && !h_client)
 		return;
+	mutex_lock(&del_lock);
 
 	spin_lock_irqsave(&svc.chan_lock, flags);
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
@@ -4380,6 +4387,7 @@ void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 	} else if (h_object) {
 		svc_fwd_hold_abort(vgpu, h_object);
 	}
+	mutex_unlock(&del_lock);
 }
 
 void gsp_sema_service_channel_del(struct nv_vgpu_device *vgpu, u32 h_object)
@@ -34887,7 +34895,8 @@ static void svc_session_flush(void)
 	 * end re-arms the flush when its own channels close.
 	 */
 	bool keep_bg = false;
-	u32 keep_vas[SVC_MAX_CHANNELS];
+	/* Off the stack: only the service thread flushes. */
+	static u32 keep_vas[SVC_MAX_CHANNELS];
 	u32 keep_vas_n = 0;
 
 	{
