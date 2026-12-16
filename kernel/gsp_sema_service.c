@@ -398,6 +398,7 @@ struct svc_channel {
 	u32	h_object;
 	u32	h_client;	/* owning RM client handle (0 if unspecified) */
 	bool	verbatim_gl;	/* M0.1: driven verbatim on a host USER GR lane */
+	bool	hw_only;	/* A4000 user channel: never serviced here */
 	u32	engine_type;
 	u32	cid;		/* RM channel id (doorbell token vector) */
 	u32	h_vaspace;	/* r835: the client VAS this channel was
@@ -3984,6 +3985,17 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 				 desc->userd_pa != 0) ||
 				desc->userd_pa >= 0x10000000ULL;
 		ch->rm_ceutils = ga10x && svc_ce_rm_ceutils(desc, ch);
+		/*
+		 * A4000: user channels run on hardware only. Until the lane is
+		 * built, the ring guesses here can match UVM's ring and take
+		 * its submissions, and then no client gets its page tables.
+		 */
+		ch->hw_only = nv_vgpu_is_a4000_linux(desc->vgpu) &&
+			      READ_ONCE(gsp_phys_verbatim_cuda) &&
+			      READ_ONCE(gsp_phys_verbatim_gl) &&
+			      (desc->internal_flags & 0x3u) != 2u &&
+			      !svc_ce_uvm_pool_channel(ch);
+		ch->verbatim_gl |= ch->hw_only;
 		ch->instance_pa = desc->instance_pa;
 		ch->notifier_pa = desc->notifier_pa;
 	ch->notify_cand_n = desc->notifier_cand_n;
@@ -4421,7 +4433,7 @@ void gsp_sema_service_channel_mark_verbatim(struct nv_vgpu_device *vgpu,
 		if (h_client && svc.chan[i].h_client &&
 		    svc.chan[i].h_client != h_client)
 			continue;
-		svc.chan[i].verbatim_gl = verbatim;
+		svc.chan[i].verbatim_gl = verbatim || svc.chan[i].hw_only;
 		break;
 	}
 	if (verbatim)
