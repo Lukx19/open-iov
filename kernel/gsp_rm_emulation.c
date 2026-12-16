@@ -8338,7 +8338,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	u8 *safe_req = NULL;
 	struct gsp_rm_control_req req;
 	u32 ctrl_hdr;
-	u32 avail_req;
+	u32 avail_req, avail_params;
 	u32 reply_data_len = 0;
 	u8 *reply;
 	u32 out_status = 0;
@@ -8442,6 +8442,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		return;
 	}
 	memcpy(safe_req, raw_req_data, min(avail_req, reply_data_len));
+	avail_params = min(req.paramsSize, avail_req - ctrl_hdr);
 	req_data = safe_req;
 
 	if ((gsp_phys_ctrl_forward_enabled() || gsp_rm_binapi07_fwd_param) &&
@@ -9575,7 +9576,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 	case TU104_CTRL_FB_GET_INFO_V2:
 		gsp_rm_handle_fb_get_info_v2(ctx,
-			req_data + ctrl_hdr, req.paramsSize,
+			req_data + ctrl_hdr, avail_params,
 			&out_status,
 			reply + ctrl_hdr, req.paramsSize, &out_params_size);
 		break;
