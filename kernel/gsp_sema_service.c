@@ -3475,7 +3475,8 @@ static bool svc_chan_is_persistent_bg(const struct svc_channel *ch)
 	 * every client, and the flush after the last client must still run:
 	 * the next UVM start reuses the same VAs for other pages.
 	 */
-	if (ch->h_object == 0x2u && nv_vgpu_is_a4000_linux(ch->vgpu))
+	if (ch->h_object == 0x2u && READ_ONCE(ch->rm_ceutils) &&
+	    nv_vgpu_is_a4000_linux(ch->vgpu))
 		return true;
 	if (ch->h_object >= 0x01000000u && ch->h_object <= 0x010000ffu)
 		return true;
@@ -8758,6 +8759,9 @@ static void svc_pool_write_all_vas(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	 */
 	if (vgsp_is_host_client(vgpu) && is_pool)
 		return;
+	/* A4000: the owner's word is exact; the others are other clients'. */
+	if (nv_vgpu_is_a4000_linux(vgpu))
+		return;
 	n = svc_walk_vaspaces_collect_ex(vgpu, va & ~(u64)(SEMA_PAGE_SIZE - 1),
 					 pas, aps, SVC_WALK_COLLECT_MAX,
 					 is_pool);
@@ -9187,6 +9191,9 @@ static void svc_pool_firstrel_note(u32 h, u64 va, u64 pa, u32 cur)
 		h, va, pa, cur);
 }
 
+static bool svc_walk_vas_by_handle(struct nv_vgpu_device *vgpu, u32 h_vas,
+				   u64 va, u64 *pa, int *ap);
+
 /* Find a live channel and the VAS it was registered with. */
 static bool svc_chan_live_vas(struct nv_vgpu_device *vgpu, u32 h, u32 *h_vas)
 {
@@ -9240,16 +9247,14 @@ static int svc_pool_pa_resolve(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 
 		if (h && !svc_chan_live_vas(vgpu, h, &h_vas))
 			return -ENOENT;
-		if (h_vas) {
-			if (svc_vas_lookup_h(vgpu, h_vas, va, &wpa, &wap) ||
-			    svc_ap_of(wap) != SVC_APERTURE_SYS)
-				return -ENOENT;
-			if (src)
-				*src = "own-vas";
-			*addr = wpa;
-			*ap = SVC_APERTURE_SYS;
-			return 0;
-		}
+		if (!svc_walk_vas_by_handle(vgpu, h_vas, page, &wpa, &wap) ||
+		    !wpa || svc_ap_of(wap) != SVC_APERTURE_SYS)
+			return -ENOENT;
+		if (src)
+			*src = "own-vas";
+		*addr = (wpa & ~(u64)(SEMA_PAGE_SIZE - 1)) | (va - page);
+		*ap = SVC_APERTURE_SYS;
+		return 0;
 	}
 
 	/*
@@ -10023,6 +10028,8 @@ static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
 	 * Bounded: exactly one re-resolve; its result is read back but never
 	 * re-resolved again, so a hopeless VA costs one extra attempt.
 	 */
+	if (is_pool && nv_vgpu_is_a4000_linux(vgpu))
+		return rc;	/* the owner's own directory cannot be stale */
 	if (is_pool)
 		svc_pool_pa_forget(va);	/* stale: rebuild from the live record */
 	if (!svc_targeted_resolve(vgpu, va, &addr)) {
@@ -35361,12 +35368,16 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 			i++;
 			continue;
 		}
-		/* The client is gone: nobody waits, and its pages are free. */
+		/*
+		 * The client is gone, or its handle now names a channel in
+		 * another VAS: nobody waits, and its pages are free.
+		 */
 		if (p->h && svc_pool_sem_va(p->va) &&
 		    nv_vgpu_is_a4000_linux(vgpu)) {
 			u32 h_vas;
 
-			if (!svc_chan_live_vas(vgpu, p->h, &h_vas)) {
+			if (!svc_chan_live_vas(vgpu, p->h, &h_vas) ||
+			    (p->vas && p->vas != h_vas)) {
 				*p = svc_pending[--svc_pending_n];
 				continue;
 			}
@@ -40839,25 +40850,26 @@ static int svc_chan_userd(struct nv_vgpu_device *vgpu, struct svc_channel *ch,
 	 * A4000: the RM names the exact USERD of each UVM channel. The layout
 	 * rule below (ring + 0x10000) only holds while one client allocates;
 	 * with several, that block is another client's and GP_PUT is missed.
+	 * If the exact one is not readable yet, retry instead of guessing.
 	 */
 	if (nv_vgpu_is_a4000_linux(vgpu) && ring_pa && ch->userd_wire &&
 	    svc_ce_uvm_pool_channel(ch)) {
 		u32 p = 0, g = 0;
 
-		if (!svc_read_ap(vgpu, ch->userd_wire + SVC_USERD_GP_PUT,
-				 SVC_APERTURE_FB, &p, sizeof(p)) &&
-		    p <= ch->gpfifo_entries) {
-			(void)svc_read_ap(vgpu, ch->userd_wire + SVC_USERD_GP_GET,
-					  SVC_APERTURE_FB, &g, sizeof(g));
-			ch->userd_pa = ch->userd_wire;
-			ch->userd_as = SVC_APERTURE_FB;
-			ch->userd_ok = true;
-			ch->userd_wait_fresh = p >= 1;
-			ch->last_get = 0;
-			*put = p;
-			*get = g;
-			return 0;
-		}
+		if (svc_read_ap(vgpu, ch->userd_wire + SVC_USERD_GP_PUT,
+				SVC_APERTURE_FB, &p, sizeof(p)) ||
+		    svc_read_ap(vgpu, ch->userd_wire + SVC_USERD_GP_GET,
+				SVC_APERTURE_FB, &g, sizeof(g)) ||
+		    p > ch->gpfifo_entries)
+			return -EAGAIN;
+		ch->userd_pa = ch->userd_wire;
+		ch->userd_as = SVC_APERTURE_FB;
+		ch->userd_ok = true;
+		ch->userd_wait_fresh = p >= 1;
+		ch->last_get = 0;
+		*put = p;
+		*get = g;
+		return 0;
 	}
 
 	/*
