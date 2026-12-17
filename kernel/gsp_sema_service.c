@@ -10000,8 +10000,44 @@ static void svc_pool_tracker_apply(struct nv_vgpu_device *vgpu, u32 h,
 static u32 svc_ro_live;
 static void svc_ro_host_write(struct nv_vgpu_device *vgpu, u64 va, u32 val);
 
-static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
-			    bool sync_verbatim_vas)
+/*
+ * WDDM: after a release lands, send the non-stall interrupt of the engine
+ * that ran irq_h's channel, so the guest checks that engine's fences.
+ */
+static void svc_wddm_release_irq(struct nv_vgpu_device *vgpu, u32 irq_h)
+{
+	u32 nvec;
+	unsigned int ci;
+	unsigned long cflags;
+
+	if (!vgpu || !vgpu->is_wddm_guest || !vgpu->gsp_comm_ctx)
+		return;
+	nvec = vgpu->nonstall_vec_ce_any;
+	spin_lock_irqsave(&svc.chan_lock, cflags);
+	for (ci = 0; ci < SVC_MAX_CHANNELS; ci++) {
+		if (svc.chan[ci].valid &&
+		    svc.chan[ci].vgpu == vgpu &&
+		    svc.chan[ci].h_object == irq_h) {
+			if (svc.chan[ci].engine_type == 0)
+				nvec = vgpu->nonstall_vec_gr0;
+			else if (svc.chan[ci].engine_type >= 9 &&
+				 svc.chan[ci].engine_type < 9 + ARRAY_SIZE(vgpu->nonstall_vec_ce) &&
+				 vgpu->nonstall_vec_ce[svc.chan[ci].engine_type - 9] != U32_MAX)
+				nvec = vgpu->nonstall_vec_ce[svc.chan[ci].engine_type - 9];
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, cflags);
+	if (nvec != U32_MAX)
+		gsp_emu_raise_nonstall_irq(vgpu->gsp_comm_ctx, nvec);
+}
+
+/*
+ * irq_h names the channel whose non-stall vector a WDDM guest is sent after
+ * the write; it can differ from h when a caller writes with h = 0.
+ */
+static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
+			     u32 val, bool sync_verbatim_vas, u32 irq_h)
 {
 	u64 addr = 0, old_addr;
 	u32 ap = 0;
@@ -10187,29 +10223,7 @@ static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
 			 */
 			svc_pool_write_all_vas(vgpu, h, va, val);
 		}
-		if (vgpu && vgpu->is_wddm_guest && vgpu->gsp_comm_ctx) {
-			u32 nvec = vgpu->nonstall_vec_ce_any;
-			unsigned int ci;
-			unsigned long cflags;
-
-			spin_lock_irqsave(&svc.chan_lock, cflags);
-			for (ci = 0; ci < SVC_MAX_CHANNELS; ci++) {
-				if (svc.chan[ci].valid &&
-				    svc.chan[ci].vgpu == vgpu &&
-				    svc.chan[ci].h_object == h) {
-					if (svc.chan[ci].engine_type == 0)
-						nvec = vgpu->nonstall_vec_gr0;
-					else if (svc.chan[ci].engine_type >= 9 &&
-						 svc.chan[ci].engine_type < 9 + ARRAY_SIZE(vgpu->nonstall_vec_ce) &&
-						 vgpu->nonstall_vec_ce[svc.chan[ci].engine_type - 9] != U32_MAX)
-						nvec = vgpu->nonstall_vec_ce[svc.chan[ci].engine_type - 9];
-					break;
-				}
-			}
-			spin_unlock_irqrestore(&svc.chan_lock, cflags);
-			if (nvec != U32_MAX)
-				gsp_emu_raise_nonstall_irq(vgpu->gsp_comm_ctx, nvec);
-		}
+		svc_wddm_release_irq(vgpu, irq_h);
 		return 0;
 	}
 
@@ -10247,6 +10261,9 @@ static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
 			svc.sem_write_reresolve++;
 			pr_info_ratelimited("vgsp-sema: sem-write re-resolve va=0x%llx pa=0x%llx old=0x%llx new=0x%x\n",
 				va, addr, old_addr, val);
+			/* A4000: this success needs the interrupt as well. */
+			if (nv_vgpu_is_a4000(vgpu))
+				svc_wddm_release_irq(vgpu, irq_h);
 			return 0;
 		}
 	}
@@ -10259,11 +10276,19 @@ static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
 			svc_pool_write_all_vas(vgpu, h, va, val);
 			svc_pool_tracker_apply(vgpu, h, va, val);
 		}
+		if (nv_vgpu_is_a4000(vgpu))
+			svc_wddm_release_irq(vgpu, irq_h);
 		return 0;	/* the original write landed; read-back is advisory */
 	}
 	if (is_pool)
 		svc_pool_wr_note(h, va, old_addr, src, cur, val, "fail");
 	return rc;
+}
+
+static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
+			    bool sync_verbatim_vas)
+{
+	return svc_sem_write_irq(vgpu, h, va, val, sync_verbatim_vas, h);
 }
 
 static int svc_sem_write(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val)
@@ -35674,10 +35699,18 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 			i++;
 			continue;
 		}
-		if (!svc_sem_write(vgpu,
-				   nv_vgpu_is_a4000_linux(vgpu) ? p->h : 0,
-				   p->va,
-				   p->op ? cur + p->payload : p->payload)) {
+		/*
+		 * A4000 WDDM: the write keeps h = 0, but the interrupt must
+		 * carry the releasing channel's engine. Without it the guest
+		 * gets the first copy engine's vector, ignores the fence until
+		 * its next periodic check (~16 s), and CUDA stalls.
+		 */
+		if (!svc_sem_write_irq(vgpu,
+				       nv_vgpu_is_a4000_linux(vgpu) ? p->h : 0,
+				       p->va,
+				       p->op ? cur + p->payload : p->payload,
+				       true,
+				       nv_vgpu_is_a4000(vgpu) ? p->h : 0)) {
 			svc.releases_applied++;
 			svc.post_hint_until = jiffies + msecs_to_jiffies(SVC_POST_HINT_MS);
 			if (gsp_sema_dbg)
