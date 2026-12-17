@@ -5092,12 +5092,14 @@ struct gsp_rm_ctxshare_vas {
 	u32 h_client;
 	u32 h_ctxshare;
 	u32 h_vaspace;
+	u32 subctx_id;
 };
 static struct gsp_rm_ctxshare_vas gsp_rm_ctxshare_vas_tab[GSPRM_CTXSHARE_VAS_MAX];
 static u32 gsp_rm_ctxshare_vas_next;
 
 static void gsp_rm_ctxshare_vas_note(struct nv_vgpu_device *vgpu, u32 h_client,
-				     u32 h_ctxshare, u32 h_vaspace)
+				     u32 h_ctxshare, u32 h_vaspace,
+				     u32 subctx_id)
 {
 	u32 i;
 
@@ -5108,6 +5110,7 @@ static void gsp_rm_ctxshare_vas_note(struct nv_vgpu_device *vgpu, u32 h_client,
 		    gsp_rm_ctxshare_vas_tab[i].h_client == h_client &&
 		    gsp_rm_ctxshare_vas_tab[i].h_ctxshare == h_ctxshare) {
 			gsp_rm_ctxshare_vas_tab[i].h_vaspace = h_vaspace;
+			gsp_rm_ctxshare_vas_tab[i].subctx_id = subctx_id;
 			return;
 		}
 	}
@@ -5116,6 +5119,7 @@ static void gsp_rm_ctxshare_vas_note(struct nv_vgpu_device *vgpu, u32 h_client,
 	gsp_rm_ctxshare_vas_tab[i].h_client = h_client;
 	gsp_rm_ctxshare_vas_tab[i].h_ctxshare = h_ctxshare;
 	gsp_rm_ctxshare_vas_tab[i].h_vaspace = h_vaspace;
+	gsp_rm_ctxshare_vas_tab[i].subctx_id = subctx_id;
 }
 
 static u32 gsp_rm_ctxshare_vas_lookup(struct nv_vgpu_device *vgpu, u32 h_client,
@@ -5129,6 +5133,19 @@ static u32 gsp_rm_ctxshare_vas_lookup(struct nv_vgpu_device *vgpu, u32 h_client,
 		    gsp_rm_ctxshare_vas_tab[i].h_ctxshare == h_ctxshare)
 			return gsp_rm_ctxshare_vas_tab[i].h_vaspace;
 	}
+	return 0;
+}
+
+static u32 gsp_rm_ctxshare_subctx(struct nv_vgpu_device *vgpu, u32 h_client,
+				  u32 h_ctxshare)
+{
+	u32 i;
+
+	for (i = 0; h_ctxshare && i < GSPRM_CTXSHARE_VAS_MAX; i++)
+		if (gsp_rm_ctxshare_vas_tab[i].vgpu == vgpu &&
+		    gsp_rm_ctxshare_vas_tab[i].h_client == h_client &&
+		    gsp_rm_ctxshare_vas_tab[i].h_ctxshare == h_ctxshare)
+			return gsp_rm_ctxshare_vas_tab[i].subctx_id;
 	return 0;
 }
 
@@ -5280,6 +5297,10 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 	}
 	if (params_size >= 28)
 		memcpy(&desc.h_ctxshare, params + 24, 4);
+	if (params_size >= 24)
+		memcpy(&desc.flags, params + 20, 4);
+	desc.subctx_id = gsp_rm_ctxshare_subctx(ctx->vgpu, h_client,
+						desc.h_ctxshare);
 	if (params_size >= 248 + sh)
 		memcpy(&desc.internal_flags, params + 244 + sh, 4);
 	if (params_size >= 300 + sh)
@@ -6025,11 +6046,14 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 	 * hVASpace==0 channel inheritance in gsp_rm_register_channel().
 	 */
 	if (class_id == 0x9067 && params_size >= 4) {
-		u32 h_vaspace = 0;
+		u32 h_vaspace = 0, subctx_id = 0;
 
 		memcpy(&h_vaspace, params, 4);
+		if (params_size >= 12)
+			memcpy(&subctx_id, params + 8, 4);
 		if (h_vaspace)
-			gsp_rm_ctxshare_vas_note(ctx->vgpu, hc, ho, h_vaspace);
+			gsp_rm_ctxshare_vas_note(ctx->vgpu, hc, ho, h_vaspace,
+						 subctx_id);
 	}
 
 	if (class_id == 0x90f1)
