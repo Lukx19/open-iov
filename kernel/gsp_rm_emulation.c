@@ -28,6 +28,11 @@
 #include "gsp_display_engine.h"
 #include "vgsp_host_video.h"
 
+/* Debug: log every RM alloc and forwarded control, not just the first ones. */
+static bool vgsp_rm_log_all;
+module_param(vgsp_rm_log_all, bool, 0644);
+MODULE_PARM_DESC(vgsp_rm_log_all, "Log every RM alloc and GA10x RM control with its status (debug, default off)");
+
 /*
  * ============================================================
  * Guest-memory access ("virtual DMA" on behalf of the device)
@@ -6439,6 +6444,15 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 	if (class_id == 0x2080u && rm->rpcs_seen > 20)
 		gsp_rm_maybe_send_grid_displayless_params(ctx);
 
+	if (vgsp_rm_log_all) {
+		u32 st = 0;
+
+		if (reply_len >= 20)
+			memcpy(&st, reply + 16, 4);
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-rm: ALLOC cls=0x%x hc=0x%x hp=0x%x ho=0x%x sz=%u -> status=0x%x rpc=0x%x",
+			     class_id, hc, hp, ho, params_size, st, rpc_res);
+	}
 	if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_GSP_RM_ALLOC, sequence, rpc_res,
 			reply, reply_len))
 		nv_vgpu_err(ctx->vgpu, "vgsp-rm: GSP_RM_ALLOC reply send failed");
@@ -8209,7 +8223,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 		avail_params = avail_req - hdr_sz;
 	copy_in = min(req.paramsSize, avail_params);
 
-	if (gb10b_ctrl_log < 128) {
+	if (gb10b_ctrl_log < 128 || vgsp_rm_log_all) {
 		gb10b_ctrl_log++;
 		nv_vgpu_info(ctx->vgpu,
 			     "vgsp-gb10b-rm: CTRL #%u cmd=0x%08x hc=0x%x ho=0x%x ps=%u avail=%u hdr=%u/%u flags=0x%x",
@@ -8547,7 +8561,8 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 								     ctx->vgpu->nonstall_vec_ce[3],
 								     ctx->vgpu->nonstall_vec_ce_any);
 						}
-						if (gb10b_ctrl_log < 128 || st == 0x1fu)
+						if (gb10b_ctrl_log < 128 || st == 0x1fu ||
+						    (vgsp_rm_log_all && st))
 							nv_vgpu_info(ctx->vgpu,
 								     "vgsp-gb10b-rm: CTRL FWD cmd=0x%08x -> status=0x%x out=%u (req=%u)",
 								     req.cmd, st, ps, req.paramsSize);
