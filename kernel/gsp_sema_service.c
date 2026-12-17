@@ -190,6 +190,7 @@ struct sema_map_entry {
  * a u8 with 0xff for "none": stay below 255.
  */
 #define SVC_MAX_CHANNELS	248
+#define SVC_MAX_HW_ONLY		160	/* of these, channels that only run on hardware */
 /*
  * Fixed GR completion-counter pool total for the emulated device profile:
  * the client allocates this many GR channels and zips them in ascending
@@ -3499,7 +3500,8 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
 				     u32 skip_client, u32 skip_h)
 {
 	u64 base_pa;
-	bool block_shared = false;
+	/* A4000: every USERD is exact, and not all channels are in the table. */
+	bool block_shared = nv_vgpu_is_a4000_linux(vgpu);
 	size_t fbsz;
 	int k;
 
@@ -3536,6 +3538,22 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
 }
 
 static bool svc_ce_uvm_pool_channel(const struct svc_channel *ch);
+
+/*
+ * RTX A4000: true for a channel of a guest program. It runs on hardware only.
+ * The rings of UVM's copy channels are the exception, see
+ * svc_ce_uvm_pool_channel().
+ */
+static bool svc_desc_hw_only(const struct sema_channel_desc *desc)
+{
+	return nv_vgpu_is_a4000_linux(desc->vgpu) &&
+	       READ_ONCE(gsp_phys_verbatim_cuda) &&
+	       READ_ONCE(gsp_phys_verbatim_gl) &&
+	       (desc->engine_type < 9u || READ_ONCE(gsp_phys_verbatim_ce)) &&
+	       (desc->internal_flags & 0x3u) != 2u &&
+	       !(desc->engine_type && desc->gpfifo_va >= 0x121000000ULL &&
+		 desc->gpfifo_va < 0x121800000ULL);
+}
 
 /*
  * GA10x: a kernel RM CeUtils channel (PMA scrubber, memmgr CeUtils). Its ring
@@ -3720,6 +3738,25 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 				prev_ddx_seen = true;
 				break;
 			}
+		}
+	}
+	/*
+	 * The service does nothing for a channel that runs on hardware only.
+	 * Keep room in the table for the channels of the guest's driver: with
+	 * 8 encoders in each of two guests there are about 300 others.
+	 */
+	if ((!ch || !ch->valid) && svc_desc_hw_only(desc)) {
+		int n = 0;
+
+		for (i = 0; i < SVC_MAX_CHANNELS; i++)
+			n += svc.chan[i].valid && svc.chan[i].hw_only;
+		if (!ch || n >= SVC_MAX_HW_ONLY) {
+			svc_zero_fb_userd_locked(desc->vgpu, desc->userd_pa,
+						 desc->userd_as,
+						 desc->h_client,
+						 desc->h_object);
+			spin_unlock_irqrestore(&svc.chan_lock, flags);
+			return;
 		}
 	}
 	if (ch) {
@@ -3998,13 +4035,7 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		 * built, the ring guesses here can match UVM's ring and take
 		 * its submissions, and then no client gets its page tables.
 		 */
-		ch->hw_only = nv_vgpu_is_a4000_linux(desc->vgpu) &&
-			      READ_ONCE(gsp_phys_verbatim_cuda) &&
-			      READ_ONCE(gsp_phys_verbatim_gl) &&
-			      (desc->engine_type < 9u ||
-			       READ_ONCE(gsp_phys_verbatim_ce)) &&
-			      (desc->internal_flags & 0x3u) != 2u &&
-			      !svc_ce_uvm_pool_channel(ch);
+		ch->hw_only = svc_desc_hw_only(desc);
 		ch->verbatim_gl |= ch->hw_only;
 		ch->instance_pa = desc->instance_pa;
 		ch->notifier_pa = desc->notifier_pa;
