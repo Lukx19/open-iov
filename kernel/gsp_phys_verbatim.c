@@ -516,6 +516,15 @@ struct gsp_verbatim_pipe_ent {
 	u32 host_end;
 };
 
+struct gsp_verbatim_selfmod_state {
+	u32 ce_hi, ce_lo;
+	bool ce_have_hi, ce_have_lo;
+	u32 i2m_hi, i2m_lo;
+	bool i2m_have_hi, i2m_have_lo;
+	u32 gr_hi, gr_lo;
+	bool gr_have_hi, gr_have_lo;
+};
+
 struct gsp_verbatim_lane {
 	enum gsp_verbatim_lane_state state;
 	u32 slot;			/* 0..63 = GR0, 64..127 = async CE */
@@ -622,12 +631,7 @@ struct gsp_verbatim_lane {
 	u32 tail_defer_log;		/* bounded defer receipts */
 	u32 tail_scan_log;		/* bounded routine PERF-TAIL/TAIL-SCAN logs */
 	/* Persistent WDDM self-modifying GPFIFO destination registers per subch. */
-	u32 selfmod_ce_hi, selfmod_ce_lo;
-	bool selfmod_ce_have_hi, selfmod_ce_have_lo;
-	u32 selfmod_i2m_hi, selfmod_i2m_lo;
-	bool selfmod_i2m_have_hi, selfmod_i2m_have_lo;
-	u32 selfmod_gr_hi, selfmod_gr_lo;
-	bool selfmod_gr_have_hi, selfmod_gr_have_lo;
+	struct gsp_verbatim_selfmod_state selfmod;
 	/* PERF: wall-clock breakdown of the batch that owns the tail. */
 	u64 perf_start_ns;		/* guest SUBMIT detection */
 	u64 perf_first_write_ns;	/* just before the host ring write */
@@ -637,6 +641,7 @@ struct gsp_verbatim_lane {
 	u32 perf_guest_start;		/* guest cursor at submit */
 	u32 perf_host_put;		/* host ring put after submit */
 	unsigned long pb_wait_since;	/* bounded wait for unmapped PB VA */
+	unsigned long open_pb_wait_since; /* bounded wait for open WDDM method */
 	struct gsp_phys_gp_entry *batch_buf; /* GSP_VERBATIM_BATCH_MAX */
 };
 
@@ -7167,31 +7172,49 @@ fail:
  * after the LAUNCH_DMA, let hardware retire the copy into the guest
  * ring, and re-read the freshly patched entries on the next tick.
  */
+static inline u64 verbatim_selfmod_dst(u32 hi, u32 lo)
+{
+	return ((u64)(hi & 0xffu) << 32) | (u64)lo;
+}
+
 static u32 verbatim_wddm_gpfifo_selfmod_cut(struct gsp_verbatim_lane *lane,
 					    const struct gsp_phys_gp_entry *ents,
-					    u32 n, bool *hit_out)
+					    u32 n, bool *hit_out,
+					    u32 *open_left_out,
+					    u32 *last_closed_out)
 {
 	static u32 split_log;
 	struct verbatim_pb_cache cache = { };
+	struct gsp_verbatim_selfmod_state sm, sm_closed, sm_prev1, sm_prev2;
 	u64 ring_lo, ring_hi;
 	u32 cur_left = 0, prev_left_1 = 0, prev_left_2 = 0;
 	u32 cur_mthd = 0, cur_op = 0, cur_subch = 0;
+	u32 last_closed = 0;
 	bool selfmod_hit = false;
 	u64 selfmod_dst = 0;
 	u32 i;
 
 	if (hit_out)
 		*hit_out = false;
+	if (open_left_out)
+		*open_left_out = 0;
+	if (last_closed_out)
+		*last_closed_out = n;
 	if (!lane || !lane->vgpu || !lane->vgpu->is_wddm_guest ||
 	    !lane->guest_gpfifo_va ||
 	    !lane->guest_gpfifo_entries || lane->pb_run_left || !n)
 		return n;
 
+	sm = lane->selfmod;
+	sm_closed = sm;
+	sm_prev1 = sm;
+	sm_prev2 = sm;
 	ring_lo = lane->guest_gpfifo_va;
 	ring_hi = ring_lo + (u64)lane->guest_gpfifo_entries * 8ULL;
 
 	for (i = 0; i < n; i++) {
 		const struct gsp_phys_gp_entry *e = &ents[i];
+		struct gsp_verbatim_selfmod_state sm_entry = sm;
 		u32 len_dw = (e->e1 >> 10) & 0x1fffffu;
 		u64 pb_va = ((u64)(e->e1 & 0xffu) << 32) | (u64)(e->e0 & ~3u);
 		u32 done = 0;
@@ -7228,27 +7251,65 @@ static u32 verbatim_wddm_gpfifo_selfmod_cut(struct gsp_verbatim_lane *lane,
 				if (i >= 3u && prev_left_2 == 0 &&
 				    prev_left_1 == 0 &&
 				    (ents[i - 2u].e1 & BIT(9)) &&
-				    !(ents[i - 1u].e1 & BIT(9)))
+				    !(ents[i - 1u].e1 & BIT(9))) {
 					sync_cut = i - 2u;
-				else
+					lane->selfmod = sm_prev2;
+				} else {
 					sync_cut = i + 1u;
+					lane->selfmod = sm;
+				}
 				if (hit_out)
 					*hit_out = true;
+				if (last_closed_out)
+					*last_closed_out = sync_cut;
 				return sync_cut;
 			}
+			if (cur_left == 0) {
+				last_closed = i + 1u;
+				sm_closed = sm;
+			}
+			sm_prev2 = sm_prev1;
+			sm_prev1 = sm_entry;
 			prev_left_2 = prev_left_1;
 			prev_left_1 = entry_left;
 			continue;
 		}
 		if (cur_left >= len_dw) {
 			cur_left -= len_dw;
+			if (cur_left == 0) {
+				if (selfmod_hit) {
+					lane->selfmod = sm;
+					if (hit_out)
+						*hit_out = true;
+					if (last_closed_out)
+						*last_closed_out = i + 1u;
+					if (i + 1u < n && split_log < 16u) {
+						split_log++;
+						pr_info("vgsp-verbatim: WDDM-SELFMOD-SPLIT slot=%u hc=0x%x hChan=0x%x cut=%u/%u dst=0x%llx (ring_idx=%llu)\n",
+							lane->slot,
+							lane->h_client,
+							lane->h_channel,
+							i + 1u, n, selfmod_dst,
+							(selfmod_dst - ring_lo) >> 3);
+					}
+					return i + 1u;
+				}
+				last_closed = i + 1u;
+				sm_closed = sm;
+			}
+			sm_prev2 = sm_prev1;
+			sm_prev1 = sm_entry;
 			prev_left_2 = prev_left_1;
 			prev_left_1 = entry_left;
 			continue;
 		}
 		if (len_dw > GSP_VERBATIM_PB_SCAN_DW_MAX ||
-		    pb_va < 0x10000ULL || pb_va >= (1ULL << 40))
+		    pb_va < 0x10000ULL || pb_va >= (1ULL << 40)) {
+			cur_left = 0;
+			last_closed = n;
+			sm_closed = sm;
 			break;
+		}
 
 		while (done < len_dw) {
 			u32 chunk = min_t(u32, len_dw - done, ARRAY_SIZE(buf));
@@ -7277,10 +7338,10 @@ static u32 verbatim_wddm_gpfifo_selfmod_cut(struct gsp_verbatim_lane *lane,
 						/* IMMD_DATA_METHOD on LAUNCH_DMA */
 						if (cur_subch == 4u &&
 						    cur_mthd == 0x0300u &&
-						    lane->selfmod_ce_have_hi &&
-						    lane->selfmod_ce_have_lo) {
-							u64 dst_va = ((u64)(lane->selfmod_ce_hi & 0xffu) << 32) |
-								     (u64)lane->selfmod_ce_lo;
+						    sm.ce_have_hi &&
+						    sm.ce_have_lo) {
+							u64 dst_va = verbatim_selfmod_dst(sm.ce_hi,
+											  sm.ce_lo);
 
 							if (dst_va >= ring_lo && dst_va < ring_hi) {
 								selfmod_hit = true;
@@ -7288,10 +7349,12 @@ static u32 verbatim_wddm_gpfifo_selfmod_cut(struct gsp_verbatim_lane *lane,
 							}
 						} else if (cur_subch == 2u &&
 							   cur_mthd == 0x01b0u &&
-							   lane->selfmod_i2m_have_hi &&
-							   lane->selfmod_i2m_have_lo) {
-							u64 dst_va = ((u64)(lane->selfmod_i2m_hi & 0xffu) << 32) |
-								     (u64)lane->selfmod_i2m_lo;
+							   sm.i2m_have_hi &&
+							   sm.i2m_have_lo) {
+							u64 dst_va =
+								verbatim_selfmod_dst(
+									sm.i2m_hi,
+									sm.i2m_lo);
 
 							if (dst_va >= ring_lo && dst_va < ring_hi) {
 								selfmod_hit = true;
@@ -7299,10 +7362,10 @@ static u32 verbatim_wddm_gpfifo_selfmod_cut(struct gsp_verbatim_lane *lane,
 							}
 						} else if ((cur_subch == 0u || cur_subch == 1u) &&
 							   cur_mthd == 0x01b0u &&
-							   lane->selfmod_gr_have_hi &&
-							   lane->selfmod_gr_have_lo) {
-							u64 dst_va = ((u64)(lane->selfmod_gr_hi & 0xffu) << 32) |
-								     (u64)lane->selfmod_gr_lo;
+							   sm.gr_have_hi &&
+							   sm.gr_have_lo) {
+							u64 dst_va = verbatim_selfmod_dst(sm.gr_hi,
+											  sm.gr_lo);
 
 							if (dst_va >= ring_lo && dst_va < ring_hi) {
 								selfmod_hit = true;
@@ -7313,16 +7376,16 @@ static u32 verbatim_wddm_gpfifo_selfmod_cut(struct gsp_verbatim_lane *lane,
 				} else {
 					if (cur_subch == 4u) {
 						if (cur_mthd == 0x0408u) {
-							lane->selfmod_ce_hi = d;
-							lane->selfmod_ce_have_hi = true;
+							sm.ce_hi = d;
+							sm.ce_have_hi = true;
 						} else if (cur_mthd == 0x040cu) {
-							lane->selfmod_ce_lo = d;
-							lane->selfmod_ce_have_lo = true;
+							sm.ce_lo = d;
+							sm.ce_have_lo = true;
 						} else if (cur_mthd == 0x0300u &&
-							   lane->selfmod_ce_have_hi &&
-							   lane->selfmod_ce_have_lo) {
-							u64 dst_va = ((u64)(lane->selfmod_ce_hi & 0xffu) << 32) |
-								     (u64)lane->selfmod_ce_lo;
+							   sm.ce_have_hi &&
+							   sm.ce_have_lo) {
+							u64 dst_va = verbatim_selfmod_dst(sm.ce_hi,
+											  sm.ce_lo);
 
 							if (dst_va >= ring_lo && dst_va < ring_hi) {
 								selfmod_hit = true;
@@ -7331,16 +7394,18 @@ static u32 verbatim_wddm_gpfifo_selfmod_cut(struct gsp_verbatim_lane *lane,
 						}
 					} else if (cur_subch == 2u) {
 						if (cur_mthd == 0x0188u) {
-							lane->selfmod_i2m_hi = d;
-							lane->selfmod_i2m_have_hi = true;
+							sm.i2m_hi = d;
+							sm.i2m_have_hi = true;
 						} else if (cur_mthd == 0x018cu) {
-							lane->selfmod_i2m_lo = d;
-							lane->selfmod_i2m_have_lo = true;
+							sm.i2m_lo = d;
+							sm.i2m_have_lo = true;
 						} else if (cur_mthd == 0x01b0u &&
-							   lane->selfmod_i2m_have_hi &&
-							   lane->selfmod_i2m_have_lo) {
-							u64 dst_va = ((u64)(lane->selfmod_i2m_hi & 0xffu) << 32) |
-								     (u64)lane->selfmod_i2m_lo;
+							   sm.i2m_have_hi &&
+							   sm.i2m_have_lo) {
+							u64 dst_va =
+								verbatim_selfmod_dst(
+									sm.i2m_hi,
+									sm.i2m_lo);
 
 							if (dst_va >= ring_lo && dst_va < ring_hi) {
 								selfmod_hit = true;
@@ -7349,16 +7414,16 @@ static u32 verbatim_wddm_gpfifo_selfmod_cut(struct gsp_verbatim_lane *lane,
 						}
 					} else if (cur_subch == 0u || cur_subch == 1u) {
 						if (cur_mthd == 0x0188u) {
-							lane->selfmod_gr_hi = d;
-							lane->selfmod_gr_have_hi = true;
+							sm.gr_hi = d;
+							sm.gr_have_hi = true;
 						} else if (cur_mthd == 0x018cu) {
-							lane->selfmod_gr_lo = d;
-							lane->selfmod_gr_have_lo = true;
+							sm.gr_lo = d;
+							sm.gr_have_lo = true;
 						} else if (cur_mthd == 0x01b0u &&
-							   lane->selfmod_gr_have_hi &&
-							   lane->selfmod_gr_have_lo) {
-							u64 dst_va = ((u64)(lane->selfmod_gr_hi & 0xffu) << 32) |
-								     (u64)lane->selfmod_gr_lo;
+							   sm.gr_have_hi &&
+							   sm.gr_have_lo) {
+							u64 dst_va = verbatim_selfmod_dst(sm.gr_hi,
+											  sm.gr_lo);
 
 							if (dst_va >= ring_lo && dst_va < ring_hi) {
 								selfmod_hit = true;
@@ -7377,21 +7442,40 @@ static u32 verbatim_wddm_gpfifo_selfmod_cut(struct gsp_verbatim_lane *lane,
 			}
 			done += chunk;
 		}
-		if (selfmod_hit && cur_left == 0) {
-			if (hit_out)
-				*hit_out = true;
-			if (i + 1u < n && split_log < 16u) {
-				split_log++;
-				pr_info("vgsp-verbatim: WDDM-SELFMOD-SPLIT slot=%u hc=0x%x hChan=0x%x cut=%u/%u dst=0x%llx (ring_idx=%llu)\n",
-					lane->slot, lane->h_client,
-					lane->h_channel, i + 1u, n, selfmod_dst,
-					(selfmod_dst - ring_lo) >> 3);
+		if (cur_left == 0) {
+			if (selfmod_hit) {
+				lane->selfmod = sm;
+				if (hit_out)
+					*hit_out = true;
+				if (last_closed_out)
+					*last_closed_out = i + 1u;
+				if (i + 1u < n && split_log < 16u) {
+					split_log++;
+					pr_info("vgsp-verbatim: WDDM-SELFMOD-SPLIT slot=%u hc=0x%x hChan=0x%x cut=%u/%u dst=0x%llx (ring_idx=%llu)\n",
+						lane->slot, lane->h_client,
+						lane->h_channel, i + 1u, n,
+						selfmod_dst,
+						(selfmod_dst - ring_lo) >> 3);
+				}
+				return i + 1u;
 			}
-			return i + 1u;
+			last_closed = i + 1u;
+			sm_closed = sm;
 		}
+		sm_prev2 = sm_prev1;
+		sm_prev1 = sm_entry;
 		prev_left_2 = prev_left_1;
 		prev_left_1 = entry_left;
 	}
+	if (cur_left) {
+		lane->selfmod = sm_closed;
+		if (open_left_out)
+			*open_left_out = cur_left;
+		if (last_closed_out)
+			*last_closed_out = last_closed;
+		return n;
+	}
+	lane->selfmod = sm;
 	return n;
 }
 
@@ -10099,20 +10183,65 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		}
 
 		/*
-		 * WDDM self-modifying GPFIFO split: cut right after any
-		 * inline CE LAUNCH_DMA targeting this channel's own GPFIFO
-		 * ring and retire with a tail fence so the patched entries
-		 * are re-read fresh from the guest ring on the next tick.
+		 * WDDM self-modifying GPFIFO split & open-method boundary guard:
+		 * cut right after any inline CE/I2M/GR LAUNCH_DMA targeting this
+		 * channel's own GPFIFO ring and retire with a tail fence so the
+		 * patched entries are re-read fresh from the guest ring on the
+		 * next tick. If USERD.GP_PUT was sampled mid-packet with an open
+		 * method run still awaiting its continuation GPFIFO entry (e.g.
+		 * LOAD_INLINE_DATA header in GP[k], inline payload in GP[k+1]),
+		 * never append our synthetic flush tail inside the open run:
+		 * submit only the closed prefix when one exists, or briefly
+		 * defer until the guest commits the continuation entry.
 		 */
 		if (vgpu->is_wddm_guest && n >= 1u) {
 			bool selfmod_hit = false;
+			u32 open_left = 0, last_closed = n;
 			u32 cut = verbatim_wddm_gpfifo_selfmod_cut(
-					lane, lane->batch_buf, n, &selfmod_hit);
+					lane, lane->batch_buf, n, &selfmod_hit,
+					&open_left, &last_closed);
 
-			if (cut < n || selfmod_hit) {
-				n = cut;
-				append_tail = true;
-				use_pipe = false;
+			if (open_left) {
+				if (last_closed > 0u) {
+					n = last_closed;
+					append_tail = true;
+					use_pipe = false;
+					lane->open_pb_wait_since = 0;
+				} else if (append_tail) {
+					if (!lane->open_pb_wait_since)
+						lane->open_pb_wait_since =
+							jiffies;
+					if (time_before(jiffies,
+							lane->open_pb_wait_since +
+							msecs_to_jiffies(2000))) {
+						pr_info_ratelimited("vgsp-verbatim: deferring open-method WDDM submit slot=%u hc=0x%x hChan=0x%x n=%u left=%u cur=%u put=%u\n",
+								    lane->slot,
+								    lane->h_client,
+								    lane->h_channel,
+								    n, open_left,
+								    lane->burst_cursor,
+								    lane->burst_target_put);
+						WRITE_ONCE(lane->burst_active,
+							   false);
+						active_work = true;
+						mutex_unlock(&verbatim_lock);
+						usleep_range(100, 300);
+						goto post_unlock;
+					}
+					pr_warn_ratelimited("vgsp-verbatim: WDDM open-method submit slot=%u hc=0x%x hChan=0x%x left=%u still open after 2000 ms; submitting anyway\n",
+							    lane->slot,
+							    lane->h_client,
+							    lane->h_channel,
+							    open_left);
+					lane->open_pb_wait_since = 0;
+				}
+			} else {
+				lane->open_pb_wait_since = 0;
+				if (cut < n || selfmod_hit) {
+					n = cut;
+					append_tail = true;
+					use_pipe = false;
+				}
 			}
 		}
 
