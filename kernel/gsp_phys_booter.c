@@ -2366,6 +2366,8 @@ static inline void gsp_phys_rmcall_wait_quantum(void)
  * 118-121), so the host writes it unchanged.
  */
 #define GSP_PHYS_RMCALL_DOORBELL_OFF	0xbb0090u
+#define GSP_PHYS_CPU_INTR_LEAF0		0x00b81000u	/* write 1 to clear */
+#define GSP_PHYS_INTR_GR0_NONSTALL	0x1u
 
 /*
  * MFREE subchannel method headers: OPCODE_IMM=1 31:29, COUNT 28:16,
@@ -68560,6 +68562,26 @@ static void gsp_phys_fecs_trace_off_locked(void)
 		return;
 	}
 	pr_info("vgsp-boot: FECS trace buffer full; trace turned off (vgsp has no reader)\n");
+}
+
+/*
+ * Take (read and clear) the latched non-stall interrupt of GR0. The host does
+ * not enable CPU interrupts of the card, so nothing else consumes the bit.
+ * The vector is 0 on TU10x and GA10x; other chips return false.
+ */
+bool gsp_phys_hw_take_gr_nonstall(void)
+{
+	void __iomem *leaf, *bar0 = gsp_phys_gpu_bar0();
+
+	if (!bar0 || !gsp_phys_boot_rm_ready() ||
+	    boot_stage.rm_unload_submitted ||
+	    vgsp_arch_is_blackwell(boot_stage.arch))
+		return false;
+	leaf = bar0 + GSP_PHYS_CPU_INTR_LEAF0;
+	if (!(readl(leaf) & GSP_PHYS_INTR_GR0_NONSTALL))
+		return false;
+	writel(GSP_PHYS_INTR_GR0_NONSTALL, leaf);
+	return true;
 }
 
 void gsp_phys_status_drain_tick(void)
