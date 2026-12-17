@@ -66887,6 +66887,17 @@ err_unlock:
 	return ret;
 }
 
+/* Forget a VAS that a stuck channel may still use. Its root stays allocated. */
+void gsp_phys_hw_vas_abandon(struct gsp_phys_hw_vas *vas)
+{
+	mutex_lock(&gsp_phys_rm_lock);
+	if (vas->vas_slot < GSP_PHYS_HW_VAS_SLOT_MAX &&
+	    hw_vas_slots[vas->vas_slot] == vas)
+		hw_vas_slots[vas->vas_slot] = NULL;
+	mutex_unlock(&gsp_phys_rm_lock);
+	memset(vas, 0, sizeof(*vas));
+}
+
 void gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas)
 {
 	void __iomem *bar0;
@@ -67134,6 +67145,11 @@ static void gsp_phys_hw_lane_free_chunks(struct gsp_phys_hw_lane *hw)
 {
 	u32 i;
 
+	if (hw->stuck) {
+		pr_err("vgsp-verbatim: hChan=0x%x was not freed, its memory is kept\n",
+		       hw->h_channel);
+		return;
+	}
 	for (i = 0; i < GSP_PHYS_HW_LANE_C_COUNT; i++) {
 		u32 pages = (i == GSP_PHYS_HW_C_RING && hw->ring_pages) ?
 			    hw->ring_pages :
@@ -67194,9 +67210,16 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 	if (hw->h_obj_2d)
 		gsp_phys_rmcall_free_locked(bar0, hw->h_channel, hw->h_obj_2d,
 					    "obj_2d");
-	if (hw->h_channel)
-		gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
-					    "channel");
+	/*
+	 * RTX A4000: if the RM did not free the channel, the GPU may still
+	 * use every page it can reach. Keep them instead of giving memory
+	 * back that a DMA can hit.
+	 */
+	if (hw->h_channel &&
+	    gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
+					"channel") &&
+	    gsp_phys_rmcall_is_a4000())
+		hw->stuck = true;
 	if (!hw->shared_tsg && hw->h_ctxshare)
 		gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_ctxshare,
 					    "ctxshare");
@@ -67234,15 +67257,17 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 	gsp_phys_status_drain_quiet_locked();
 }
 
-void gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
+/* Returns -EIO if the GPU may still run the channel. */
+int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
 {
 	void __iomem *bar0;
+	bool stuck;
 
 	if (!hw)
-		return;
+		return 0;
 	if (!hw->ready && !hw->h_tsg && !hw->h_channel &&
 	    !hw->c[GSP_PHYS_HW_C_CTLPT].va)
-		return;
+		return 0;
 
 	mutex_lock(&gsp_phys_rm_lock);
 	bar0 = gsp_phys_gpu_bar0();
@@ -67250,8 +67275,10 @@ void gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
 	gsp_phys_hw_lane_destroy_rm_locked(bar0, hw);
 	mutex_unlock(&gsp_phys_rm_lock);
 
+	stuck = hw->stuck;
 	gsp_phys_hw_lane_free_chunks(hw);
 	memset(hw, 0, sizeof(*hw));
+	return stuck ? -EIO : 0;
 }
 
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
@@ -69018,9 +69045,9 @@ err_chunks:
 	return ret;
 }
 
-void gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw)
+int gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw)
 {
-	gsp_phys_hw_lane_destroy(hw);
+	return gsp_phys_hw_lane_destroy(hw);
 }
 
 /*
