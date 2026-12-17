@@ -363,6 +363,7 @@ struct nv_vgpu_device {
 
 	/* Per-vGPU GB10B mid-batch non-stall IRQ rate limiter */
 	u64 verbatim_last_mid_irq_ns;
+	u64 verbatim_nonstall_gen;	/* last forwarded GR non-stall interrupt */
 };
 
 typedef struct nv_vgpu_device nv_vgpu_device;
