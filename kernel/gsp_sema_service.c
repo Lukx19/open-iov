@@ -3509,7 +3509,12 @@ static bool svc_desc_hw_only(const struct sema_channel_desc *desc)
 static bool svc_ce_rm_ceutils(const struct sema_channel_desc *desc,
 			      const struct svc_channel *ch)
 {
-	return !desc->vgpu->is_wddm_guest &&
+	/*
+	 * The WDDM driver on the A4000 uses the same CeUtils channel (and
+	 * waits on its first copy before it finishes RM init); on other
+	 * GPUs the WDDM channel stays with the generic pump.
+	 */
+	return (!desc->vgpu->is_wddm_guest || nv_vgpu_is_a4000(desc->vgpu)) &&
 	       (desc->internal_flags & 0x3u) == 2u &&
 	       desc->raw_engine_type >= 9u && desc->raw_engine_type <= 13u &&
 	       desc->gpfifo_entries == 4096 && ch->userd_reg &&
@@ -3522,6 +3527,9 @@ static bool svc_ce_rm_ceutils(const struct sema_channel_desc *desc,
  * publishes the directory right before it allocates the channel. A directory
  * that no channel has used yet is still parked as a candidate.
  */
+static int svc_gmmu_walk(struct nv_vgpu_device *vgpu, u64 pdb, u32 entries,
+			 u64 va, int tap, u64 *addr, int *ap, bool trace);
+
 static void svc_scrub_bind_vas(struct svc_scrub *s, u32 h_vaspace, u64 ring_va)
 {
 	unsigned long flags;
@@ -3545,6 +3553,32 @@ static void svc_scrub_bind_vas(struct svc_scrub *s, u32 h_vaspace, u64 ring_va)
 						&s->vas_pdb, &s->vas_entries,
 						&vidmem))
 		s->vas_ap = vidmem ? SVC_APERTURE_FB : SVC_APERTURE_SYS;
+	/*
+	 * The WDDM driver on the A4000 names the channel's VA space with its
+	 * own handle, which no registered directory carries. Use the
+	 * directory of this vGPU whose page tables map the ring.
+	 */
+	if (!s->vas_pdb && ring_va && nv_vgpu_is_a4000(s->vgpu) &&
+	    s->vgpu->is_wddm_guest) {
+		for (i = 0; i < SVC_MAX_VASPACES && !s->vas_pdb; i++) {
+			struct svc_vaspace snap;
+			u64 wpa;
+			int wap;
+
+			spin_lock_irqsave(&svc.vas_lock, flags);
+			snap = svc.vas[i];
+			spin_unlock_irqrestore(&svc.vas_lock, flags);
+			if (!snap.valid || snap.vgpu != s->vgpu || !snap.pdb)
+				continue;
+			if (svc_gmmu_walk(s->vgpu, snap.pdb, snap.entries,
+					  ring_va & ~(u64)(SEMA_PAGE_SIZE - 1),
+					  snap.ap, &wpa, &wap, false))
+				continue;
+			s->vas_pdb = snap.pdb;
+			s->vas_entries = snap.entries;
+			s->vas_ap = snap.ap;
+		}
+	}
 	pr_info("sema-svc: scrub stash client=0x%x vas=0x%x pdb=0x%llx entries=%u ap=%d\n",
 		s->h_client, h_vaspace, s->vas_pdb, s->vas_entries, s->vas_ap);
 }
@@ -4044,7 +4078,8 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		 * the wrong channel while the real scrubber's payload stayed
 		 * zero - the vkAllocateMemory -2 gate).
 		 */
-		if (!(desc->vgpu && desc->vgpu->is_wddm_guest) &&
+		if ((!(desc->vgpu && desc->vgpu->is_wddm_guest) ||
+		     (ga10x && ch->rm_ceutils)) &&
 		    desc->gpfifo_entries == 4096 && desc->gpfifo_va &&
 		    desc->userd_pa &&
 		    (!ga10x || ch->rm_ceutils)) {
@@ -74006,6 +74041,9 @@ static int svc_thread(void *arg)
 				svc_scrub_pass(vgpu);
 			} else {
 				ddx_before = svc_ddx_applied;
+				/* A4000: the WDDM CeUtils channel is run here too. */
+				if (nv_vgpu_is_a4000(vgpu))
+					svc_scrub_pass(vgpu);
 			}
 
 			/*
