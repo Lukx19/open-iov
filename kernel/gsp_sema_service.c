@@ -25415,7 +25415,8 @@ static bool svc_rel_apply_launch(struct nv_vgpu_device *vgpu,
 	 * client's tracker never advanced and its stream ground at the 10 s
 	 * bound per push). Increments keep the one-shot claim gate (`inc_apply`).
 	 */
-	if (pending || inc_apply || (!inc && payload > cur)) {
+	if (pending || inc_apply ||
+	    (!inc && svc_sem_release_due(sem_va, cur, payload))) {
 		/*
 		 * r22: a captured-surface readback release is the client's
 		 * "the copy is complete" edge. Re-write the armed copies
@@ -31581,7 +31582,9 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 			bool is_rel = (norm_op == HOST_SEM_OP_RELEASE ||
 				       norm_op == HOST_SEM_OP_REDUCTION);
 
-			if (is_rel && payload &&
+			if (is_rel &&
+			    (payload || (norm_op != HOST_SEM_OP_REDUCTION &&
+					 svc_notif_slot_va(va))) &&
 			    (va >= SEMA_VA_LO || va >= SVC_LOW_REL_VA_LO) &&
 			    va < SEMA_VA_HI) {
 				if (page_pa)
@@ -31595,9 +31598,11 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				 * diagnostic re-apply (forward-only). The
 				 * snapshot write-back persists it.
 				 */
-				ch->ddx_cache_va = va;
-				ch->ddx_cache_payload = payload;
-				ch->ddx_cache_valid = true;
+				if (payload) {
+					ch->ddx_cache_va = va;
+					ch->ddx_cache_payload = payload;
+					ch->ddx_cache_valid = true;
+				}
 				/*
 				 * SESSION 149 R14: keep the last VALID release
 				 * decoded on this channel for the GL section
@@ -31878,11 +31883,13 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 					if ((vv[k] & HOST_RS_OP_MASK) !=
 							HOST_RS_OP_RELEASE ||
 					    !st.have_rs_addr ||
-					    !st.have_rs_payload ||
-					    !st.rs_payload)
+					    !st.have_rs_payload)
 						break;
 					va = ((u64)st.rs_upper << 32) |
 					     st.rs_lower;
+					if (!st.rs_payload &&
+					    !svc_notif_slot_va(va))
+						break;
 					if ((va < SEMA_VA_LO &&
 					     va < SVC_LOW_REL_VA_LO) ||
 					    va >= SEMA_VA_HI)
@@ -31897,9 +31904,12 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 					 * validated REPORT_SEM release for the
 					 * head-decode mode-2 diagnostic.
 					 */
-					ch->ddx_cache_va = va;
-					ch->ddx_cache_payload = st.rs_payload;
-					ch->ddx_cache_valid = true;
+					if (st.rs_payload) {
+						ch->ddx_cache_va = va;
+						ch->ddx_cache_payload =
+							st.rs_payload;
+						ch->ddx_cache_valid = true;
+					}
 					/*
 					 * r1793: publish the push's own
 					 * REPORT_SEMAPHORE release to the
@@ -68579,11 +68589,29 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 						 * is dropped by the
 						 * rescue path).
 						 */
-						zero_nop = (ch->gr_ram_ring ||
-							    vgpu->is_wddm_guest ||
-							    (!ch->engine_type &&
-							     svc_read_last_src == 4)) &&
-							len >= 4 && len <= 16 &&
+						/*
+						 * WDDM UMDs (nvoglv64.dll) emit
+						 * multi-dword NVA06F_DMA_NOP
+						 * padding entries (e.g. 1440 B
+						 * on COPY0 during Vulkan
+						 * vkDestroyDevice). When every
+						 * page of the entry was walked
+						 * authoritatively through the
+						 * channel's own VAS (src == 6),
+						 * an all-zero dword-aligned
+						 * segment is a genuine NOP, not
+						 * an unmapped page.
+						 */
+						zero_nop = ((vgpu->is_wddm_guest &&
+							     svc_read_last_src == 6 &&
+							     len >= 4 &&
+							     !(len & 3)) ||
+							    ((ch->gr_ram_ring ||
+							      vgpu->is_wddm_guest ||
+							      (!ch->engine_type &&
+							       svc_read_last_src == 4)) &&
+							     len >= 4 &&
+							     len <= 16)) &&
 							!memchr_inv(pb, 0, len);
 
 						/*
