@@ -1420,6 +1420,15 @@ struct svc_guest_sess {
 	u64			last_build;	/* per-guest svc_rebuild freshness */
 	u64			direct_base;	/* per-guest Linux direct-map base */
 	unsigned long		last_chan_reg;	/* per-guest UVM pool hold anchor */
+	u64			pub_pa_a;
+	u64			pub_pa_b;
+	unsigned long		pub_next_scan;
+	u32			pub_attempts;
+	u32			pub_writes;
+	u64			pub_retired[4];
+	u32			pub_retired_n;
+	u32			pub_gone_pending;
+	u32			pub_wit_h;
 	u32			pcfg_snap[SVC_BAR0_PCFG_WORDS];
 	bool			pcfg_have;	/* snapshot taken for this guest */
 };
@@ -3372,12 +3381,9 @@ static u8 svc_ce_slot_alloc_locked(struct nv_vgpu_device *vgpu,
 }
 
 /*
- * r169 GB (sema_pub_track): registration edges for the publish-page witness;
- * set by the channel add/del paths (RM side), drained by svc_pub_track_tick
- * on the service thread.
+ * r169 GB (sema_pub_track): registration edges for the publish-page witness
+ * live on per-guest struct svc_guest_sess (pub_gone_pending, pub_wit_h).
  */
-static u32 svc_pub_gone_pending;	/* an X kick channel was freed */
-static u32 svc_pub_wit_h;		/* a direct-GL GR channel registered */
 
 static bool svc_chan_is_persistent_bg(const struct svc_channel *ch)
 {
@@ -4011,9 +4017,15 @@ scrub_done:
 				desc->h_object, desc->gpfifo_va,
 				desc->gpfifo_entries, ch->ce_index);
 		/* r169 GB: publish-page witness at a GL channel's birth. */
-		if (!desc->engine_type &&
-		    (desc->h_object & 0xfffff000u) == 0xbeef0000u)
-			WRITE_ONCE(svc_pub_wit_h, desc->h_object);
+		if (!desc->engine_type && !vgsp_is_host_client(desc->vgpu) &&
+		    READ_ONCE(gsp_phys_verbatim_gl) < 2u &&
+		    (desc->h_object & 0xfffff000u) == 0xbeef0000u) {
+			struct svc_guest_sess *gs =
+				svc_guest_get(desc->vgpu, false);
+
+			if (gs)
+				WRITE_ONCE(gs->pub_wit_h, desc->h_object);
+		}
 	} else {
 		pr_warn_ratelimited("sema-svc: channel 0x%x dropped: channel table full (%d)\n",
 				    desc->h_object, SVC_MAX_CHANNELS);
@@ -4153,9 +4165,15 @@ void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 		pr_info("sema-svc: channel 0x%x (client=0x%x) unregistered (submissions=%llu)\n",
 			svc.chan[i].h_object, svc.chan[i].h_client,
 			svc.chan[i].submissions);
-		if (svc.chan[i].h_object >= 0xbfef0000u &&
-		    svc.chan[i].h_object <= 0xbfef00ffu)
-			WRITE_ONCE(svc_pub_gone_pending, 1u);
+		if (!vgsp_is_host_client(vgpu) &&
+		    READ_ONCE(gsp_phys_verbatim_gl) < 2u &&
+		    svc.chan[i].h_object >= 0xbfef0000u &&
+		    svc.chan[i].h_object <= 0xbfef00ffu) {
+			struct svc_guest_sess *gs = svc_guest_get(vgpu, false);
+
+			if (gs)
+				WRITE_ONCE(gs->pub_gone_pending, 1u);
+		}
 		if (n_aborted < ARRAY_SIZE(aborted))
 			aborted[n_aborted++] = svc.chan[i].h_object;
 		if (!client_free)
@@ -48973,102 +48991,128 @@ static bool svc_entry_want_reached(struct nv_vgpu_device *vgpu,
 #define SVC_PUB_SANE_MAX	0x100u	/* counter plausibility bound */
 #define SVC_PUB_SCAN_CAP	16	/* attempts before giving up per boot */
 
-static u64 svc_pub_pa_a;
-static u64 svc_pub_pa_b;
-static unsigned long svc_pub_next_scan;
-static u32 svc_pub_attempts;
-static u32 svc_pub_writes;
-
 /*
- * r169 GB (sema_pub_track): the publish pages are discovered once per boot
- * and never re-validated. Every r166a/r166b/r167b/r168a cycle discovered
- * them while the FIRST X server instance ran (hClient 0xc1d00008, kick
- * channel 0xbfef0002), then the bring-up restarted X (the kick channel was
- * freed and re-allocated by hClient 0xc1d00012) and every later kick retire
- * kept writing the first instance's pages. The direct-GL client then sits
- * out its ~11 s swap-completion give-up after every second frame and
- * re-creates its channels (r168a: FREE of 0xbeef0100 at 04:24:53 and
- * 04:25:07, ~11 s after the second readback of each incarnation).
- * 1 (default) = witness only: name the cached pages and their words when
- * the kick channel goes away and when a GL channel registers. 2 = also
- * retire the cached pages when the kick channel goes away and re-discover,
- * skipping retired pages, on the next kick retire (A/B; the publish word
- * also gates the client's channel creation, see sema_pub_adv).
+ * r169 GB (sema_pub_track): per-guest publish-page tracking across X
+ * kick-channel incarnations (legacy software-pump mode only; inert when
+ * gsp_phys_verbatim_gl >= 2 because physical GPU channels advance Xorg's
+ * publish counters natively). Default 2 retires cached pages on kick-channel
+ * free, and every write re-verifies the page's content signature first so a
+ * freed/repurposed guest page (PTE table or nv_page_pool) is never clobbered.
  */
-static unsigned int svc_pub_track = 1;
+static unsigned int svc_pub_track = 2;
 vgsp_dbg_param_named(sema_pub_track, svc_pub_track, uint, 0644);
 vgsp_dbg_param_desc(sema_pub_track,
-	"r169: publish-page tracking across X kick-channel incarnations: 0 = off, 1 = witness receipts only (default), 2 = retire the cached pages when the kick channel is freed and re-discover on the next kick retire");
-static u64 svc_pub_retired[4];
-static u32 svc_pub_retired_n;
+	"r169: publish-page tracking across X kick-channel incarnations: 0 = off, 1 = witness receipts only, 2 = retire cached pages when the kick channel is freed (default)");
 
-static bool svc_pub_retired_has(u64 pa)
+static bool svc_pub_retired_has(const struct svc_guest_sess *sess, u64 pa)
 {
 	u32 i;
 
-	for (i = 0; i < ARRAY_SIZE(svc_pub_retired) &&
-		    i < svc_pub_retired_n; i++)
-		if (svc_pub_retired[i] == pa)
+	for (i = 0; i < ARRAY_SIZE(sess->pub_retired) &&
+		    i < sess->pub_retired_n; i++)
+		if (sess->pub_retired[i] == pa)
 			return true;
 	return false;
+}
+
+static void svc_pub_retire_pa(struct svc_guest_sess *sess, u64 pa)
+{
+	if (!sess || !pa)
+		return;
+	sess->pub_retired[sess->pub_retired_n++ %
+			  ARRAY_SIZE(sess->pub_retired)] = pa;
+}
+
+static bool svc_pub_page_a_valid(struct nv_vgpu_device *vgpu, u64 pa)
+{
+	u32 w[6] = { 0 };
+
+	if (svc_read(vgpu, pa, w, sizeof(w)))
+		return false;
+	if (w[2] > SVC_PUB_SANE_MAX)
+		return false;
+	return w[1] == SVC_PUB_A_MAGIC ||
+	       (w[5] == SVC_PUB_A_HANDLE_LO_V &&
+		(w[4] & SVC_PUB_A_HANDLE_MASK) == SVC_PUB_A_HANDLE_HI_V);
+}
+
+static bool svc_pub_page_b_valid(struct nv_vgpu_device *vgpu, u64 pa)
+{
+	u32 w8 = 0, wb[3] = { 0 };
+
+	if (svc_read(vgpu, pa + SVC_PUB_WORD_OFF, &w8, sizeof(w8)) ||
+	    svc_read(vgpu, pa + SVC_PUB_B_OFF, wb, sizeof(wb)))
+		return false;
+	return w8 <= SVC_PUB_SANE_MAX &&
+	       wb[0] == SVC_PUB_B_208 &&
+	       wb[1] == SVC_PUB_B_20C &&
+	       wb[2] == 0;
+}
+
+static bool svc_pub_buf_match_a(const u8 *pg)
+{
+	u32 w4, w8, w10, w14;
+
+	memcpy(&w8, pg + SVC_PUB_WORD_OFF, 4);
+	if (w8 > SVC_PUB_SANE_MAX)
+		return false;
+	memcpy(&w4, pg + SVC_PUB_A_MAGIC_OFF, 4);
+	memcpy(&w10, pg + SVC_PUB_A_HANDLE_HI, 4);
+	memcpy(&w14, pg + SVC_PUB_A_HANDLE_LO, 4);
+	return w4 == SVC_PUB_A_MAGIC ||
+	       (w14 == SVC_PUB_A_HANDLE_LO_V &&
+		(w10 & SVC_PUB_A_HANDLE_MASK) == SVC_PUB_A_HANDLE_HI_V);
+}
+
+static bool svc_pub_buf_match_b(const u8 *pg)
+{
+	u32 w8, w208, w20c, w210;
+
+	memcpy(&w208, pg + SVC_PUB_B_OFF, 4);
+	if (w208 != SVC_PUB_B_208)
+		return false;
+	memcpy(&w20c, pg + SVC_PUB_B_OFF + 4, 4);
+	memcpy(&w210, pg + SVC_PUB_B_OFF + 8, 4);
+	memcpy(&w8, pg + SVC_PUB_WORD_OFF, 4);
+	return w20c == SVC_PUB_B_20C && w210 == 0 && w8 <= SVC_PUB_SANE_MAX;
 }
 
 /*
  * Content discovery for both publish pages. The pages are created per
  * session by the X driver and their GPAs move per boot, so find them by
- * structure (the r934 full-RAM scan proved each signature matches exactly
- * one page in all of guest RAM). Descending walk: the driver allocates in
- * the high band, so the pages are reached within the first chunks.
+ * structure. Descending walk: the driver allocates in the high band, so the
+ * pages are reached within the first chunks.
  */
-static void svc_pub_scan(struct nv_vgpu_device *vgpu)
+static void svc_pub_scan(struct nv_vgpu_device *vgpu,
+			 struct svc_guest_sess *sess)
 {
 	u8 *buf;
 	u64 gpa;
 
-	if (vgsp_is_host_client(vgpu))
+	if (!vgpu || !sess || vgsp_is_host_client(vgpu) ||
+	    vgpu->is_wddm_guest || vgpu->is_gb10b)
 		return;
 	buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 	if (!buf)
 		return;
-	svc_pub_attempts++;
+	sess->pub_attempts++;
 	for (gpa = svc_pa_max() - SVC_SCAN_CHUNK;; gpa -= SVC_SCAN_CHUNK) {
 		if (!svc_read(vgpu, gpa, buf, SVC_SCAN_CHUNK)) {
 			u32 o;
 
 			for (o = 0; o + SEMA_PAGE_SIZE <= SVC_SCAN_CHUNK;
 			     o += SEMA_PAGE_SIZE) {
-				u32 w4, w8, w10, w14, w208, w20c, w210;
+				const u8 *pg = buf + o;
 
-				if (!svc_pub_pa_a) {
-					memcpy(&w8, buf + o + SVC_PUB_WORD_OFF, 4);
-					if (w8 <= SVC_PUB_SANE_MAX) {
-						memcpy(&w4, buf + o + SVC_PUB_A_MAGIC_OFF, 4);
-						memcpy(&w10, buf + o + SVC_PUB_A_HANDLE_HI, 4);
-						memcpy(&w14, buf + o + SVC_PUB_A_HANDLE_LO, 4);
-						if (w4 == SVC_PUB_A_MAGIC ||
-						    (w14 == SVC_PUB_A_HANDLE_LO_V &&
-						     (w10 & SVC_PUB_A_HANDLE_MASK) ==
-						     SVC_PUB_A_HANDLE_HI_V)) {
-							/* r169: not a retired page */
-							if (!svc_pub_retired_has(gpa + o))
-								svc_pub_pa_a = gpa + o;
-						}
-					}
-				}
-				if (!svc_pub_pa_b) {
-					memcpy(&w208, buf + o + SVC_PUB_B_OFF, 4);
-					if (w208 == SVC_PUB_B_208) {
-						memcpy(&w20c, buf + o + SVC_PUB_B_OFF + 4, 4);
-						memcpy(&w210, buf + o + SVC_PUB_B_OFF + 8, 4);
-						memcpy(&w8, buf + o + SVC_PUB_WORD_OFF, 4);
-						if (w20c == SVC_PUB_B_20C &&
-						    w210 == 0 &&
-						    w8 <= SVC_PUB_SANE_MAX &&
-						    !svc_pub_retired_has(gpa + o))
-							svc_pub_pa_b = gpa + o;
-					}
-				}
-				if (svc_pub_pa_a && svc_pub_pa_b)
+				if (!sess->pub_pa_a &&
+				    svc_pub_buf_match_a(pg) &&
+				    !svc_pub_retired_has(sess, gpa + o))
+					sess->pub_pa_a = gpa + o;
+				if (!sess->pub_pa_b &&
+				    svc_pub_buf_match_b(pg) &&
+				    !svc_pub_retired_has(sess, gpa + o))
+					sess->pub_pa_b = gpa + o;
+				if (sess->pub_pa_a && sess->pub_pa_b)
 					goto out;
 			}
 		}
@@ -49077,25 +49121,33 @@ static void svc_pub_scan(struct nv_vgpu_device *vgpu)
 	}
 out:
 	kfree(buf);
-	if (svc_pub_pa_a || svc_pub_pa_b)
+	if (sess->pub_pa_a || sess->pub_pa_b)
 		pr_info("sema-pubadv: publish pages discovered a=0x%llx b=0x%llx (attempt %u)\n",
-			svc_pub_pa_a, svc_pub_pa_b, svc_pub_attempts);
-	else if (svc_pub_attempts <= 8)
+			sess->pub_pa_a, sess->pub_pa_b, sess->pub_attempts);
+	else if (sess->pub_attempts <= 8)
 		pr_info("sema-pubadv: publish pages not found yet (attempt %u)\n",
-			svc_pub_attempts);
+			sess->pub_attempts);
 }
 
 /*
- * Write-3 + readback for one target. Returns false when the target is
- * unreadable or non-coherent so a stale/foreign page can be dropped and
- * re-discovered (never persist a wrong write target).
+ * Re-validate the target page's content signature, then write 3 + readback.
+ * Returns false if the page was repurposed/freed by the guest or unreadable,
+ * refusing to write so freed guest PTEs or kernel pool pages are never hit.
  */
-static bool svc_pub_write_one(struct nv_vgpu_device *vgpu, u64 pa, u32 *back)
+static bool svc_pub_write_one(struct nv_vgpu_device *vgpu, u64 pa,
+			      bool is_page_b, bool forced, u32 *back)
 {
 	u32 v = SVC_PUB_VALUE;
 	int rc;
 
 	*back = 0;
+	if (!forced) {
+		bool valid = is_page_b ? svc_pub_page_b_valid(vgpu, pa) :
+					 svc_pub_page_a_valid(vgpu, pa);
+
+		if (!valid)
+			return false;
+	}
 	rc = svc_write(vgpu, pa + SVC_PUB_WORD_OFF, &v, sizeof(v));
 	if (!rc)
 		rc = svc_read(vgpu, pa + SVC_PUB_WORD_OFF, back, sizeof(*back));
@@ -49104,72 +49156,83 @@ static bool svc_pub_write_one(struct nv_vgpu_device *vgpu, u64 pa, u32 *back)
 
 /*
  * Called from svc_replay_note (pump retire path) for every consumed slot.
- * Only kick-family channels (the GLX client's user channels, h=0xbfef00xx)
- * drive the publish counters; every other lane is untouched.
+ * Legacy software-pump mode only (gsp_phys_verbatim_gl < 2): under verbatim
+ * GL mode 2, physical GPU channels advance Xorg's publish counters natively.
  */
 static void svc_pub_advance(struct svc_channel *ch)
 {
+	struct svc_guest_sess *sess;
 	u32 back_a = 0, back_b = 0;
 	bool ok_a, ok_b;
 
-	if (!gsp_sema_pub_adv || !ch || !ch->vgpu)
+	if (!gsp_sema_pub_adv || !ch || !ch->vgpu ||
+	    vgsp_is_host_client(ch->vgpu) || ch->vgpu->is_wddm_guest ||
+	    ch->vgpu->is_gb10b || READ_ONCE(gsp_phys_verbatim_gl) >= 2u)
 		return;
 	if (ch->h_object < 0xbfef0000u || ch->h_object > 0xbfef00ffu)
 		return;
-	if (!svc_pub_pa_a && !svc_pub_pa_b) {
+	sess = svc_guest_get(ch->vgpu, true);
+	if (!sess)
+		return;
+	if (!sess->pub_pa_a && !sess->pub_pa_b) {
 		if (gsp_sema_pub_pa) {
-			svc_pub_pa_a = gsp_sema_pub_pa &
-				       ~((u64)SEMA_PAGE_SIZE - 1);
-		} else if (svc_pub_attempts < SVC_PUB_SCAN_CAP &&
-			   time_after_eq(jiffies, svc_pub_next_scan)) {
-			svc_pub_scan(ch->vgpu);
-			svc_pub_next_scan = jiffies + 30 * HZ;
+			sess->pub_pa_a = gsp_sema_pub_pa &
+					 ~((u64)SEMA_PAGE_SIZE - 1);
+		} else if (sess->pub_attempts < SVC_PUB_SCAN_CAP &&
+			   time_after_eq(jiffies, sess->pub_next_scan)) {
+			svc_pub_scan(ch->vgpu, sess);
+			sess->pub_next_scan = jiffies + 30 * HZ;
 		}
-		if (!svc_pub_pa_a && !svc_pub_pa_b)
+		if (!sess->pub_pa_a && !sess->pub_pa_b)
 			return;
 	}
-	ok_a = !svc_pub_pa_a ||
-	       svc_pub_write_one(ch->vgpu, svc_pub_pa_a, &back_a);
-	ok_b = !svc_pub_pa_b ||
-	       svc_pub_write_one(ch->vgpu, svc_pub_pa_b, &back_b);
-	svc_pub_writes++;
+	ok_a = !sess->pub_pa_a ||
+	       svc_pub_write_one(ch->vgpu, sess->pub_pa_a, false,
+				 !!gsp_sema_pub_pa, &back_a);
+	ok_b = !sess->pub_pa_b ||
+	       svc_pub_write_one(ch->vgpu, sess->pub_pa_b, true,
+				 false, &back_b);
+	sess->pub_writes++;
 	if (!ok_a && !gsp_sema_pub_pa) {
-		pr_warn("sema-pubadv: page a write rejected (pa=0x%llx back=%u); dropping page\n",
-			svc_pub_pa_a, back_a);
-		svc_pub_pa_a = 0;
-		svc_pub_next_scan = jiffies;
+		pr_warn("sema-pubadv: page a signature/write rejected (pa=0x%llx back=%u); retiring page\n",
+			sess->pub_pa_a, back_a);
+		svc_pub_retire_pa(sess, sess->pub_pa_a);
+		sess->pub_pa_a = 0;
+		sess->pub_next_scan = jiffies;
 	}
 	if (!ok_b && !gsp_sema_pub_pa) {
-		pr_warn("sema-pubadv: page b write rejected (pa=0x%llx back=%u); dropping page\n",
-			svc_pub_pa_b, back_b);
-		svc_pub_pa_b = 0;
-		svc_pub_next_scan = jiffies;
+		pr_warn("sema-pubadv: page b signature/write rejected (pa=0x%llx back=%u); retiring page\n",
+			sess->pub_pa_b, back_b);
+		svc_pub_retire_pa(sess, sess->pub_pa_b);
+		sess->pub_pa_b = 0;
+		sess->pub_next_scan = jiffies;
 	}
-	if (svc_pub_writes <= 8 || (svc_pub_writes & 0x3ff) == 0)
+	if (sess->pub_writes <= 8 || (sess->pub_writes & 0x3ff) == 0)
 		pr_info("sema-pubadv: h=0x%x a=0x%llx/%s b=0x%llx/%s n=%u\n",
-			ch->h_object, svc_pub_pa_a, ok_a ? "3" : "ERR",
-			svc_pub_pa_b, ok_b ? "3" : "ERR", svc_pub_writes);
+			ch->h_object, sess->pub_pa_a, ok_a ? "3" : "ERR",
+			sess->pub_pa_b, ok_b ? "3" : "ERR", sess->pub_writes);
 }
 
 /* r169 GB (sema_pub_track): one witness line for the cached pages. */
-static void svc_pub_wit_log(struct nv_vgpu_device *vgpu, const char *why,
-			    u32 h)
+static void svc_pub_wit_log(struct nv_vgpu_device *vgpu,
+			    const struct svc_guest_sess *sess,
+			    const char *why, u32 h)
 {
 	static u32 wit_log;
 	u32 wa[6] = { 0 }, wb[6] = { 0 };
 	int ra = -1, rb = -1;
 
-	if (wit_log >= 12u)
+	if (!sess || wit_log >= 12u)
 		return;
 	wit_log++;
-	if (svc_pub_pa_a)
-		ra = svc_read(vgpu, svc_pub_pa_a, wa, sizeof(wa));
-	if (svc_pub_pa_b)
-		rb = svc_read(vgpu, svc_pub_pa_b, wb, sizeof(wb));
+	if (sess->pub_pa_a)
+		ra = svc_read(vgpu, sess->pub_pa_a, wa, sizeof(wa));
+	if (sess->pub_pa_b)
+		rb = svc_read(vgpu, sess->pub_pa_b, wb, sizeof(wb));
 	pr_info("vgsp-sema: PUBADV-WIT %s h=0x%x a=0x%llx rc=%d w4=%08x w8=%08x w10=%08x w14=%08x b=0x%llx rc=%d w8=%08x writes=%u attempts=%u retired=%u (publish pages the kick-retire advance writes; w10 names the owning client)\n",
-		why, h, svc_pub_pa_a, ra, wa[1], wa[2], wa[4], wa[5],
-		svc_pub_pa_b, rb, wb[2], svc_pub_writes, svc_pub_attempts,
-		svc_pub_retired_n);
+		why, h, sess->pub_pa_a, ra, wa[1], wa[2], wa[4], wa[5],
+		sess->pub_pa_b, rb, wb[2], sess->pub_writes, sess->pub_attempts,
+		sess->pub_retired_n);
 }
 
 /*
@@ -49178,31 +49241,33 @@ static void svc_pub_wit_log(struct nv_vgpu_device *vgpu, const char *why,
  */
 static void svc_pub_track_tick(struct nv_vgpu_device *vgpu)
 {
+	struct svc_guest_sess *sess;
 	u32 h;
 
-	if (!READ_ONCE(svc_pub_track) || !vgpu)
+	if (!READ_ONCE(svc_pub_track) || !vgpu || vgsp_is_host_client(vgpu) ||
+	    vgpu->is_wddm_guest || vgpu->is_gb10b ||
+	    READ_ONCE(gsp_phys_verbatim_gl) >= 2u)
 		return;
-	h = xchg(&svc_pub_wit_h, 0u);
+	sess = svc_guest_get(vgpu, false);
+	if (!sess)
+		return;
+	h = xchg(&sess->pub_wit_h, 0u);
 	if (h)
-		svc_pub_wit_log(vgpu, "gl-channel-registered", h);
-	if (!xchg(&svc_pub_gone_pending, 0u))
+		svc_pub_wit_log(vgpu, sess, "gl-channel-registered", h);
+	if (!xchg(&sess->pub_gone_pending, 0u))
 		return;
-	svc_pub_wit_log(vgpu, "kick-channel-gone", 0);
+	svc_pub_wit_log(vgpu, sess, "kick-channel-gone", 0);
 	if (READ_ONCE(svc_pub_track) < 2u || gsp_sema_pub_pa ||
-	    (!svc_pub_pa_a && !svc_pub_pa_b))
+	    (!sess->pub_pa_a && !sess->pub_pa_b))
 		return;
-	if (svc_pub_pa_a)
-		svc_pub_retired[svc_pub_retired_n++ %
-				ARRAY_SIZE(svc_pub_retired)] = svc_pub_pa_a;
-	if (svc_pub_pa_b)
-		svc_pub_retired[svc_pub_retired_n++ %
-				ARRAY_SIZE(svc_pub_retired)] = svc_pub_pa_b;
+	svc_pub_retire_pa(sess, sess->pub_pa_a);
+	svc_pub_retire_pa(sess, sess->pub_pa_b);
 	pr_info("vgsp-sema: PUBADV-REDISCOVER retired a=0x%llx b=0x%llx (the kick channel that published them is gone; the next kick retire re-discovers, skipping retired pages)\n",
-		svc_pub_pa_a, svc_pub_pa_b);
-	svc_pub_pa_a = 0;
-	svc_pub_pa_b = 0;
-	svc_pub_attempts = 0;
-	svc_pub_next_scan = jiffies;
+		sess->pub_pa_a, sess->pub_pa_b);
+	sess->pub_pa_a = 0;
+	sess->pub_pa_b = 0;
+	sess->pub_attempts = 0;
+	sess->pub_next_scan = jiffies;
 }
 
 /* Mark a consumed GPFIFO slot for the current put epoch. */
