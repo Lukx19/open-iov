@@ -25589,6 +25589,16 @@ static bool svc_wddm_notif_claim(struct svc_channel *ch, u32 entry_idx,
 	return !replay;
 }
 
+/* The clear did not land: let a later decode of the slot deliver it. */
+static void svc_wddm_notif_unclaim(struct svc_channel *ch, u32 entry_idx)
+{
+	if (entry_idx != SVC_ENTRY_NONE && entry_idx < ch->gpfifo_entries &&
+	    entry_idx < SVC_GPFIFO_MAX_BITS)
+		clear_bit(entry_idx, ch->notif_done);
+	svc_wddm_notif_n--;
+	svc_wddm_notif_held++;
+}
+
 static void svc_wddm_notif_note(u32 h, u64 va, u32 cur, int why)
 {
 	static const char * const what[] = {
@@ -30491,6 +30501,7 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 			      u64 *ops_done)
 {
 	struct svc_push_state st;
+	bool notif_slot_mine = false;	/* this pass claimed the slot's clears */
 	u32 ce_src_blk_size = 0, ce_src_width = 0, ce_src_height = 0;
 	/*
 	 * r166 Phase F: did THIS push open a GL section? Used to gate the
@@ -34149,13 +34160,15 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				if (notif_arm) {
 					int why = 0;	/* 0 clear, 1 ops owed, 2 replay */
 
-					if (n_ops && (!ops_ran ||
-						      svc.op_tr_pending ||
-						      svc.op_owed))
+					if ((n_ops && !ops_ran) ||
+					    svc.op_tr_pending || svc.op_owed)
 						why = 1;
-					else if (!svc_wddm_notif_claim(ch, entry_idx,
+					else if (!notif_slot_mine &&
+						 !svc_wddm_notif_claim(ch, entry_idx,
 								       replay))
 						why = 2;
+					else
+						notif_slot_mine = true;
 					notif_clear = !why;
 					if (!notif_clear)
 						pending = 0;
@@ -34299,6 +34312,8 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 										 inc, inc_apply)) {
 								svc_rel_va_seen = sem_va;
 								svc_rel_count++;
+							} else if (notif_clear) {
+								svc_wddm_notif_unclaim(ch, entry_idx);
 							}
 						}
 					} else if (svc_opdef_release(vgpu, ch,
@@ -34345,6 +34360,8 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 									 inc_apply)) {
 							svc_rel_va_seen = sem_va;
 							svc_rel_count++;
+						} else if (notif_clear) {
+							svc_wddm_notif_unclaim(ch, entry_idx);
 						}
 					}
 				}
@@ -71261,6 +71278,8 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 				bitmap_zero(ch->slot_done_epoch,
 					    SVC_GPFIFO_MAX_BITS);
 				bitmap_zero(ch->rel_done, SVC_GPFIFO_MAX_BITS);
+				bitmap_zero(ch->notif_done,
+					    SVC_GPFIFO_MAX_BITS);
 				memset(ch->slot_pend_tries, 0,
 				       sizeof(ch->slot_pend_tries));
 				memset(ch->slot_ops_ident, 0,
@@ -71540,6 +71559,9 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 				 */
 				svc.chan[k].entry_want = ch->entry_want;
 				bitmap_copy(svc.chan[k].rel_done, ch->rel_done,
+					    SVC_GPFIFO_MAX_BITS);
+				bitmap_copy(svc.chan[k].notif_done,
+					    ch->notif_done,
 					    SVC_GPFIFO_MAX_BITS);
 				svc.chan[k].last_rel_va = ch->last_rel_va;
 				svc.chan[k].ce_walk_seeded = ch->ce_walk_seeded;
