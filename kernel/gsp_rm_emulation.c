@@ -8440,6 +8440,26 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 				}
 				if (ps > rsp_len - host_hdr)
 					ps = rsp_len - host_hdr;
+				/*
+				 * The WDDM driver binds its own preemption
+				 * buffers (0x20801211) and sets a FIFO property
+				 * (0x20801111) on the guest channel; the host
+				 * GSP does not know that channel handle. The
+				 * host lane keeps its defaults.
+				 */
+				if (st == 0x57u &&
+				    (req.cmd == 0x20801211u ||
+				     req.cmd == 0x20801111u) &&
+				    nv_vgpu_is_a4000(ctx->vgpu) &&
+				    ctx->vgpu->is_wddm_guest) {
+					if (vgsp_rm_log_all)
+						nv_vgpu_info(ctx->vgpu,
+							     "vgsp-gb10b-rm: WDDM cmd=0x%08x params=%*phN",
+							     req.cmd,
+							     (int)min_t(u32, copy_in, 64u),
+							     req_data + hdr_sz);
+					st = 0x33u;
+				}
 				if ((st == 0x33u || st == 0x23u) &&
 				    req.hClient != snap->h_internal_client) {
 					nv_vgpu_info(ctx->vgpu,
