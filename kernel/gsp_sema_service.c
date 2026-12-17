@@ -3535,7 +3535,6 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
 		memset((u8 *)vgpu->bars[1].vaddr + base_pa, 0, 0x200);
 }
 
-static bool svc_ce_pool_va(u64 va);
 static bool svc_ce_uvm_pool_channel(const struct svc_channel *ch);
 
 /*
@@ -3548,7 +3547,9 @@ static bool svc_ce_uvm_pool_channel(const struct svc_channel *ch);
  *  - the pump re-adopts the idle channel from slot 0 again and again, which
  *    repeats the memmgrTestCeUtils() copy after the guest freed its target.
  * The kernel privilege level tells it from a user channel with an equal ring,
- * which runs on hardware and reports its own progress.
+ * which runs on hardware and reports its own progress. The ring's address does
+ * not tell it from UVM's CE pool: driver 620 puts the ring of the memmgr
+ * CeUtils channel into the same range. UVM's rings have 1024 entries.
  */
 static bool svc_ce_rm_ceutils(const struct sema_channel_desc *desc,
 			      const struct svc_channel *ch)
@@ -3557,17 +3558,19 @@ static bool svc_ce_rm_ceutils(const struct sema_channel_desc *desc,
 	       (desc->internal_flags & 0x3u) == 2u &&
 	       desc->raw_engine_type >= 9u && desc->raw_engine_type <= 13u &&
 	       desc->gpfifo_entries == 4096 && ch->userd_reg &&
-	       !svc_ce_uvm_pool_channel(ch) && !svc_ce_pool_va(ch->gpfifo_va);
+	       !svc_ce_uvm_pool_channel(ch);
 }
 
 /*
  * Pin the directory the channel was created with. The VA-space table is keyed
  * by handle only, so the next CeUtils client replaces the 0xc entry; the guest
- * publishes the directory right before it allocates the channel.
+ * publishes the directory right before it allocates the channel. A directory
+ * that no channel has used yet is still parked as a candidate.
  */
-static void svc_scrub_bind_vas(struct svc_scrub *s, u32 h_vaspace)
+static void svc_scrub_bind_vas(struct svc_scrub *s, u32 h_vaspace, u64 ring_va)
 {
 	unsigned long flags;
+	bool vidmem = false;
 	int i;
 
 	s->vas_pdb = 0;
@@ -3582,6 +3585,11 @@ static void svc_scrub_bind_vas(struct svc_scrub *s, u32 h_vaspace)
 		break;
 	}
 	spin_unlock_irqrestore(&svc.vas_lock, flags);
+	if (!s->vas_pdb && h_vaspace &&
+	    gsp_sema_service_vaspace_pdb_for_va(s->vgpu, h_vaspace, ring_va,
+						&s->vas_pdb, &s->vas_entries,
+						&vidmem))
+		s->vas_ap = vidmem ? SVC_APERTURE_FB : SVC_APERTURE_SYS;
 	pr_info("sema-svc: scrub stash client=0x%x vas=0x%x pdb=0x%llx entries=%u ap=%d\n",
 		s->h_client, h_vaspace, s->vas_pdb, s->vas_entries, s->vas_ap);
 }
@@ -4143,7 +4151,8 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 			}
 			if (ga10x) {
 				s->h_client = desc->h_client;
-				svc_scrub_bind_vas(s, desc->h_vaspace);
+				svc_scrub_bind_vas(s, desc->h_vaspace,
+						   desc->gpfifo_va);
 			}
 			s->session_gen = svc_sess_gen;
 			s->userd_ok = true;
@@ -73556,8 +73565,10 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu,
  * guest runs memmgrTestCeUtils() right after creating the channel: it
  * writes a word to vidmem, copies it to sysmem with the CE and fails
  * RmInitAdapter (mem_mgr.c "sysmemData == vidmemData") when the authored
- * completion did not move the data. Memsets (REMAP / MEMORY_SCRUB) keep the
- * authored-only behaviour; virtual-address copies are left alone.
+ * completion did not move the data. Physical memsets (REMAP / MEMORY_SCRUB)
+ * keep the authored-only behaviour. Driver 620 runs the same test with the
+ * vidmem word addressed through the channel's VA space, so copies and memsets
+ * with a virtual operand are executed as well.
  *
  * Push layout (channelFillCePb): GP entry slot i holds the PB VA of
  * putIndex (i + 1) with its dword length; all of it sits in the channel
@@ -73634,12 +73645,105 @@ static int svc_scrub_ce_copy(struct nv_vgpu_device *vgpu, u64 dst, u32 dap,
 	return 0;
 }
 
+/* One operand of a CE operation. @phys: @addr is physical in @ap. */
+struct svc_scrub_opnd {
+	u64 addr;
+	u32 ap;
+	bool phys;
+};
+
+/* Resolve byte @o of the operand; *@n is cut at the end of its page. */
+static int svc_scrub_opnd_at(struct nv_vgpu_device *vgpu,
+			     const struct svc_scrub *s,
+			     const struct svc_scrub_opnd *op, u64 o,
+			     u64 *pa, u32 *ap, u32 *n)
+{
+	u64 va = op->addr + o;
+	u32 off = va & (SEMA_PAGE_SIZE - 1);
+	int wap = SVC_APERTURE_SYS;
+
+	*n = min_t(u32, *n, SEMA_PAGE_SIZE - off);
+	if (op->phys) {
+		*pa = va;
+		*ap = op->ap;
+		return 0;
+	}
+	if (!s->vas_pdb ||
+	    svc_gmmu_walk(vgpu, s->vas_pdb, s->vas_entries, va - off,
+			  s->vas_ap, pa, &wap, false) || !*pa)
+		return -ENOENT;
+	*pa += off;
+	*ap = svc_ap_of(wap);
+	return 0;
+}
+
+/* Linear copy with at least one virtual operand. */
+static int svc_scrub_virt_copy(struct nv_vgpu_device *vgpu,
+			       const struct svc_scrub *s,
+			       const struct svc_scrub_opnd *dst,
+			       const struct svc_scrub_opnd *src, u32 len)
+{
+	u32 o, n;
+
+	for (o = 0; o < len; o += n) {
+		u64 dpa, spa;
+		u32 dap, sap;
+		int ret;
+
+		n = len - o;
+		ret = svc_scrub_opnd_at(vgpu, s, src, o, &spa, &sap, &n);
+		if (!ret)
+			ret = svc_scrub_opnd_at(vgpu, s, dst, o, &dpa, &dap, &n);
+		if (!ret)
+			ret = svc_scrub_ce_copy(vgpu, dpa, dap, spa, sap, n);
+		if (ret)
+			return ret;
+		cond_resched();
+	}
+	return 0;
+}
+
+/* Memset of @count elements of 1, 2 or 4 bytes at a virtual address. */
+static int svc_scrub_virt_fill(struct nv_vgpu_device *vgpu,
+			       const struct svc_scrub *s,
+			       const struct svc_scrub_opnd *dst,
+			       u32 comps, u32 const_a, u32 const_b, u32 count)
+{
+	u32 esz = ((comps >> 16) & 3u) + 1u, dst_x = comps & 7u;
+	u32 v = dst_x == 5u ? const_b : const_a, n, i;
+	u64 o, len = (u64)count * esz;
+	u8 pat[256];
+
+	if ((dst_x != 4u && dst_x != 5u) || esz == 3u ||
+	    ((comps >> 24) & 3u) || (dst->addr & (esz - 1u)))
+		return -EOPNOTSUPP;
+	for (i = 0; i < sizeof(pat); i++)
+		pat[i] = v >> (8u * (i % esz));
+	for (o = 0; o < len; o += n) {
+		u64 pa;
+		u32 ap;
+		int ret;
+
+		n = min_t(u64, len - o, sizeof(pat));
+		ret = svc_scrub_opnd_at(vgpu, s, dst, o, &pa, &ap, &n);
+		if (ret)
+			return ret;
+		if (!svc_scrub_ce_span_ok(vgpu, pa, ap, n))
+			return -ERANGE;
+		if (svc_write_ap(vgpu, pa, ap, pat, n))
+			return -EIO;
+		cond_resched();
+	}
+	return 0;
+}
+
 static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 			       struct svc_scrub *s, u64 pb_va, u32 len)
 {
 	u32 buf[SVC_SCRUB_EXEC_MAX_PUSH / 4];
 	u32 n = len / 4, i = 0;
 	u32 src_mode = 0, dst_mode = 0, line_len = 0;
+	u32 const_a = 0, const_b = 0, comps = 0;
 	u64 off_in = 0, off_out = 0;
 	int ret;
 
@@ -73678,8 +73782,44 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 				off_out = (off_out & ~0xffffffffULL) | v;
 				break;
 			case CE_M_LINE_LENGTH_IN: line_len = v; break;
+			case CE_M_SET_REMAP_CONST_A: const_a = v; break;
+			case CE_M_SET_REMAP_CONST_B: const_b = v; break;
+			case CE_M_SET_REMAP_COMPONENTS: comps = v; break;
 			case CE_M_LAUNCH_DMA:
-				if (!DMA_REMAP_ENABLE(v) && !(v & BIT(23)) &&
+				if ((v & 3u) && line_len &&
+				    (!DMA_DST_TYPE_PHYSICAL(v) ||
+				     (!DMA_REMAP_ENABLE(v) &&
+				      !DMA_SRC_TYPE_PHYSICAL(v)))) {
+					struct svc_scrub_opnd src = {
+						off_in, svc_scrub_ce_ap(src_mode),
+						DMA_SRC_TYPE_PHYSICAL(v) };
+					struct svc_scrub_opnd dst = {
+						off_out, svc_scrub_ce_ap(dst_mode),
+						DMA_DST_TYPE_PHYSICAL(v) };
+					int rc;
+
+					/* Scrub engine or several lines. */
+					if (v & (BIT(23) | BIT(9)))
+						rc = -EOPNOTSUPP;
+					else if (DMA_REMAP_ENABLE(v))
+						rc = svc_scrub_virt_fill(vgpu, s,
+							&dst, comps, const_a,
+							const_b, line_len);
+					else
+						rc = svc_scrub_virt_copy(vgpu, s,
+							&dst, &src, line_len);
+					if (s->log_budget < 64) {
+						s->log_budget++;
+						pr_info("sema-svc: scrub CE %s launch=0x%x src=0x%llx dst=0x%llx count=%u rc=%d\n",
+							DMA_REMAP_ENABLE(v) ?
+							"virtual memset" :
+							"virtual copy", v,
+							off_in, off_out,
+							line_len, rc);
+					}
+					if (rc)
+						return rc;
+				} else if (!DMA_REMAP_ENABLE(v) && !(v & BIT(23)) &&
 				    !(v & BIT(9)) &&
 				    DMA_SRC_TYPE_PHYSICAL(v) &&
 				    DMA_DST_TYPE_PHYSICAL(v) && line_len &&
