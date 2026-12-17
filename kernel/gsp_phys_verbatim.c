@@ -83,11 +83,11 @@ module_param_named(gsp_phys_verbatim_cuda, gsp_phys_verbatim_cuda, uint, 0644);
 MODULE_PARM_DESC(gsp_phys_verbatim_cuda,
 	"Promote standalone CUDA user compute (0xc5c0) and CE pools directly onto USER host verbatim lanes with lazy HW-slot allocation on first kick (default 1; 0 = legacy V7 bounce)");
 
-static uint gsp_phys_verb_pte_smart;
+static int gsp_phys_verb_pte_smart = -1;
 module_param_named(gsp_phys_verb_pte_smart, gsp_phys_verb_pte_smart,
-		   uint, 0644);
+		   int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_pte_smart,
-	"Optional event-driven pre-submit PDB mirror skip (default 0 = always walk with 2M/64K/4K fast-skip; 1 = skip when pte_gen unchanged past settle window)");
+	"Optional event-driven pre-submit PDB mirror skip (0 = always walk with 2M/64K/4K fast-skip; 1 = skip when pte_gen unchanged past settle window; 2 = walk anyway and report each change that 1 would have missed; default -1 = 1 for Linux guests on RTX A4000, else 0)");
 
 static uint gsp_phys_verb_pte_settle_ms = 100u;
 module_param_named(gsp_phys_verb_pte_settle_ms, gsp_phys_verb_pte_settle_ms,
@@ -492,6 +492,7 @@ struct gsp_verbatim_vas {
 	u32 rebase_log;
 	u32 last_root_entries;
 	u32 last_added;
+	u32 last_changed;	/* windows added, changed or removed */
 	u32 last_seen;
 	u32 last_added_first_pde;
 	u64 last_added_first_va;
@@ -727,6 +728,8 @@ static atomic64_t verbatim_pte_gen = ATOMIC64_INIT(1);
 static u64 verbatim_pte_dirty_ns;
 /* Non-stall interrupts seen on the card; written by the verbatim thread. */
 static u64 verbatim_hw_nonstall_gen;
+static atomic64_t verbatim_pte_smart_hits = ATOMIC64_INIT(0);
+static atomic64_t verbatim_pte_smart_misses = ATOMIC64_INIT(0);
 
 static DEFINE_SPINLOCK(verbatim_exempt_lock);		/* L6 */
 static struct gsp_verbatim_exempt_ent verbatim_exempt[GSP_VERBATIM_MAX_LANES];
@@ -2452,6 +2455,13 @@ void gsp_phys_verbatim_doorbell_note(struct nv_vgpu_device *vgpu, u32 token)
 		wake_up_interruptible(&verbatim_wq);
 }
 
+static int verbatim_pte_smart(const struct nv_vgpu_device *vgpu)
+{
+	int mode = READ_ONCE(gsp_phys_verb_pte_smart);
+
+	return mode < 0 ? nv_vgpu_is_a4000_linux(vgpu) : mode;
+}
+
 void gsp_phys_verbatim_note_pte_dirty(void)
 {
 	/*
@@ -3642,7 +3652,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	u32 root_entries, root_ap, i3;
 	u32 pinned_now = 0, pin_errs = 0, dirty_wins = 0, vanished = 0;
 
-	if (is_gb10b && READ_ONCE(gsp_phys_verb_pte_smart) &&
+	if (is_gb10b && verbatim_pte_smart(vas->vgpu) &&
 	    !force_tlb_inval && vas->last_sync_ns &&
 	    vas->synced_pte_gen == pte_gen_start) {
 		u64 dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
@@ -4884,6 +4894,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	}
 	vas->last_root_entries = root_entries;
 	vas->last_added = n_new_ops;
+	vas->last_changed = n_new_ops + dirty_wins + vanished;
 	vas->last_seen = win_seen;
 	vas->last_added_first_pde = first_added_pde;
 	vas->last_added_first_va = first_added_va;
@@ -9420,6 +9431,26 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 }
 
 /*
+ * gsp_phys_verb_pte_smart=2: the walk that pte_smart=1 would have skipped has
+ * just run. A window that it added, changed or removed is a change that no
+ * event announced.
+ */
+static void verbatim_check_skip_locked(struct gsp_verbatim_vas *vas, int ret)
+{
+	if (ret || !vas->last_changed) {
+		atomic64_inc(&verbatim_pte_smart_hits);
+		return;
+	}
+	atomic64_inc(&verbatim_pte_smart_misses);
+	pr_warn_ratelimited("vgsp-verbatim: pte_smart would miss %u windows (new=%u first=0x%llx) hc=0x%x hVas=0x%x; %lld misses, %lld good skips\n",
+			    vas->last_changed, vas->last_added,
+			    (unsigned long long)vas->last_added_first_va,
+			    vas->h_client, vas->h_vaspace,
+			    (long long)atomic64_read(&verbatim_pte_smart_misses),
+			    (long long)atomic64_read(&verbatim_pte_smart_hits));
+}
+
+/*
  * ============================================================
  * Pump Tick (called from svc_pump_channels on gsp-sema-svc)
  * ============================================================
@@ -10139,7 +10170,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		if (!lane->burst_active) {
 			u32 deb_ms = READ_ONCE(gsp_phys_verb_mirror_debounce_ms);
 			u64 ggen_before = (u64)atomic64_read(&vgpu->gddr6_state_gen);
-			bool skip_mirror = false;
+			bool skip_mirror = false, check_skip = false;
+			int smart = verbatim_pte_smart(vgpu);
 
 			/* Pre-submission incremental VAS mirror sync. */
 			mutex_lock(&lane->vas->mirror_lock);
@@ -10173,7 +10205,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				    delta < (u64)deb_ms * 1000000ULL) {
 					skip_mirror = true;
 				} else if (!vgpu->is_gb10b &&
-					   READ_ONCE(gsp_phys_verb_pte_smart) &&
+					   smart &&
 					   lane->vas->synced_pte_gen ==
 					   (u64)atomic64_read(&verbatim_pte_gen) &&
 					   delta < 100000000ULL) {
@@ -10184,8 +10216,10 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 
 					if (!dirty_ns ||
 					    lane->vas->last_sync_start_ns >=
-					    dirty_ns + settle_ns)
-						skip_mirror = true;
+					    dirty_ns + settle_ns) {
+						check_skip = smart == 2;
+						skip_mirror = !check_skip;
+					}
 				}
 				}
 			}
@@ -10207,6 +10241,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 								  "pre-submit",
 								  lane);
 				lane->vas->unmap_force = false;
+				if (check_skip)
+					verbatim_check_skip_locked(lane->vas, ret);
 				if (ret || !READ_ONCE(lane->vas->unmap_deferred))
 					lane->vas->unmap_hold_ns = 0;
 				else if (!lane->vas->unmap_hold_ns)
