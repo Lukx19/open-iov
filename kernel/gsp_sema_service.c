@@ -521,6 +521,13 @@ struct svc_channel {
 				 * entries, and an INC release must not advance
 				 * the tracking semaphore twice for one push
 				 */
+	DECLARE_BITMAP(notif_done, SVC_GPFIFO_MAX_BITS);
+				/*
+				 * A4000 WDDM: GPFIFO slots whose notifier
+				 * clear was applied; a replayed slot must not
+				 * clear the notifier again once the driver has
+				 * re-armed it for a later submission
+				 */
 	u32	expected_sem_payload;	/* next semaphore payload we expect for this channel's tracking sem */
 	u32	entry_want;	/* expected_sem_payload when the pending GPFIFO
 				 * entry was first examined: if the pool has
@@ -3749,6 +3756,7 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		 */
 		u64 keep_ddx_cache_va = 0;
 		DECLARE_BITMAP(keep_rel_done, SVC_GPFIFO_MAX_BITS);
+		DECLARE_BITMAP(keep_notif_done, SVC_GPFIFO_MAX_BITS);
 		bool same = ch->valid && ch->vgpu == desc->vgpu &&
 			    ch->h_object == desc->h_object;
 		/*
@@ -3791,6 +3799,8 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 			keep_ddx_cache_va = ch->ddx_cache_va;
 			bitmap_copy(keep_rel_done, ch->rel_done,
 				    SVC_GPFIFO_MAX_BITS);
+			bitmap_copy(keep_notif_done, ch->notif_done,
+				    SVC_GPFIFO_MAX_BITS);
 		}
 
 		memset(ch, 0, sizeof(*ch));
@@ -3805,6 +3815,8 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		ch->session_gen = svc_sess_gen;	/* m176 */
 		if (same_gen) {
 			bitmap_copy(ch->rel_done, keep_rel_done,
+				    SVC_GPFIFO_MAX_BITS);
+			bitmap_copy(ch->notif_done, keep_notif_done,
 				    SVC_GPFIFO_MAX_BITS);
 			ch->gr_pub_armed = keep_pub_armed;
 			ch->counter_gen = keep_counter_gen;
@@ -10867,6 +10879,7 @@ struct svc_push_state {
 	u32	have_src_origin, have_dst_origin;
 	u32	sem_va_hi, sem_va_lo, sem_payload;
 	u32	have_sem;
+	u32	have_payload;	/* a payload method was decoded in this push */
 	u32	have_remap;
 	u32	have_remap_a, have_remap_b, have_remap_c;
 	u32	release_dma;
@@ -25566,20 +25579,33 @@ static bool svc_wddm_notif_status_va(const struct nv_vgpu_device *vgpu,
 
 static u64 svc_wddm_notif_n, svc_wddm_notif_held;
 
-static void svc_wddm_notif_note(u32 h, u64 va, u32 cur, bool clear)
+/* One clear per GPFIFO slot; an untracked slot is cleared on first decode. */
+static bool svc_wddm_notif_claim(struct svc_channel *ch, u32 entry_idx,
+				 bool replay)
 {
+	if (entry_idx != SVC_ENTRY_NONE && entry_idx < ch->gpfifo_entries &&
+	    entry_idx < SVC_GPFIFO_MAX_BITS)
+		return !test_and_set_bit(entry_idx, ch->notif_done);
+	return !replay;
+}
+
+static void svc_wddm_notif_note(u32 h, u64 va, u32 cur, int why)
+{
+	static const char * const what[] = {
+		"clear", "clear withheld (copies not complete)",
+		"clear skipped (slot replay)",
+	};
 	static u32 log;
 
-	if (clear)
+	if (!why)
 		svc_wddm_notif_n++;
-	else
+	else if (why == 1)
 		svc_wddm_notif_held++;
-	if (log < 16 || !clear) {
+	if (log < 16 || why == 1) {
 		if (log < 16)
 			log++;
 		pr_info_ratelimited("vgsp-sema: WDDM notifier %s h=0x%x va=0x%llx cur=0x%x n=%llu held=%llu\n",
-				    clear ? "clear" : "clear-unordered (ops not run)",
-				    h, va, cur, svc_wddm_notif_n,
+				    what[why], h, va, cur, svc_wddm_notif_n,
 				    svc_wddm_notif_held);
 	}
 }
@@ -32328,8 +32354,10 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				st.sem_va_lo = v1;
 				st.have_sem = 1;
 			}
-			if (count >= 3)
+			if (count >= 3) {
 				st.sem_payload = v2;
+				st.have_payload = 1;
+			}
 			if (svc_ddx_x_family(ch)) {
 				u64 sva = ((u64)st.sem_va_hi << 32) |
 					  (st.sem_va_lo & ~3u);
@@ -32430,6 +32458,7 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 		case CE_M_SET_SEMAPHORE_PAY:
 			st.sem_payload = v0;
 			st.have_sem = 1;
+			st.have_payload = 1;
 			break;
 		case CE_M_SET_REMAP_CONST_A:
 			/*
@@ -33798,7 +33827,8 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				 * hung on device creation). Apply it as an
 				 * absolute write.
 				 */
-				if (st.have_sem && !st.sem_payload &&
+				if (st.have_sem && st.have_payload &&
+				    !st.sem_payload &&
 				    svc_wddm_notif_status_va(vgpu, dma, sem_va) &&
 				    !svc_sem_read(vgpu, sem_va, &cur) &&
 				    (cur >> 16) == 0xffffu) {
@@ -34112,15 +34142,25 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 
 				/*
 				 * The notifier clear may go out now only when
-				 * the push's copies have already run; the
+				 * the push's copies have run without leaving
+				 * work owed, and once per GPFIFO slot; the
 				 * pending pass cannot carry a payload of 0.
 				 */
 				if (notif_arm) {
-					notif_clear = !n_ops || ops_ran;
+					int why = 0;	/* 0 clear, 1 ops owed, 2 replay */
+
+					if (n_ops && (!ops_ran ||
+						      svc.op_tr_pending ||
+						      svc.op_owed))
+						why = 1;
+					else if (!svc_wddm_notif_claim(ch, entry_idx,
+								       replay))
+						why = 2;
+					notif_clear = !why;
 					if (!notif_clear)
 						pending = 0;
 					svc_wddm_notif_note(ch->h_object, sem_va,
-							    cur, notif_clear);
+							    cur, why);
 				}
 
 				/*
@@ -49470,6 +49510,7 @@ static void svc_replay_note(struct svc_channel *ch, u32 idx, u32 put)
 	if (ch->gpfifo_entries && idx + 1u == ch->gpfifo_entries) {
 		bitmap_zero(ch->slot_done_epoch, SVC_GPFIFO_MAX_BITS);
 		bitmap_zero(ch->rel_done, SVC_GPFIFO_MAX_BITS);
+		bitmap_zero(ch->notif_done, SVC_GPFIFO_MAX_BITS);
 		memset(ch->slot_pend_tries, 0, sizeof(ch->slot_pend_tries));
 		memset(ch->slot_ops_ident, 0, sizeof(ch->slot_ops_ident));
 		memset(ch->slot_ops_complete, 0, sizeof(ch->slot_ops_complete));
