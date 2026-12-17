@@ -1259,6 +1259,16 @@ static ssize_t nv_vgpu_vfio_dev_write(struct vfio_device *vdev, const char __use
 }
 
 /*
+ * Debug: trap every BAR0 access (no mmap), so each guest register read and
+ * write reaches nv_vgpu_bar_emul_read/write and can be traced. Slow. Read
+ * when the VMM opens the device; a running guest keeps its mapping.
+ */
+static bool vgsp_bar0_trap_all;
+module_param_named(vgsp_bar0_trap_all, vgsp_bar0_trap_all, bool, 0644);
+MODULE_PARM_DESC(vgsp_bar0_trap_all,
+		 "Debug: do not mmap BAR0, trap every guest register access (default 0)");
+
+/*
  * Turing/Ampere BAR0 sparse mmap. Excluded (trapped) pages:
  *  - [0x1000..0x2000): NV_PBUS_BAR0_WINDOW (0x1700)
  *  - [0x70000..0x71000): NV_UFLUSH_FB_FLUSH (0x70000 self-clearing)
@@ -1300,7 +1310,8 @@ static int nv_vgpu_fill_region_info(struct nv_vgpu_device *vgpu,
 					       NV_VGPU_BAR0_SIZE_GB10B :
 					       (256 * 1024 * 1024));
 		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
-		if (!vgsp_arch_is_blackwell(vgpu->arch))
+		if (!vgsp_arch_is_blackwell(vgpu->arch) &&
+		    !READ_ONCE(vgsp_bar0_trap_all))
 			info->flags |= VFIO_REGION_INFO_FLAG_MMAP;
 		return 0;
 	case VFIO_PCI_BAR1_REGION_INDEX:
@@ -1350,7 +1361,8 @@ static int nv_vgpu_vfio_get_region_info_caps(struct vfio_device *vdev,
 	 * PRAMIN window is never backed by vidmem.
 	 */
 	if (info->index != VFIO_PCI_BAR0_REGION_INDEX ||
-	    vgsp_arch_is_blackwell(vgpu->arch) || info->size <= 0xb82000ULL)
+	    vgsp_arch_is_blackwell(vgpu->arch) || info->size <= 0xb82000ULL ||
+	    !(info->flags & VFIO_REGION_INFO_FLAG_MMAP))
 		return 0;
 
 	memset(&cap, 0, sizeof(cap));
