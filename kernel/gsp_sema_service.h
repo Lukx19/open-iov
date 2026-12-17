@@ -33,8 +33,10 @@ struct sema_channel_desc {
 	u32 h_client;		/* owning RM client handle (0 if unspecified) */
 	u32 h_tsg;		/* parent TSG handle (0 if device-parented) */
 	u32 h_ctxshare;		/* 0x9067 context-share handle */
+	u32 subctx_id;		/* its context number; 0 = graphics or unknown */
 	u32 engine_type;
 	u32 raw_engine_type;	/* pre-normalization engineType (1=GR0) */
+	u32 flags;		/* NV_CHANNEL_ALLOC_PARAMS.flags (+20) */
 	u32 internal_flags;	/* NV_CHANNEL_ALLOC_PARAMS.internalFlags (+244) */
 	u32 process_id;		/* NV_CHANNEL_ALLOC_PARAMS.ProcessID (+296) */
 	u32 ch_class;		/* allocated channel class (0xc46f / 0xc36f) */
