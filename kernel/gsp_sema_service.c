@@ -40880,16 +40880,19 @@ static int svc_chan_userd(struct nv_vgpu_device *vgpu, struct svc_channel *ch,
 	}
 
 	/*
-	 * A4000: the RM names the exact USERD of each UVM channel. The layout
-	 * rule below (ring + 0x10000) only holds while one client allocates;
-	 * with several, that block is another client's and GP_PUT is missed.
-	 * If the exact one is not readable yet, retry instead of guessing.
+	 * A4000: the RM names the exact USERD of each UVM channel and of the
+	 * RC watchdog channel, the only graphics channel serviced here. The
+	 * layout rule below (ring + 0x10000) only holds while one client
+	 * allocates; with several, that block is another client's and GP_PUT is
+	 * missed. If the exact one is not readable yet, retry instead of
+	 * guessing.
 	 */
-	if (nv_vgpu_is_a4000_linux(vgpu) && ring_pa && ch->userd_wire &&
-	    svc_ce_uvm_pool_channel(ch)) {
+	if (nv_vgpu_is_a4000_linux(vgpu) && ch->userd_wire &&
+	    (!ch->engine_type || (ring_pa && svc_ce_uvm_pool_channel(ch)))) {
 		u32 p = 0, g = 0;
 
-		if (svc_read_ap(vgpu, ch->userd_wire + SVC_USERD_GP_PUT,
+		if (!ring_pa ||
+		    svc_read_ap(vgpu, ch->userd_wire + SVC_USERD_GP_PUT,
 				SVC_APERTURE_FB, &p, sizeof(p)) ||
 		    svc_read_ap(vgpu, ch->userd_wire + SVC_USERD_GP_GET,
 				SVC_APERTURE_FB, &g, sizeof(g)) ||
@@ -47062,6 +47065,15 @@ static void svc_gr_ring_autopin(struct nv_vgpu_device *vgpu,
 			return;
 		}
 	}
+
+	/*
+	 * A4000: user channels run on hardware, so every ring that the guesses
+	 * below can find belongs to a program of the guest. The RC watchdog
+	 * channel must not take it over: it would run the program's commands,
+	 * and the USERD of that program would not be cleared for the next one.
+	 */
+	if (nv_vgpu_is_a4000_linux(vgpu))
+		return;
 
 	/*
 	 * Guest truth first: the channel registration carries the USERD
