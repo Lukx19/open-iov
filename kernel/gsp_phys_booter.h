@@ -947,7 +947,7 @@ static inline u32 gsp_phys_hw_video_child(u32 engine)
 
 struct gsp_phys_hw_lane_cfg {
 	u32 lane_slot;		/* 0..127 global host RM handle slot */
-	u32 va_slot;		/* per-VAS VA slice: 0..127 GR0, 0..31 CE */
+	u32 va_slot;		/* per-VAS VA slice: 0..127 GR0, 0..191 CE */
 	u32 h_vas;		/* parent host FERMI_VASPACE_A handle */
 	u32 shared_h_tsg;	/* optional existing host TSG to join */
 	u32 shared_h_ctxshare;	/* optional existing host ContextShare to join */
@@ -1014,6 +1014,8 @@ void gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas);
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			   struct gsp_phys_hw_lane *out);
 void gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw);
+u32 gsp_phys_hw_ce_va_slots(void);
+u64 gsp_phys_hw_va_ext_end(void);
 int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			      struct gsp_phys_hw_lane *out);
 void gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw);
