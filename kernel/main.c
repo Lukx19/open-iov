@@ -949,6 +949,7 @@ static int nv_vgpu_vfio_dev_open(struct vfio_device *vdev)
 	vgpu->stall_vec_gsp = U32_MAX;
 	atomic_set(&vgpu->vfio_closing, 0);
 	atomic_inc(&vgpu->vfio_dev_open_count);
+	nv_vgpu_intr_view_open(vgpu, vdev->kvm);
 	return 0;
 }
 
@@ -958,6 +959,7 @@ static void nv_vgpu_vfio_dev_close(struct vfio_device *vdev)
 	int i;
 
 	pr_info("vgsp: VFIO device close\n");
+	nv_vgpu_intr_view_close(vgpu);
 
 	/*
 	 * Signal polling kthreads (verbatim + sema) immediately so an abrupt
@@ -1181,6 +1183,14 @@ static ssize_t nv_vgpu_vfio_dev_write(struct vfio_device *vdev, const char __use
 		ret = nv_vgpu_bar_emul_write(vgpu, 0, (u64)pos, tmp, count);
 		if (ret)
 			return ret;
+		if (((u64)pos & ~0xfffULL) == NV_VGPU_INTR_VIEW_OFFSET) {
+			struct nv_vgpu_bar_emul_ctx *ctx = vgpu->bar_emul_ctx;
+			unsigned long flags;
+
+			spin_lock_irqsave(&ctx->shadow_lock, flags);
+			nv_vgpu_intr_view_sync_locked(ctx);
+			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
+		}
 		*ppos += count;
 		return count;
 	}
@@ -1272,12 +1282,17 @@ MODULE_PARM_DESC(vgsp_bar0_trap_all,
  * Turing/Ampere BAR0 sparse mmap. Excluded (trapped) pages:
  *  - [0x1000..0x2000): NV_PBUS_BAR0_WINDOW (0x1700)
  *  - [0x70000..0x71000): NV_UFLUSH_FB_FLUSH (0x70000 self-clearing)
- *  - [0xb81000..0xb82000): CPU_INTR_LEAF/TOP (W1C/W1S)
+ *  - [0xb81000..0xb82000): CPU_INTR_LEAF/TOP (W1C/W1S). With an active
+ *    intr_view the page is its own area: reads do not trap, KVM write tracking
+ *    reports the writes.
  * [0x700000..0x800000) (PRAMIN) is its own 1 MiB demand-paged VMA backed
  * by vidmem and zapped on every BAR0_WINDOW switch.
  */
-static void nv_vgpu_bar0_sparse_areas(struct vfio_region_sparse_mmap_area *a,
-				      u64 bar0_size)
+#define NV_VGPU_BAR0_SPARSE_AREAS	7u
+
+static u32 nv_vgpu_bar0_sparse_areas(const struct nv_vgpu_device *vgpu,
+				     struct vfio_region_sparse_mmap_area *a,
+				     u64 bar0_size)
 {
 	a[0].offset = 0x0;
 	a[0].size = 0x1000;
@@ -1291,6 +1306,11 @@ static void nv_vgpu_bar0_sparse_areas(struct vfio_region_sparse_mmap_area *a,
 	a[4].size = 0xb81000 - 0x800000;
 	a[5].offset = 0xb82000;
 	a[5].size = bar0_size - 0xb82000;
+	if (!nv_vgpu_intr_view_active(vgpu))
+		return 6;
+	a[6].offset = NV_VGPU_INTR_VIEW_OFFSET;
+	a[6].size = 0x1000;
+	return 7;
 }
 
 static int nv_vgpu_fill_region_info(struct nv_vgpu_device *vgpu,
@@ -1346,7 +1366,7 @@ static int nv_vgpu_vfio_get_region_info_caps(struct vfio_device *vdev,
 	struct nv_vgpu_device *vgpu = container_of(vdev, struct nv_vgpu_device, vfio_dev);
 	struct {
 		struct vfio_region_info_cap_sparse_mmap sparse;
-		struct vfio_region_sparse_mmap_area areas[6];
+		struct vfio_region_sparse_mmap_area areas[NV_VGPU_BAR0_SPARSE_AREAS];
 	} __packed cap;
 	int ret;
 
@@ -1368,9 +1388,11 @@ static int nv_vgpu_vfio_get_region_info_caps(struct vfio_device *vdev,
 	memset(&cap, 0, sizeof(cap));
 	cap.sparse.header.id = VFIO_REGION_INFO_CAP_SPARSE_MMAP;
 	cap.sparse.header.version = 1;
-	cap.sparse.nr_areas = ARRAY_SIZE(cap.areas);
-	nv_vgpu_bar0_sparse_areas(cap.areas, info->size);
-	return vfio_info_add_capability(caps, &cap.sparse.header, sizeof(cap));
+	cap.sparse.nr_areas = nv_vgpu_bar0_sparse_areas(vgpu, cap.areas,
+							info->size);
+	return vfio_info_add_capability(caps, &cap.sparse.header,
+					struct_size(&cap.sparse, areas,
+						    cap.sparse.nr_areas));
 }
 #endif
 
@@ -1455,7 +1477,7 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 				struct {
 					struct vfio_region_info info;
 					struct vfio_region_info_cap_sparse_mmap sparse;
-					struct vfio_region_sparse_mmap_area areas[6];
+					struct vfio_region_sparse_mmap_area areas[NV_VGPU_BAR0_SPARSE_AREAS];
 				} __packed cap_reply;
 
 				info.flags |= VFIO_REGION_INFO_FLAG_MMAP |
@@ -1471,10 +1493,11 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 						VFIO_REGION_INFO_CAP_SPARSE_MMAP;
 					cap_reply.sparse.header.version = 1;
 					cap_reply.sparse.header.next = 0;
-					cap_reply.sparse.nr_areas = 6;
 					/* Layout: see nv_vgpu_bar0_sparse_areas(). */
-					nv_vgpu_bar0_sparse_areas(cap_reply.areas,
-								  info.size);
+					cap_reply.sparse.nr_areas =
+						nv_vgpu_bar0_sparse_areas(vgpu,
+								cap_reply.areas,
+								info.size);
 					return copy_to_user((void __user *)arg,
 							    &cap_reply,
 							    sizeof(cap_reply)) ?
@@ -1810,6 +1833,9 @@ static int nv_vgpu_vfio_dev_mmap(struct vfio_device *vdev, struct vm_area_struct
 		if (!vgpu->is_gb10b && shadow_off == 0x700000UL &&
 		    size == 0x100000UL)
 			return nv_vgpu_pramin_mmap(vgpu, vma);
+		if (shadow_off == NV_VGPU_INTR_VIEW_OFFSET && size == PAGE_SIZE &&
+		    nv_vgpu_intr_view_active(vgpu))
+			return nv_vgpu_intr_view_mmap(vgpu, vma);
 		/*
 		 * bar0_shadow is vzalloc'd: physically non-contiguous pages, so
 		 * map one page at a time via vmalloc_to_pfn().

@@ -243,6 +243,15 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			gsp_emu_shadow_write32(ctx,
 				GSP_EMU_REG_CPU_INTR_TOP_BASE + top_idx * 4u,
 				top_val | (1U << top_bit));
+			if (ctx->vgpu && ctx->vgpu->bar_emul_ctx) {
+				struct nv_vgpu_bar_emul_ctx *bctx =
+					ctx->vgpu->bar_emul_ctx;
+				unsigned long flags;
+
+				spin_lock_irqsave(&bctx->shadow_lock, flags);
+				nv_vgpu_intr_view_sync_locked(bctx);
+				spin_unlock_irqrestore(&bctx->shadow_lock, flags);
+			}
 
 			nv_vgpu_info(ctx->vgpu, "GSP-BOOT: SW interrupt vector %u -> LEAF[%u]|=0x%x TOP[%u]|=0x%x, MSI-X",
 				     sw_vector, leaf_idx, 1U << leaf_bit, top_idx,
@@ -961,6 +970,7 @@ void gsp_emu_raise_gsp_event_irq(struct gsp_emu_context *ctx)
 	reg = GSP_EMU_REG_CPU_INTR_TOP_BASE + top_idx * 4;
 	val = gsp_emu_shadow_read32(ctx, reg);
 	gsp_emu_shadow_write32(ctx, reg, val | (1U << top_bit));
+	nv_vgpu_intr_view_sync_locked(bctx);
 
 	if (bctx)
 		spin_unlock_irqrestore(&bctx->shadow_lock, flags);
@@ -1024,6 +1034,7 @@ void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector)
 		}
 	}
 
+	nv_vgpu_intr_view_sync_locked(bctx);
 	if (bctx)
 		spin_unlock_irqrestore(&bctx->shadow_lock, flags);
 
