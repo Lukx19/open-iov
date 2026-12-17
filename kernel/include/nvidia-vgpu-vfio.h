@@ -14,6 +14,7 @@
 #include <linux/atomic.h>
 
 struct address_space;
+struct mm_struct;
 struct page;
 struct vm_area_struct;
 
@@ -178,6 +179,15 @@ struct nv_vgpu_migration_state {
 	struct nv_vgpu_migration_ctx *ctx;
 };
 
+/* Per-VMA-domain mm tracker for mmap_write_lock-serialized PTE zapping */
+#define NV_VGPU_MAX_ZAP_MMS 8
+
+struct nv_vgpu_vma_mm_track {
+	struct mm_struct *mms[NV_VGPU_MAX_ZAP_MMS];
+	u32 refs[NV_VGPU_MAX_ZAP_MMS];
+	bool overflow;
+};
+
 struct nv_vgpu_device {
 	/* VFIO device for VFIO group - must be first for vfio_alloc_device */
 	struct vfio_device vfio_dev;
@@ -258,11 +268,13 @@ struct nv_vgpu_device {
 	struct mutex bar1_mapping_lock;
 	struct address_space *bar1_mapping;
 	u32 bar1_vma_count;
+	struct nv_vgpu_vma_mm_track bar1_mm_track;
 	/* Demand-paged BAR0 PRAMIN ([0x700000..0x800000)) direct-coherent with VIDMEM */
 	struct rw_semaphore pramin_sem;
 	struct mutex pramin_mapping_lock;
 	struct address_space *pramin_mapping;
 	u32 pramin_vma_count;
+	struct nv_vgpu_vma_mm_track pramin_mm_track;
 	struct page *bar1_sparse_page;
 	bool bar1_pd2_valid;
 	u64 bar1_pd2_pa;
@@ -385,6 +397,19 @@ bool nv_vgpu_bar1_mmu_active(const struct nv_vgpu_device *vgpu);
 int nv_vgpu_bar1_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
 int nv_vgpu_pramin_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
 void nv_vgpu_pramin_zap_vmas(struct nv_vgpu_device *vgpu);
+void nv_vgpu_mm_track_add_locked(struct nv_vgpu_vma_mm_track *tr,
+				 struct mm_struct *mm);
+struct mm_struct *nv_vgpu_mm_track_del_locked(struct nv_vgpu_vma_mm_track *tr,
+					      struct mm_struct *mm);
+void nv_vgpu_mm_track_drain(struct nv_vgpu_vma_mm_track *tr,
+			    struct mutex *lock);
+void nv_vgpu_zap_vmas_locked_mm(struct nv_vgpu_device *vgpu,
+				struct mutex *mapping_lock,
+				struct nv_vgpu_vma_mm_track *tr,
+				struct address_space **mapping_ptr,
+				u32 *vma_count_ptr,
+				const void *vm_ops,
+				u64 file_off, u64 size);
 int nv_vgpu_bar1_read(struct nv_vgpu_device *vgpu, u64 bar1_off,
 		      void *dst, size_t count);
 int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,

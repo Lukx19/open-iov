@@ -6,6 +6,7 @@
 #include <linux/vmalloc.h>
 #include <linux/pci.h>
 #include <linux/mm.h>
+#include <linux/sched/mm.h>
 #include <linux/highmem.h>
 #include <linux/eventfd.h>
 #include <linux/firmware.h>
@@ -805,6 +806,7 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 	mutex_init(&vgpu->pramin_mapping_lock);
 	vgpu->pramin_mapping = NULL;
 	vgpu->pramin_vma_count = 0;
+	memset(&vgpu->pramin_mm_track, 0, sizeof(vgpu->pramin_mm_track));
 
 	vgpu->bar_emul_ctx = ctx;
 	WRITE_ONCE(nv_vgpu_vdisp_dbg_ctx, ctx);
@@ -825,6 +827,9 @@ void nv_vgpu_bar_emul_cleanup(struct nv_vgpu_device *vgpu)
 
 	if (READ_ONCE(nv_vgpu_vdisp_dbg_ctx) == ctx)
 		WRITE_ONCE(nv_vgpu_vdisp_dbg_ctx, NULL);
+
+	nv_vgpu_mm_track_drain(&vgpu->pramin_mm_track,
+			       &vgpu->pramin_mapping_lock);
 
 	if (ctx->bar0_shadow)
 		vfree(ctx->bar0_shadow);
@@ -1644,20 +1649,22 @@ int nv_vgpu_bar_emul_handle_fault(struct nv_vgpu_device *vgpu,
  * ============================================================
  */
 
+static const struct vm_operations_struct nv_vgpu_pramin_vm_ops;
+
 void nv_vgpu_pramin_zap_vmas(struct nv_vgpu_device *vgpu)
 {
-	struct address_space *mapping;
 	u64 pramin_file_off =
 		VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR0_REGION_INDEX) +
 		0x700000ULL;
 
 	if (!vgpu)
 		return;
-	mutex_lock(&vgpu->pramin_mapping_lock);
-	mapping = vgpu->pramin_mapping;
-	mutex_unlock(&vgpu->pramin_mapping_lock);
-	if (mapping)
-		unmap_mapping_range(mapping, pramin_file_off, 0x100000ULL, 1);
+	nv_vgpu_zap_vmas_locked_mm(vgpu, &vgpu->pramin_mapping_lock,
+				   &vgpu->pramin_mm_track,
+				   &vgpu->pramin_mapping,
+				   &vgpu->pramin_vma_count,
+				   &nv_vgpu_pramin_vm_ops,
+				   pramin_file_off, 0x100000ULL);
 }
 
 static void nv_vgpu_pramin_vma_open(struct vm_area_struct *vma)
@@ -1669,22 +1676,30 @@ static void nv_vgpu_pramin_vma_open(struct vm_area_struct *vma)
 	mutex_lock(&vgpu->pramin_mapping_lock);
 	if (vma->vm_file)
 		vgpu->pramin_mapping = vma->vm_file->f_mapping;
-	vgpu->pramin_vma_count++;
+	nv_vgpu_mm_track_add_locked(&vgpu->pramin_mm_track, vma->vm_mm);
+	WRITE_ONCE(vgpu->pramin_vma_count, vgpu->pramin_vma_count + 1);
 	mutex_unlock(&vgpu->pramin_mapping_lock);
 }
 
 static void nv_vgpu_pramin_vma_close(struct vm_area_struct *vma)
 {
 	struct nv_vgpu_device *vgpu = vma->vm_private_data;
+	struct mm_struct *drop_mm;
 
 	if (!vgpu)
 		return;
 	mutex_lock(&vgpu->pramin_mapping_lock);
+	drop_mm = nv_vgpu_mm_track_del_locked(&vgpu->pramin_mm_track,
+					      vma->vm_mm);
 	if (vgpu->pramin_vma_count > 0)
-		vgpu->pramin_vma_count--;
-	if (vgpu->pramin_vma_count == 0)
+		WRITE_ONCE(vgpu->pramin_vma_count, vgpu->pramin_vma_count - 1);
+	if (vgpu->pramin_vma_count == 0) {
 		vgpu->pramin_mapping = NULL;
+		vgpu->pramin_mm_track.overflow = false;
+	}
 	mutex_unlock(&vgpu->pramin_mapping_lock);
+	if (drop_mm)
+		mmdrop(drop_mm);
 }
 
 static vm_fault_t nv_vgpu_pramin_vma_fault(struct vm_fault *vmf)
@@ -1766,7 +1781,8 @@ int nv_vgpu_pramin_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma)
 	mutex_lock(&vgpu->pramin_mapping_lock);
 	if (vma->vm_file)
 		vgpu->pramin_mapping = vma->vm_file->f_mapping;
-	vgpu->pramin_vma_count++;
+	nv_vgpu_mm_track_add_locked(&vgpu->pramin_mm_track, vma->vm_mm);
+	WRITE_ONCE(vgpu->pramin_vma_count, vgpu->pramin_vma_count + 1);
 	mutex_unlock(&vgpu->pramin_mapping_lock);
 
 	return 0;
