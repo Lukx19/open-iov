@@ -1,14 +1,14 @@
 {{About message}}
 
-'''Open-IOV (<code>vgsp.ko</code>)''' is an open-source, clean-room virtualization layer for NVIDIA GPUs. It runs '''completely unmodified, stock NVIDIA Linux and Windows drivers inside virtual machines''' with hardware-accelerated '''CUDA, PyTorch, vLLM, Direct3D 11/12, OpenGL 4.6, Vulkan 1.4, and DXVK''' on hardware you already own: without proprietary vGPU licenses, without patching the guest driver, the host driver, the hypervisor, or the GPU firmware.
+'''Open-IOV vGSP''' is an open-source GMMU hypervisor for NVIDIA GPUs. It gives stock Linux and Windows guest drivers their own view of the device. The host controls the physical pages behind each GPU address; the GPU memory management unit (GMMU) translates accesses in hardware. Open-IOV requires no proprietary vGPU license.
 
-Open-IOV '''<code>v1.0.0</code>''' (2026-12-11) is validated end to end across x86_64 Turing (<code>TU104</code>, Linux 6.8 — unmodified Linux <code>570.144</code> single-/multi-tenant &amp; Windows 10 WHQL <code>572.83</code> WDDM) and aarch64 Blackwell (<code>DGX Spark GB10</code>, Linux 7.0 — including bare-metal-parity multi-node <code>DeepSeek-V4.1-Flash</code> <code>TP=2</code> inference).
+The [[Hardware and Software Matrix|tested platforms]] span discrete memory on x86-64 and unified memory on Arm64. [[GPU Deployment Models]] explains how the same virtual device can serve a desktop, a single application or a compute node.
 
 == Mission ==
 Make NVIDIA GPUs fully virtualizable, by anyone, for any hypervisor, without modifying NVIDIA software, firmware, or hardware.
 
 == How it works ==
-The only component Open-IOV adds on the host is a standalone Linux kernel module (<code>vgsp.ko</code>). It implements the virtual PCIe device and the NVIDIA GPU System Processor (GSP / GSP-RM) control-plane interface that unmodified guest drivers expect, mirrors guest GMMU page tables onto host silicon, and replays guest compute and 3D command streams verbatim on real hardware engines at full P0 boost clocks.
+The module implements the virtual PCIe device and the GPU System Processor (GSP) interface the driver expects. It preserves the virtual addresses used by GPU programs while choosing backing memory on the host. GPU engines execute the work using those mappings. See [[GMMUv2 and GMMUv3 Page Walks]] for a byte-by-byte example.
 
 ::'''''Emulate the interface. Pass through the work. Never patch anyone.'''''
 
@@ -19,6 +19,7 @@ See [[System Overview]] for the architecture, [[Project Goals]] for the mission 
 * '''Honest status.''' Claims carry dates, commit hashes, hardware caveats, and reproducible measurements; open hardening and multi-tenancy work is stated as clearly as live wins.
 * '''Interface stability discipline.''' Standardized platform APIs (Linux VFIO, <code>mdev</code>, <code>IOMMUFD</code>, P2PDMA, DMA-BUF, <code>io_uring</code>, QEMU <code>vhost-user</code>, Xen Grant Tables) are separated explicitly from dated, observed vendor-internal behaviors.
 * '''Independent IP block.''' Self-contained so KVM, Xen, OpenXT/Argo, Qubes OS Air, and Cloud Hypervisor can carry it without forks.
+* '''Portable design.''' The KVM/QEMU path uses VFIO mediated devices. [[Porting vGSP]] describes the work required for a different transport, GPU or firmware family.
 
 == Licensing ==
 '''All documentation on this site is licensed [https://creativecommons.org/licenses/by/4.0/ CC-BY-4.0].''' It may be reused with attribution or adapted as developer documentation.

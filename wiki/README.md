@@ -6,14 +6,25 @@
 > MediaWiki wikitext by [`../tools/site/md2wiki.py`](../tools/site/md2wiki.py)
 > and published by [`../tools/site/publish.py`](../tools/site/publish.py) (see
 > [`../tools/site/README.md`](../tools/site/README.md)). High-DPI PlantUML
-> diagram sources live in [`diagrams/`](diagrams/).
+> diagram sources live in [`diagrams/`](diagrams/). The address illustrations
+> share their [SVG sources](../assets/) with the README.
 
 ---
 
-## Published Wiki Pages (`v1.0.0`, `2026-12-11`)
+## Reading paths
+
+The release guide covers [1.0.4](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.4).
+Historical measurements retain the versions on which they were made.
+
+* **Run a VM:** [Check the hardware](Hardware-Software-Matrix.md) → [choose a deployment](GPU-Deployment-Models.md) → [build, attach, verify and release](Install-and-First-Run.md).
+* **Follow one GPU load:** [Address spaces](Introduction-to-GMMU.md) → [decode GMMUv2 and GMMUv3](GMMU-Page-Walks.md) → [map, invalidate and reuse](GMMU-Multi-Tenant-Protection.md).
+* **Read the code:** [System map](System-Overview.md) → [firmware requests](GSP-and-GSP-RM.md) → [execution](Execution-Plane.md) → [port a new combination](Porting-vGSP.md).
+
+## Published wiki pages
 
 ### Start Here & Fundamentals
-- [Project Status](Project-Status.md): dated, honest state of the project (`v1.0.0`)
+- [Project Status](Project-Status.md): releases, observations, experiments and open work
+- [GPU Deployment Models](GPU-Deployment-Models.md): full guests, single-application microVMs and host clients
 - [Project Goals](Project-Goals.md): mission, non-goals, and goal-by-goal status
 - [Project Plan](Project-Plan.md): phases, gates, and next milestones
 - [Install and First Run](Install-and-First-Run.md): build, load, stock guest drivers (`TU104` & `GB10`)
@@ -29,7 +40,8 @@
 - [The vGSP Execution Plane (vEP)](Execution-Plane.md): verbatim GR0/CE lanes, pinned fast paths, 64-deep pipelining
 - [Introduction to GMMU](Introduction-to-GMMU.md): 4-level Turing VER2 & 5-level Blackwell VER3 page tables + 2 MiB `PD0.big`
 - [UVM in the Guest](UVM-in-the-Guest.md): unified memory, channel manager, tracking semaphores
-- [GMMU Multi-Tenant Protection](GMMU-Multi-Tenant-Protection.md): hardware isolation & PagedAttention protection
+- [GMMUv2 and GMMUv3 Page Walks](GMMU-Page-Walks.md): worked indices, leaf encodings, sparse entries and physical backing
+- [GMMU Multi-Tenant Protection](GMMU-Multi-Tenant-Protection.md): quotas, mapping ownership, teardown and evidence limits
 - [Physical GPU Backend and Guest Wiring](Physical-GPU-Backend.md): physical claim, Host PMA GDDR6, P0 boost, clean suspend/rebind
 - [Guest Driver Lifecycle: A Field Guide](Driver-Lifecycle-Field-Guide.md): boot to CUDA with real control IDs and log signatures
 - [Performance](Performance.md): verified TU104, GB10, and 2-node `DeepSeek-V4.1-Flash` bare-metal A/B benchmarks
@@ -45,7 +57,8 @@
 - [Graphics Execution](Graphics-Execution.md): verbatim OpenGL 4.6, Vulkan 1.4 & DXVK-Native pipeline
 - [OpenGL](OpenGL.md): Turing & Blackwell stock NVIDIA OpenGL 4.6 results
 - [Vulkan](Vulkan.md): Turing & Blackwell stock NVIDIA Vulkan 1.4 + DXVK results
-- [DirectX](DirectX.md): Windows WDDM / Direct3D 11 & 12 target
+- [DirectX](DirectX.md): Windows 10 WDDM and Direct3D 11/12 on Turing
+- [Experimental Host Acceleration](Host-Video-Output.md): development branch, virtual host PCIe and Reverse PRIME
 - [Virtual Display](Virtual-Display.md): zero-copy BAR1 capture (`NVA080`) & Looking Glass KVMFR
 
 ### Firmware Interoperability & Tooling
@@ -60,8 +73,9 @@
   [vGPU-IO Integration Guide](vGPU-IO-Integration-Guide.md)
 
 ### Portability, Ecosystem, Projects & Contributing
-- [Hardware and Software Matrix](Hardware-Software-Matrix.md): Turing Reference, Blackwell GB10 Supported, RTX 3090 community Rust fork, Targets
-- [Guest Drivers and Operating Systems](Guest-Drivers-and-Operating-Systems.md): verified Linux/Windows OS matrix, stock `570`–`621.47` drivers, Rust `nvdriver` / `nvdriver-windows` interop & A/B benchmarks
+- [Hardware and Software Matrix](Hardware-Software-Matrix.md): reference TU104, supported GB10, experimental GA102 and GB202
+- [Porting vGSP](Porting-vGSP.md): separate silicon, memory, firmware, driver and transport changes
+- [Guest Drivers and Operating Systems](Guest-Drivers-and-Operating-Systems.md): tested Linux/Windows driver and firmware pairs, Rust driver interoperability and A/B benchmarks
 - [Developer Onboarding and Contributing](Developer-Onboarding.md): how to build, test, and contribute
 - [Projects](Projects.md): ecosystem projects, `luke/open-iov-rs`, Looking Glass KVMFR, LIME, hypervisors
 - [Looking Glass KVMFR](Looking-Glass-KVMFR.md): zero-copy shared-memory display relay (`IVSHMEM` / `LGMP`)
@@ -79,6 +93,12 @@
 and `open-iov.org/` are 2021–2023 historical archive snapshots kept for reference.
 
 ## Publishing
+
+Regenerate PNGs with `make -C wiki/diagrams` (PlantUML, Graphviz,
+`rsvg-convert` and the Inter font family). Check each changed image at the
+width specified in [`titles.json`](../tools/site/titles.json). The main page
+uses [the README illustration](../assets/readme-topology.png) under the wiki
+file name `Open-IOV-vGSP-Topology.png`.
 
 Sources here are converted and published via [`../tools/site/`](../tools/site/README.md).
 Site-only pages (`Main Page`, `Documentation`, `About`, `Community`, sidebar, templates)

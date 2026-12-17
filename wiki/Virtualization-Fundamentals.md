@@ -55,8 +55,8 @@ Modern Linux/KVM and Xen hosts compose four standardized hardware mechanisms:
 | Pillar | Hardware / Kernel Primitive | Role in Open-IOV (`vgsp.ko`) | Authoritative Documentation |
 |---|---|---|---|
 | **CPU Virtualization** | Intel VT-x (`VMX`), AMD-V (`SVM`), ARMv8+ `EL2` | Runs unmodified guest kernels and userspace natively; traps sensitive MMIO cleanly via VM exits | [Linux KVM API](https://docs.kernel.org/virt/kvm/api.html) |
-| **Two-Stage Memory Translation** | Intel EPT, AMD NPT, ARM Stage-2 (`GVA → GPA → HPA`) | Direct-maps guest RAM (2 MiB THP) with zero exits; selectively traps emulated BAR0 MMIO and BAR1 demand faults (`bar1_mmu.c`) | [KVM MMU Docs](https://docs.kernel.org/virt/kvm/x86/mmu.html) |
-| **Platform IOMMU / SMMU** | Intel VT-d, AMD-Vi, ARM SMMUv3, `virtio-iommu-pci` | Enforces per-VM DMA isolation (`IOVA → HPA`) for physical GPU DMA and VFIO-assigned ConnectX-7 NICs | [Linux VFIO](https://docs.kernel.org/driver-api/vfio.html) · [IOMMUFD](https://docs.kernel.org/userspace-api/iommufd.html) |
+| **Two-stage CPU translation** | Guest page tables plus Intel EPT, AMD NPT or Arm stage 2 | Resolve guest CPU accesses to RAM. Selected MMIO regions require device emulation instead. | [KVM MMU documentation](https://docs.kernel.org/virt/kvm/x86/mmu.html) |
+| **Platform IOMMU / SMMU** | Intel VT-d, AMD-Vi or Arm SMMUv3 | Translate device DMA according to the active domain. A guest `virtio-iommu-pci` device and a physical SMMU are different layers. | [Linux VFIO](https://docs.kernel.org/driver-api/vfio.html) · [IOMMUFD](https://docs.kernel.org/userspace-api/iommufd.html) |
 | **Interrupt Virtualization** | PCIe MSI-X, KVM `irqfd`/`ioeventfd`, Xen Event Channels | Delivers lockless completion wakeups from `vgsp.ko` and `vhost-blk-uring` directly into guest vCPUs | [QEMU Docs](https://www.qemu.org/docs/master/) · [Xen Event Channels](https://wiki.xenproject.org/wiki/Event_Channel_Internals) |
 
 ---
@@ -82,15 +82,21 @@ hardware registers directly against silicon. Since Turing, NVIDIA's driver
 instead boots an embedded RISC-V **GPU System Processor (GSP)** and manages
 the GPU over a compact shared-memory RPC interface (**GSP-RM**).
 
-Open-IOV applies Popek–Goldberg directly at that boundary:
+The classical criteria are useful design questions here, rather than a
+formal proof about a GPU. Does the driver see the expected interface?
+Does the host retain resource control? Which operations execute directly?
 * **Emulate the interface:** `vgsp.ko` answers the GSP boot handshake, RPC
   message queues, BAR0 registers, and display controls so stock `nvidia.ko`
-  initializes identically to bare metal.
+  can initialize without guest patches.
 * **Pass through the work:** `vgsp.ko` mirrors guest GMMU page tables (4-level
   Turing VER2 or 5-level Blackwell VER3 with 2 MiB huge-leaf PTEs) into host
   hardware VASes backed by real physical GDDR6 or coherent LPDDR5X, and replays
-  guest pushbuffers **verbatim** on physical GR0 and CE engines at full P0
-  boost clocks.
+  supported guest commands on physical graphics, compute and copy engines.
+
+For example, the same number `0x40002A` can be a texture pointer in one
+guest and a tensor pointer in another. The host preserves the number and
+selects backing through the owning context's page directory. See the
+[worked page walks](GMMU-Page-Walks.md) and [lifetime rules](GMMU-Multi-Tenant-Protection.md).
 
 ---
 

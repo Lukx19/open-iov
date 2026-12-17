@@ -1,45 +1,39 @@
 @startuml Open-IOV-VFIO-Mdev-Lifecycle
 !include theme.iuml
+hide footbox
+skinparam sequenceMessageAlign center
+skinparam sequenceArrowFontSize 14
+skinparam sequenceParticipantFontSize 14
+skinparam maxMessageSize 185
 
-title VFIO Mediated Device (mdev) Lifecycle & Host/Guest Trap vs. Direct-Map Path
+title A virtual GPU   /   Create, attach, use and release
+participant "Operator or\nVM manager" as ADMIN #E0E7FF
+participant "QEMU and KVM" as Q #E0E7FF
+participant "VFIO and vgsp.ko" as V #CCFBF1
+participant "Guest driver" as G #DBEAFE
 
-box "Host Userspace / VMM" #EEF2FF
-  participant "Orchestrator /\nSysfs" as ORCH
-  participant "QEMU vfio-pci\n(MemoryListener)" as QEMU
-end box
+== 1. Create an instance on a ready parent ==
+ADMIN -> V : Inspect profiles and available instances
+ADMIN -> V : Create one device with a new UUID
+V -> V : Check capacity\nAllocate state
 
-box "Host Linux Kernel" #F0FDFA
-  participant "VFIO Core +\nmdev / mdev_compat" as VFIO
-  participant "IOMMU / Type1 /\nIOMMUFD" as IOMMU
-  participant "vgsp.ko\n(Parent Driver)" as VGSP
-end box
+== 2. Attach the UUID, not the physical GPU ==
+ADMIN -> Q : Attach behind a\nguest PCIe port
+Q -> V : Open the device\nMap guest RAM
+Q -> V : Discover regions\nConnect eventfds
+Q -> G : Present the virtual PCIe function
 
-box "Guest VM (KVM)" #EFF6FF
-  participant "Guest vCPU &\nStock nvidia.ko" as GUEST
-end box
+== 3. Use the guest device ==
+G -> Q : Write a trapped doorbell
+Q -> V : Dispatch the device write
+V -> V : Service the appropriate queue
+V --> Q : Signal the interrupt eventfd
+Q --> G : Deliver guest MSI-X via irqfd
 
-== 1. Parent Registration & mdev Creation ==
-VGSP -> VFIO : mdev_register_parent() (native mdev.ko on 6.8\nor in-module mdev_compat.c on Linux 7.0)
-ORCH -> VFIO : echo <UUID> > mdev_supported_types/<profile>/create
-VFIO -> VGSP : probe(mdev) -> alloc per-VM vGPU state, BAR shadows, PCI config
-
-== 2. Container Binding, DMA Map & Region Discovery ==
-QEMU -> VFIO : open(/dev/vfio/vfio) + VFIO_GROUP_SET_CONTAINER + VFIO_SET_IOMMU
-QEMU -> IOMMU : VFIO_IOMMU_MAP_DMA (maps guest RAM HVA <-> GPA/IOVA)
-QEMU -> VFIO : VFIO_GROUP_GET_DEVICE_FD(<UUID>) -> open_device()
-QEMU -> VGSP : VFIO_DEVICE_GET_INFO & GET_REGION_INFO (BAR0/1/3, Config, IRQs)
-QEMU -> VGSP : VFIO_DEVICE_SET_IRQS (binds MSI-X vectors to KVM irqfd/eventfd)
-QEMU -> VGSP : mmap(BAR1) -> installs VM_PFNMAP demand-fault VMA (bar1_mmu.c)
-
-== 3. Runtime I/O: Trapped MMIO vs. Direct Pinned Fast Path ==
-GUEST -> QEMU : MMIO write to BAR0 doorbell (EPT / Stage-2 trap)
-QEMU -> VGSP : pread/pwrite(mdev_fd) -> bar_emulation.c
-VGSP -> VGSP : Doorbell wakes gsp-verbatim or gsp_emu_0 (zero-vfio_dma_rw pinned reads)
-VGSP -> GUEST : eventfd_signal() -> KVM irqfd -> Guest MSI-X vector
-
-== 4. Clean Teardown ==
-QEMU -> VFIO : close(device_fd) -> close_device() (quiesce lanes, unpin pages)
-ORCH -> VFIO : echo 1 > /sys/bus/mdev/devices/<UUID>/remove (-EBUSY if fd open)
-VFIO -> VGSP : remove(mdev) -> free per-VM resources; rmmod suspends physical GSP
-
+== 4. Tear down in reverse order ==
+ADMIN -> Q : Shut down the VM
+Q -> V : Close the device descriptor
+ADMIN -> V : Remove the transient mdev
+V --> ADMIN : Check restored capacity and fault counters
+note over ADMIN,V : Physical hand-back is a separate step after the last client exits.
 @enduml

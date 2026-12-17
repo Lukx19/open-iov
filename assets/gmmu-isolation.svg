@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="558" viewBox="0 0 1200 558"
+     role="img" aria-labelledby="title desc">
+  <title id="title">CPU and GPU translations follow different paths</title>
+  <desc id="desc">A CPU load in a guest uses the guest page tables and KVM's second stage. A GPU load uses the active GPU address space. Local VRAM is a direct destination. For translated DMA, a platform IOMMU such as an Arm SMMU maps the device address to system RAM. In two GPU address spaces the same virtual address, 0x40002A, can reach byte 42 of different physical pages.</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, 'DejaVu Sans', sans-serif; font-size: 21px; font-weight: 650; fill: #1c1915; }
+      .title { font-family: 'Noto Serif', P052, Georgia, serif; font-size: 30px; font-weight: 700; letter-spacing: -.5px; fill: #1c1915; }
+      .small { font-size: 18.5px; font-weight: 500; fill: #4a4338; }
+      .eyebrow { font: 700 14.5px 'DejaVu Sans Mono', monospace; letter-spacing: 1.5px; fill: #9a5119; }
+      .label { font: 600 15px 'DejaVu Sans Mono', monospace; letter-spacing: 1.4px; fill: #a9b8ab; }
+      .route { fill: none; stroke: #6b6253; stroke-width: 2.4; stroke-linejoin: round; stroke-linecap: round; }
+      .light { fill: #eaf1e4; font-weight: 550; }
+      .address { font-family: 'DejaVu Sans Mono', monospace; font-size: 21px; font-weight: 700; }
+    </style>
+    <linearGradient id="paper" x2=".1" y2="1">
+      <stop stop-color="#fffbf1"/><stop offset="1" stop-color="#faf4e6"/>
+    </linearGradient>
+    <linearGradient id="pine" x2=".9" y2="1">
+      <stop stop-color="#17221b"/><stop offset="1" stop-color="#111813"/>
+    </linearGradient>
+    <g id="arrow"><path class="route" d="M0 0h44l-8-8m8 8-8 8"/></g>
+    <g id="pt" fill="none" stroke="#a9b8ab" stroke-width="2">
+      <rect width="32" height="27" rx="4"/><path d="M0 9h32M0 18h32M11 0v27"/>
+    </g>
+  </defs>
+  <rect x="1" y="1" width="1198" height="556" rx="20" fill="url(#paper)" stroke="#d5ccb9" stroke-width="2"/>
+  <text class="title" x="34" y="48">Which hardware translates the address?</text>
+  <text class="eyebrow" x="1166" y="45" text-anchor="end">GUEST CPU AND GPU MEMORY ACCESSES</text>
+
+  <!-- The CPU and GPU start from different roots. Only translated DMA follows the lower branch. -->
+  <text x="34" y="106">Guest CPU</text><text class="small" x="34" y="135">Process address</text>
+  <text x="34" y="225">GPU engine</text><text class="small" x="34" y="254">GPU address</text>
+  <use href="#arrow" x="204" y="113"/><use href="#arrow" x="204" y="232"/>
+  <rect x="264" y="73" width="282" height="80" rx="11" fill="#edf7fc" stroke="#b9dcef" stroke-width="1.4"/>
+  <rect x="264" y="192" width="282" height="80" rx="11" fill="#fbe8c4" stroke="#e4c283" stroke-width="1.4"/>
+  <rect x="638" y="73" width="254" height="80" rx="11" fill="#edf7fc" stroke="#b9dcef" stroke-width="1.4"/>
+  <rect x="638" y="169" width="254" height="47" rx="11" fill="#f8d89c" stroke="#d9a44b" stroke-width="1.4"/>
+  <rect x="638" y="232" width="254" height="80" rx="11" fill="#e2f0d2" stroke="#a6c78d" stroke-width="1.4"/>
+  <path class="route" d="M562 113h60l-8-8m8 8-8 8M562 232h15q15 0 15-15v-10q0-15 15-15h15l-8-8m8 8-8 8M577 232q15 0 15 15v10q0 15 15 15h15l-8-8m8 8-8 8"/>
+  <rect x="967" y="73" width="199" height="239" rx="12" fill="#f3ead6" stroke="#d5ccb9" stroke-width="1.4"/>
+  <use href="#arrow" x="908" y="113"/><use href="#arrow" x="908" y="272"/>
+  <g text-anchor="middle">
+    <text x="405" y="106">CPU MMU</text><text class="small" x="405" y="134">Guest page tables</text>
+    <text x="765" y="106">KVM second stage</text><text class="small" x="765" y="134">EPT, NPT or Arm stage 2</text>
+    <text x="405" y="225">GMMUv2 / GMMUv3</text><text class="small" x="405" y="253">Host-built GPU tables</text>
+    <text x="765" y="200">Local VRAM</text>
+    <text x="765" y="265">IOMMU / Arm SMMU</text><text class="small" x="765" y="293">Translated DMA</text>
+    <g stroke="#6b6253" fill="none" stroke-width="2.4" stroke-linejoin="round">
+      <rect x="1022" y="155" width="89" height="36" rx="5"/><path d="M1032 163v18m14-18v18m14-18v18m14-18v18m14-18v18m14-18v18M1028 191v6m13-6v6m13-6v6m26-6v6m13-6v6m13-6v6"/>
+    </g>
+    <text x="1066" y="235">System RAM</text>
+  </g>
+
+  <!-- Same numeric VA, distinct page-table roots and distinct physical VRAM backing. -->
+  <path d="M1 336h1198v201q0 20-20 20H21q-20 0-20-20Z" fill="url(#pine)"/>
+  <text class="label" x="34" y="377">SAME GPU VIRTUAL ADDRESS</text>
+  <text class="label" x="432" y="377">ACTIVE GPU PAGE TABLE</text>
+  <text class="label" x="827" y="377">PHYSICAL VRAM</text>
+  <path d="M34 461h1132" stroke="#2d3c32"/>
+  <text class="light" x="34" y="433">Windows VM</text><text class="light" x="34" y="508">Linux VM</text>
+  <text class="address" x="217" y="433" style="fill:#f8c567">0x40002A</text>
+  <text class="address" x="217" y="508" style="fill:#8ae048">0x40002A</text>
+  <path class="route" style="stroke:#f8c567" d="M354 425h48l-8-8m8 8-8 8M748 425h48l-8-8m8 8-8 8"/>
+  <path class="route" style="stroke:#8ae048" d="M354 500h48l-8-8m8 8-8 8M748 500h48l-8-8m8 8-8 8"/>
+  <use href="#pt" x="433" y="412"/><use href="#pt" x="433" y="487"/>
+  <path d="M446 414h17v5h-17Z" fill="#f8c567"/><path d="M446 498h17v5h-17Z" fill="#8ae048"/>
+  <text class="light" x="485" y="433">Windows mapping</text><text class="light" x="485" y="508">Linux mapping</text>
+  <text class="light" x="827" y="433">Texture · page A + 42</text><text class="light" x="827" y="508">Tensor · page B + 42</text>
+  <rect x="1098" y="405" width="66" height="40" rx="5" fill="#f09a4b"/><circle cx="1140" cy="420" r="9" fill="#fff5ba"/>
+  <path fill="#46314c" d="M1098 437l18-22 19 18 14-12 15 11v8q0 5-5 5h-56q-5 0-5-5Z"/>
+  <rect x="1098" y="480" width="66" height="40" rx="5" fill="#224529"/>
+  <path d="M1115 480v40m16-40v40m16-40v40m-49-27h66m-66 14h66" stroke="#8ae048" stroke-width="2"/>
+</svg>

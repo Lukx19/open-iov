@@ -52,16 +52,15 @@ its virtual display surface (`NVA080`) mapped inside the guest BAR1 aperture
 
 ## 3. Path 2: Looking Glass KVMFR & Host `graphical.target`
 
-For interactive host desktop viewing (keyboard, mouse, clipboard, sub-frame
-latency), Open-IOV pairs cleanly with [`Looking-Glass-KVMFR.md`](Looking-Glass-KVMFR.md):
+On the standard guest-only configuration the host desktop uses a separate
+adapter. [Looking Glass](Looking-Glass-KVMFR.md) presents completed guest
+frames through shared memory. Separate guest desktops need separate shared
+regions and viewer instances. Input can travel separately over SPICE.
 
-* **Host Display Isolation (`graphical.target`):** The host desktop
-  (GNOME/GDM/Xorg) binds exclusively to the host's integrated GPU (e.g., Intel
-  UHD `i915` via `/etc/X11/xorg.conf.d/10-intel-only.conf` with
-  `Option "AutoAddGPU" "false"` and `gpu-manager.service` masked), keeping the
-  dedicated NVIDIA GPU strictly at **`0 MiB`** free for `vgsp.ko`.
-* **Guest-to-Host Frame Relay:** Looking Glass streams rendered frames through
-  QEMU `IVSHMEM` (`kvmfr`) and input through SPICE (`vdagent`).
+The [experimental Linux host path](Host-Video-Output.md) solves a different
+problem: driving a physical output through a virtual host PCIe function.
+Guest frame capture, host composition and monitor scanout have separate
+completion signals. A working guest CUDA test says nothing about the latter.
 
 ---
 

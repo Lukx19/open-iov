@@ -6,10 +6,9 @@
 > explains the exact kernel and VMM mechanisms `vgsp.ko` (and any modern
 > virtualized PCIe/vGPU device) uses on Linux `6.8` through `7.0`.
 
-Status: **2026-12-08 (`master @ a224386c`)**. Every kernel UAPI ioctl, VFIO
-struct, and IOMMU primitive documented here is a **standardized Linux kernel /
-QEMU interface** with upstream compatibility guarantees (links provided inline);
-Open-IOV implementation anchors in `kernel/` are explicitly noted alongside.
+The examples use Linux VFIO's userspace API. Internal driver callbacks,
+kernel configuration and device behavior can change. See [interface stability](Interfaces-and-Stability.md)
+and the [1.0.4 implementation map](Host-Module.md).
 
 ![VFIO Mediated Device (mdev) Lifecycle and Host/Guest Trap vs. Direct-Map Path](diagrams/rendered/Open-IOV-VFIO-Mdev-Lifecycle.png)
 
@@ -22,7 +21,7 @@ Open-IOV implementation anchors in `kernel/` are explicitly noted alongside.
 | **Hardware partitioning silicon** | Not required | Required (PCIe SR-IOV PF/VF) | Required (PASID + shared WQ) | **Not required** (standard consumer/SoC GPUs) |
 | **Host visibility into guest work** | Full (parent driver mediates control/submission) | Minimal (VF talks directly to silicon) | High (host composes control plane) | **Full** (GSP-RM RPC + VAS mirror + sanitizer) |
 | **Memory isolation primitive** | Platform IOMMU/SMMU + parent GMMU mediation | Platform IOMMU per VF Requester ID + firmware GMMU | IOMMU PASID + firmware GMMU | **Platform IOMMU/SMMU + disjoint host GMMU PDBs** |
-| **PCI Requester IDs** | Shared parent RID (isolated via parent DMA map) | Distinct RID per VF | Shared RID + distinct PASID | Parent RID + per-mdev VFIO DMA pin domain |
+| **PCI Requester IDs** | Shared parent RID | Distinct RID per VF | Shared RID + distinct PASID | Shared physical requester, owner-scoped software mappings |
 | **Dynamic monitoring & error containment** | Deep (per-channel/per-RPC telemetry) | Coarse | Deep | **Deep** (per-RPC, per-lane, zero-fault telemetry) |
 | **Scheduling flexibility** | Software-defined policy | Firmware/hardware-defined | Software + hardware hybrid | **Host TSGs + physical GSP-RM runlists** |
 
@@ -30,34 +29,17 @@ Open-IOV implementation anchors in `kernel/` are explicitly noted alongside.
 
 ## 2. Core VFIO Architecture (All Modes)
 
-Linux [VFIO (`Documentation/driver-api/vfio.rst`)](https://docs.kernel.org/driver-api/vfio.html)
-and its modern successor [IOMMUFD (`Documentation/userspace-api/iommufd.rst`)](https://docs.kernel.org/userspace-api/iommufd.html)
-allow a userspace VMM (QEMU, Cloud Hypervisor, crosvm) to expose PCIe or
-mediated devices to a guest VM safely through an IOMMU.
+Linux [VFIO](https://docs.kernel.org/driver-api/vfio.html) exposes device
+operations to the VMM. [IOMMUFD](https://docs.kernel.org/userspace-api/iommufd.html)
+is an interface for managing I/O address spaces. It does not replace the
+device's VFIO region or interrupt operations.
 
 ### 2.1 Groups, Containers, and IOMMU Binding
 
-1. **IOMMU Groups:** An IOMMU group is the smallest set of physical devices
-   that the platform IOMMU (Intel VT-d, AMD-Vi, ARM SMMUv3) can isolate from
-   one another. Every device in a group bound to `vfio-pci` (or an `mdev`
-   isolated group) exposes a character node `/dev/vfio/<group_id>`.
-2. **VFIO Container (or IOMMUFD):** Opening `/dev/vfio/vfio` creates a
-   **container** representing a single IOMMU address-space domain for a VM.
-   QEMU binds each group into the container via
-   `ioctl(group_fd, VFIO_GROUP_SET_CONTAINER, &container_fd)`.
-3. **Programming the IOMMU:** QEMU selects the IOMMU driver via
-   `ioctl(container_fd, VFIO_SET_IOMMU, VFIO_TYPE1_IOMMU)` (or `VFIO_TYPE1v2_IOMMU`
-   / `IOMMUFD` `vfio_cdev`). Once configured, every group added to the container
-   inherits the same DMA translation table.
-4. **DMA Mapping (`VFIO_IOMMU_MAP_DMA` / `UNMAP_DMA`):** QEMU's
-   `MemoryListener` watches guest RAM regions and issues `VFIO_IOMMU_MAP_DMA`
-   to pin guest RAM pages and install `IOVA (GPA) → HPA` mappings in the
-   IOMMU. When guest RAM is backed by 2 MiB THP shared `tmpfs` (`align=2M`),
-   contiguous 2 MiB ranges map cleanly without 4 KiB page fragmentation.
-   In `vgsp.ko`, `VFIO_IOMMU_UNMAP_DMA` invokes `gsp_phys_verbatim_dma_unmap()`,
-   which checks the O(1) 65,536-bucket `verbatim_page_ht` ownership hash before
-   acquiring any lock and segregates 4 KiB page-table unmaps
-   (`GSP_VERBATIM_AP_PT`) from data windows (`94b4dbdf`, `a5174935`).
+1. **Legacy group API.** An IOMMU group describes a unit of physical isolation. Its `/dev/vfio/<group>` file represents the group, not a file per member. For a mediated device, membership does not create a new physical PCI requester.
+2. **Legacy container.** QEMU can associate a group with a container using `VFIO_GROUP_SET_CONTAINER` and select the backend with `VFIO_SET_IOMMU`. `VFIO_IOMMU_MAP_DMA` describes an IOVA range backed by userspace memory. It need not be an identity map of guest physical memory.
+3. **Device cdev and IOMMUFD.** This is an alternative interface. Userspace binds a device to an IOMMUFD context and attaches an I/O address space. It is not another value of `VFIO_SET_IOMMU`.
+4. **Retirement.** On a [DMA unmap](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_verbatim.c?id=1.0.4#n10631) Open-IOV tracks the owner and separates pinned page-table pages from data mappings. A page cannot be treated as permanently available just because a prior lookup succeeded.
 
 ### 2.2 The VFIO Device File Descriptor & Region Overlays
 
@@ -70,7 +52,7 @@ disjoint file-offset intervals discovered through standard UAPI ioctls
 | IOCTL | Purpose | How `vgsp.ko` Implements It (`kernel/main.c`, `kernel/ioctl.c`) |
 |---|---|---|
 | `VFIO_DEVICE_GET_INFO` | Reports `VFIO_DEVICE_FLAGS_PCI`, `VFIO_DEVICE_FLAGS_RESET`, `num_regions`, `num_irqs` | Advertises standard PCI device + reset + BAR0/1/3/Config regions + INTx/MSI/MSI-X |
-| `VFIO_DEVICE_GET_REGION_INFO` | Per-region `size`, `offset`, `flags` (`READ`, `WRITE`, `MMAP`, sparse mmap caps) | BAR0 trapped (`READ|WRITE`, no direct mmap on GB10B); BAR1 `MMAP` (`VM_PFNMAP` demand-paged GMMU via `bar1_mmu.c`); PCI config trapped |
+| `VFIO_DEVICE_GET_REGION_INFO` | Per-region `size`, `offset`, flags and sparse mmap capabilities | Selected BAR0 accesses are trapped. Turing BAR1 uses the [demand-mapped window](https://git.vgpu.io/open-iov.git/tree/kernel/bar1_mmu.c?id=1.0.4#n1156). |
 | `VFIO_DEVICE_GET_IRQ_INFO` | Per-IRQ type (`INTX`, `MSI`, `MSIX`, `ERR`, `REQ`) vector counts & flags | Advertises MSI-X vectors matching TU104 (`0x68`) or GB10B (`0xb0`) capability layout |
 | `VFIO_DEVICE_SET_IRQS` | Binds KVM `eventfd`s to device interrupt vectors | Stores `eventfd_ctx` refs (`kernel/irq.c`), signaled locklessly by `gsp_emu_N` and `gsp-verbatim` |
 | `VFIO_DEVICE_RESET` | Resets virtual device cleanly on guest reboot / FLR | Quiesces verbatim lanes, unpins cached pages, resets emulated GSP-RM state |
@@ -138,18 +120,18 @@ decouples virtual device lifecycle from physical PCIe SR-IOV hardware:
 
 ---
 
-## 4. Two-Level MMU Isolation: Platform IOMMU + GPU GMMU
+## 4. A mediated GPU and a passed-through NIC have different owners
 
-A shared virtual GPU requires **two orthogonal MMUs** working in concert (see
-[`Introduction-to-GMMU.md`](Introduction-to-GMMU.md) for the full bit-level
-breakdown):
+An assigned NIC has a hardware requester identity and a DMA mapping.
+Multiple vGPUs can instead share a physical GPU requester. The physical
+IOMMU sees the device transaction, not the application's mdev UUID. The
+host must resolve guest memory against the correct virtual device, then
+program the hardware GPU page tables for the selected channel.
 
-* **Platform IOMMU / ARM SMMUv3:** Guarantees that any DMA issued by the
-  physical GPU (or a VFIO-assigned NIC like ConnectX-7) on behalf of VM A can
-  reach **only** physical RAM belonging to VM A's VFIO container.
-* **GPU GMMU (Turing 4-Level VER2 / Blackwell 5-Level VER3):** Guarantees that
-  within the GPU, each context and each VM operates inside its own disjoint
-  Page Directory Base (`PDB`), preventing cross-context VRAM/sysmem access.
+The [three translation scopes](Introduction-to-GMMU.md) explain why local
+VRAM is different from DMA to system RAM. [Large-page promotion](GMMU-Page-Walks.md)
+depends on the **mapped DMA segments**, not merely on the guest using huge
+pages. An identity domain provides no additional per-mdev remapping.
 
 **Peer-to-Peer (P2P) DMA & ACS Caveat:** On PCIe root complexes and switches,
 Peer-to-Peer DMA between two devices behind the same bridge can bypass the

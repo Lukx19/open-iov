@@ -1,89 +1,63 @@
 # Hardware and Software Matrix
 
-> **What Open-IOV runs on today, what is in progress, and what adding a new
-> hardware or software combination requires.** "Supported" here is literal:
-> tested end to end on real silicon with published evidence, never "should
-> probably work". Canonical sources:
-> [`../docs/06-portability/hardware-software-matrix.md`](../docs/06-portability/hardware-software-matrix.md)
-> and [`../docs/06-portability/03-device-validation-and-porting-sequence.md`](../docs/06-portability/03-device-validation-and-porting-sequence.md).
+**1.0.4 release track, reviewed 16 December 2026.** Match the board, host
+kernel, physical GSP firmware and guest driver. A matching marketing name
+alone is insufficient. Check the host with `lspci -Dnn` and `uname -r`.
 
-Status: **`v1.0.2` (2026-12-13)**. See also [Guest Drivers and Operating Systems](Guest-Drivers-and-Operating-Systems.md) for the full stock + open-source Rust guest driver matrix and A/B benchmarks.
+## Which board do I have?
 
----
+| Hardware and example PCI ID | Status | Memory path and host |
+| --- | --- | --- |
+| Turing TU104, RTX 2080 SUPER, `10de:1ed3` | Reference | x86-64 Linux 6.8. GMMUv2, discrete GDDR6, demand-paged BAR1. Linux and Windows 10 guests. |
+| Blackwell GB10, DGX Spark, `10de:2e12` | Supported | Arm64 Linux `7.0.0-1019-nvidia`. GMMUv3, coherent unified LPDDR5X and Arm SMMUv3. Linux guests. |
+| Ampere GA102, RTX 3090, `10de:2204` | Experimental | In-tree discrete-memory port. Physical validation needed. See also [Luke Hubbard's Rust implementation](https://github.com/luke/open-iov-rs). |
+| Blackwell GB202, RTX 5090, `10de:2b85` | Experimental | In-tree PCIe port with discrete GDDR7. A successful GB10 run does not validate GB202. |
+| Other boards, including Ada, Hopper and Grace systems | Targets | Require a board-specific boot path, memory and engine checks, and measured compatibility. |
 
-## 1. Support Ladder
+**Reference** is the primary regression platform. **Supported** means
+documented end-to-end operation on the named hardware. **Experimental** means
+implementation work exists but the full validation is outstanding. A
+**target** is a design goal. See the [community testing guide](../docs/06-portability/04-rtx-3090-5090-testing-guide.md)
+for the two discrete ports.
 
-| Level | Meaning |
-|---|---|
-| **Reference** | Continuously tested; regressions block merges and releases |
-| **Supported** | End-to-end validated on physical hardware with documented bring-up and regression checks |
-| **Community Fork** | Active community implementation outside `master` (credited & linked) |
-| **Experimental** | Partial bring-up or requires manual configuration |
-| **Target** | Architecture designed for it; bring-up ahead |
+## Which versions go together?
 
----
+The host talks to the physical GSP. A guest talks to a virtual GSP. Their
+version numbers can differ. These are observed combinations, not continuous
+version ranges. [Guest Drivers and Operating Systems](Guest-Drivers-and-Operating-Systems.md)
+records the workloads and separate Rust-driver experiments.
 
-## 2. Host Platforms
+| Host GPU and physical firmware | Guest | Observed guest driver builds |
+| --- | --- | --- |
+| TU104, `570.144` | Linux x86-64 | `570.144`, `620.85.02` |
+| TU104, `570.144` | Windows 10 x86-64 | `572.83`, `621.47` |
+| GB10, `580.178.04` | Linux Arm64 | `580.196.07`, `620.85.02` |
 
-| Platform | Status | Verified Stack & Capabilities (`v1.0.2`, 2026-12-13) |
-|---|---|---|
-| **`x86_64` + NVIDIA Turing (`TU104`: RTX 2080 / 2080 SUPER / 2080 Ti)** | **Reference** | Linux `6.8` (native `mdev.ko`), stock Linux `570.144` & **`620.85.02`**, stock Windows 10 WHQL `572.83` & **`621.47`**, unmodified Rust **`nvdriver`**, Host PMA GDDR6 VRAM (`300.6–318.3 GB/s`), P0 boost, Direct3D 11/12, OpenGL 4.6, Vulkan 1.4, DXVK-Native, 15/15 CUDA, PyTorch, vLLM CUDA Graphs, Looking Glass & 1080p60 zero-copy BAR1 display, multi-tenant VRAM quotas + zero-scrub + 2-VM isolation, `229 ms` clean host rebind |
-| **`aarch64` + NVIDIA Blackwell `GB10` (`GB20B` / DGX Spark, `10de:2e12`, SM `12.1`)** | **Supported** | Linux `7.0.0-1019-nvidia` (`kernel/mdev_compat.c`, MOK Secure Boot signed), SEC2 EMEM COT v2 + `580.178.04/gsp_ga10x.bin`, 0FB unified memory, 5-level 57-bit GMMU v3 + 2 MiB `PD0.big` + 512 MiB `PD0` snapshot cache + `SKED_REFLECTED` CUDA Graph work creation + ARM SMMUv3 up to 128 GiB, stock guest `580.196.07` (CUDA `13.0`) & **`620.85.02`** (CUDA `13.5`), OpenGL 4.6 + Vulkan 1.4 + PyTorch + 2× DGX Spark `DeepSeek-V4.1-Flash-1017` `TP=2` RoCE & `vhost-blk-uring` bare-metal parity, `11 ms` clean host rebind |
-| **`x86_64` + NVIDIA RTX 3090 (Ampere `GA102`)** | **Community Fork** | Rust community fork by Luke Hubbard ([`luke/open-iov-rs`](https://github.com/luke/open-iov-rs)), see [`Projects.md`](Projects.md) |
-| **`x86_64` + Ampere / Ada Lovelace consumer (in-tree `vgsp.ko`)** | **Target** | Profile + measured hardware bring-up; contributors welcome |
-| **`x86_64` + Hopper / datacenter** | **Target** | Profile + MIG-aware multi-tenant scheduling policy |
-| **`aarch64` + Grace-Hopper (`GH200`) / Grace-Blackwell (`GB200`/`GB300`)** | **Target** | Builds directly on verified GB10 `aarch64` / Linux 7.0 / 5-level GMMU v3 port |
+The [development host device](Host-Video-Output.md) is a separate test
+dimension. The TU104 host display demonstration used a Linux `620.73.04`
+driver on virtual PCIe `8000:00:00.0`. The GB10 host demonstration used
+`580.178.04` for compute. Neither is a requirement for the release guest path.
 
----
+## How many virtual GPUs will fit?
 
-## 3. Guest Operating Systems & Drivers
+Read the current `available_instances` and `description` under each
+`mdev_supported_types` directory before creating a device. Count the memory
+already assigned to other types. On the reference TU104, a 4 GiB guest and a
+2 GiB guest exhaust the 6 GiB admission budget. Six 1 GiB slots are an
+alternative layout, not six extra slots.
 
-> Full driver-by-driver matrix (stock NVIDIA `570`–`621.47` + open-source Rust `nvdriver` / `nvdriver-windows`) and same-host A/B benchmarks: **[Guest Drivers and Operating Systems](Guest-Drivers-and-Operating-Systems.md)**.
+The [profile definitions](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n506)
+and [budget calculation](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n115)
+also explain why a product's memory size, an address-space limit and available
+guest memory differ. The GB10 profile named `gb10-128g` is accounted as
+114688 MiB (112 GiB) in this release. A 128 GiB mirror capacity does not
+reserve 128 GiB of RAM for an application.
 
-| Guest OS | Status | Verified Capabilities (Pure `-vga none`, Zero Guest Patches) |
-|---|---|---|
-| **Linux `x86_64`** (Ubuntu 24.04, stock `570.144` & **`620.85.02`**, Rust **`nvdriver`**) | **Reference** | 15/15 CUDA `12.8`/`13.5`, PyTorch, vLLM CUDA Graphs, OpenGL 4.6 (`~244 FPS` DOOM), Vulkan 1.4 (`~89 FPS` DOOM), Half-Life 2 DXVK-Native (`93–114 FPS`), Rust `nvdriver` `296.45 GB/s` D2D / `8100.9 GFLOPS`, multi-tenant 2-VM concurrent isolation + zero-scrub (`leaked_words=0`), 0 faults |
-| **Windows 10 `x86_64`** (stock WHQL `572.83` & **`621.47`**, Rust **`nvdriver-windows`**, Looking Glass KVMFR) | **Supported** | Direct3D 11 & 12, OpenGL 4.6, Vulkan 1.4, CUDA `12.8`/`13.5`; Unigine Heaven 4.0 D3D11 (`60–77 FPS`) & OpenGL (`38+ FPS`); Crysis Remastered (Medium, `1280×800`) full Mission 1 gameplay with `0` graphical glitches and `0` faults ([`DirectX.md`](DirectX.md)); Rust `nvdriver-windows` clean WDDM/DXGI/D3D11/`cuInit` bring-up (`4096 MiB`, `48` SMs) |
-| **Linux `aarch64`** (Ubuntu 24.04, stock `580.196.07` & **`620.85.02`**, `virtio-iommu-pci`) | **Supported** | OpenGL 4.6 (`glmark2` 1,556 / 3,139 FPS peak), Vulkan 1.4 (`vkmark` 1,204 / 1,276 FPS peak), Geometry & Mesh Shaders, PyTorch SM 12.1 (`67.3 TFLOPS` FP8), CUDA `13.0`/`13.5` (`17.44 µs` kernel latency on `620.85.02`), 2-node DeepSeek-V4.1-Flash `TP=2` bare-metal parity |
+## What runs the VM?
 
----
+* **KVM and QEMU** are the reference stack. [libvirt](https://libvirt.org/formatdomain.html#host-device-assignment) exposes the same device through `hostdev type='mdev'`. See [Install and First Run](Install-and-First-Run.md).
+* **Linux integration** depends on the kernel configuration. The 6.8 reference uses native mdev; the tested 7.0 configuration uses the [compatibility implementation](../kernel/mdev_compat.c). The DKMS minimum kernel is 6.6, not a claim of validation for every newer kernel.
+* **Other VMMs** need a compatible PCIe device model, guest-memory lifetime and interrupt delivery. Cloud Hypervisor and crosvm need validation. Xen, Qubes and OpenXT remain targets. See [Porting vGSP](Porting-vGSP.md).
 
-## 4. Hypervisors & Transports
-
-| Hypervisor | Status | Transport & External Documentation |
-|---|---|---|
-| **KVM + QEMU** | **Reference** | [Linux VFIO](https://docs.kernel.org/driver-api/vfio.html) / [VFIO-mdev](https://docs.kernel.org/driver-api/vfio-mediated-device.html) (`mdev.ko` or `mdev_compat.c`) + `eventfd`/`irqfd` + optional `tools/vhost-blk-uring` ([QEMU Docs](https://www.qemu.org/docs/master/)) |
-| **libvirt** | **Supported** | Same VFIO `mdev` transport via `<hostdev mode='subsystem' type='mdev'>` |
-| **Xen** (incl. Argo / OpenXT) | **Target** | Xen device model + [Xen Grant Tables](https://wiki.xenproject.org/wiki/Grant_Table) + [Xen Event Channels](https://wiki.xenproject.org/wiki/Event_Channel_Internals) ([Xen Docs](https://xenbits.xen.org/docs/)) |
-| **Qubes OS / Qubes Air** | **Target** | Compartmentalized VMs; per-compartment GPU ([`High-Assurance-Platform-AI-and-Collaboration.md`](High-Assurance-Platform-AI-and-Collaboration.md)) |
-| **Cloud Hypervisor / crosvm** | **Experimental** | Standard Linux VFIO / `vhost-user` transport; validation welcome |
-
----
-
-## 5. Observed Driver & Firmware Anchors (Stability Labelling)
-
-> **Vendor-internal interfaces:** Unlike Linux VFIO/IOMMUFD/KVM UAPI, NVIDIA's
-> internal GSP-RM RPC layouts, class IDs, and GMMU entry encodings carry **no
-> vendor guarantee of forward or backward compatibility**. Every supported
-> combination is anchored to exact dated observations:
-
-| Anchor | Guest Driver (Observed) | Host GSP Firmware (Observed) | Observation Window |
-|---|---|---|---|
-| **Turing `TU104` (Linux)** | Stock NVIDIA **`570.144`** (CUDA `12.8`), **`620.85.02`** (CUDA `13.5`), Rust **`nvdriver`** | `nvidia/tu102/gsp/gsp-570.144.bin` | 2026-10 through 2026-12 |
-| **Turing `TU104` (Windows 10)** | Stock WHQL NVIDIA **`572.83`** (CUDA `12.8`), **`621.47`** (CUDA `13.5`), Rust **`nvdriver-windows`** | `nvidia/tu102/gsp/gsp-570.144.bin` | 2026-12 |
-| **Blackwell `GB10` (Linux)** | Stock NVIDIA **`580.196.07`** (CUDA `13.0`), **`620.85.02`** (CUDA `13.5`) | `nvidia/580.178.04/gsp_ga10x.bin` (`.fwsignature_gb20y`) + `gb20b_boot_bundle.bin` | 2026-12 |
-
-Currently, `vgsp.ko` selects Turing vs. Blackwell runtime behavior from PCI
-device ID (`nv_vgpu_find_parent_gpu()` / `is_gb10b`); wiring declarative YAML
-profiles under `config/` onto the live module load path is an active
-portability goal.
-
----
-
-## 6. Adding Support for a New GPU, Driver, or Hypervisor
-
-We actively welcome external contributors adding new GPUs and platforms! Start
-with:
-1. [`Developer-Onboarding.md`](Developer-Onboarding.md) and [`../CONTRIBUTING.md`](../CONTRIBUTING.md).
-2. [`../docs/06-portability/03-device-validation-and-porting-sequence.md`](../docs/06-portability/03-device-validation-and-porting-sequence.md): exact evidence bundle, ladder verification, and hardware safety checklist.
-3. [`Riscv-GSP-RM-Debugger.md`](Riscv-GSP-RM-Debugger.md): off-hardware firmware triage (`./risc-v-gsp-rm-debugger.sh triage`).
+The kernel uses [PCI identification and architecture predicates](https://git.vgpu.io/open-iov.git/tree/kernel/include/nvidia-vgpu-vfio.h?id=1.0.4#n44).
+Editing a configuration example does not add a device to the module.

@@ -1,6 +1,8 @@
 * navigation
 ** mainpage|mainpage-description
 ** Project Status|Project Status
+** Hardware and Software Matrix|Hardware compatibility
+** GPU Deployment Models|Deployment models
 ** Install and First Run|Install and First Run
 ** Documentation|Documentation
 ** Performance|Performance
@@ -16,7 +18,9 @@
 ** The vGSP Execution Plane (vEP)|The vGSP Execution Plane (vEP)
 ** The Host Module (vgsp.ko)|The Host Module (vgsp.ko)
 ** Introduction to GMMU|Introduction to GMMU
+** GMMUv2 and GMMUv3 Page Walks|GMMUv2 and GMMUv3 walks
 ** GMMU Multi-Tenant Protection|GMMU Multi-Tenant Protection
+** Porting vGSP|Porting vGSP
 ** Physical GPU Backend and Guest Wiring|Physical GPU Backend and Guest Wiring
 ** UVM in the Guest|UVM in the Guest
 ** The Guest Stack and CUDASW|The Guest Stack and CUDASW
@@ -33,9 +37,9 @@
 ** DirectX|DirectX
 ** Virtual Display|Virtual Display
 ** Looking Glass KVMFR|Looking Glass KVMFR
+** Experimental Host Acceleration|Experimental host device
 * Ecosystem & Project
 ** Projects|Projects
-** Hardware and Software Matrix|Hardware and Software Matrix
 ** Guest Drivers and Operating Systems|Guest Drivers and Operating Systems
 ** High Assurance Platform + AI and Collaboration|High Assurance Platform + AI and Collaboration
 ** LIME Is Mediated Emulation|LIME Is Mediated Emulation

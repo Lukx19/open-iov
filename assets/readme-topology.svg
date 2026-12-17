@@ -1,0 +1,495 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1200" height="1068" viewBox="0 0 1200 1068" role="img" aria-labelledby="title desc">
+  <title id="title">Open-IOV vGSP: Share the GPU. Keep your drivers.</title>
+  <desc id="desc">License-free, open-source vGPU that works on hardware you own: Type-1 GPU virtualization for NVIDIA hardware on x86-64 and Arm64 Linux hosts. The GMMU performs logical to physical translation through isolated per-context page tables coupled to the GPU's onboard control processor. First, vgsp.ko loads first, owns the GPU and boots its control processor. Second, virtual GPUs appear with isolated GMMU tables. Third, stock drivers bind and run CUDA and shaders natively. One hybrid workstation example shows Windows Direct3D and Linux CUDA in KVM guests alongside native Linux OpenGL.</desc>
+  <!-- Render in assets/: rsvg-convert -w 2400 readme-topology.svg -o readme-topology.png -->
+  <defs>
+    <style>
+      text { font-family: Inter, 'DejaVu Sans', sans-serif; fill: #1c1915; }
+      .kicker { font: 600 13px 'DejaVu Sans Mono', monospace; letter-spacing: 1.4px; fill: #6b6253; }
+      .pilltxt { font: 700 13.5px 'DejaVu Sans Mono', monospace; letter-spacing: 1.1px; fill: #1c1915; text-anchor: middle; }
+      .headline { font-family: 'Noto Serif', P052, Georgia, serif; font-size: 64px; font-weight: 700; letter-spacing: -1.8px; fill: #1c1915; }
+      .headline-red { fill: #b4211c; }
+      .deck { font-family: 'Noto Serif', P052, Georgia, serif; font-size: 22px; fill: #4a4338; }
+      .motto { font-family: 'Noto Serif', P052, Georgia, serif; font-size: 15.5px; font-style: italic; font-weight: 600; fill: #8a4a17; }
+      .num { font-family: 'Noto Serif', P052, Georgia, serif; font-size: 20px; font-weight: 700; text-anchor: middle; fill: #1c1915; }
+      .step { font-family: 'Noto Serif', P052, Georgia, serif; font-size: 21px; font-weight: 700; fill: #eaf1e4; letter-spacing: -.2px; }
+      .step-mono { font-family: 'DejaVu Sans Mono', monospace; font-size: 18.5px; font-weight: 700; fill: #fbe08a; }
+      .step-sub { font-size: 15.5px; fill: #b2c1b4; }
+      .eyebrow { font: 700 13.5px 'DejaVu Sans Mono', monospace; letter-spacing: 1.8px; fill: #9a5119; }
+      .sub-note { font-family: 'Noto Serif', P052, Georgia, serif; font-size: 17px; fill: #6b6253; text-anchor: end; }
+      .os { font-family: 'Noto Serif', P052, Georgia, serif; font-size: 21px; font-weight: 700; fill: #1c1915; }
+      .mode { font: 600 13px 'DejaVu Sans Mono', monospace; text-anchor: end; fill: #6b6253; letter-spacing: .7px; }
+      .api { font-family: 'Noto Serif', P052, Georgia, serif; font-size: 29px; font-weight: 700; fill: #fffbf1; letter-spacing: -.4px; }
+      .bind-top { font-size: 15.5px; font-weight: 500; fill: #4a4338; }
+      .module { font: 700 16.5px 'DejaVu Sans Mono', monospace; fill: #1c1915; }
+      .diag-head { font-family: 'Noto Serif', P052, Georgia, serif; font-size: 17.5px; font-weight: 700; fill: #1c1915; }
+      .diag-tag { font: 700 12.5px 'DejaVu Sans Mono', monospace; letter-spacing: 1.3px; fill: #b4211c; }
+      .diag-col { font: 600 10.5px 'DejaVu Sans Mono', monospace; letter-spacing: 1.1px; fill: #6b6253; text-anchor: middle; }
+      .diag-row { font-size: 13.5px; font-weight: 600; fill: #1c1915; }
+      .callout-lbl { font-size: 13.5px; font-weight: 700; fill: #1c1915; }
+    </style>
+
+    <!-- Warm archival paper palette from vgpu.io/blog/open-iov-vgsp/ -->
+    <linearGradient id="paper" x2=".12" y2="1">
+      <stop stop-color="#fffbf1"/><stop offset=".48" stop-color="#faf4e6"/><stop offset="1" stop-color="#f3ead6"/>
+    </linearGradient>
+    <radialGradient id="glowGold" cx=".78" cy=".28" r=".48">
+      <stop stop-color="#f0a541" stop-opacity=".18"/><stop offset=".55" stop-color="#f8c567" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#f0a541" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowSky" cx=".04" cy=".04" r=".36">
+      <stop stop-color="#8cd7fb" stop-opacity=".20"/><stop offset=".6" stop-color="#cfecfc" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#cfecfc" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="goldCoin" x2="1" y2="1">
+      <stop stop-color="#fbe08a"/><stop offset=".55" stop-color="#ebae2b"/><stop offset="1" stop-color="#f7ce62"/>
+    </linearGradient>
+    <linearGradient id="pine" x2=".9" y2="1">
+      <stop stop-color="#17221b"/><stop offset=".52" stop-color="#131b16"/><stop offset="1" stop-color="#1b261f"/>
+    </linearGradient>
+    <radialGradient id="pineGlow" cx=".92" cy=".1" r=".65">
+      <stop stop-color="#8ae048" stop-opacity=".12"/><stop offset="1" stop-color="#8ae048" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gpuShadow">
+      <stop stop-color="#4a2d0c" stop-opacity=".22"/><stop offset=".65" stop-color="#4a2d0c" stop-opacity=".07"/>
+      <stop offset="1" stop-color="#4a2d0c" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="airmail" width="56" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(-55)">
+      <rect width="14" height="60" fill="#b4211c"/>
+      <rect x="14" width="14" height="60" fill="#fffbf1"/>
+      <rect x="28" width="14" height="60" fill="#0b5cad"/>
+      <rect x="42" width="14" height="60" fill="#fffbf1"/>
+    </pattern>
+    <clipPath id="canvas"><rect width="1200" height="1068" rx="22"/></clipPath>
+    <filter id="glow" x="-30%" width="160%" y="-60%" height="220%"><feGaussianBlur stdDeviation="4"/></filter>
+    <filter id="softShadow" x="-8%" y="-10%" width="120%" height="135%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#4a2d0c" flood-opacity=".10"/>
+    </filter>
+
+    <!-- Model-neutral GPU illustration with clean geometric onboard silicon die -->
+    <linearGradient id="metal" x1="0" y1="0" x2=".85" y2="1">
+      <stop stop-color="#ebe4d5"/><stop offset=".16" stop-color="#a8a090"/><stop offset=".35" stop-color="#3c3a35"/>
+      <stop offset=".54" stop-color="#c3baaa"/><stop offset=".72" stop-color="#5d5950"/><stop offset=".88" stop-color="#222520"/>
+      <stop offset="1" stop-color="#b8b0a0"/>
+    </linearGradient>
+    <linearGradient id="carbon" x2=".42" y2="1">
+      <stop stop-color="#343a35"/><stop offset=".36" stop-color="#1d241f"/><stop offset=".74" stop-color="#101512"/>
+      <stop offset="1" stop-color="#252c26"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".48" y2="1">
+      <stop stop-color="#f3ead6"/><stop offset=".28" stop-color="#7c7669"/><stop offset=".52" stop-color="#202521"/>
+      <stop offset=".84" stop-color="#5c594f"/><stop offset="1" stop-color="#d5ccb9"/>
+    </linearGradient>
+    <linearGradient id="foil" x2=".5" y2="1">
+      <stop stop-color="#7c827b"/><stop offset=".34" stop-color="#323934"/><stop offset=".88" stop-color="#111713"/>
+      <stop offset="1" stop-color="#485049"/>
+    </linearGradient>
+    <linearGradient id="gold" x2="0" y2="1">
+      <stop stop-color="#7a4c15"/><stop offset=".48" stop-color="#e9a823"/><stop offset="1" stop-color="#fbe08a"/>
+    </linearGradient>
+    <linearGradient id="ledStrip">
+      <stop stop-color="#5ba522"/><stop offset=".45" stop-color="#8ae048"/><stop offset=".85" stop-color="#d7f29d"/>
+      <stop offset="1" stop-color="#5ba522"/>
+    </linearGradient>
+    <pattern id="sink" width="5" height="9" patternUnits="userSpaceOnUse">
+      <rect width="5" height="9" fill="#0d120f"/><path d="M1 0v9" stroke="#363d37" stroke-width="2"/>
+      <path d="M2 0v9" stroke="#d5ccb9" stroke-opacity=".42"/>
+    </pattern>
+    <pattern id="contacts" width="5" height="15" patternUnits="userSpaceOnUse" y="247">
+      <rect width="3.8" height="15" fill="url(#gold)"/>
+    </pattern>
+    <radialGradient id="cup" cx=".35" cy=".33" r=".65">
+      <stop stop-color="#6b6e67"/><stop offset=".6" stop-color="#2c332d"/><stop offset="1" stop-color="#111713"/>
+    </radialGradient>
+    <g id="blade">
+      <path d="M-10-22Q-41-42 -24-78Q-8-90 11-84Q-18-56 2-24Z" fill="url(#foil)"/>
+      <path d="M-10-22Q-40-42 -24-78Q-7-90 11-84Q-6-85 -22-76Q-36-46 -10-22Z" fill="#c7c0b0" opacity=".52"/>
+      <path d="M11-84Q-18-56 2-24L-4-23Q-23-55 11-84Z" fill="#0b0f0c"/>
+    </g>
+    <g id="blades">
+      <use xlink:href="#blade"/><use xlink:href="#blade" transform="rotate(30)"/><use xlink:href="#blade" transform="rotate(60)"/>
+    </g>
+    <g id="fan">
+      <circle r="97" fill="#0c110e" stroke="url(#rim)" stroke-width="3"/>
+      <circle r="93" fill="url(#sink)" stroke="#070a08" stroke-width="5"/>
+      <circle r="92" fill="#080c09" opacity=".64"/>
+      <circle r="89" fill="none" stroke="#9ea69c" stroke-opacity=".42" stroke-width="1.5"/>
+      <use xlink:href="#blades"/><use xlink:href="#blades" transform="rotate(90)"/>
+      <use xlink:href="#blades" transform="rotate(180)"/><use xlink:href="#blades" transform="rotate(270)"/>
+      <circle r="28" fill="#0d130f"/><circle r="25" fill="url(#cup)" stroke="url(#metal)" stroke-width="2.4"/>
+      <circle r="20" fill="none" stroke="#7c776b" stroke-width=".9"/><circle r="16" fill="none" stroke="#0c120e"/>
+      <path d="M-11 6l8-13h5l-8 13zm8 0L5-7h5L2 6Z" fill="#dfd7c6"/>
+    </g>
+    <g id="bolt">
+      <circle r="5" fill="#181e1a" stroke="#989184"/><path d="M-2-2l4 4m0-4-4 4" stroke="#d5ccb9" stroke-width="1.2"/>
+    </g>
+    <g id="gpu">
+      <path fill="#101512" stroke="#7b7466" d="M-8 31H486v192l-14 19H-8Z"/>
+      <path d="M-9 206l10 30h469l22-29V176Z" fill="url(#sink)"/>
+      <path d="M-6 235h477l7-8 1 10-9 8H-7Z" fill="#1b221d" stroke="#575349"/>
+      <path d="M15 245h33v17h33v-11h7v11h187v-17h18v-5H15Z" fill="#2b3029"/>
+      <path d="M48 247h33v15H48zm40 0h187v15H88z" fill="url(#contacts)"/>
+      <path d="M48 262h33m7 0h187" stroke="#fbe08a" stroke-width="1.5"/>
+      <path d="M-22-9H9V222l-9 22H-21v-8l7-4V6h-8Z" fill="url(#metal)" stroke="#8b8476"/>
+      <path d="M-16 12h12v200h-12Z" fill="#121814" stroke="#a8a090"/>
+      <path d="M-10 18v70m0 11v80" stroke="#968f82" stroke-width="8" stroke-dasharray="2.5 4"/>
+      <path d="M-28 4h32v6h-32Z" fill="#f3ead6"/>
+      <path d="M0 184h498v22l-10 22-34 6H272l-18-6H35l-35-8Z" fill="url(#carbon)" stroke="#756e61" stroke-width="1.6"/>
+      <path d="M5 210h181l-8 10H40zm323-2h158l-4 10-29 6H306Z" fill="#0d130f"/>
+      <path d="M20 215h166l-9 10H52L20 220Z" fill="#233126"/>
+      <path d="M4 211H181l-8 8H41Z" fill="url(#ledStrip)"/>
+      <path d="M320 217h138l30-7-5 9-23 6H307Z" fill="url(#ledStrip)"/>
+      <path d="M18 216h163m143 5h139" stroke="url(#ledStrip)" stroke-width="8" opacity=".6" filter="url(#glow)"/>
+      <text x="247" y="225" text-anchor="middle" font-size="15.5" font-weight="700" letter-spacing="2.8" style="fill:#eaf1e4">GPU</text>
+      <path d="M0 17L16 0h144l19 5h142l17-5h144l16 16v175l-18 17H325l-15-6H191l-17 6H16L0 192Z" fill="url(#metal)" stroke="url(#rim)" stroke-width="2.5"/>
+      <path d="M5 20L20 5h135l26 8h135l25-8h137l15 15v168l-15 15H328l-17-7H185l-17 7H19L5 188Z" fill="url(#carbon)"/>
+      <path d="M4 23L21 5h135l23 7h137l23-7h138l16 18" fill="none" stroke="#f5eedf" stroke-width="1.5"/>
+      <path d="M175 16H325L268 104l57 84H175l56-84Z" fill="url(#sink)" stroke="#0d130f" stroke-width="5"/>
+      <path d="M171 10l29 2 49 70 49-70 30-2-63 93 64 92h-30l-50-69-48 69h-31l63-92Z" fill="url(#metal)"/>
+      <path d="M180 11h13l56 80 56-80h14l-64 93 64 91h-14l-56-80-56 80h-13l63-91Z" fill="#181f1b"/>
+      <path d="M189 15l60 86 59-86m1 176-60-85-60 85" stroke="#e9a823" stroke-opacity=".75" stroke-width="1.8" fill="none"/>
+
+      <!-- Clean architectural silicon processor die -->
+      <g transform="translate(249 104)">
+        <g stroke="#e9a823" stroke-width="2.2" stroke-linecap="round">
+          <path d="M-24-34v-8m8 8v-8m8 8v-8m8 8v-8m8 8v-8m8 8v-8m8 8v-8"/>
+          <path d="M-24 34v8m8-8v8m8-8v8m8-8v8m8-8v8m8-8v8m8-8v8"/>
+          <path d="M-34-18h-7m7 9h-7m7 9h-7m7 9h-7m7 9h-7"/>
+          <path d="M34-18h7m-7 9h7m-7 9h7m-7 9h7m-7 9h7"/>
+        </g>
+        <rect x="-34" y="-34" width="68" height="68" rx="9" fill="#141e17" stroke="url(#goldCoin)" stroke-width="2.6"/>
+        <rect x="-25" y="-25" width="50" height="50" rx="5" fill="#1e3124" stroke="#8ae048" stroke-opacity=".65" stroke-width="1.4"/>
+        <rect x="-15" y="-15" width="13" height="13" rx="2" fill="#e9a823" opacity=".88"/>
+        <rect x="2" y="-15" width="13" height="13" rx="2" fill="#8ae048" opacity=".85"/>
+        <rect x="-15" y="2" width="13" height="13" rx="2" fill="#ce4b3c" opacity=".88"/>
+        <rect x="2" y="2" width="13" height="13" rx="2" fill="#d5ccb9" opacity=".65"/>
+      </g>
+
+      <use xlink:href="#fan" x="111" y="104"/><use xlink:href="#fan" x="387" y="104"/>
+      <use xlink:href="#bolt" x="22" y="20"/><use xlink:href="#bolt" x="22" y="186"/>
+      <use xlink:href="#bolt" x="476" y="20"/><use xlink:href="#bolt" x="476" y="186"/>
+      <path d="M9 196l11 10h142M345 2h132l15 12" fill="none" stroke="#f5eedf" stroke-width="2.2"/>
+    </g>
+
+    <!-- Warm editorial card surfaces and viewports -->
+    <linearGradient id="fade" x2="0" y2="1">
+      <stop stop-color="#0d130f" stop-opacity="0"/><stop offset="1" stop-color="#0c120e" stop-opacity=".92"/>
+    </linearGradient>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#4e3d6d"/><stop offset=".25" stop-color="#c4514e"/><stop offset=".46" stop-color="#f09a4b"/>
+      <stop offset=".64" stop-color="#fbe09c"/>
+    </linearGradient>
+    <radialGradient id="sunset">
+      <stop stop-color="#fff5ba"/><stop offset=".48" stop-color="#f8c567" stop-opacity=".72"/>
+      <stop offset="1" stop-color="#d9822b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="water" x2="0" y2="1">
+      <stop stop-color="#f2a769"/><stop offset=".28" stop-color="#c8655c"/><stop offset=".85" stop-color="#46314c"/>
+    </linearGradient>
+    <linearGradient id="rock" x2=".1" y2="1">
+      <stop stop-color="#964246"/><stop offset="1" stop-color="#3f2c47"/>
+    </linearGradient>
+    <path id="fir" d="M0-50l-5 16 3-2-6 12 4-2-7 11 4-1-7 11 12-2v7h4v-7l12 2-6-10 3 1-8-13 5 4-6-14 3 2Z"/>
+    <g id="pines">
+      <use xlink:href="#fir" transform="translate(0 0) scale(.84)"/><use xlink:href="#fir" transform="translate(8 4) scale(.53)"/>
+      <use xlink:href="#fir" transform="translate(16 4) scale(1.1)"/><use xlink:href="#fir" transform="translate(26 7) scale(.73)"/>
+      <use xlink:href="#fir" transform="translate(35 8) scale(.48)"/><use xlink:href="#fir" transform="translate(43 11) scale(.87)"/>
+      <use xlink:href="#fir" transform="translate(53 13) scale(.63)"/><use xlink:href="#fir" transform="translate(64 17) scale(.46)"/>
+    </g>
+    <g id="valley">
+      <rect width="352" height="198" fill="url(#sky)"/>
+      <circle cx="219" cy="72" r="119" fill="url(#sunset)"/><circle cx="219" cy="72" r="31" fill="#fff7cc"/>
+      <path d="M0 21h71l25 5-48-1-7 2H0zm81 14h54l9 2H99zm215-14h56v4h-89zm-46 26h84l-33 4h-85zm-102 9h61l-29 2h-60z" fill="#fde0b8" opacity=".46"/>
+      <path d="M0 95l68-39 63 24 32-20 36 25 18-8 11 5 52-34 72 31v42H0Z" fill="#cc6b5c"/>
+      <path d="M0 88l41-38 14 6 37-31 15 17 17 4 43 39 7-4 39 32H0zm211 26 56-52 10 5 39-38 36 22v63Z" fill="url(#rock)"/>
+      <path d="M55 56l37-31 15 17 17 4 43 39-37-22-1 7-19-17-8 5-11-19-8 1-22 33 4-17zm212 6 10 5 39-38-14 22 4 3-30 23 3-7-32 24z" fill="#f8c582"/>
+      <path d="M0 46l47 25 21-8 28 24 45-18 67 44H0zm226 64 64-30 27-4 35-41v79H213Z" fill="#3f2d47"/>
+      <path fill="#2d2237" d="M0 71l91 20 27-4 73 25h-191zm230 41 72-23 50-8v33z"/>
+      <path fill="url(#water)" d="M0 111h352v87H0z"/>
+      <path fill="#fbd88b" d="M188 111h60l-32 3 26 4-50 1 29-2zm11 11h45l-40 3h30l-5 2h-29l21-3zm-8 10h62l-23 2zm17 6h28l-9 2zm-12 8h44l-31 2z"/>
+      <path fill="#22192c" d="M0 89l67 7 28 11 59 4-64 6 31 4-121 26zm352-10-60 21-27 11 38 2-26 7 75 5z"/>
+      <g fill="#191624">
+        <use xlink:href="#pines" transform="translate(0 115) scale(1.26)"/>
+        <use xlink:href="#pines" transform="translate(66 122) scale(.55)"/>
+        <use xlink:href="#pines" transform="translate(355 106) scale(-1.1 1.22)"/>
+        <path d="M0 104l95 22 57 25 83-7 117-45v99H0Z"/>
+      </g>
+      <g fill="#111017">
+        <use xlink:href="#pines" transform="translate(365 148) scale(-1.8 1.86)"/>
+        <use xlink:href="#pines" transform="translate(-21 153) scale(2.1)"/>
+        <path d="M0 118l195 52 157-38v66H0Z"/>
+      </g>
+      <path d="M154 34q6-1 9 3 2-6 7-7m-31 12q5-1 7 2 1-4 5-5m24-16 6 2 5-5" fill="none" stroke="#4f2726" stroke-width="1.7"/>
+    </g>
+
+    <!-- Deep pine-night CUDA oscilloscope wave field -->
+    <radialGradient id="pineField" r=".78" cy=".25">
+      <stop stop-color="#223b29"/><stop offset=".48" stop-color="#15241a"/><stop offset="1" stop-color="#0c130e"/>
+    </radialGradient>
+    <pattern id="pineDots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle r="1.1" cx="4" cy="4" fill="#eaf1e4" opacity=".14"/>
+    </pattern>
+    <linearGradient id="warmWave" x1=".06" x2=".94" y2=".3">
+      <stop stop-color="#e9a823"/><stop offset=".35" stop-color="#fbe08a"/><stop offset=".68" stop-color="#8ae048"/>
+      <stop offset="1" stop-color="#5ba522"/>
+    </linearGradient>
+    <path id="thread" d="M-62 82C-5 87 10 8 74 26S161 180 230 79S295 34 424 104"/>
+    <g id="weave">
+      <use xlink:href="#thread"/><use xlink:href="#thread" transform="matrix(1 -.005 .012 1 -2.3 3.4)"/>
+      <use xlink:href="#thread" transform="matrix(1 -.01 .024 1 -4.6 6.8)"/>
+      <use xlink:href="#thread" transform="matrix(1 -.015 .036 1 -6.9 10.2)"/>
+      <use xlink:href="#thread" transform="matrix(1 -.02 .048 1 -9.2 13.6)"/>
+      <use xlink:href="#thread" transform="matrix(1 -.025 .06 1 -11.5 17)"/>
+    </g>
+    <g id="silk" fill="none" stroke="url(#warmWave)" stroke-width="1.5">
+      <use xlink:href="#weave" opacity=".72"/><use xlink:href="#weave" transform="matrix(1 -.03 .072 1 -13.8 20.4)"/>
+      <use xlink:href="#weave" transform="matrix(1 -.06 .144 1 -27.6 40.8)"/>
+      <use xlink:href="#weave" transform="matrix(1 -.09 .216 1 -41.4 61.2)" opacity=".8"/>
+      <use xlink:href="#weave" transform="matrix(1 -.12 .288 1 -55.2 81.6)" opacity=".58"/>
+      <use xlink:href="#weave" transform="matrix(1 -.15 .36 1 -69 102)" opacity=".32"/>
+    </g>
+
+    <clipPath id="view"><rect width="352" height="198"/></clipPath>
+    <g id="card">
+      <rect y="5" width="352" height="320" rx="15" fill="#4a2d0c" opacity=".09"/>
+      <rect width="352" height="320" rx="14" fill="#fffbf1" stroke="#d5ccb9" stroke-width="1.4"/>
+      <path d="M1 246h350v59q0 14-14 14H15q-14 0-14-14Z" fill="#f3ead6"/>
+      <path d="M1 246h350" stroke="#e4dbc8" stroke-width="1.2"/>
+    </g>
+    <g id="kvm">
+      <path d="M276 26h-4v-9h14v4m-9 0h14v10h-14Z" fill="none" stroke="#6b6253" stroke-width="1.7" stroke-linejoin="round"/>
+      <text class="mode" x="336" y="30">KVM</text>
+    </g>
+    <g id="foot">
+      <rect y="160" width="352" height="86" fill="url(#fade)"/>
+      <path d="M24 268v30" stroke="currentColor" stroke-width="2.1"/><circle cx="24" cy="268" r="4" fill="currentColor"/>
+      <path d="M18.5 292l5.5 6.5 5.5-6.5" stroke="currentColor" stroke-width="2.1" fill="none" stroke-linecap="round"/>
+    </g>
+    <g id="stepArrow" stroke="#9eb2a1" stroke-width="2.1" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M0 0h24m-7-7 7 7-7 7"/>
+    </g>
+  </defs>
+
+  <g clip-path="url(#canvas)">
+    <!-- Warm archival paper backdrop + delicate airmail top edge -->
+    <rect width="1200" height="1068" fill="url(#paper)"/>
+    <rect width="1200" height="460" fill="url(#glowGold)"/>
+    <rect width="1200" height="420" fill="url(#glowSky)"/>
+    <rect width="1200" height="6" fill="url(#airmail)"/>
+
+    <!-- Subtle concentric contour rings behind the GPU -->
+    <g fill="none" stroke="#9a5119" stroke-opacity=".10" stroke-width="1.1">
+      <ellipse cx="932" cy="306" rx="174" ry="120" transform="rotate(-11 932 306)"/>
+      <ellipse cx="932" cy="306" rx="234" ry="162" transform="rotate(-11 932 306)"/>
+      <ellipse cx="932" cy="306" rx="296" ry="204" transform="rotate(-11 932 306)"/>
+      <ellipse cx="932" cy="306" rx="358" ry="248" transform="rotate(-11 932 306)"/>
+    </g>
+
+    <!-- Model-neutral GPU floating over warm archival paper -->
+    <g transform="matrix(.65 -.142 .122 .555 760 270)">
+      <ellipse cx="255" cy="250" rx="286" ry="92" fill="url(#gpuShadow)"/>
+      <use xlink:href="#gpu"/>
+    </g>
+
+    <!-- Architectural connector: GMMU plate <-> Control Processor die (die top maps to x=930.4, y=273.5) -->
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M930 186v79" stroke="#fffbf1" stroke-width="5.5"/>
+      <path d="M930 186v79" stroke="#9a5119" stroke-width="2.1"/>
+      <path d="M925 193l5-6 5 6M925 258l5 6 5-6" stroke="#9a5119" stroke-width="2.1"/>
+    </g>
+    <!-- Crisp horizontal Control Processor callout pill with clean elbow leader -->
+    <g filter="url(#softShadow)">
+      <path d="M818 234h62l22 36" fill="none" stroke="#9a5119" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2.5 3"/>
+      <circle cx="902" cy="270" r="3" fill="#9a5119"/>
+      <g transform="translate(654 220)">
+        <rect width="164" height="28" rx="14" fill="#fffbf1" stroke="#d5ccb9" stroke-width="1.3"/>
+        <circle cx="16" cy="14" r="4" fill="#2a6a2d"/>
+        <text class="callout-lbl" x="28" y="18.5">Control processor</text>
+      </g>
+    </g>
+
+    <!-- Gallery-grade archival-paper GMMU Logical-to-Physical Translation plate (right-aligned to x=1152) -->
+    <g transform="translate(632 28)" filter="url(#softShadow)">
+      <rect width="520" height="156" rx="14" fill="#fffbf1" stroke="#d5ccb9" stroke-width="1.5"/>
+      <!-- Top header strip -->
+      <path d="M1 14q0-13 13-13h492q13 0 13 13v24H1Z" fill="#f3ead6"/>
+      <path d="M1 38h518" stroke="#e4dbc8" stroke-width="1.2"/>
+      <text class="diag-tag" x="18" y="24">GMMU</text>
+      <path d="M68 13v14" stroke="#d5ccb9" stroke-width="1.3"/>
+      <text class="diag-head" x="80" y="25">Logical to physical translation</text>
+      <rect x="424" y="9" width="78" height="20" rx="10" fill="#e6f2df" stroke="#a6c793" stroke-width="1"/>
+      <text x="463" y="22.5" text-anchor="middle" style="font:700 10.5px 'DejaVu Sans Mono',monospace;fill:#1f5823;letter-spacing:.7px">ISOLATED</text>
+
+      <!-- Column headings -->
+      <text class="diag-col" x="52" y="57">LOGICAL</text>
+      <text class="diag-col" x="264" y="57">PAGE TABLES</text>
+      <text class="diag-col" x="460" y="57">PHYSICAL</text>
+
+      <!-- Row 1: VM A (crimson) -->
+      <g transform="translate(0 66)">
+        <circle cx="24" cy="11" r="4.5" fill="#b4211c"/>
+        <text class="diag-row" x="37" y="15.5">VM A</text>
+        <path d="M100 11h44m-6-4.5 6 4.5-6 4.5" fill="none" stroke="#b4211c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="154" y="0" width="220" height="22" rx="5.5" fill="#fdf2f0" stroke="#e2b4af" stroke-width="1.1"/>
+        <path d="M209 0v22M264 0v22M319 0v22" stroke="#e2b4af" stroke-width="1"/>
+        <rect x="158" y="3.5" width="47" height="15" rx="3" fill="#b4211c"/>
+        <text x="181.5" y="14.5" text-anchor="middle" style="font:700 10px 'DejaVu Sans Mono',monospace;fill:#fffbf1">PT A</text>
+        <text x="236.5" y="15" text-anchor="middle" style="font:600 10.5px 'DejaVu Sans Mono',monospace;fill:#4a4338">PD</text>
+        <text x="291.5" y="15" text-anchor="middle" style="font:600 10.5px 'DejaVu Sans Mono',monospace;fill:#4a4338">PTE</text>
+        <text x="346.5" y="15" text-anchor="middle" style="font:700 10.5px 'DejaVu Sans Mono',monospace;fill:#b4211c">PA</text>
+        <path d="M382 11h44m-6-4.5 6 4.5-6 4.5" fill="none" stroke="#b4211c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        <text class="diag-row" x="436" y="15.5">Slice A</text>
+      </g>
+
+      <!-- Row 2: VM B (forest green) -->
+      <g transform="translate(0 94)">
+        <circle cx="24" cy="11" r="4.5" fill="#2a6a2d"/>
+        <text class="diag-row" x="37" y="15.5">VM B</text>
+        <path d="M100 11h44m-6-4.5 6 4.5-6 4.5" fill="none" stroke="#2a6a2d" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="154" y="0" width="220" height="22" rx="5.5" fill="#eef6e6" stroke="#b0ce98" stroke-width="1.1"/>
+        <path d="M209 0v22M264 0v22M319 0v22" stroke="#b0ce98" stroke-width="1"/>
+        <rect x="158" y="3.5" width="47" height="15" rx="3" fill="#2a6a2d"/>
+        <text x="181.5" y="14.5" text-anchor="middle" style="font:700 10px 'DejaVu Sans Mono',monospace;fill:#fffbf1">PT B</text>
+        <text x="236.5" y="15" text-anchor="middle" style="font:600 10.5px 'DejaVu Sans Mono',monospace;fill:#4a4338">PD</text>
+        <text x="291.5" y="15" text-anchor="middle" style="font:600 10.5px 'DejaVu Sans Mono',monospace;fill:#4a4338">PTE</text>
+        <text x="346.5" y="15" text-anchor="middle" style="font:700 10.5px 'DejaVu Sans Mono',monospace;fill:#2a6a2d">PA</text>
+        <path d="M382 11h44m-6-4.5 6 4.5-6 4.5" fill="none" stroke="#2a6a2d" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        <text class="diag-row" x="436" y="15.5">Slice B</text>
+      </g>
+
+      <!-- Row 3: Host (warm amber) -->
+      <g transform="translate(0 122)">
+        <circle cx="24" cy="11" r="4.5" fill="#9a5119"/>
+        <text class="diag-row" x="37" y="15.5">Host</text>
+        <path d="M100 11h44m-6-4.5 6 4.5-6 4.5" fill="none" stroke="#9a5119" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="154" y="0" width="220" height="22" rx="5.5" fill="#fbf0d9" stroke="#dfc18a" stroke-width="1.1"/>
+        <path d="M209 0v22M264 0v22M319 0v22" stroke="#dfc18a" stroke-width="1"/>
+        <rect x="158" y="3.5" width="47" height="15" rx="3" fill="#9a5119"/>
+        <text x="181.5" y="14.5" text-anchor="middle" style="font:700 10px 'DejaVu Sans Mono',monospace;fill:#fffbf1">PT C</text>
+        <text x="236.5" y="15" text-anchor="middle" style="font:600 10.5px 'DejaVu Sans Mono',monospace;fill:#4a4338">PD</text>
+        <text x="291.5" y="15" text-anchor="middle" style="font:600 10.5px 'DejaVu Sans Mono',monospace;fill:#4a4338">PTE</text>
+        <text x="346.5" y="15" text-anchor="middle" style="font:700 10.5px 'DejaVu Sans Mono',monospace;fill:#9a5119">PA</text>
+        <path d="M382 11h44m-6-4.5 6 4.5-6 4.5" fill="none" stroke="#9a5119" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        <text class="diag-row" x="436" y="15.5">Slice C</text>
+      </g>
+    </g>
+
+    <!-- Clean top-left brand lockup: real unmodified Open-IOV logo + gold vGSP pill + kicker -->
+    <image x="44" y="28" width="104" height="84" xlink:href="open-iov-logo.png"/>
+    <path d="M164 42v56" stroke="#d5ccb9" stroke-width="1.6"/>
+    <rect x="182" y="56" width="68" height="28" rx="14" fill="url(#goldCoin)" stroke="#c58c1b" stroke-width=".8"/>
+    <text class="pilltxt" x="216" y="75">vGSP</text>
+    <text class="kicker" x="264" y="75">GMMU HYPERVISOR · x86-64 &amp; ARM64</text>
+
+    <!-- Commanding editorial serif headline, clean deck, and grounded design principle -->
+    <text class="headline" x="48" y="196">Share the GPU.</text>
+    <text class="headline headline-red" x="48" y="262">Keep your drivers.</text>
+    <text class="deck" x="50" y="312">Type-1 GPU virtualization for NVIDIA hardware</text>
+    <text class="deck" x="50" y="342">on x86-64 and Arm64 Linux hosts.</text>
+    <path d="M50 368h74" stroke="#d9971a" stroke-width="2" stroke-linecap="round"/>
+    <text class="motto" x="50" y="396">Emulate the interface. Pass through the work. <tspan fill="#b4211c">Never patch anyone.</tspan></text>
+
+    <!-- Sleek single-row deep pine-night load-order band (aligned cleanly to x=48..1152 grid) -->
+    <g transform="translate(48 446)">
+      <rect width="1104" height="106" rx="16" fill="url(#pine)"/>
+      <rect width="1104" height="106" rx="16" fill="url(#pineGlow)"/>
+      <rect x=".75" y=".75" width="1102.5" height="104.5" rx="15.25" fill="none" stroke="#eaf1e4" stroke-opacity=".14" stroke-width="1.5"/>
+
+      <!-- Step 1 -->
+      <circle cx="48" cy="53" r="19.5" fill="url(#goldCoin)"/>
+      <text class="num" x="48" y="60">1</text>
+      <text class="step" x="82" y="46"><tspan class="step-mono">vgsp.ko</tspan> loads first</text>
+      <text class="step-sub" x="82" y="73">Loads ahead of <tspan style="font:600 14.5px 'DejaVu Sans Mono',monospace;fill:#eaf1e4">nvidia.ko</tspan> on host</text>
+
+      <use xlink:href="#stepArrow" x="372" y="53"/>
+
+      <!-- Step 2 -->
+      <circle cx="436" cy="53" r="19.5" fill="url(#goldCoin)"/>
+      <text class="num" x="436" y="60">2</text>
+      <text class="step" x="470" y="46">Virtual GPUs appear</text>
+      <text class="step-sub" x="470" y="73">Each gets isolated GMMU tables</text>
+
+      <use xlink:href="#stepArrow" x="738" y="53"/>
+
+      <!-- Step 3 -->
+      <circle cx="802" cy="53" r="19.5" fill="url(#goldCoin)"/>
+      <text class="num" x="802" y="60">3</text>
+      <text class="step" x="836" y="46">Stock drivers bind</text>
+      <text class="step-sub" x="836" y="73">CUDA and shaders run natively</text>
+    </g>
+
+    <!-- Routing fork from vGSP down to three concurrent example clients -->
+    <g fill="none" stroke-width="2.2" stroke-linejoin="round">
+      <path d="M600 552v86" stroke="#2a6a2d"/>
+      <path d="M600 586l-34 30H238l-14 14v8" stroke="#b4211c"/>
+      <path d="M600 586l34 30h328l14 14v8" stroke="#9a5119"/>
+      <circle cx="600" cy="586" r="6" fill="#fffbf1" stroke="#1c1915" stroke-width="2"/>
+    </g>
+
+    <text class="eyebrow" x="48" y="598">HYBRID WORKSTATION EXAMPLE</text>
+    <text class="sub-note" x="1152" y="598">Three isolated contexts sharing one physical GPU</text>
+
+    <!-- Card 1: Windows VM (KVM · Direct3D) -->
+    <g transform="translate(48 638)">
+      <use xlink:href="#card"/>
+      <path fill="#1f7fbf" d="M18 15l10-1v9H18zm12-1 12-2v11H30zM18 25h10v9l-10-1zm12 0h12v11l-12-2z"/>
+      <text class="os" x="54" y="32">Windows VM</text><use xlink:href="#kvm"/>
+      <g transform="translate(0 48)" clip-path="url(#view)"><use xlink:href="#valley"/></g>
+      <use xlink:href="#foot" color="#b4211c"/>
+      <text class="api" x="19" y="224">Direct3D</text>
+      <text class="bind-top" x="44" y="275">VFIO mdev · 4 GiB</text>
+      <text class="module" x="44" y="302">nvlddmkm.sys</text>
+    </g>
+
+    <!-- Card 2: Linux VM (KVM · CUDA) -->
+    <g transform="translate(424 638)">
+      <use xlink:href="#card"/>
+      <rect x="17" y="13" width="27" height="23" rx="5" fill="#131b16" stroke="#387527" stroke-width="1.6"/>
+      <path d="M23 20l5 5-5 5m9-1h6" fill="none" stroke="#8ae048" stroke-width="2.4"/>
+      <text class="os" x="55" y="32">Linux VM</text><use xlink:href="#kvm"/>
+      <g transform="translate(0 48)" clip-path="url(#view)">
+        <rect width="352" height="198" fill="url(#pineField)"/>
+        <rect width="352" height="198" fill="url(#pineDots)"/>
+        <use xlink:href="#silk" filter="url(#glow)"/><use xlink:href="#silk"/>
+        <use xlink:href="#silk" transform="translate(0 204) scale(1 -.85)" stroke-dasharray="1 4" opacity=".48"/>
+      </g>
+      <use xlink:href="#foot" color="#2a6a2d"/>
+      <text class="api" x="19" y="224">CUDA</text>
+      <text class="bind-top" x="44" y="275">VFIO mdev · 2 GiB</text>
+      <text class="module" x="44" y="302">nvidia.ko + nvidia-uvm</text>
+    </g>
+
+    <!-- Card 3: Linux host (Bare metal · OpenGL, real frame) -->
+    <g transform="translate(800 638)">
+      <use xlink:href="#card"/>
+      <g transform="translate(18 13)" fill="none" stroke="#9a5119" stroke-width="2.2" stroke-linecap="round">
+        <rect width="26" height="18" rx="3"/><path d="M13 18v5m-6 0h12"/>
+      </g>
+      <text class="os" x="56" y="32">Linux host</text>
+      <text class="mode" x="335" y="30">BARE METAL</text>
+      <image y="48" width="352" height="198" xlink:href="host-opengl.png"/>
+      <use xlink:href="#foot" color="#9a5119"/>
+      <text class="api" x="19" y="224">OpenGL</text>
+      <text class="bind-top" x="44" y="275">Virtual PCIe · 8000:00:00.0</text>
+      <text class="module" x="44" y="302">nvidia.ko + nvidia-drm</text>
+    </g>
+
+    <!-- Sleek archival footer credential bar (moved out of crowded hero-left; crisp & unmistakable) -->
+    <g transform="translate(48 982)" filter="url(#softShadow)">
+      <rect width="1104" height="54" rx="13" fill="#fffbf1" stroke="#d5ccb9" stroke-width="1.4"/>
+      <rect x="14" y="12" width="84" height="30" rx="15" fill="url(#pine)" stroke="#c58c1b" stroke-width="1"/>
+      <path d="M29 27l3.2-3.2 3.2 3.2-3.2 3.2Z" fill="#8ae048"/>
+      <text x="43" y="31.5" style="font:700 13px 'DejaVu Sans Mono',monospace;letter-spacing:1.4px;fill:#fbe08a">vGPU</text>
+
+      <text x="118" y="33.5" style="font-family:'Noto Serif',P052,Georgia,serif;font-size:18.5px;font-weight:700;fill:#1d5020">License-Free</text>
+      <circle cx="256" cy="27.5" r="2.6" fill="#d9971a"/>
+      <text x="276" y="33.5" style="font-family:'Noto Serif',P052,Georgia,serif;font-size:18px;font-weight:700;fill:#1c1915">Open Source</text>
+      <circle cx="408" cy="27.5" r="2.6" fill="#d9971a"/>
+      <text x="428" y="33" style="font:600 16.5px Inter,'DejaVu Sans',sans-serif;fill:#4a4338">Works on hardware you own</text>
+
+      <text x="1084" y="31.5" text-anchor="end" style="font:600 12px 'DejaVu Sans Mono',monospace;letter-spacing:1.2px;fill:#6b6253">BSD-3-CLAUSE · GPL-2.0</text>
+    </g>
+  </g>
+  <rect x="1" y="1" width="1198" height="1066" rx="21.5" fill="none" stroke="#d5ccb9" stroke-width="2"/>
+</svg>

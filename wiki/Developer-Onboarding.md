@@ -1,14 +1,9 @@
 # Developer Onboarding and Contributing
 
-> **Welcome, contributors.** Open-IOV is an independent, permissively licensed
-> systems project spanning Linux kernel development (`VFIO`/`mdev`/MMU), GPU
-> architectures (Turing & Blackwell), firmware reverse engineering, AI
-> inference infrastructure, and high-assurance virtualization. This page is
-> your fast, practical on-ramp from first clone to merged pull request.
-> Canonical sources: [`../CONTRIBUTING.md`](../CONTRIBUTING.md) and
-> [`../docs/07-developers/onboarding-and-standards.md`](../docs/07-developers/onboarding-and-standards.md).
-
-Status: **2026-12-08 (`master @ a224386c`)**.
+**Start with a build and one path through the code.** The implementation
+links below refer to 1.0.4. Use the current [contribution rules](../CONTRIBUTING.md)
+and [engineering standards](../docs/07-developers/onboarding-and-standards.md)
+for a change against `master`.
 
 ---
 
@@ -29,7 +24,7 @@ make kernel
 # Build userspace management library & host regression tests
 make userspace
 
-# Run rootless static + unit acceptance suite (32/32 assertions)
+# Run the rootless checks for this checkout
 make test-fast
 
 # Optional: build zero-coroutine io_uring vhost-user-blk daemon
@@ -38,14 +33,21 @@ make -C tools/vhost-blk-uring
 
 ---
 
-## 2. Where You Can Make Immediate Impact
+## 2. Trace one operation before changing it
+
+* **Device creation:** Follow [profile selection](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n506) to [the mdev probe](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n715). Compare the sysfs type, the UUID and the actual guest PCI address. Each identifies a different object.
+* **Control request:** Follow [the command poller](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_rm_emulation.c?id=1.0.4#n11265) to [RM control dispatch](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_rm_emulation.c?id=1.0.4#n8328). Identify which fields describe hardware and which describe the virtual device.
+* **Memory access:** Reproduce the [worked GPU address calculation](GMMU-Page-Walks.md) on paper. Then compare the [single-address lookup](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_verbatim.c?id=1.0.4#n2858) and the [bulk mirror](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_verbatim.c?id=1.0.4#n3277). Which one changes what the physical GPU can access?
+* **Release:** Start at [VFIO close](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n944). Draw the lifetime of a guest page pin. Check which callback is still allowed to reference it at each step.
+
+### Contribution areas
 
 | Discipline | Starting Files & Docs | High-Value Open Contributions |
 |---|---|---|
 | **Kernel & Security Hardening** | `kernel/gsp_rm_emulation.c`, `kernel/gsp_phys_verbatim.c`, [`../docs/05-operations/05-gpubreach-audit.md`](../docs/05-operations/05-gpubreach-audit.md) | Adversarial fuzzing of guest GSP-RM RPCs, pushbuffer sanitizers, and GMMU page-table mirrors; strict fault containment & per-channel reset recovery |
-| **MMU & Multi-Tenancy** | `kernel/bar1_mmu.c`, [`GMMU-Multi-Tenant-Protection.md`](GMMU-Multi-Tenant-Protection.md) | Hard concurrent VRAM quotas, fair-share cross-VM GPU scheduling, two-VM contention benchmarks, KV-cache / PagedAttention partitioning |
-| **GPU & Driver Porting** | [`Hardware-Software-Matrix.md`](Hardware-Software-Matrix.md), [`../docs/06-portability/03-device-validation-and-porting-sequence.md`](../docs/06-portability/03-device-validation-and-porting-sequence.md) | Bringing up Ampere (`GA102`/`GA104`), Ada Lovelace (`AD102`), Hopper (`GH100`), Grace-Blackwell (`GB200`/`GB300`), and wiring runtime YAML profile loading |
-| **Windows Guests & DirectX** | [`DirectX.md`](DirectX.md), `kernel/bar_emulation.c` | Unmodified Windows WDDM `nvlddmkm.sys` bring-up, VBIOS/ROM provisioning, DirectX 11/12 validation |
+| **MMU and multi-tenancy** | [BAR1 faults](../kernel/bar1_mmu.c), [isolation](GMMU-Multi-Tenant-Protection.md) | Measure concurrent progress, resource retirement and memory reuse through device removal. |
+| **GPU and driver porting** | [Matrix](Hardware-Software-Matrix.md), [porting guide](Porting-vGSP.md) | Validate the experimental GA102 and GB202 paths and compare a new driver with a known pair. |
+| **Windows guests and DirectX** | [DirectX](DirectX.md), [BAR emulation](../kernel/bar_emulation.c) | Extend the Windows 10 TU104 results to more driver and hardware combinations. |
 | **P2PDMA, RDMA & AI Infrastructure** | [`P2PDMA-and-RoCE-RDMA.md`](P2PDMA-and-RoCE-RDMA.md), [`Vhost-Blk-Uring-Storage.md`](Vhost-Blk-Uring-Storage.md), `tools/vhost-blk-uring/` | Guest `CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED=1` for discrete-VRAM PCI P2PDMA / `ibv_reg_dmabuf_mr`; vLLM/SGLang/TensorRT-LLM & `io_uring` benchmark automation |
 | **Hypervisor Transports** | `kernel/main.c`, `kernel/mdev_compat.c`, [`Virtual-IO-Internals.md`](Virtual-IO-Internals.md) | Xen (`xen-pci` + Grant Tables + Event Channels), Qubes OS Air, OpenXT Argo, Cloud Hypervisor / crosvm validation |
 | **Firmware Runtime Tooling** | [`Riscv-GSP-RM-Debugger.md`](Riscv-GSP-RM-Debugger.md) | Advancing the standalone GSP simulator boot ladder (`B3`/`B4`), new-version triage automation |
@@ -64,8 +66,7 @@ Every contribution follows the workflow defined in [`../CONTRIBUTING.md`](../CON
    hypervisors stay 100% unmodified. Pure `-vga none` anti-fallback discipline
    applies to all live verification.
 3. **Tests with every change:**
-   * `make kernel`, `make userspace`, and `make test-fast` (32/32 assertions)
-     must pass with zero new warnings.
+   * `make kernel`, `make userspace`, and `make test-fast` must pass with zero new warnings. The assertion count is revision-specific.
    * Bug fixes add a regression check; performance optimizations include an
      apples-to-apples A/B benchmark (same host, same guest, same workload).
    * Compute changes must not regress OpenGL/Vulkan/virtual display; graphics
@@ -86,9 +87,9 @@ Every contribution follows the workflow defined in [`../CONTRIBUTING.md`](../CON
 
 Learned directly from real hardware bugs and enforced in code review:
 
-* **Never call `virt_to_phys()` on `vmalloc`/`ioremap` memory:** Always use
-  `is_vmalloc_addr() ? vmalloc_to_pfn() : virt_to_phys() >> PAGE_SHIFT`
-  (`nv_vgpu_mmap_virt_to_pfn`).
+* **Match the translation to the allocation:** A direct-map pointer, a
+  `vmalloc` page, an I/O mapping and a device DMA address are not
+  interchangeable. Use the mapping API for the actual backing.
 * **Never call `vfio_dma_rw()` inside `vm_ops->fault` or under BAR1/verbatim
   locks:** Preserve the strict acyclic lock DAG documented in
   `kernel/bar1_mmu.c` and [`Host-Module.md`](Host-Module.md).

@@ -8,7 +8,8 @@
 > Canonical sources: [`../docs/eng-ops.md`](../docs/eng-ops.md) and
 > [`../docs/06-portability/hardware-software-matrix.md`](../docs/06-portability/hardware-software-matrix.md).
 
-Status: **2026-12-08 (`master @ a224386c`, `v1.0.0-prerelease`)**.
+Reviewed against **1.0.4**, 16 December 2026. For a worked example, see
+[Porting vGSP](Porting-vGSP.md).
 
 ---
 
@@ -21,8 +22,8 @@ firmware heuristic:
 
 | Class | Compatibility Guarantee | Examples in Open-IOV |
 |---|---|---|
-| **1. Standardized & Upstream-Documented Platform APIs** | **Guaranteed by upstream standards / Linux UAPI / vendor public specs** | Linux VFIO, VFIO-mdev, IOMMUFD, PCI P2PDMA, DMA-BUF, KVM, `io_uring`, THP, module signing; QEMU `vhost-user` & IVSHMEM; Xen Grant Tables & Event Channels; PCIe / MSI-X; CUDA, OpenGL 4.6, Vulkan 1.4, GPUDirect RDMA public APIs |
-| **2. Open-IOV Consumer Contracts** | **Versioned / additive-by-default** | mdev type names (`nvidia-vgpu-turing`, `-1g`, `-2g`, `nvidia-vgpu-gb10-128g`), `libiov`/`libvgpu` (`userspace/include/libvgpu.h`), `config/` profile schemas, `greeneye-session/1` evidence format, `tools/vhost-blk-uring` CLI & `vhost-user` wire protocol |
+| **1. Documented interfaces** | Consult the relevant standard or upstream API. Linux userspace ABI stability does not extend to all internal kernel callbacks. | Linux VFIO and KVM ioctls, PCIe configuration, MSI-X, QEMU `vhost-user`, CUDA, OpenGL and Vulkan application interfaces. |
+| **2. Open-IOV interfaces** | Check the release and available device types on the running system. | mdev profiles, the userspace library and the `vhost-blk-uring` command line. The sample YAML files do not select live GPU behavior. |
 | **3. Observed Vendor-Internal Behaviors** | **Observed on dated builds: NOT vendor-guaranteed across future drivers or silicon** | GSP-RM RPC numbers, `CONTINUATION_RECORD` (fn 71), `NV0080`/`NV2080`/`NVA080` control layouts, FWSEC/Booter & SEC2 EMEM COT v2 boot handshakes, Turing VER2 & Blackwell VER3 GMMU PTE encodings (`PD0.big`, `PCF`), class IDs (`0xc46f`/`0xc597` vs. `0xca6f`/`0xce97`), `NV902D` `0x02b8` behavior |
 | **4. Internal & Bring-Up Debug Surfaces** | **No stability promise: may change between commits** | `/sys/module/vgsp/parameters/*`, `/sys/kernel/debug/vgsp/gsp-phys-*`, internal `vgsp.ko` structs/functions, `tools/guest-diag/`, `risc-v-gsp-rm-debugger` CLI/plugins |
 
@@ -66,7 +67,7 @@ the whole driver:
 
 ---
 
-## 4. Open Stability Work (Toward `v1.0.0` GA)
+## 4. Open stability work
 
 * **Freeze `libiov` API & formal YAML profile schemas** once Ampere/Ada/Hopper
   runtime profile loading lands.

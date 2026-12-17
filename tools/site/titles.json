@@ -13,6 +13,8 @@
     "Execution-Plane.md": "The vGSP Execution Plane (vEP)",
     "FAQ.md": "FAQ",
     "GMMU-Multi-Tenant-Protection.md": "GMMU Multi-Tenant Protection",
+    "GMMU-Page-Walks.md": "GMMUv2 and GMMUv3 Page Walks",
+    "GPU-Deployment-Models.md": "GPU Deployment Models",
     "GSP-570.144W-Firmware-Analysis.md": "GSP 570.144W Firmware Analysis",
     "GSP-RPC-Emulation.md": "GSP RPC Emulation",
     "GSP-and-GSP-RM.md": "GSP and GSP-RM",
@@ -23,6 +25,7 @@
     "Hardware-Software-Matrix.md": "Hardware and Software Matrix",
     "High-Assurance-Platform-AI-and-Collaboration.md": "High Assurance Platform + AI and Collaboration",
     "Host-Module.md": "The Host Module (vgsp.ko)",
+    "Host-Video-Output.md": "Experimental Host Acceleration",
     "Install-and-First-Run.md": "Install and First Run",
     "Interfaces-and-Stability.md": "Interfaces and Stability",
     "Introduction-to-GMMU.md": "Introduction to GMMU",
@@ -33,6 +36,7 @@
     "P2PDMA-and-RoCE-RDMA.md": "P2PDMA and RoCE RDMA",
     "Performance.md": "Performance",
     "Physical-GPU-Backend.md": "Physical GPU Backend and Guest Wiring",
+    "Porting-vGSP.md": "Porting vGSP",
     "Project-Goals.md": "Project Goals",
     "Project-Plan.md": "Project Plan",
     "Project-Status.md": "Project Status",
@@ -50,23 +54,30 @@
     "WPR-Management.md": "WPR Management",
     "vGPU-IO-Integration-Guide.md": "VGPU-IO Integration Guide"
   },
+  "image_aliases": {
+    "gmmu-isolation.svg": "Open-IOV-GPU-Address-Spaces.png",
+    "gmmu-page-walk.svg": "Open-IOV-GMMU-Page-Walk.png"
+  },
   "image_widths": {
-    "Open-IOV-System-Architecture.png": "860px",
-    "Open-IOV-vGSP-Execution-Plane.png": "840px",
-    "Open-IOV-GSP-Dual-Mode-Protocol.png": "860px",
-    "Open-IOV-Three-MMU-Address-Translation.png": "860px",
-    "Open-IOV-Graphics-and-Virtual-Display.png": "860px",
+    "Open-IOV-System-Architecture.png": "768px",
+    "Open-IOV-vGSP-Execution-Plane.png": "704px",
+    "Open-IOV-GSP-Dual-Mode-Protocol.png": "704px",
+    "Open-IOV-Three-MMU-Address-Translation.png": "736px",
+    "Open-IOV-GPU-Address-Spaces.png": "856px",
+    "Open-IOV-GMMU-Page-Walk.png": "856px",
+    "Open-IOV-GMMU-Leaf-Selection.png": "820px",
+    "Open-IOV-Graphics-and-Virtual-Display.png": "768px",
     "Open-IOV-Vulkan-Submit-Sequence.png": "880px",
-    "Open-IOV-Internal-Scheduling-and-Threads.png": "880px",
+    "Open-IOV-Internal-Scheduling-and-Threads.png": "864px",
     "Open-IOV-P2PDMA-and-RoCE-RDMA.png": "760px",
     "Open-IOV-P2PDMA-RoCE-and-Storage-Datapath.png": "740px",
     "Open-IOV-VFIO-Mdev-Lifecycle.png": "880px",
     "Open-IOV-Vhost-Blk-Uring-Storage.png": "860px",
-    "Open-IOV-Multi-Tenant-Isolation.png": "620px"
+    "Open-IOV-Multi-Tenant-Isolation.png": "820px"
   },
   "mermaid_images": {
-    "Execution-Plane.md": "[[File:Open-IOV-vGSP-Execution-Plane.png|thumb|center|840px|The vGSP Verbatim Execution Plane (vEP): guest work through pinned fast paths, VAS mirroring, and 28 GR0 / 32 CE physical lanes to hardware completion.]]",
-    "Graphics-Execution.md": "[[File:Open-IOV-Graphics-and-Virtual-Display.png|thumb|center|860px|Open-IOV graphics execution and zero-copy virtual display pipeline across OpenGL 4.6, Vulkan 1.4, DXVK-Native, and coexisting CUDA.]]",
+    "Execution-Plane.md": "[[File:Open-IOV-vGSP-Execution-Plane.png|thumb|center|704px|How the host mirrors GPU addresses, submits work on physical channels and observes completion.]]",
+    "Graphics-Execution.md": "[[File:Open-IOV-Graphics-and-Virtual-Display.png|thumb|center|768px|The guest renders a frame. Looking Glass and host BAR1 capture are separate ways to view it.]]",
     "Vulkan.md": "[[File:Open-IOV-Vulkan-Submit-Sequence.png|thumb|center|880px|Verbatim Vulkan 1.4 / DXVK queue submit and fence completion sequence.]]"
   },
   "doc_pages": {

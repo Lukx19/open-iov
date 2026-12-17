@@ -8,7 +8,9 @@
 > Canonical sources: [`../docs/03-architecture/02-guest-stack-and-cudasw.md`](../docs/03-architecture/02-guest-stack-and-cudasw.md)
 > and [`../docs/06-portability/hardware-software-matrix.md`](../docs/06-portability/hardware-software-matrix.md).
 
-Status: **`v1.0.0` (2026-12-11)** — **`[live]` on Turing `TU104` (`x86_64`)** (Windows 10 WHQL `572.83`).
+The table below preserves the **11 December 2026** measurements on `572.83`.
+Windows 10 `621.47` was also exercised on TU104. See the
+[driver comparison](Guest-Drivers-and-Operating-Systems.md) for that run.
 
 ---
 
@@ -29,7 +31,7 @@ Key architectural milestones implemented in `vgsp.ko` `1.0.0` for WDDM:
    address spaces (including `dwm.exe` and `looking-glass-host.exe`). `vgsp.ko`
    tracks monotonic `gddr6_state_gen` across `SYSMEM <-> GDDR6` promotions and
    demotions and reconciles cross-VAS PTEs before hardware submission.
-2. **128 GR0 physical lanes & user COPY1/async-CE promotion:** Scaled host GR0
+2. **GR address slots and user COPY1/async-CE promotion:** Scaled host GR0
    lanes and per-VAS VA slices to 128 (`256 MiB` Turing PMA context arena),
    keeping privileged VidMm paging CE on `gsp_sema_service` while promoting
    non-KMD user CE queues (`eng=10..13`, including D3D11 COPY1 initial-data
@@ -54,15 +56,14 @@ Key architectural milestones implemented in `vgsp.ko` `1.0.0` for WDDM:
 | **W2: VIDPN & Display Presentation** | Windows 10 desktop renders live via Looking Glass KVMFR (`-vga none`, `60 FPS` vsync + SPICE audio) | **`[live]`** |
 | **W3: Windows CUDA Compute** | `nvidia-smi.exe` + CUDA 12.8 PTX kernels verified (`0` faults) | **`[live]`** |
 | **W4: Direct3D 11 / 12, OpenGL & Vulkan Rendering** | **Unigine Heaven 4.0** D3D11 (`60–77 FPS`) & OpenGL (`38+ FPS`); **Crysis Remastered (Medium, `1280×800`)** full Mission 1 desktop-to-beach gameplay & `RESTART LEVEL` with **0 graphical glitches and 0 GPU/MMU faults** ([capture](https://files.vgpu.io/files/crysis-remastered-win10-vgsp-medium-20261211)) | **`[live]`** |
-| **W5: Windows 11, Blackwell Windows & Mixed-OS Multi-VM** | Co-resident Linux AI VM + Windows workstation VM & Windows 11 / Blackwell WDDM validation | `[target]` |
+| **W5: Other combinations** | Windows 11 and Blackwell WDDM need their own validation. A TU104 mixed-OS example is documented under [experimental host acceleration](Host-Video-Output.md). | Target for additional combinations |
 
 ---
 
 ## 3. Hard Project Rules Maintained
 
 * **Zero guest modifications:** Stock, Microsoft/NVIDIA WHQL-signed
-  `nvlddmkm.sys` only — no unsigned test-signing hacks, no patched binaries, no
-  custom guest vGPU driver.
+  `nvlddmkm.sys` for the stock path. No custom guest vGPU driver is required.
 * **Shared host mediator:** Linux and Windows guests share the exact same
   `vgsp.ko` host module and verbatim execution plane (WDDM auto-detected via
   `GSP_SET_SYSTEM_INFO`).

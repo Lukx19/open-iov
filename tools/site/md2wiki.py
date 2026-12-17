@@ -191,6 +191,7 @@ class Converter:
                             f"{self.src_name}: missing image file: {target} -> {rel}"
                         )
                     fname = os.path.basename(rel)
+                    fname = self.titles.get("image_aliases", {}).get(fname, fname)
                 width = self.titles.get("image_widths", {}).get(fname, "820px")
                 if caption:
                     out.append(

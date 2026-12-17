@@ -8,7 +8,15 @@
 > [`../docs/03-architecture/15-p2pdma-and-roce-rdma.md`](../docs/03-architecture/15-p2pdma-and-roce-rdma.md),
 > and [`../docs/03-architecture/16-vhost-blk-uring-storage.md`](../docs/03-architecture/16-vhost-blk-uring-storage.md).
 
-Status: **`v1.0.0` (2026-12-11)**.
+**Measurement record, December 2026.** Dates below identify the individual
+experiments. See [Project Status](Project-Status.md) for the current release
+and the outstanding development checks.
+
+## How to read the comparisons
+
+* **Native baseline** means the stock NVIDIA driver owns the physical GPU. The [experimental host client](Host-Video-Output.md) also runs without a VM, but its driver binds to a virtual function above vGSP. Label these configurations separately.
+* **Throughput** is work per unit time. For a matched pair, report guest rate divided by native rate. For latency, report times as well as the ratio: lower is better. Do not divide unrelated extremes of two ranges.
+* **Isolation and performance** require different observations. Sum simultaneous throughput only over a shared time window. Also record per-client progress, results, latency and faults after device removal. A large aggregate rate can hide a stalled peer.
 
 ---
 
@@ -55,9 +63,10 @@ QSFP, `460 GiB` NVMe model disk, container `s016-ci`, `master @ a224386c`,
 > **Hardware Caveat (2026-12-08):** Both bare-metal and `vGSP` runs above were
 > executed back-to-back on the exact same two Spark hosts while both units were
 > experiencing host-level `SW Power Capping` (`spark-0` at `806–825 MHz`,
-> `spark-1` at `611 MHz` even on stock bare metal). Absolute throughput scales
-> linearly with clock headroom; the `vGSP` / bare-metal ratio directly measures
-> virtualization overhead.
+> `spark-1` at `611 MHz` even on stock bare metal). Compare the paired
+> configurations at those clocks. A ratio above 100% alone does not show that
+> virtualization accelerates the GPU; CPU scheduling, clock behavior and the
+> I/O stack also influence the measurement.
 
 ---
 
@@ -77,8 +86,8 @@ MMU faults**):
 | **CUDA 12.8 Compute Battery** | **15 / 15 PASSED (`bad=0`)** | `1.87–2.31 s` per binary incl. process init |
 | **Half-Life 2 (DXVK-Native D3D9Ex → Vulkan 1.4.303)** | **93–114 FPS** (`1920×1080`) | Live City 17 gameplay, zero faults |
 | **DOOM OpenGL 4.6 / Vulkan 1.4 (GZDoom)** | **~244 FPS** GL / **~89 FPS** VK (`1920×1080`) | Fullscreen edge-to-edge, zero-copy BAR1 capture |
-| **Windows 10 WDDM — Unigine Heaven 4.0 (`572.83`)** | **60–77 FPS** D3D11 / **38+ FPS** OpenGL | Tessellated D3D11 + OpenGL, Looking Glass KVMFR, `0` faults |
-| **Windows 10 WDDM — Crysis Remastered (`572.83`)** | **~70–75 FPS** menus/cutscenes (Medium, `1280×800`) | Full desktop-to-Mission-1 beach gameplay + `RESTART LEVEL`, `0` glitches, `0` faults |
+| **Windows 10 WDDM: Unigine Heaven 4.0 (`572.83`)** | **60 to 77 FPS** D3D11 / **38+ FPS** OpenGL | Tessellated D3D11 and OpenGL, Looking Glass KVMFR, `0` faults |
+| **Windows 10 WDDM: Crysis Remastered (`572.83`)** | **About 70 to 75 FPS** in menus and cutscenes (Medium, `1280×800`) | Mission 1 through the beach, including `RESTART LEVEL`, `0` observed glitches and `0` faults |
 | **Multi-Tenant Linux (`tools/test_multi_tenant.py`, `v1.0.0`)** | **4,121.4 GFLOP/s** (1-VM) / **10,101.1 GFLOP/s** (2-VM agg) | D2D `318.33` / `351.75 GB/s`, zero-scrub `leaked_words=0`, noisy-neighbor PASS |
 
 ---

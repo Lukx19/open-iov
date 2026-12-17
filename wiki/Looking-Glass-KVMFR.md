@@ -1,11 +1,8 @@
 # Looking Glass KVMFR
 
-> **Zero-copy shared-memory display relay for virtualized GPUs.** Listed under
-> [`Projects.md`](Projects.md) as a key companion project for presenting
-> guest-rendered Open-IOV frames directly on a host desktop with sub-frame
-> latency and no physical monitor attached to the guest GPU.
-
-Status: **2026-12-08**.
+**Looking Glass presents a guest desktop in a host window.** It transports
+completed frames. It does not execute guest graphics commands or provide the
+virtual GPU. A headless compute guest needs neither capture nor a viewer.
 
 ---
 
@@ -28,7 +25,7 @@ interactive low-latency display path (alongside Open-IOV's zero-copy host
 [LGMP (`gnif/LGMP`)](https://github.com/gnif/LGMP) is a lockless shared-memory
 frame-relay protocol built atop QEMU's
 [Inter-VM Shared Memory Device (`IVSHMEM`)](https://www.qemu.org/docs/master/system/devices/ivshmem.html)
-and the Linux `kvmfr` kernel module:
+with a shared-memory file or the Linux `kvmfr` module as backing:
 
 * The host allocates a shared memory region (`/dev/shm/looking-glass` or
   `/dev/kvmfr0`) exposed to the guest as a PCI `ivshmem-plain` device.
@@ -55,11 +52,23 @@ and the Linux `kvmfr` kernel module:
 
 ## 4. Open-IOV Integration Notes
 
-For host `graphical.target` preparation (keeping host GNOME/Xorg strictly on
-the Intel iGPU with `nvidia-smi` at `0 MiB` free for `vgsp.ko`) and Looking
-Glass readiness checks, see
-[`Virtual-Display.md`](Virtual-Display.md) and
-[`../docs/05-operations/08-graphical-target-looking-glass.md`](../docs/05-operations/08-graphical-target-looking-glass.md).
+The capture program called **Looking Glass Host** runs inside the guest.
+`looking-glass-client` runs on the Linux desktop. Follow the
+[libvirt setup](https://looking-glass.io/docs/stable/install_libvirt/),
+[guest capture](https://looking-glass.io/docs/stable/install_host/) and
+[client](https://looking-glass.io/docs/stable/install_client/) instructions.
+
+With multiple VMs, give each its own mdev UUID, frame region, capture
+instance and viewer. The region is distinct from the file backing guest
+RAM. Confirm that the selected guest capture backend supports the OS and
+that the region accommodates the frame pitch, height and buffering. A
+changing guest display with a stale viewer narrows the problem to capture
+or transport; check that each viewer opens the matching region.
+
+For the standard host desktop see [the integrated-GPU guide](../docs/05-operations/08-graphical-target-looking-glass.md).
+The [development host device](Host-Video-Output.md) can instead participate
+in native rendering or scanout. Neither configuration changes the direction
+of frame transport.
 
 ## 5. Links & References
 

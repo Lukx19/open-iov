@@ -50,7 +50,12 @@ libcuda: UVM_REGISTER_GPU ioctl (0x25)
 Each stage has a distinct failure signature: see
 [`Driver-Lifecycle-Field-Guide.md`](Driver-Lifecycle-Field-Guide.md).
 
-## 3. What UVM requires from the "GPU"
+## 3. What UVM requires from the GPU
+
+The table records **early bootstrap milestones**. The physical path also
+uses [promoted copy channels](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_verbatim.c?id=1.0.4#n5303)
+and [hardware submissions](Execution-Plane.md). A bootstrap completion and
+a physical execution result are different observations.
 
 | Requirement | Detail | Status |
 |---|---|---|
@@ -84,10 +89,8 @@ uvm_channel.c:4184 pending push '' started at uvm_channel.c:2535 in channel_init
 
 Mechanically, UVM built a push ending in a **semaphore release**: a method
 sequence (CE channel class, e.g. `TURING_DMA_COPY_A`) that sets an address and
-a payload and launches a DMA operation to write the payload to memory: then
-submitted it and waits for the payload to appear. On real hardware the copy
-engine writes it; on our device nobody does unless the emulation does. The
-push we found in guest RAM decodes as:
+a payload and launches a DMA operation. The CPU waits for that payload to
+appear in the correct slot. This early Turing trace shows the operation:
 
 ```text
 20010000 0000c5b5   set-object (TURING_DMA_COPY_A)
@@ -97,18 +100,13 @@ push we found in guest RAM decodes as:
 200180c0 0000000c   LAUNCH_DMA with SEMAPHORE_TYPE=RELEASE_ONE_WORD
 ```
 
-So the emulation's job for this push is: **write `payload` to the memory at
-the semaphore's GPU VA**, which requires a GPU-VA → guest-PA translation. The
-host does this through the learned VA→PA map: while the channel's GPFIFO
-has pending entries it reads each push, decodes the method stream and runs the
-work (page-table memsets, copies, semaphore releases). When a push page cannot
-be resolved (or a channel consumes entries without any release landing) it
-falls back to content: guest RAM is scanned for release groups and pending
-payloads are applied forward-only. A release is applied only when
-`payload > current`, so recycled push buffers and stale copies are harmless.
-One pitfall observed live: a semaphore-page VA can flap between two physical
-pages across map rebuilds; pinning the validated translation fixes the stalled
-wait.
+The interesting part is the identity of the **page and slot**. The CPU and
+the GPU see different addresses for the same backing. A tracking value
+advancing in an old allocation says nothing about the current wait. The
+[channel registration](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_sema_service.c?id=1.0.4#n3398)
+and [address-space records](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_sema_service.c?id=1.0.4#n4750)
+provide the context for a lookup. Compare the [v2 walker](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_sema_service.c?id=1.0.4#n5300)
+with the [v3 walker](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_sema_service.c?id=1.0.4#n5174).
 
 ## 5. The memory model UVM assumes
 
@@ -118,8 +116,8 @@ wait.
   kernel mapping). UVM polls the CPU VA; the GPU writes the GPU VA.
 * Both addresses are recorded in UVM's structures in guest memory: the key
   that makes translation possible without extra help from the guest.
-* The CPU VA is a direct-map address, so `PA = cpu_va - page_offset_base`
-  (verified live: writing the payload there completes the push).
+* The original trace involved a direct-mapped CPU page. That arithmetic
+  does not generalize to an arbitrary CPU mapping or a device DMA address.
 * Values are per channel and monotonic (1, 2, 3 …); UVM's own check
   (`UVM_GPU_SEMAPHORE_MAX_JUMP`) detects and reports wrong values.
 * The client's page tables for **server-owned ranges are empty chains**: the
@@ -155,13 +153,12 @@ Failure signatures characterized live:
 | `stuck waiting` plus `Tracker entry ... channel_init()` | the push's semaphore was never written |
 | `Assert failed ... unexpected semaphore ... jump from 0x0 to 0x1010101` | a wrong payload was written; UVM caught it |
 
-## 8. Why UVM is the perfect correctness oracle
+## 8. What a UVM check establishes
 
-UVM exercises in minutes what a driver test suite would test in hours: memory
-allocation, page tables, channel setup, push generation, semaphore semantics,
-fault handling and error recovery: all with continuous self-checks and loud
-diagnostics. When UVM registers cleanly and CUDA workloads pass, the device is
-behaving like a real GPU.
+Successful registration exercises identity, capabilities, channel setup and
+the first synchronization round trip. It does not exercise every mapping,
+fault or teardown path. Follow with a synchronized calculation, repeat after
+context destruction and check faults through [retirement](GMMU-Multi-Tenant-Protection.md).
 
 ## 9. Related documentation
 
