@@ -410,7 +410,7 @@ struct gsp_verbatim_win {
 	bool installed;
 	bool live;		/* currently has valid mirrored mapping(s) */
 	bool promote_pending;	/* deferred SYSMEM -> GDDR6 promote on next L1 sync */
-	u8 fast_shape;		/* 2 = 2M huge leaf, 3 = 64K leaf table, 4 = 4K leaf table */
+	u8 fast_shape;		/* 2 = 2M huge leaf, 3 = 64K leaf table, 4 = 4K leaf table, 5 = all sparse */
 	u64 fast_big;		/* big PDE (shape 2/3) or small PDE (shape 4) */
 	u64 fast_pt64k[32];
 	u64 pte_hash;
@@ -3935,7 +3935,24 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							(big & 0xfULL) != 0x8ULL &&
 							verbatim_pde_ap(big) < 0;
 
+					/* No leaf table: the window is 2 MiB of sparse pages. */
+					bool all_sparse = !is_gb10b &&
+						!((big | small) & 1ULL) &&
+						verbatim_pde_ap(small) < 0 &&
+						((big & 0xfULL) == 0x8ULL ||
+						 (small & 0xfULL) == 0x8ULL);
+
 					w = verbatim_vas_find_win(vas, pde_index);
+					if (all_sparse && w && w->installed &&
+					    w->fast_shape == 5u) {
+						if (!w->live) {
+							w->live = true;
+							vas->live_wins++;
+						}
+						w->gen = vas->sync_gen;
+						win_seen++;
+						continue;
+					}
 					if (w && w->installed && small_empty) {
 						/* Fast-path 1: unchanged 2 MiB huge leaf (1 compare). */
 						if ((big & 1ULL) &&
@@ -4165,7 +4182,9 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						    memcmp(w->guest_pte,
 							   sc->eff_pte,
 							   sizeof(sc->eff_pte)) == 0) {
-							if (small_empty && (big & 1ULL)) {
+							if (all_sparse) {
+								w->fast_shape = 5u;
+							} else if (small_empty && (big & 1ULL)) {
 								w->fast_shape = 2u;
 								w->fast_big = big;
 							} else if (small_empty && !(big & 1ULL) &&
@@ -4186,6 +4205,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							}
 							continue;
 						}
+						if (w->fast_shape == 5u)
+							w->fast_shape = 0u;
 					} else {
 						if (vas->nwins >= win_cap) {
 							pr_warn_once("vgsp-verbatim: VAS hc=0x%x hVas=0x%x hit window cap %u\n",
