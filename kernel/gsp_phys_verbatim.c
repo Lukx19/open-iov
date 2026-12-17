@@ -255,6 +255,7 @@ vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_WIN_MAX_GB10B	65536u	/* up to 128 GiB mapped VA/VAS (GB10B) */
 #define GSP_VERBATIM_PDB_MAX_ENTRIES	256u	/* bounded guest PDB walk */
 #define GSP_VERBATIM_MAX_VAS		63u	/* slots 0..62 (slot 63 = GDDR6 mig) */
+#define GSP_VERBATIM_MAX_VAS_RECORDS	255u	/* guest VASes; most never need a slot */
 #define GSP_VERBATIM_MAX_VAS_ALIASES	512u	/* DUP_OBJECT / WDDM VAS alias pairs */
 #define GSP_VERBATIM_HW_GR_MAX		128u	/* global GR0 HW RM slots 0..127 */
 #define GSP_VERBATIM_HW_CE_MAX		GSP_PHYS_GDDR6_MIG_CE_SLOT	/* the last one is GDDR6 mig */
@@ -5121,6 +5122,28 @@ static u32 verbatim_vgpu_vas_count_locked(struct nv_vgpu_device *vgpu)
 	return cnt;
 }
 
+/* With several guests, none may take all of the host's address spaces. */
+static bool verbatim_vas_slot_quota_ok_locked(struct nv_vgpu_device *vgpu)
+{
+	struct gsp_verbatim_vas *vas;
+	u32 nv, quota, used = 0;
+
+	if (!READ_ONCE(gsp_phys_verbatim_tenant_quota))
+		return true;
+	nv = verbatim_active_vgpu_count_locked(vgpu);
+	if (nv <= 1u)
+		return true;
+	list_for_each_entry(vas, &verbatim_vas_list, list)
+		if (vas->vgpu == vgpu && vas->hw_vas.active)
+			used++;
+	quota = max_t(u32, 4u, GSP_VERBATIM_MAX_VAS / nv);
+	if (used < quota)
+		return true;
+	pr_warn_ratelimited("vgsp-verbatim: tenant VAS slot quota reached (%u/%u across %u vGPUs)\n",
+			    used, quota, nv);
+	return false;
+}
+
 static struct gsp_verbatim_vas *
 verbatim_vas_upsert_locked(struct nv_vgpu_device *vgpu, u32 h_client,
 			   u32 h_vaspace, u64 pdb_pa, u32 num_entries,
@@ -5136,20 +5159,21 @@ verbatim_vas_upsert_locked(struct nv_vgpu_device *vgpu, u32 h_client,
 		vas->last_sync_ns = 0;
 		return vas;
 	}
-	if (verbatim_vas_count >= GSP_VERBATIM_MAX_VAS) {
+	if (verbatim_vas_count >= GSP_VERBATIM_MAX_VAS_RECORDS) {
 		pr_warn_once("vgsp-verbatim: tracked guest VAS table full (%u)\n",
-			     GSP_VERBATIM_MAX_VAS);
+			     GSP_VERBATIM_MAX_VAS_RECORDS);
 		return NULL;
 	}
 	if (READ_ONCE(gsp_phys_verbatim_tenant_quota)) {
 		u32 nv = verbatim_active_vgpu_count_locked(vgpu);
 
 		if (nv > 1u) {
-			u32 quota = max_t(u32, 4u, GSP_VERBATIM_MAX_VAS / nv);
+			u32 quota = GSP_VERBATIM_MAX_VAS_RECORDS / nv;
 
 			if (verbatim_vgpu_vas_count_locked(vgpu) >= quota) {
 				pr_warn_ratelimited("vgsp-verbatim: tenant VAS quota reached (%u/%u across %u vGPUs) for hc=0x%x hVas=0x%x\n",
-						    quota, GSP_VERBATIM_MAX_VAS,
+						    quota,
+						    GSP_VERBATIM_MAX_VAS_RECORDS,
 						    nv, h_client, h_vaspace);
 				return NULL;
 			}
@@ -9234,6 +9258,9 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		u32 vslot = find_first_zero_bit(verbatim_vas_slots,
 						GSP_VERBATIM_MAX_VAS);
 
+		if (vslot < GSP_VERBATIM_MAX_VAS &&
+		    !verbatim_vas_slot_quota_ok_locked(lane->vgpu))
+			vslot = GSP_VERBATIM_MAX_VAS;
 		if (vslot >= GSP_VERBATIM_MAX_VAS) {
 			if (lane->is_ce && lane->va_slot < GSP_VERBATIM_CE_VA_SLOTS)
 				clear_bit(lane->va_slot, vas->ce_va_slots);
