@@ -458,6 +458,7 @@ struct gsp_verbatim_vas {
 	bool unmap_deferred;
 	bool unmap_force;	/* this sync applies unmaps with lanes in flight */
 	u64 unmap_hold_ns;	/* start of a submission hold for unmap_deferred */
+	bool hw_stuck;		/* a channel was not freed: keep all pages */
 	DECLARE_BITMAP(gr_va_slots, GSP_VERBATIM_GR_VA_SLOTS);
 	DECLARE_BITMAP(ce_va_slots, GSP_VERBATIM_CE_VA_SLOTS);
 	struct gsp_phys_hw_vas hw_vas;
@@ -4001,6 +4002,15 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 				gsp_phys_gddr6_enabled();
 #endif
 
+	if (vas->hw_stuck) {
+		pr_err("vgsp-verbatim: VAS mirror kept hc=0x%x hVas=0x%x (wins=%u): the GPU may still use it\n",
+		       vas->h_client, vas->h_vaspace, vas->nwins);
+		gsp_phys_hw_vas_abandon(&vas->hw_vas);
+		hash_init(vas->win_ht);
+		bitmap_zero(vas->gr_va_slots, GSP_VERBATIM_GR_VA_SLOTS);
+		bitmap_zero(vas->ce_va_slots, GSP_VERBATIM_CE_VA_SLOTS);
+		vas->hw_stuck = false;
+	}
 	if (vas->hw_vas.active) {
 		u32 vslot = vas->hw_vas.vas_slot;
 
@@ -5420,9 +5430,15 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 	/* ---- Phase 3: Deferred unpin strictly AFTER 0x80180c returns ---- */
 	if (unpins.n) {
+		int irc = 0;
+
 		if (ret && vas->hw_vas.active)
-			gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
-		verbatim_unpin_flush(vas->vgpu, &unpins);
+			irc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+		if (irc && nv_vgpu_is_a4000_linux(vas->vgpu))
+			pr_err("vgsp-verbatim: TLB invalidate failed (%d), %u unmapped pages are kept\n",
+			       irc, unpins.n);
+		else
+			verbatim_unpin_flush(vas->vgpu, &unpins);
 	}
 	verbatim_unpin_free(&unpins);
 
@@ -5983,6 +5999,7 @@ static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 {
 	struct gsp_verbatim_vas *vas;
 	u32 slot = lane->slot;
+	bool stuck = false;
 
 	if (lane->state == VERBATIM_LANE_FREE)
 		return;
@@ -6027,12 +6044,12 @@ static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 	 */
 	if (lane->hw_slot != GSP_VERBATIM_HW_SLOT_NONE) {
 		if (lane->is_ce) {
-			gsp_phys_hw_ce_lane_destroy(&lane->hw);
-			if (lane->hw_slot < GSP_VERBATIM_HW_CE_MAX)
+			stuck = gsp_phys_hw_ce_lane_destroy(&lane->hw);
+			if (!stuck && lane->hw_slot < GSP_VERBATIM_HW_CE_MAX)
 				clear_bit(lane->hw_slot, verbatim_ce_hw_slots);
 		} else {
-			gsp_phys_hw_lane_destroy(&lane->hw);
-			if (lane->hw_slot < GSP_VERBATIM_HW_GR_MAX)
+			stuck = gsp_phys_hw_lane_destroy(&lane->hw);
+			if (!stuck && lane->hw_slot < GSP_VERBATIM_HW_GR_MAX)
 				clear_bit(lane->hw_slot, verbatim_gr_hw_slots);
 		}
 		lane->hw_slot = GSP_VERBATIM_HW_SLOT_NONE;
@@ -6042,7 +6059,9 @@ static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 	lane->vas = NULL;
 	if (vas) {
 		mutex_lock(&vas->mirror_lock);
-		if (lane->va_slot != GSP_VERBATIM_HW_SLOT_NONE) {
+		if (stuck)
+			vas->hw_stuck = true;
+		else if (lane->va_slot != GSP_VERBATIM_HW_SLOT_NONE) {
 			if (lane->is_ce && lane->va_slot < GSP_VERBATIM_CE_VA_SLOTS)
 				clear_bit(lane->va_slot, vas->ce_va_slots);
 			else if (!lane->is_ce &&
