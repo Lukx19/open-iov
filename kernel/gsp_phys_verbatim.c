@@ -559,6 +559,7 @@ struct gsp_verbatim_lane {
 	u64 guest_userd_pa;
 	u32 guest_userd_as;
 	bool guest_userd_latched;
+	bool retiring;		/* the guest is freeing the channel */
 	struct page *userd_pin_page;	/* GB10B pinned guest USERD page */
 	u64 userd_pin_gpa;		/* page-aligned GPA of userd_pin_page */
 	struct page *ring_pin_pages[GSP_VERBATIM_RING_PIN_MAX];
@@ -6221,25 +6222,27 @@ out_unlock:
 
 /*
  * RTX A4000: the service clears the USERD of a channel before its lane is torn
- * down. A batch that completes in between would take the cleared GP_PUT for a
- * ring wrap, so tell the lane first.
+ * down. A tick in between would take the cleared GP_PUT for a ring wrap, so
+ * stop the lane first. gsp_phys_verbatim_on_free() ends it.
  */
 void gsp_phys_verbatim_before_free(struct nv_vgpu_device *vgpu, u32 h_root,
 				   u32 h_object)
 {
+	bool client_free = h_root && h_object == h_root;
 	u32 i;
 
-	if (!vgpu || !h_root || !nv_vgpu_is_a4000_linux(vgpu) ||
+	if (!vgpu || !h_object || !nv_vgpu_is_a4000_linux(vgpu) ||
 	    !atomic_read(&verbatim_active_lanes))
 		return;
 	mutex_lock(&verbatim_lock);
 	for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++) {
 		struct gsp_verbatim_lane *lane = &verbatim_lanes[i];
 
+		/* The same match as in gsp_phys_verbatim_on_free(). */
 		if (lane->state != VERBATIM_LANE_FREE && lane->vgpu == vgpu &&
-		    lane->h_client == h_root &&
-		    (h_object == h_root || lane->h_channel == h_object))
-			lane->userd_lost = true;
+		    (!h_root || lane->h_client == h_root) &&
+		    (client_free || lane->h_channel == h_object))
+			lane->retiring = true;
 	}
 	mutex_unlock(&verbatim_lock);
 }
@@ -9409,7 +9412,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 	mutex_lock(&verbatim_lock);
 	lane = verbatim_lane_find_locked(vgpu, h_client, h_channel);
 	if (!lane || lane->state == VERBATIM_LANE_FREE ||
-	    lane->state == VERBATIM_LANE_FAULTED) {
+	    lane->state == VERBATIM_LANE_FAULTED || lane->retiring) {
 		mutex_unlock(&verbatim_lock);
 		return false;
 	}
