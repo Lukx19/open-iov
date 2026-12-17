@@ -609,6 +609,7 @@ struct gsp_verbatim_lane {
 	u32 host_get_cached;
 	u32 tail_seq;
 	bool burst_active;
+	bool burst_partial;	/* parts of the burst are on the hardware */
 	u32 burst_target_put;
 	u32 burst_cursor;
 	unsigned long burst_since;
@@ -4165,9 +4166,13 @@ static u32 verbatim_sanitize_kind(u32 kind)
 static inline void verbatim_lane_set_inflight(struct gsp_verbatim_lane *lane,
 					      bool v)
 {
-	if (lane->inflight == v)
+	bool busy = lane->inflight || lane->burst_partial;
+
+	lane->burst_partial = false;
+	if (lane->inflight != v)
+		WRITE_ONCE(lane->inflight, v);
+	if (busy == v)
 		return;
-	WRITE_ONCE(lane->inflight, v);
 	if (lane->vas) {
 		if (v) {
 			atomic_inc(&lane->vas->inflight_lanes);
@@ -4181,6 +4186,19 @@ static inline void verbatim_lane_set_inflight(struct gsp_verbatim_lane *lane,
 			lane->vas->last_sync_ns = 0;
 		}
 	}
+}
+
+/*
+ * RTX A4000: a part of a long burst is on the hardware. It has no semaphore of
+ * its own, so the lane counts as in flight until the tail of the burst.
+ */
+static void verbatim_lane_set_partial(struct gsp_verbatim_lane *lane)
+{
+	if (!nv_vgpu_is_a4000_linux(lane->vgpu) || lane->burst_partial)
+		return;
+	if (!lane->inflight && lane->vas)
+		atomic_inc(&lane->vas->inflight_lanes);
+	lane->burst_partial = true;
 }
 
 static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
@@ -11148,6 +11166,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				wake_gr3d = lane->h_gr3d;
 			}
 			WRITE_ONCE(lane->burst_active, false);
+			if (lane->burst_partial)
+				verbatim_lane_set_inflight(lane, false);
 			mutex_unlock(&verbatim_lock);
 			goto post_unlock;
 		} else if (rem <= ring_cap && hfree >= rem + 1u) {
@@ -11193,6 +11213,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				       fi.valid ? fi.err : "none");
 				WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 				WRITE_ONCE(lane->burst_active, false);
+				verbatim_lane_set_inflight(lane, false);
 				lane->ring_frontier_active = false;
 				lane->ce_cov_pending = false;
 				do_wake_event = true;
@@ -11214,7 +11235,9 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			pr_warn_ratelimited("vgsp-verbatim: guest ring read failed slot=%u cur=%u rem=%u ret=%d\n",
 					    lane->slot, lane->burst_cursor,
 					    rem, ret);
-			WRITE_ONCE(lane->burst_active, false);
+			/* Never run the first parts of a burst again. */
+			if (!lane->burst_partial)
+				WRITE_ONCE(lane->burst_active, false);
 			mutex_unlock(&verbatim_lock);
 			goto post_unlock;
 		}
@@ -11376,6 +11399,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 					       e0, e1);
 					WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 					WRITE_ONCE(lane->burst_active, false);
+					verbatim_lane_set_inflight(lane, false);
 					lane->ring_frontier_active = false;
 					lane->ce_cov_pending = false;
 					do_wake_event = true;
@@ -11472,8 +11496,18 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 							    lane->h_client,
 							    lane->h_channel,
 							    miss_va);
-					WRITE_ONCE(lane->burst_active, false);
 					lane->vas->last_sync_ns = 0;
+					if (!lane->burst_partial) {
+						WRITE_ONCE(lane->burst_active,
+							   false);
+					} else {
+						/* No new burst: sync here. */
+						mutex_lock(&lane->vas->mirror_lock);
+						verbatim_full_mirror_locked(
+							lane->vas, "burst",
+							lane);
+						mutex_unlock(&lane->vas->mirror_lock);
+					}
 					mutex_unlock(&verbatim_lock);
 					usleep_range(500, 1000);
 					goto post_unlock;
@@ -11731,6 +11765,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		} else {
 			lane->burst_cursor = chunk_end;
 			lane->burst_since = jiffies;
+			verbatim_lane_set_partial(lane);
 		}
 
 		if (want_tail_log) {
