@@ -8001,6 +8001,10 @@ static void gsp_rm_send_ctrl_error(struct gsp_emu_context *ctx, u32 sequence,
 		ctx->rm_emu->rpcs_replied++;
 }
 
+/* INTERNAL_MEMSYS_SET_ZBC_REFERENCED: on the subdevice, since R620 on the device */
+#define GSPRM_CTRL_SET_ZBC_REFERENCED		0x20800a69u
+#define GSPRM_CTRL_SET_ZBC_REFERENCED_R620	0x0080200au
+
 static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 					   const u8 *elem, size_t elem_bytes,
 					   u32 sequence)
@@ -8019,6 +8023,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	u32 out_status = 0;
 	u32 out_params_size = 0;
 	bool forwarded = false;
+	bool zbc_unused = false;
 	static u32 gb10b_ctrl_log;
 
 	if (elem_bytes < (size_t)ehdr + sizeof(*rpc_hdr) + sizeof(req))
@@ -8056,7 +8061,18 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			     req.flags);
 	}
 
-	if (gsp_rm_gb10b_ctrl_should_forward(req.cmd,
+	/*
+	 * SET_ZBC_REFERENCED(false) means that this guest has no ZBC surfaces
+	 * left. All guests share one state in the firmware, so it stays set.
+	 */
+	if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
+	    (req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED ||
+	     req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED_R620) &&
+	    copy_in && !req_data[hdr_sz])
+		zbc_unused = true;
+
+	if (!zbc_unused &&
+	    gsp_rm_gb10b_ctrl_should_forward(req.cmd,
 					     ctx->vgpu && ctx->vgpu->is_gb10b) &&
 	    req.paramsSize <= 100000u)
 		snap = kzalloc(sizeof(*snap), GFP_KERNEL);
@@ -8074,6 +8090,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 		u32 host_obj = (cls == 0x2080u) ? snap->h_internal_subdevice :
 			       (cls == 0x0080u) ? snap->h_internal_device :
 						  snap->h_internal_client;
+		u32 host_cmd = req.cmd;
 		int ret = -EINVAL;
 
 		/*
@@ -8170,6 +8187,10 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			   req.cmd == 0x20800ab8u) {
 			/* INTERNAL_GET_PCIE_P2P_CAPS: R620 adds two flags at the end */
 			try_sizes[n_tries++] = (req.paramsSize == 5u) ? 3u : 5u;
+		} else if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
+			   req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED_R620) {
+			/* Once more with the number of older firmware. */
+			try_sizes[n_tries++] = req.paramsSize;
 		}
 
 		for (ti = 0; ti < n_tries; ti++) {
@@ -8182,7 +8203,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 				break;
 			memcpy(fwd_req + 0, &host_client, 4);
 			memcpy(fwd_req + 4, &host_obj, 4);
-			memcpy(fwd_req + 8, &req.cmd, 4);
+			memcpy(fwd_req + 8, &host_cmd, 4);
 			memcpy(fwd_req + 16, &fwd_ps, 4);
 			memcpy(fwd_req + 20, &req.flags, 4);
 			if (nv_vgpu_is_a4000_linux(ctx->vgpu)) {
@@ -8211,6 +8232,18 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			if (ret || !rsp || rsp_len < host_hdr)
 				break;
 			memcpy(&st_try, (u8 *)rsp + 12, 4);
+			/*
+			 * Older firmware only has it on the subdevice. If it
+			 * fails, so does the guest's first allocation with a
+			 * ZBC kind.
+			 */
+			if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
+			    st_try == 0x56u &&
+			    host_cmd == GSPRM_CTRL_SET_ZBC_REFERENCED_R620) {
+				host_cmd = GSPRM_CTRL_SET_ZBC_REFERENCED;
+				host_obj = snap->h_internal_subdevice;
+				continue;
+			}
 			if (st_try != 0x1fu)
 				break;
 		}
@@ -8221,7 +8254,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 				memcpy(&rcmd, (u8 *)rsp + 8, 4);
 				memcpy(&st, (u8 *)rsp + 12, 4);
 				memcpy(&ps, (u8 *)rsp + 16, 4);
-				if (rcmd != req.cmd) {
+				if (rcmd != host_cmd) {
 					nv_vgpu_warn(ctx->vgpu,
 						     "vgsp-gb10b-rm: CTRL FWD cmd mismatch req=0x%08x rsp=0x%08x; ignoring stale reply",
 						     req.cmd, rcmd);
