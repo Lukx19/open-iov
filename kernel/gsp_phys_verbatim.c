@@ -5800,6 +5800,73 @@ void gsp_phys_verbatim_vas_unset(struct nv_vgpu_device *vgpu, u32 h_client,
 	mutex_unlock(&verbatim_lock);
 }
 
+static bool
+verbatim_vas_alias_in_use_locked(const struct gsp_verbatim_vas_alias_ent *a)
+{
+	struct gsp_verbatim_vas *vas;
+	u32 i;
+
+	if (!a->vgpu)
+		return false;
+	for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++) {
+		const struct gsp_verbatim_lane *l = &verbatim_lanes[i];
+
+		if (l->state == VERBATIM_LANE_FREE || l->vgpu != a->vgpu)
+			continue;
+		if ((a->dst_client && l->h_client == a->dst_client) ||
+		    (a->dst_obj && l->h_vaspace == a->dst_obj))
+			return true;
+	}
+	for (i = 0; i < GSP_VERBATIM_MAX_CANDS; i++) {
+		const struct gsp_verbatim_cand *c = &verbatim_cands[i];
+
+		if (!c->used || c->vgpu != a->vgpu)
+			continue;
+		if ((a->dst_client && c->h_client == a->dst_client) ||
+		    (a->dst_obj && c->h_vaspace == a->dst_obj))
+			return true;
+	}
+	list_for_each_entry(vas, &verbatim_vas_list, list) {
+		if (vas->dead || vas->vgpu != a->vgpu)
+			continue;
+		if ((a->dst_client && vas->h_client == a->dst_client) ||
+		    (a->dst_obj && vas->h_vaspace == a->dst_obj))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Allocate a slot in verbatim_vas_aliases[]: always prefer an empty slot,
+ * then a stale entry no longer referenced by any live lane, candidate, or
+ * VAS, before falling back to ring-cursor eviction. Blindly advancing the
+ * cursor overwrote still-live WDDM aliases of long-lived processes after 512
+ * allocations (~30 min soak), causing lazy CE lanes to miss their own VAS.
+ */
+static struct gsp_verbatim_vas_alias_ent *
+verbatim_vas_alias_alloc_slot_locked(void)
+{
+	struct gsp_verbatim_vas_alias_ent *a;
+	u32 i;
+
+	for (i = 0; i < GSP_VERBATIM_MAX_VAS_ALIASES; i++) {
+		if (!verbatim_vas_aliases[i].vgpu)
+			return &verbatim_vas_aliases[i];
+	}
+	for (i = 0; i < GSP_VERBATIM_MAX_VAS_ALIASES; i++) {
+		a = &verbatim_vas_aliases[i];
+		if (!verbatim_vas_alias_in_use_locked(a))
+			return a;
+	}
+	a = &verbatim_vas_aliases[verbatim_vas_alias_cursor %
+				  GSP_VERBATIM_MAX_VAS_ALIASES];
+	verbatim_vas_alias_cursor++;
+	pr_warn_ratelimited("vgsp-verbatim: VAS alias table full (%u live); evicting (0x%x,0x%x)\n",
+			    GSP_VERBATIM_MAX_VAS_ALIASES,
+			    a->dst_client, a->dst_obj);
+	return a;
+}
+
 void gsp_phys_verbatim_vas_alias(struct nv_vgpu_device *vgpu,
 				 u32 h_dst_client, u32 h_dst_obj,
 				 u32 h_src_client, u32 h_src_obj)
@@ -5815,6 +5882,8 @@ void gsp_phys_verbatim_vas_alias(struct nv_vgpu_device *vgpu,
 	mutex_lock(&verbatim_lock);
 	if (vgpu->is_wddm_guest) {
 		src = verbatim_vas_find_locked(vgpu, h_src_client, h_src_obj);
+		if (!src && h_src_client)
+			src = verbatim_vas_find_locked(vgpu, 0, h_src_obj);
 		if ((!src || !src->guest_pdb_pa) && h_src_obj != 0xff000870u) {
 			struct gsp_verbatim_vas *kmd =
 				verbatim_vas_find_direct_locked(vgpu, 0,
@@ -5839,10 +5908,8 @@ void gsp_phys_verbatim_vas_alias(struct nv_vgpu_device *vgpu,
 		}
 		if (!found) {
 			struct gsp_verbatim_vas_alias_ent *a =
-				&verbatim_vas_aliases[verbatim_vas_alias_cursor %
-						      GSP_VERBATIM_MAX_VAS_ALIASES];
+				verbatim_vas_alias_alloc_slot_locked();
 
-			verbatim_vas_alias_cursor++;
 			a->vgpu = vgpu;
 			a->dst_client = h_dst_client;
 			a->dst_obj = h_dst_obj;
@@ -5870,10 +5937,8 @@ void gsp_phys_verbatim_vas_alias(struct nv_vgpu_device *vgpu,
 	}
 	if (!found) {
 		struct gsp_verbatim_vas_alias_ent *a =
-			&verbatim_vas_aliases[verbatim_vas_alias_cursor %
-					      GSP_VERBATIM_MAX_VAS_ALIASES];
+			verbatim_vas_alias_alloc_slot_locked();
 
-		verbatim_vas_alias_cursor++;
 		a->vgpu = vgpu;
 		a->dst_client = h_dst_client;
 		a->dst_obj = h_dst_obj;
@@ -6537,6 +6602,19 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 			if (a->vgpu == vgpu &&
 			    (a->dst_client == h_root ||
 			     a->src_client == h_root))
+				memset(a, 0, sizeof(*a));
+		}
+	} else if (h_obj_old && h_obj_old != 0xff000870u) {
+		for (i = 0; i < GSP_VERBATIM_MAX_VAS_ALIASES; i++) {
+			struct gsp_verbatim_vas_alias_ent *a =
+				&verbatim_vas_aliases[i];
+
+			if (a->vgpu != vgpu)
+				continue;
+			if ((a->dst_obj == h_obj_old &&
+			     (!h_root || a->dst_client == h_root)) ||
+			    (a->src_obj == h_obj_old &&
+			     (!h_root || a->src_client == h_root)))
 				memset(a, 0, sizeof(*a));
 		}
 	}
@@ -9261,12 +9339,44 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 			vas = verbatim_vas_find_locked(lane->vgpu, 0,
 						       lane->h_vaspace);
 		/*
+		 * Resolve the lane's own VAS PDB from sema-service BEFORE any
+		 * WDDM 0xff000870 KMD fallback so a per-process WDDM lane
+		 * whose alias is missing or late never gets hijacked onto the
+		 * KMD system VAS (which also maps the shared 0x120xxxxxx VA
+		 * window).
+		 */
+		if ((!vas || !vas->guest_pdb_pa) && lane->h_vaspace &&
+		    lane->guest_gpfifo_va) {
+			u64 pdb = 0;
+			u32 entries = 0;
+			bool vidmem = false;
+
+			if (gsp_sema_service_vaspace_pdb_for_va(lane->vgpu,
+								lane->h_vaspace,
+								lane->guest_gpfifo_va,
+								&pdb, &entries,
+								&vidmem) &&
+			    pdb) {
+				if (lane->vgpu->is_wddm_guest)
+					vas = verbatim_vas_find_by_pdb_locked(lane->vgpu,
+									      pdb,
+									      vidmem);
+				if (!vas)
+					vas = verbatim_vas_upsert_locked(lane->vgpu,
+									 lane->h_client,
+									 lane->h_vaspace,
+									 pdb,
+									 entries,
+									 vidmem);
+			}
+		}
+		/*
 		 * Windows WDDM: client 0xc1d00002 registers both its populated
 		 * KMD system VAS (0xff000870) and an initially-empty 0xff000850
 		 * VAS. Verify that the candidate VAS actually maps this
-		 * channel's GPFIFO VA; if not, probe 0xff000870 and any other
-		 * live VAS on this vGPU so KMD channels bind to the exact
-		 * populated PDB (and defer cleanly if not mapped yet).
+		 * channel's GPFIFO VA; if not, probe 0xff000870 so KMD
+		 * channels bind to the exact populated PDB (and defer cleanly
+		 * if not mapped yet).
 		 */
 		if (lane->vgpu->is_wddm_guest && lane->guest_gpfifo_va) {
 			u64 chk_pa = 0;
@@ -9322,26 +9432,6 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 						    kmd_v ? kmd_v->guest_pdb_pa : 0ULL,
 						    krrc, kr0);
 				return -EAGAIN;
-			}
-		}
-		if ((!vas || !vas->guest_pdb_pa) && lane->h_vaspace &&
-		    lane->guest_gpfifo_va) {
-			u64 pdb = 0;
-			u32 entries = 0;
-			bool vidmem = false;
-
-			if (gsp_sema_service_vaspace_pdb_for_va(
-					lane->vgpu, lane->h_vaspace,
-					lane->guest_gpfifo_va,
-					&pdb, &entries, &vidmem) && pdb) {
-				if (lane->vgpu->is_wddm_guest)
-					vas = verbatim_vas_find_by_pdb_locked(
-						lane->vgpu, pdb, vidmem);
-				if (!vas)
-					vas = verbatim_vas_upsert_locked(
-						lane->vgpu, lane->h_client,
-						lane->h_vaspace, pdb, entries,
-						vidmem);
 			}
 		}
 		if (!vas || !vas->guest_pdb_pa)
