@@ -11276,6 +11276,7 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 	size_t total = (size_t)elem * count;
 	size_t o;
 	bool shadow = false;
+	bool gddr6_zeroed = false;
 	u64 va0 = addr;		/* original destination VA (fills, C2) */
 
 	if (done_out)
@@ -11561,6 +11562,7 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 		if (value == 0 &&
 		    gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, addr, total)) {
 			/* Zeroed directly in physical host GDDR6. */
+			gddr6_zeroed = true;
 		} else {
 			gsp_phys_verbatim_fb_require_sysmem(vgpu, addr, total,
 							    false);
@@ -11571,7 +11573,9 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 		}
 		if (done_out)
 			*done_out = (u64)total;
-		svc_fill_audit(vgpu, va0, addr, aperture, total, pat, elem);
+		if (!gddr6_zeroed)
+			svc_fill_audit(vgpu, va0, addr, aperture, total, pat,
+				       elem);
 		return 0;
 	}
 
@@ -11683,6 +11687,7 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 								       wpa,
 								       run)) {
 					/* Zeroed directly in physical GDDR6. */
+					gddr6_zeroed = true;
 				} else {
 					gsp_phys_verbatim_fb_require_sysmem(
 						vgpu, wpa, run, false);
@@ -11732,6 +11737,7 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 			    gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, wpa,
 							       chunk)) {
 				/* Zeroed directly in physical host GDDR6. */
+				gddr6_zeroed = true;
 			} else {
 				gsp_phys_verbatim_fb_require_sysmem(vgpu, wpa,
 								    chunk,
@@ -11759,7 +11765,8 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 	}
 	if (done_out)
 		*done_out = (u64)total;
-	svc_fill_audit(vgpu, va0, addr, aperture, total, pat, elem);
+	if (!gddr6_zeroed)
+		svc_fill_audit(vgpu, va0, addr, aperture, total, pat, elem);
 	return 0;
 }
 
@@ -24520,6 +24527,29 @@ static inline bool svc_swce_fence_poison(u32 cur, u32 pay)
 }
 
 /*
+ * NV_NOTIFICATION status clear: WDDM Vulkan/OpenGL drivers (nvoglv64.dll) arm
+ * a 16-byte NV_NOTIFICATION slot with status=0xffff in the upper 16 bits at
+ * offset +0xc (0xffff0000) and clear it to 0 via a one-word CE/host semaphore
+ * release with payload=0 (e.g. vkDestroyDevice idle drain on WDDM COPY0).
+ * Monotonic counter semaphores never sit at 0xffff0000 and never release 0.
+ */
+static inline bool svc_notif_slot_va(u64 va)
+{
+	return !svc_pool_sem_va(va) && (va & 0xfULL) == 0xcULL;
+}
+
+static inline bool svc_notif_in_progress_clear(u64 va, u32 cur, u32 payload)
+{
+	return !payload && svc_notif_slot_va(va) &&
+	       (cur & 0xffff0000u) == 0xffff0000u;
+}
+
+static inline bool svc_sem_release_due(u64 va, u32 cur, u32 payload)
+{
+	return payload > cur || svc_notif_in_progress_clear(va, cur, payload);
+}
+
+/*
  * Deliver a release that was decoded before the channel's counter slot was
  * registered (see pending_rel_pay). Called whenever a slot becomes known and
  * from the per-pass publish path, so a queued payload lands as soon as the
@@ -25116,6 +25146,8 @@ static bool svc_rel_apply_906f(struct nv_vgpu_device *vgpu,
 		return false;
 	}
 	if (payload > cur ||
+	    (op != HOST_SEM_OP_REDUCTION &&
+	     svc_notif_in_progress_clear(va, cur, payload)) ||
 	    (ch && ch->gpfifo_entries == 4096 && ch->gpfifo_va &&
 	     va == ch->gpfifo_va + (u64)ch->gpfifo_entries * 8ULL &&
 	     op != HOST_SEM_OP_REDUCTION && payload != cur)) {
@@ -25150,7 +25182,8 @@ static bool svc_rel_apply_reportsem(struct nv_vgpu_device *vgpu,
 		svc_pending_add(va, payload, 0);
 		return false;
 	}
-	if (payload <= cur && !(ceutils_hsem && payload != cur))
+	if (payload <= cur && !(ceutils_hsem && payload != cur) &&
+	    !svc_notif_in_progress_clear(va, cur, payload))
 		return false;
 	svc.pushes_pending++;
 	if (!svc_sem_write(vgpu, ch->h_object, va, payload)) {
@@ -33552,7 +33585,8 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				 * work, so the fence cannot clear before
 				 * the copy lands.
 				 */
-				if (st.have_sem && st.sem_payload &&
+				if (st.have_sem &&
+				    (st.sem_payload || svc_notif_slot_va(sem_va)) &&
 				    ((sem_va >= SEMA_VA_LO &&
 				      sem_va < SEMA_VA_HI) ||
 				     (sem_va >= SVC_LOW_REL_VA_LO &&
@@ -33565,9 +33599,12 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 					 * semaphore word would cache a
 					 * fabricated target).
 					 */
-					ch->ddx_cache_va = sem_va;
-					ch->ddx_cache_payload = st.sem_payload;
-					ch->ddx_cache_valid = true;
+					if (st.sem_payload) {
+						ch->ddx_cache_va = sem_va;
+						ch->ddx_cache_payload =
+							st.sem_payload;
+						ch->ddx_cache_valid = true;
+					}
 					if (svc_pool_sem_va(sem_va)) {
 						u64 ppa = 0;
 						int pap = SVC_APERTURE_SYS;
@@ -33740,10 +33777,10 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 						svc_rel_count++;
 					} else {
 						have_cur = true;
-						if (st.sem_payload > cur)
-							pending = 1;
-						else
-							pool_stale_drop = true;
+						pending = svc_sem_release_due(
+							sem_va, cur,
+							st.sem_payload) ? 1 : 0;
+						pool_stale_drop = !pending;
 					}
 					/*
 					 * r26: the synthetic first-submission
@@ -34254,7 +34291,7 @@ static void svc_pending_add(u64 va, u32 payload, u32 op)
 	struct nv_vgpu_device *vgpu = READ_ONCE(svc_cur_vgpu);
 	u32 i;
 
-	if (!payload)
+	if (!payload && (op || !svc_notif_slot_va(va)))
 		return;
 	for (i = 0; i < svc_pending_n; i++) {
 		if (svc_pending[i].va != va || svc_pending[i].vgpu != vgpu)
@@ -34905,6 +34942,8 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 				continue;
 			}
 		} else if (!svc_swce_fence_poison(cur, p->payload) &&
+			   !svc_notif_in_progress_clear(p->va, cur,
+							p->payload) &&
 			   (p->payload <= cur ||
 			    p->payload - cur > 0x100000)) {
 			svc_pending[i] = svc_pending[--svc_pending_n];

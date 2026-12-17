@@ -5265,7 +5265,7 @@ static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 	 * Keep verbatim_exempt[slot] armed throughout synchronous host RM
 	 * teardown (TSG PREEMPT + GSP_RM_FREE + VAS unpin, which may sleep)
 	 * and never flip ch->verbatim_gl back to false on a dying channel:
-	 * svc.chan[] was already removed before on_free(), and holding the
+	 * FREE already removed the service channel, and holding the
 	 * exemption guarantees the legacy software pump/rebuild path cannot
 	 * grab a single entry during teardown.
 	 */
@@ -6045,12 +6045,23 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 
 	if (!vgpu || (!h_root && !h_obj_old))
 		return;
-	if (!atomic_read(&verbatim_state_refs))
-		return;
 
-	client_free = (h_root != 0 && h_obj_old == h_root);
-
+	/*
+	 * Channel removal clears FB USERD. Serialize it with tick() through
+	 * lane retirement: a poll between the clear and retirement sees a
+	 * valid wrap to GP_PUT=0 and replays stale descriptors. Take L1 before
+	 * svc.chan_lock (L5); the spinlock is dropped before sleeping RM calls.
+	 * Software-only channels still need removal when no lanes exist.
+	 */
 	mutex_lock(&verbatim_lock);
+	gsp_sema_service_channel_del_client(vgpu, h_root, h_obj_old);
+	if (!atomic_read(&verbatim_state_refs))
+		goto out_unlock;
+
+	/* Channel removal uses the raw handle, WDDM VAS lookup its client key. */
+	if (vgpu->is_wddm_guest && h_root && h_obj_old == 0xff000850u)
+		h_obj_old ^= h_root;
+	client_free = h_root && h_obj_old == h_root;
 
 	/* Drop matching pre-promotion candidates. */
 	for (i = 0; i < GSP_VERBATIM_MAX_CANDS; i++) {
@@ -6132,6 +6143,7 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 		}
 	}
 
+out_unlock:
 	mutex_unlock(&verbatim_lock);
 }
 

@@ -388,6 +388,20 @@ def parse_kv(line):
     return out
 
 
+def check_teardown_faults():
+    # A client can return PASS before channel FREE races the physical poller.
+    # Sample the cumulative counters after the last VM and mdev are gone.
+    try:
+        with open("/sys/kernel/debug/vgsp/gsp-phys-state") as state:
+            line = next((s for s in state if s.startswith("faults:")), "")
+        fields = parse_kv(line)
+        seen = int(fields["seen"])
+        unmatched = int(fields["wait_unmatched"])
+    except (OSError, KeyError, ValueError) as exc:
+        return {"passed": False, "error": f"Cannot verify physical GPU faults: {exc}"}
+    return {"passed": seen == unmatched == 0, "seen": seen, "wait_unmatched": unmatched}
+
+
 def jains_fairness(vals):
     if not vals:
         return 0.0
@@ -499,8 +513,8 @@ def run_live_suite(args, arch, pci_addr):
             r = vms_b[0].ssh(f"/tmp/mt_cuda_probe scrub-scan --mb {args.canary_mb} --magic 0xdeadbeefcafe4242", timeout=120)
             ok_s = "PASS scrub-scan" in r.stdout and "leaked_words=0" in r.stdout
             log(f"  [{'PASS' if ok_s else 'FAIL'}] Tenant B post-teardown zero-scrub scan: {r.stdout.strip()}")
-            summary["tests"]["zero_scrub"] = {"passed": ok_s, "output": r.stdout.strip()}
-            if not ok_s:
+            summary["tests"]["zero_scrub"] = {"passed": ok_w and ok_s, "write_ok": ok_w, "output": r.stdout.strip()}
+            if not (ok_w and ok_s):
                 summary["passed"] = False
         finally:
             stop_vms(vms_b)
@@ -592,12 +606,16 @@ def run_live_suite(args, arch, pci_addr):
                     )
                     victim_ok = ("PASS canary" in out_victim.stdout and "mismatches=0" in out_victim.stdout)
                     recover_ok = (out_recover.returncode == 0 and "PASS canary" in out_recover.stdout)
-                    fc_ok = victim_ok and recover_ok
+                    stress_ok = (out_fault.returncode == 0 and
+                                 "PASS fault-inject streams=32 " in out_fault.stdout and
+                                 "FAULT_EXIT=0" in out_fault.stdout.splitlines())
+                    fc_ok = stress_ok and victim_ok and recover_ok
                     log(f"  Noisy neighbor: {out_fault.stdout.strip()}")
                     log(f"  [{'PASS' if victim_ok else 'FAIL'}] Sibling victim VM1: {out_victim.stdout.strip()}")
                     log(f"  [{'PASS' if recover_ok else 'FAIL'}] Tenant VM0 post-stress canary: {out_recover.stdout.strip()}")
                     summary["tests"]["fault_containment"] = {
                         "passed": fc_ok,
+                        "stress_ok": stress_ok,
                         "victim_ok": victim_ok,
                         "recover_ok": recover_ok,
                     }
@@ -607,6 +625,13 @@ def run_live_suite(args, arch, pci_addr):
                 stop_vms(vms)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
+
+    if not args.test_illegal_va:
+        faults = check_teardown_faults()
+        summary["tests"]["teardown_faults"] = faults
+        log(f"  [{'PASS' if faults['passed'] else 'FAIL'}] Post-teardown GPU faults: {faults}")
+        if not faults["passed"]:
+            summary["passed"] = False
 
     return summary
 

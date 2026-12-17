@@ -10391,12 +10391,8 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 	gsp_rm_mem_object_retire(rm, hRoot, hObjOld);
 	if (vgsp_is_host_client(ctx->vgpu))
 		vgsp_host_disp_free_object(ctx->vgpu, hRoot, hObjOld);
-	/*
-	 * Remove the dying channel from svc.chan[] BEFORE tearing down its
-	 * verbatim host lane/VAS (which may sleep on host GSP-RM RPCs), so
-	 * the software pump can never sweep or rebuild a dying verbatim channel.
-	 */
-	gsp_sema_service_channel_del_client(ctx->vgpu, hRoot, hObjOld);
+	/* Retire the service channel and hardware lane together, before its VAS. */
+	gsp_phys_verbatim_on_free(ctx->vgpu, hRoot, hObjOld);
 	/*
 	 * Kernel CeUtils scrubber (hVas=0xc on R570/R580, 0xb on R620+) and
 	 * GB10B RC watchdog (hVas=0xcaf00000) free their temporary
@@ -10418,10 +10414,6 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 		gsp_sema_service_vaspace_del(ctx->vgpu,
 					     (hObjOld == 0xff000850u) ?
 					     (hRoot ^ hObjOld) : hObjOld);
-	gsp_phys_verbatim_on_free(ctx->vgpu, hRoot,
-				  (ctx->vgpu && ctx->vgpu->is_wddm_guest &&
-				   hObjOld == 0xff000850u && hRoot) ?
-				  (hRoot ^ hObjOld) : hObjOld);
 	gsp_rm_tsg_vas_retire(ctx->vgpu, hRoot, hObjOld);
 	gsp_rm_ctxshare_vas_retire(ctx->vgpu, hRoot, hObjOld);
 	gsp_rm_chan_obj_retire(rm, hRoot, hObjOld);

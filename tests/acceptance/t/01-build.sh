@@ -45,7 +45,7 @@ fi
 # W=1 and expose the dual-gated module parameter.
 exp_log=$(log_file "build-kernel-exp-host-video")
 if ( cd "$REPO/kernel" && make clean && timeout -k 10 900 make -j"$(nproc)" VGSP_EXP_HOST_VIDEO=1 VGSP_DEBUG=0 W=1 ) >"$exp_log" 2>&1; then
-    exp_warns=$(grep -iE 'warning:|error:' "$exp_log" | grep -vE 'compiler differs|gsp_phys_booter\.c:56471' || true)
+    exp_warns=$(grep -iE 'warning:|error:' "$exp_log" | grep -vE 'compiler differs' || true)
     if [ -z "$exp_warns" ] && modinfo "$REPO/kernel/vgsp.ko" 2>/dev/null | grep -q 'vgsp_exp_host_video'; then
         t_ok "make VGSP_EXP_HOST_VIDEO=1 W=1 succeeds with 0 warnings and exposes vgsp_exp_host_video"
     else
