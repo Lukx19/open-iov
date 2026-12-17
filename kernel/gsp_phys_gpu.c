@@ -2692,6 +2692,23 @@ int gsp_phys_gpa_read_vgpu_direct(struct nv_vgpu_device *vgpu, u64 gpa,
 
 		run_rem = min_t(size_t, len - done,
 				(size_t)min_t(u64, avail, (u64)(len - done)));
+		if (!shmem_mapping(f->f_mapping) && run_rem > PAGE_SIZE) {
+			loff_t pos = (loff_t)file_off;
+
+			while (run_rem > 0) {
+				ssize_t n = kernel_read(f, (u8 *)buf + done,
+							run_rem, &pos);
+
+				if (n <= 0) {
+					fput(f);
+					return n < 0 ? (int)n : -EIO;
+				}
+				done += (size_t)n;
+				run_rem -= (size_t)n;
+			}
+			fput(f);
+			continue;
+		}
 		while (run_rem > 0) {
 			size_t pgoff = (size_t)(file_off & (PAGE_SIZE - 1));
 			size_t chunk = min_t(size_t, run_rem, PAGE_SIZE - pgoff);

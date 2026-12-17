@@ -1692,6 +1692,7 @@ static struct svc_scrub *svc_scrub_reg(struct nv_vgpu_device *vgpu, u64 hsem_pa)
 }
 static u8 svc_pb_passes;
 static u64 svc_pb_last;
+static u64 svc_pb_cursor;
 /*
  * Pass budget for svc_pb_discover: stop after SVC_PB_IDLE_PASSES
  * consecutive passes with no new base (the discovery has drained), with a
@@ -1702,6 +1703,8 @@ static u64 svc_pb_last;
  */
 #define SVC_PB_IDLE_PASSES	6
 #define SVC_PB_PASS_MAX		48
+#define SVC_PB_SLICE		(64ULL << 20)	/* max 64 MiB per pass */
+#define SVC_SCAN_SLICE_MS	15u		/* max 15 ms per scan slice */
 static u32 svc_pb_idle;		/* consecutive passes with no new base */
 static u32 svc_pb_last_n;	/* bases before the active pass */
 static DECLARE_BITMAP(svc_pb_done, SVC_MAX_CHANNELS);	/* CE ranks whose push buffer is pinned */
@@ -2518,9 +2521,8 @@ static int svc_read(struct nv_vgpu_device *vgpu, u64 gpa, void *buf, size_t len)
 		return -ENODEV;
 	if (vgsp_is_host_client(vgpu))
 		return vgsp_host_mem_rw(gpa, buf, len, false);
-	if (gsp_phys_guest_ram_active_vgpu(vgpu) &&
-	    !gsp_phys_gpa_read_vgpu_direct(vgpu, gpa, buf, len))
-		return 0;
+	if (gsp_phys_guest_ram_active_vgpu(vgpu))
+		return gsp_phys_gpa_read_vgpu_direct(vgpu, gpa, buf, len);
 	down_read(&vgpu->vfio_io_rwsem);
 	if (atomic_read(&vgpu->vfio_closing) ||
 	    atomic_read(&vgpu->vfio_dev_open_count) <= 0) {
@@ -2543,9 +2545,8 @@ static int svc_write(struct nv_vgpu_device *vgpu, u64 gpa, void *buf, size_t len
 		return -ENODEV;
 	if (vgsp_is_host_client(vgpu))
 		return vgsp_host_mem_rw(gpa, buf, len, true);
-	if (gsp_phys_guest_ram_active_vgpu(vgpu) &&
-	    !gsp_phys_gpa_write_vgpu_direct(vgpu, gpa, buf, len))
-		return 0;
+	if (gsp_phys_guest_ram_active_vgpu(vgpu))
+		return gsp_phys_gpa_write_vgpu_direct(vgpu, gpa, buf, len);
 	down_read(&vgpu->vfio_io_rwsem);
 	if (atomic_read(&vgpu->vfio_closing) ||
 	    atomic_read(&vgpu->vfio_dev_open_count) <= 0) {
@@ -34749,6 +34750,7 @@ static void svc_session_flush(void)
 	svc_pb_idle = 0;
 	svc_pb_last = 0;
 	svc_pb_last_n = 0;
+	svc_pb_cursor = 0;
 	bitmap_zero(svc_gr_ring_done, SVC_MAX_CHANNELS);
 	bitmap_zero(svc_gr_ring_scan_done, SVC_MAX_CHANNELS);
 	svc_ring_n = 0;
@@ -35010,6 +35012,7 @@ static void svc_guest_reset_wipe(void)
 	svc_pd_r_ev_hash = 0;
 	svc_pd_r_n = 0;
 	svc_pb_n = 0;
+	svc_pb_cursor = 0;
 	bitmap_zero(svc_pb_gr_done, SVC_MAX_CHANNELS);
 	svc_pool_boot_n = 0;
 	svc_pool_boot_next = 0;
@@ -35493,6 +35496,7 @@ static void svc_apply_hot(struct nv_vgpu_device *vgpu)
 static void svc_apply_pushes(struct nv_vgpu_device *vgpu)
 {
 	static u8 *buf;
+	unsigned long deadline = jiffies + msecs_to_jiffies(SVC_SCAN_SLICE_MS);
 	u64 start = svc_scan_cursor;
 	u64 end = start + SVC_SCAN_WINDOW;
 	u64 gpa;
@@ -35517,6 +35521,11 @@ static void svc_apply_pushes(struct nv_vgpu_device *vgpu)
 	for (gpa = start; gpa < end; gpa += SVC_SCAN_CHUNK) {
 		u32 o;
 
+		if (READ_ONCE(svc_sess_flush) ||
+		    READ_ONCE(svc.doorbell_pending) ||
+		    atomic_read(&vgpu->vfio_dev_open_count) <= 0 ||
+		    time_after_eq(jiffies, deadline))
+			break;
 		if (svc_read(vgpu, gpa, buf, SVC_SCAN_CHUNK))
 			continue;
 		for (o = 0; o < SVC_SCAN_CHUNK; o += SEMA_PAGE_SIZE) {
@@ -35528,7 +35537,7 @@ static void svc_apply_pushes(struct nv_vgpu_device *vgpu)
 		}
 	}
 
-	svc_scan_cursor = (end >= svc_pa_max()) ? 0 : end;
+	svc_scan_cursor = (gpa >= svc_pa_max()) ? 0 : gpa;
 }
 
 /*
@@ -35549,6 +35558,8 @@ static void svc_apply_pushes(struct nv_vgpu_device *vgpu)
 static void svc_apply_sweep_slice(struct nv_vgpu_device *vgpu)
 {
 	static u8 *buf;
+	struct svc_guest_sess *gs = svc_guest_get(vgpu, false);
+	unsigned long deadline = jiffies + msecs_to_jiffies(SVC_SCAN_SLICE_MS);
 	u64 start = svc.fast_cursor;
 	u64 end = start + SVC_FAST_SLICE;
 	u64 gpa;
@@ -35558,15 +35569,18 @@ static void svc_apply_sweep_slice(struct nv_vgpu_device *vgpu)
 	/*
 	 * GB10B uses sparse virtio-iommu-pci guest IOVAs and live 5-level VAS
 	 * channel pumping; linear 256 MiB RAM scans fault every unmapped IOVA
-	 * and stall UVM CE progress for 20+ seconds on 112 GiB VMs.
+	 * and stall UVM CE progress for 20+ seconds on 112 GiB VMs. Linux
+	 * guests with live COPY_SERVER_PDES VASes under verbatim mode likewise
+	 * do not need brute-force RAM sweeps.
 	 */
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
 		     vgsp_is_host_client(vgpu)))
 		return;
+	if (gs && gs->seen_pool_vas && gsp_phys_verbatim_active())
+		return;
 
 	if (end > svc_pa_max())
 		end = svc_pa_max();
-	complete = (end >= svc_pa_max());
 
 	/*
 	 * Back off after a full pass that applied nothing: a stalled channel
@@ -35590,6 +35604,11 @@ static void svc_apply_sweep_slice(struct nv_vgpu_device *vgpu)
 	for (gpa = start; gpa < end; gpa += SVC_SCAN_CHUNK) {
 		u32 o;
 
+		if (READ_ONCE(svc_sess_flush) ||
+		    READ_ONCE(svc.doorbell_pending) ||
+		    atomic_read(&vgpu->vfio_dev_open_count) <= 0 ||
+		    time_after_eq(jiffies, deadline))
+			break;
 		if (svc_read(vgpu, gpa, buf, SVC_SCAN_CHUNK))
 			continue;
 		for (o = 0; o < SVC_SCAN_CHUNK; o += SEMA_PAGE_SIZE) {
@@ -35603,7 +35622,8 @@ static void svc_apply_sweep_slice(struct nv_vgpu_device *vgpu)
 		}
 	}
 
-	svc.fast_cursor = complete ? 0 : end;
+	complete = (gpa >= svc_pa_max());
+	svc.fast_cursor = complete ? 0 : gpa;
 	if (complete) {
 		svc.fast_passes++;
 		if (svc.releases_applied == svc.fast_pass_applied)
@@ -35698,14 +35718,22 @@ static void svc_pb_note(struct nv_vgpu_device *vgpu, const u8 *buf, u64 pa_page)
  */
 static void svc_pb_discover(struct nv_vgpu_device *vgpu)
 {
-	unsigned long flags;
+	struct svc_guest_sess *gs = svc_guest_get(vgpu, false);
+	unsigned long flags, deadline;
 	u8 *buf;
-	u64 gpa;
+	u64 gpa, end;
 	bool ce = false, need = false;
 	int i;
 
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
 		     vgsp_is_host_client(vgpu)))
+		return;
+	/*
+	 * Guests with live COPY_SERVER_PDES UVM VASes under verbatim mode pin
+	 * pushbuffers directly from the VAS ring latch and never need a
+	 * brute-force full-RAM discovery sweep.
+	 */
+	if (gs && gs->seen_pool_vas && gsp_phys_verbatim_active())
 		return;
 
 	spin_lock_irqsave(&svc.chan_lock, flags);
@@ -35752,44 +35780,58 @@ static void svc_pb_discover(struct nv_vgpu_device *vgpu)
 		return;
 
 	/*
-	 * Discovery stays alive while it is still finding bases or while a
-	 * registered CE channel has no paired base (ISSUE-0001 durable
-	 * direction). The old flat 12-pass budget stopped the pass even when
-	 * a channel had appeared (or reappeared with a new client session)
-	 * after the budget was spent, so its push-buffer base was never
-	 * paired and every push depended on the slower per-page rescue and
-	 * watcher pins. Stop only after SVC_PB_IDLE_PASSES consecutive
-	 * passes with no new base AND no unpaired channel, with a hard cap
-	 * so a channel that genuinely has no base page cannot scan forever.
-	 * The 3 s rate limit and the chunked walk keep the service thread
-	 * responsive.
+	 * Keep discovery alive while unpaired UVM CE channels still need a
+	 * base, bounded by SVC_PB_PASS_MAX. Never start extra idle passes once
+	 * at least one pass has completed and no unpaired channel needs a base,
+	 * and slice each pass to <=SVC_PB_SLICE / <=SVC_SCAN_SLICE_MS so the
+	 * shared service thread never starves Host RC watchdog or sibling VMs.
 	 */
 	if (svc_pb_n >= SVC_PB_MAX || svc_pb_passes >= SVC_PB_PASS_MAX)
 		return;
-	if (svc_pb_idle >= SVC_PB_IDLE_PASSES && !need)
-		return;
-	if (time_before(jiffies, (unsigned long)svc_pb_last + 3 * HZ))
-		return;
+	if (svc_pb_cursor == 0) {
+		if (!need && (svc_pb_passes > 0 ||
+			      svc_pb_idle >= SVC_PB_IDLE_PASSES))
+			return;
+		if (time_before(jiffies, (unsigned long)svc_pb_last + 3 * HZ))
+			return;
+		svc_pb_last_n = svc_pb_n;
+	}
 
 	buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 	if (!buf)
 		return;
 
-	svc_pb_passes++;
-	svc_pb_last = jiffies;
-	svc_pb_last_n = svc_pb_n;
-	for (gpa = 0; gpa < svc_pa_max(); gpa += SVC_SCAN_CHUNK) {
+	end = svc_pb_cursor + SVC_PB_SLICE;
+	if (end > svc_pa_max())
+		end = svc_pa_max();
+	deadline = jiffies + msecs_to_jiffies(SVC_SCAN_SLICE_MS);
+
+	for (gpa = svc_pb_cursor; gpa < end; gpa += SVC_SCAN_CHUNK) {
 		u32 o;
 
 		if (READ_ONCE(svc_sess_flush) ||
-		    atomic_read(&vgpu->vfio_dev_open_count) <= 0)
-			break;	/* ISSUE-0002 / VFIO close: abort scan immediately */
+		    READ_ONCE(svc.doorbell_pending) ||
+		    atomic_read(&vgpu->vfio_dev_open_count) <= 0 ||
+		    time_after_eq(jiffies, deadline))
+			break;	/* ISSUE-0002 / yield back to shared svc pump */
 		if (svc_read(vgpu, gpa, buf, SVC_SCAN_CHUNK))
 			continue;
 		for (o = 0; o < SVC_SCAN_CHUNK; o += SEMA_PAGE_SIZE)
 			svc_pb_note(vgpu, buf + o, gpa + o);
 	}
 	kfree(buf);
+	if (READ_ONCE(svc_sess_flush) ||
+	    atomic_read(&vgpu->vfio_dev_open_count) <= 0) {
+		svc_pb_cursor = 0;
+		return;
+	}
+	if (gpa < svc_pa_max()) {
+		svc_pb_cursor = gpa;
+		return;
+	}
+	svc_pb_cursor = 0;
+	svc_pb_passes++;
+	svc_pb_last = jiffies;
 	if (svc_pb_n > svc_pb_last_n)
 		svc_pb_idle = 0;
 	else
@@ -73786,6 +73828,7 @@ static int svc_thread(void *arg)
 
 	while (!kthread_should_stop() && !svc.stop) {
 		bool pumped = false;
+		bool any_verb_busy = false;
 
 		/*
 		 * ISSUE-0002: a session-end flush runs here, on the only
@@ -73860,10 +73903,21 @@ static int svc_thread(void *arg)
 		 */
 		svc_gl_att_drain();
 
+		if (READ_ONCE(gsp_sema_verbatim_fast_poll) &&
+		    gsp_phys_verbatim_active()) {
+			for (g = 0; g < n_vgpus; g++) {
+				if (gsp_phys_verbatim_busy_ms(vgpus[g],
+							      2000u)) {
+					any_verb_busy = true;
+					break;
+				}
+			}
+		}
+
 		for (g = 0; g < n_vgpus; g++) {
 			struct svc_guest_sess *sess;
 			u64 done_before, ddx_before;
-			bool hold_ddx, hold_verb, hold_rebuild;
+			bool hold_ddx, hold_verb, hold_rebuild, skip_periodic;
 
 			vgpu = vgpus[g];
 			if (atomic_read(&vgpu->vfio_dev_open_count) <= 0)
@@ -73904,10 +73958,13 @@ static int svc_thread(void *arg)
 			hold_ddx = svc_ddx_lane_active(sess);
 			hold_verb = sess && sess->last_build &&
 				    READ_ONCE(gsp_sema_verbatim_fast_poll) &&
-				    (gsp_phys_verbatim_busy_ms(vgpu, 2000u) ||
+				    (any_verb_busy ||
 				     time_before(jiffies,
 						 (unsigned long)svc.post_hint_until));
-			hold_rebuild = hold_ddx || hold_verb;
+			skip_periodic = sess && sess->direct_base &&
+					sess->seen_pool_vas &&
+					gsp_phys_verbatim_active();
+			hold_rebuild = hold_ddx || hold_verb || skip_periodic;
 			if (vgpu->is_wddm_guest || vgsp_is_host_client(vgpu)) {
 				/*
 				 * Windows WDDM and host video client publish
@@ -73927,7 +73984,7 @@ static int svc_thread(void *arg)
 				svc_rebuild(vgpu);
 				if (sess)
 					sess->last_build = svc.last_build;
-			} else if (hold_rebuild && sess &&
+			} else if (hold_rebuild && !skip_periodic && sess &&
 				   time_after(jiffies,
 					      (unsigned long)(sess->last_build +
 							      10 * HZ))) {
@@ -74175,31 +74232,27 @@ static int svc_thread(void *arg)
 		}
 
 		for (g = 0; g < n_vgpus; g++) {
-			bool gb10b_verb_idle;
+			struct svc_guest_sess *gs;
+			bool verb_idle_skip;
 
 			vgpu = vgpus[g];
 			if (atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 				continue;
 			WRITE_ONCE(svc_cur_vgpu, vgpu);
-			{
-				struct svc_guest_sess *gs = svc_guest_get(vgpu, false);
-
-				svc.direct_base = gs ? gs->direct_base : 0;
-			}
-			gb10b_verb_idle = vgpu->is_gb10b &&
-					  gsp_phys_verbatim_thread_running() &&
-					  gsp_phys_verbatim_active();
+			gs = svc_guest_get(vgpu, false);
+			svc.direct_base = gs ? gs->direct_base : 0;
+			verb_idle_skip = gsp_phys_verbatim_thread_running() &&
+					 gsp_phys_verbatim_active() &&
+					 (vgpu->is_gb10b ||
+					  (gs && gs->seen_pool_vas));
 
 			/*
-			 * Push-buffer base discovery: a chunked walk of guest
-			 * RAM finds the pages whose first push names a
-			 * candidate pushbuffer. Skip while GB10B verbatim is
-			 * already active so idle/disk-I/O pauses don't sweep
-			 * guest RAM via vfio_dma_rw 500x/sec, and skip on
-			 * Windows WDDM where all VASes are registered directly
-			 * via COPY_SERVER_PDES.
+			 * Push-buffer base discovery: skip once verbatim lanes
+			 * and live COPY_SERVER_PDES VASes are active (and on
+			 * GB10B, Windows WDDM, and host clients) so idle pauses
+			 * never sweep guest RAM or stall sibling tenants.
 			 */
-			if (!gb10b_verb_idle && !vgpu->is_wddm_guest &&
+			if (!verb_idle_skip && !vgpu->is_wddm_guest &&
 			    !vgsp_is_host_client(vgpu))
 				svc_pb_discover(vgpu);
 
@@ -74230,9 +74283,9 @@ static int svc_thread(void *arg)
 			 * Rolling RAM scan: the pushbuffers of some clients
 			 * are not covered by the VA map, so sweep guest RAM in
 			 * bounded windows in parallel with the targeted pass.
-			 * Skip on GB10B once verbatim lanes are active.
+			 * Skip once verbatim lanes and live VASes are active.
 			 */
-			if (!gb10b_verb_idle && !vgpu->is_wddm_guest &&
+			if (!verb_idle_skip && !vgpu->is_wddm_guest &&
 			    !vgsp_is_host_client(vgpu))
 				svc_apply_pushes(vgpu);
 
