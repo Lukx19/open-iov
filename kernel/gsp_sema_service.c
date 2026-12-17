@@ -7717,6 +7717,10 @@ static int svc_vas_lookup_h(struct nv_vgpu_device *vgpu, u32 h_vaspace,
 		if (!svc.vas[i].valid ||
 		    svc.vas[i].h_vaspace != h_vaspace)
 			continue;
+		/* Two guests can use the same handle. */
+		if (nv_vgpu_is_a4000_linux(vgpu) &&
+		    !svc_vgpu_match(svc.vas[i].vgpu, vgpu))
+			continue;
 		if (svc_gmmu_walk(vgpu, svc.vas[i].pdb, svc.vas[i].entries,
 				  va & ~(u64)(SEMA_PAGE_SIZE - 1),
 				  svc.vas[i].ap, &pa, &a, false) &&
