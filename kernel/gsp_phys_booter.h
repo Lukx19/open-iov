@@ -998,6 +998,7 @@ struct gsp_phys_hw_lane {
 	u32 gp_fifo_entries;	/* 4096 (or 512 fallback) */
 	u32 token;		/* host PF doorbell token */
 	bool ready;
+	bool stuck;		/* the RM did not free the channel */
 };
 
 bool gsp_phys_hw_verbatim_ready(void);
@@ -1013,12 +1014,13 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out);
 void gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas);
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			   struct gsp_phys_hw_lane *out);
-void gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw);
+int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw);
+void gsp_phys_hw_vas_abandon(struct gsp_phys_hw_vas *vas);
 u32 gsp_phys_hw_ce_va_slots(void);
 u64 gsp_phys_hw_va_ext_end(void);
 int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			      struct gsp_phys_hw_lane *out);
-void gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw);
+int gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw);
 int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 				u32 n_ops, bool tlb_inval);
 int gsp_phys_hw_tlb_invalidate(u32 h_vas);
