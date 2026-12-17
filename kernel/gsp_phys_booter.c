@@ -66177,22 +66177,51 @@ static int gsp_phys_hw_v3_install_pt(struct gsp_phys_hw_vas *vas,
 	}
 
 	/*
-	 * PD0 dual PDE:
-	 * - huge_pte != 0: install 2 MiB huge leaf directly in big @ +0 (small = 0)
+	 * PD0 dual PDE (16-byte aligned in coherent SYSMEM):
+	 * - huge_pte != 0: install 2 MiB huge leaf or sparse PDE in big @ +0 (small = 0)
 	 * - pt_pa != 0:    install 4 KiB small PT in small @ +8 (big = 0, PCF=3)
 	 * - both 0:        unmap both big and small halves
+	 *
+	 * Never transition a live PD0 slot through transient (0, 0) while a
+	 * sibling lane on the same VAS may be walking the page table: on ARM64
+	 * (GB10B FEAT_LSE2) commit both 64-bit halves in a single 16-byte
+	 * aligned STP; elsewhere publish the new valid half before clearing
+	 * the old half.
 	 */
-	if (huge_pte) {
-		put_unaligned_le64(0ULL, tbl + (size_t)i0 * 16 + 8);
+	{
+		u64 big_val = huge_pte;
+		u64 small_val = (!huge_pte && pt_pa) ?
+				((pt_pa & 0x000ffffffffff000ULL) | 0x1cULL) :
+				0ULL;
+		void *slot = tbl + (size_t)i0 * 16;
+
 		dma_wmb();
-		put_unaligned_le64(huge_pte, tbl + (size_t)i0 * 16);
-	} else {
-		put_unaligned_le64(0ULL, tbl + (size_t)i0 * 16);
+#if defined(CONFIG_ARM64)
+		{
+			u64 big_le = (__force u64)cpu_to_le64(big_val);
+			u64 small_le = (__force u64)cpu_to_le64(small_val);
+
+			asm volatile("stp %0, %1, [%2]"
+				     :
+				     : "r"(big_le), "r"(small_le), "r"(slot)
+				     : "memory");
+		}
+#else
+		if (big_val) {
+			put_unaligned_le64(big_val, slot);
+			dma_wmb();
+			put_unaligned_le64(0ULL, slot + 8);
+		} else if (small_val) {
+			put_unaligned_le64(small_val, slot + 8);
+			dma_wmb();
+			put_unaligned_le64(0ULL, slot);
+		} else {
+			put_unaligned_le64(0ULL, slot);
+			put_unaligned_le64(0ULL, slot + 8);
+		}
+#endif
 		dma_wmb();
-		put_unaligned_le64(pt_pa ? ((pt_pa & 0x000ffffffffff000ULL) | 0x1cULL) : 0ULL,
-				   tbl + (size_t)i0 * 16 + 8);
 	}
-	dma_wmb();
 	return 0;
 }
 

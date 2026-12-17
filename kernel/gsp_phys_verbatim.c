@@ -2746,8 +2746,12 @@ static void verbatim_pd0_snap_free_all_locked(struct gsp_verbatim_vas *vas)
 	}
 }
 
+/* Blackwell GMMU v3 2 MiB sparse dual-PDE big half (AP=INVALID, PCF=SPARSE_ATS_NOT_ALLOWED). */
+#define GSP_VERBATIM_V3_SPARSE_PDE_BIG	0x18ULL
+
 static u32 verbatim_gb10b_demote_huge_win_locked(struct gsp_verbatim_vas *vas,
-						 struct gsp_verbatim_win *w)
+						 struct gsp_verbatim_win *w,
+						 bool use_sparse)
 {
 	if (!w->gb10b_huge)
 		return 0;
@@ -2759,7 +2763,8 @@ static u32 verbatim_gb10b_demote_huge_win_locked(struct gsp_verbatim_vas *vas,
 			.pt_dma = 0,
 			.pt_va = NULL,
 			.leaf_ptes = NULL,
-			.huge_pte = 0,
+			.huge_pte = use_sparse ? GSP_VERBATIM_V3_SPARSE_PDE_BIG :
+						 0ULL,
 			.done = false,
 		};
 
@@ -2979,6 +2984,206 @@ static u64 verbatim_hash_ptes(const u64 ptes[512])
 		h *= 1099511628211ULL;
 	}
 	return h;
+}
+
+/*
+ * Atomically split a live GB10B 2 MiB huge-leaf window into a 4 KiB host PT
+ * without ever clearing PD0 to (0, 0) or unpinning surviving pages.
+ *
+ * When unmap_hi > unmap_lo (partial VFIO dma_unmap), slots whose guest IOVA
+ * falls in [unmap_lo, unmap_hi) are replaced by Blackwell sparse 4 KiB PTEs
+ * (0x8ULL) and unpinned strictly after PD0 replacement + TLB invalidate.
+ * When unmap_hi == unmap_lo (in-flight sync_vas demotion), all 512 slots stay
+ * valid and pinned so the 4 KiB update loop can reconcile deltas while
+ * honoring defer_unmap.
+ */
+static int verbatim_gb10b_split_huge_win_locked(struct gsp_verbatim_vas *vas,
+						struct gsp_verbatim_win *w,
+						u64 unmap_lo, u64 unmap_hi,
+						u32 *unpinned_out)
+{
+	static u32 split_log;
+	struct device *dma_dev = gsp_phys_hw_dma_dev();
+	struct nv_vgpu_device *vgpu = vas->vgpu;
+	dma_addr_t *new_dma;
+	__le64 *new_host_pte;
+	u64 pa_min = 0, pa_max = 0;
+	u32 s, mapped = 0, survive = 0, dropped = 0;
+	int ret = 0;
+
+	if (!w->gb10b_huge)
+		return -EINVAL;
+	if (!dma_dev)
+		return -ENODEV;
+	if (!w->pt.va && gsp_phys_hw_pt_alloc(&w->pt))
+		return -ENOMEM;
+
+	new_dma = kcalloc(512u, sizeof(*new_dma), GFP_KERNEL);
+	new_host_pte = kcalloc(512u, sizeof(*new_host_pte), GFP_KERNEL);
+	if (!new_dma || !new_host_pte) {
+		kfree(new_dma);
+		kfree(new_host_pte);
+		return -ENOMEM;
+	}
+
+	for (s = 0; s < 512u; s++) {
+		bool drop = (unmap_hi > unmap_lo) && w->pinned[s] &&
+			    w->pinned_pa[s] >= unmap_lo &&
+			    w->pinned_pa[s] < unmap_hi;
+
+		if (w->pinned[s] && !drop) {
+			dma_addr_t dma = dma_map_page(dma_dev, w->pinned[s], 0,
+						      PAGE_SIZE,
+						      DMA_BIDIRECTIONAL);
+
+			if (dma_mapping_error(dma_dev, dma)) {
+				ret = -ENOMEM;
+				goto err_unmap_dma;
+			}
+			new_dma[s] = dma;
+			new_host_pte[s] = cpu_to_le64(
+				verbatim_gb10b_pte_low12(w->guest_pte[s], false) |
+				((u64)dma & 0x000ffffffffff000ULL));
+			survive++;
+		} else {
+			new_host_pte[s] = cpu_to_le64(0x8ULL);
+		}
+		mapped = s + 1u;
+	}
+
+	memcpy(w->pt.va, new_host_pte, sizeof(w->host_pte));
+	dma_wmb();
+
+	if (w->installed && vas->hw_vas.active && vas->hw_vas.h_vas) {
+		struct gsp_phys_hw_pde2_op op = {
+			.pde_index = w->pde_index,
+			.pt_dma = w->pt.dma,
+			.pt_va = w->pt.va,
+			.leaf_ptes = NULL,
+			.huge_pte = 0,
+			.done = false,
+		};
+
+		ret = gsp_phys_hw_vas_commit_ptes(vas->hw_vas.h_vas, &op, 1u,
+						  true);
+		if (ret)
+			goto err_unmap_dma;
+	}
+
+	if (w->huge_sgt.sgl)
+		dma_unmap_sgtable(dma_dev, &w->huge_sgt, DMA_BIDIRECTIONAL, 0);
+	sg_free_table(&w->huge_sgt);
+	memset(&w->huge_sgt, 0, sizeof(w->huge_sgt));
+	w->gb10b_huge = false;
+	w->huge_dma = 0;
+	w->huge_pte = 0;
+
+	for (s = 0; s < 512u; s++) {
+		bool drop = (unmap_hi > unmap_lo) && w->pinned[s] &&
+			    w->pinned_pa[s] >= unmap_lo &&
+			    w->pinned_pa[s] < unmap_hi;
+
+		if (w->pinned[s] && !drop) {
+			u64 pbase = w->pinned_pa[s] & PAGE_MASK;
+
+			w->pinned_dma[s] = new_dma[s];
+			w->host_pte[s] = new_host_pte[s];
+			if (!pa_max || pbase < pa_min)
+				pa_min = pbase;
+			if (pbase + PAGE_SIZE > pa_max)
+				pa_max = pbase + PAGE_SIZE;
+		} else if (!w->pinned[s]) {
+			w->host_pte[s] = cpu_to_le64(0x8ULL);
+		}
+	}
+
+	if (unmap_hi > unmap_lo) {
+		for (s = 0; s < 512u; ) {
+			u64 base_pa;
+			u32 run = 1u, k;
+
+			if (!w->pinned[s] || w->pinned_pa[s] < unmap_lo ||
+			    w->pinned_pa[s] >= unmap_hi) {
+				s++;
+				continue;
+			}
+			base_pa = w->pinned_pa[s] & PAGE_MASK;
+			while (s + run < 512u && w->pinned[s + run] &&
+			       w->pinned_pa[s + run] >= unmap_lo &&
+			       w->pinned_pa[s + run] < unmap_hi &&
+			       (w->pinned_pa[s + run] & PAGE_MASK) ==
+			       base_pa + ((u64)run << PAGE_SHIFT))
+				run++;
+			for (k = 0; k < run; k++) {
+				struct page *pg = w->pinned[s + k];
+
+				if (w->pinned_ap[s + k])
+					verbatim_page_own_del(
+						vgpu, w->pinned_pa[s + k],
+						w->pinned_ap[s + k]);
+				w->pinned[s + k] = NULL;
+				w->pinned_dma[s + k] = 0;
+				w->pinned_pa[s + k] = 0;
+				w->pinned_ap[s + k] = 0;
+				w->guest_pte[s + k] = 0;
+				w->host_pte[s + k] = cpu_to_le64(0x8ULL);
+				if (vgpu && vgsp_is_host_client(vgpu) && pg)
+					put_page(pg);
+			}
+			if (vgpu && vgsp_is_host_client(vgpu)) {
+				atomic_sub((int)run,
+					   &verbatim_gb10b_pinned_pages);
+			} else if (vgpu && base_pa) {
+				vfio_unpin_pages(&vgpu->vfio_dev,
+						 (dma_addr_t)base_pa, run);
+				atomic_sub((int)run,
+					   &verbatim_gb10b_pinned_pages);
+			}
+			dropped += run;
+			s += run;
+		}
+	}
+
+	w->pinned_pa_min = pa_min;
+	w->pinned_pa_max = pa_max;
+	verbatim_pd0_snap_inval_locked(vas, w->pde_index >> 8);
+	w->fast_shape = 0u;
+	w->pte_hash = verbatim_hash_ptes(w->guest_pte);
+	if (unpinned_out)
+		*unpinned_out = dropped;
+	if (split_log < 16u) {
+		split_log++;
+		pr_info("vgsp-verbatim: GB10B split huge->4K va=0x%llx survive=%u dropped=%u\n",
+			(u64)w->pde_index << 21, survive, dropped);
+	}
+	kfree(new_dma);
+	kfree(new_host_pte);
+	return 0;
+
+err_unmap_dma:
+	for (s = 0; s < mapped; s++) {
+		if (new_host_pte[s] != cpu_to_le64(0x8ULL))
+			dma_unmap_page(dma_dev, new_dma[s], PAGE_SIZE,
+				       DMA_BIDIRECTIONAL);
+	}
+	kfree(new_dma);
+	kfree(new_host_pte);
+	return ret;
+}
+
+static bool verbatim_gb10b_prepare_huge_change_locked(struct gsp_verbatim_vas *vas,
+						      struct gsp_verbatim_win *w,
+						      bool defer_unmap)
+{
+	if (!defer_unmap) {
+		verbatim_gb10b_demote_huge_win_locked(vas, w, false);
+		return true;
+	}
+	if (!verbatim_gb10b_split_huge_win_locked(vas, w, 0, 0, NULL))
+		return true;
+	WRITE_ONCE(vas->unmap_deferred, true);
+	w->fast_shape = 0u;
+	return false;
 }
 
 static int verbatim_guest_walk_va(struct nv_vgpu_device *vgpu,
@@ -4065,14 +4270,16 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 					/*
 					 * GB10B 2 MiB huge-leaf path: if an existing huge
-					 * window changed, demote it first (wait if lanes
-					 * are inflight). For any uninstalled window whose
-					 * 512 slots are a uniform valid SYSMEM 2 MiB span,
-					 * map one contiguous 2 MiB SMMUv3 sg_table and
-					 * install a direct Blackwell 2 MiB PD0.big leaf.
+					 * window changed while lanes are inflight, split it
+					 * atomically into a live 4 KiB PT so live pages stay
+					 * mapped and the 4 KiB loop honors defer_unmap without
+					 * ever clearing PD0 mid-walk. Otherwise demote and
+					 * re-map as one 2 MiB SMMUv3 sg_table when eligible.
 					 */
-					if (is_gb10b && w->gb10b_huge)
-						verbatim_gb10b_demote_huge_win_locked(vas, w);
+					if (is_gb10b && w->gb10b_huge &&
+					    !verbatim_gb10b_prepare_huge_change_locked(
+						    vas, w, defer_unmap))
+						continue;
 					if (is_gb10b && !w->installed) {
 						int hrc = verbatim_gb10b_try_map_huge_win(
 								vas, w, sc->eff_pte);
@@ -4676,7 +4883,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 				vas->live_wins--;
 			verbatim_pd0_snap_inval_locked(vas, w->pde_index >> 8);
 			if (w->gb10b_huge) {
-				verbatim_gb10b_demote_huge_win_locked(vas, w);
+				verbatim_gb10b_demote_huge_win_locked(vas, w,
+								      false);
 				vanished++;
 				continue;
 			}
@@ -7218,7 +7426,7 @@ static u32 verbatim_wddm_gpfifo_selfmod_cut(struct gsp_verbatim_lane *lane,
 		u32 len_dw = (e->e1 >> 10) & 0x1fffffu;
 		u64 pb_va = ((u64)(e->e1 & 0xffu) << 32) | (u64)(e->e0 & ~3u);
 		u32 done = 0;
-		u32 buf[128];
+		u32 buf[64];
 		u32 entry_left = cur_left;
 
 		if (!len_dw) {
@@ -11099,21 +11307,30 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 				continue;
 
 			if (w->gb10b_huge) {
-				bool hit = false;
+				u32 hits = 0, live = 0;
 
 				for (s = 0; s < 512u; s++) {
-					if (w->pinned[s] &&
-					    w->pinned_pa[s] >= iova &&
-					    w->pinned_pa[s] < end) {
-						hit = true;
-						break;
-					}
+					if (!w->pinned[s])
+						continue;
+					live++;
+					if (w->pinned_pa[s] >= iova &&
+					    w->pinned_pa[s] < end)
+						hits++;
 				}
-				if (hit) {
-					data_unpinned +=
-						verbatim_gb10b_demote_huge_win_locked(
-							vas, w);
-					vas->last_sync_ns = 0;
+				if (hits) {
+					u32 unp = 0;
+
+					if (hits < live &&
+					    !verbatim_gb10b_split_huge_win_locked(
+						    vas, w, iova, end, &unp)) {
+						data_unpinned += unp;
+						vas->last_sync_ns = 0;
+					} else {
+						data_unpinned +=
+							verbatim_gb10b_demote_huge_win_locked(
+								vas, w, true);
+						vas->last_sync_ns = 0;
+					}
 				}
 				continue;
 			}
