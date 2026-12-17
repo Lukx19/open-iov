@@ -7675,6 +7675,16 @@ static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
 		}
 	}
 
+	/* MSENC_GET_CAPS_V2: {u8 caps[4 or 6], u32 instanceId} */
+	if (cmd == 0x00801b02u &&
+	    ((src_sz == 8u && req_sz == 12u) ||
+	     (src_sz == 12u && req_sz == 8u))) {
+		memset(dst, 0, req_sz);
+		memcpy(dst, src, 4u);
+		memcpy(dst + req_sz - 4u, src + src_sz - 4u, 4u);
+		return true;
+	}
+
 	if (cmd == TU104_CTRL_FIFO_GET_DEVICE_INFO_TABLE &&
 	    ((src_sz == 3212u && req_sz == 3468u) ||
 	     (src_sz == 3468u && req_sz == 3212u))) {
@@ -8074,6 +8084,11 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 				5504u, 5568u, 2944u, 3008u, 10624u, 10688u,
 				10784u, 10848u, 11328u, 11392u, 2304u
 			};
+
+			/* The size of the 570.144 firmware on GA104. */
+			if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
+			    req.paramsSize != 2368u)
+				try_sizes[n_tries++] = 2368u;
 			for (ti = 0; ti < ARRAY_SIZE(fs_alts) &&
 				     n_tries < ARRAY_SIZE(try_sizes); ti++)
 				if (fs_alts[ti] != req.paramsSize)
@@ -8091,6 +8106,10 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			static const u32 ginfo_alts[] = {
 				556u, 564u, 572u, 580u, 548u, 540u, 588u, 596u
 			};
+
+			if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
+			    req.paramsSize != 524u)
+				try_sizes[n_tries++] = 524u;
 			for (ti = 0; ti < ARRAY_SIZE(ginfo_alts) &&
 				     n_tries < ARRAY_SIZE(try_sizes); ti++)
 				if (ginfo_alts[ti] != req.paramsSize)
@@ -8111,6 +8130,14 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 				     n_tries < ARRAY_SIZE(try_sizes); ti++)
 				if (sky_alts[ti] != req.paramsSize)
 					try_sizes[n_tries++] = sky_alts[ti];
+		} else if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
+			   req.cmd == 0x00801b02u) {
+			/* MSENC_GET_CAPS_V2: 570 and R620 */
+			try_sizes[n_tries++] = (req.paramsSize == 12u) ? 8u : 12u;
+		} else if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
+			   req.cmd == 0x20800ab8u) {
+			/* INTERNAL_GET_PCIE_P2P_CAPS: R620 adds two flags at the end */
+			try_sizes[n_tries++] = (req.paramsSize == 5u) ? 3u : 5u;
 		}
 
 		for (ti = 0; ti < n_tries; ti++) {
@@ -8177,6 +8204,8 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 						       req.cmd == 0x20800a41u ||
 						       req.cmd == 0x20800102u ||
 						       req.cmd == 0x2080121bu ||
+						       req.cmd == 0x00801b02u ||
+						       req.cmd == 0x20800ab8u ||
 						       req.cmd == 0x20800aa2u)) ?
 						     req.paramsSize : ps;
 					u32 alloc_sz = 0;
