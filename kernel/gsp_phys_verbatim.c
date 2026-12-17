@@ -71,7 +71,7 @@ MODULE_PARM_DESC(gsp_phys_verbatim_gl,
 static bool gsp_phys_verbatim_video;
 module_param_named(gsp_phys_verbatim_video, gsp_phys_verbatim_video, bool, 0444);
 MODULE_PARM_DESC(gsp_phys_verbatim_video,
-	"Experimental RTX A4000 Linux NVENC0 and NVDEC0 user channels; needs gsp_phys_verbatim_gl and gsp_phys_verbatim_ce (default off)");
+	"Experimental RTX A4000 NVENC0 and NVDEC0 user channels (Linux and Windows guests); needs gsp_phys_verbatim_gl and gsp_phys_verbatim_ce (default off)");
 
 uint gsp_phys_verbatim_ce = 1u;
 module_param_named(gsp_phys_verbatim_ce, gsp_phys_verbatim_ce, uint, 0644);
@@ -5753,7 +5753,7 @@ static bool verbatim_guest_wants_nonstall(const struct nv_vgpu_device *vgpu)
 
 static bool verbatim_video_allowed(const struct nv_vgpu_device *vgpu)
 {
-	return gsp_phys_verbatim_video && nv_vgpu_is_a4000_linux(vgpu);
+	return gsp_phys_verbatim_video && nv_vgpu_is_a4000(vgpu);
 }
 
 /* The allocation parameters are optional. Only instance 0 exists here. */
