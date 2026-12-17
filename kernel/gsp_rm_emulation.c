@@ -11217,6 +11217,13 @@ static u32 gsp_rm_encode_sci_nvkv(struct gsp_emu_context *ctx,
 		memcpy(&limit, r + 8,  8);
 		memcpy(&rsvd,  r + 16, 8);
 		memcpy(&perf,  r + 24, 4);
+		/*
+		 * R620+ puts page directories at the start of the FB. Address 0
+		 * means "not known" in many places here, so keep it free.
+		 */
+		if (!base && nv_vgpu_is_a4000_linux(ctx->vgpu) &&
+		    limit > SZ_2M)
+			base = SZ_2M;
 		if (r[28])
 			rflags |= BIT(0); /* supportCompressed */
 		if (r[29])
