@@ -95,6 +95,11 @@ module_param_named(gsp_phys_verb_pte_settle_ms, gsp_phys_verb_pte_settle_ms,
 MODULE_PARM_DESC(gsp_phys_verb_pte_settle_ms,
 	"Post-dirty settle window in ms before pte_smart may skip full PDB walk (default 100; covers post-RPC guest CPU PTE writes on GB10B)");
 
+static int gsp_phys_verb_join_tsg = -1;
+module_param_named(gsp_phys_verb_join_tsg, gsp_phys_verb_join_tsg, int, 0644);
+MODULE_PARM_DESC(gsp_phys_verb_join_tsg,
+	"Put compute queues into the host channel group of the graphics queue when the guest does, so that the GPU needs no context switch between them (0 = off, 1 = on; default -1 = on for Linux guests on RTX A4000)");
+
 static bool gsp_phys_verb_hw_nonstall = true;
 module_param_named(gsp_phys_verb_hw_nonstall, gsp_phys_verb_hw_nonstall,
 		   bool, 0644);
@@ -511,6 +516,8 @@ struct gsp_verbatim_cand {
 	u32 h_channel;
 	u32 h_tsg;
 	u32 h_ctxshare;
+	u32 subctx_id;		/* guest context number of h_ctxshare */
+	u32 ch_flags;		/* guest NV_CHANNEL_ALLOC_PARAMS.flags */
 	u32 h_vaspace;
 	u32 raw_engine_type;
 	u32 internal_flags;
@@ -553,6 +560,8 @@ struct gsp_verbatim_lane {
 
 	u32 h_tsg;
 	u32 h_ctxshare;
+	u32 subctx_id;		/* guest context number of h_ctxshare */
+	u32 ch_flags;		/* guest NV_CHANNEL_ALLOC_PARAMS.flags */
 	u32 h_vaspace;
 	u32 raw_engine_type;
 	u32 internal_flags;
@@ -562,6 +571,7 @@ struct gsp_verbatim_lane {
 	u32 child_mask;
 	u32 ce_engine_type;
 
+	u32 guest_mask;			/* engine objects the guest has allocated */
 	u64 guest_gpfifo_va;
 	u32 guest_gpfifo_entries;
 	u64 guest_userd_wire_pa;
@@ -5477,7 +5487,8 @@ static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 	 * sibling lanes that joined it FIRST so h_tsg is freed strictly after
 	 * all child channels.
 	 */
-	if (!lane->is_ce && !lane->hw.shared_tsg && lane->hw.h_tsg) {
+	if (!lane->is_ce && lane->hw.h_tsg &&
+	    (!lane->hw.shared_tsg || lane->hw.own_ctxshare)) {
 		u32 oi;
 		u32 owner_tsg = lane->hw.h_tsg;
 
@@ -5486,7 +5497,9 @@ static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 
 			if (o == lane || o->state == VERBATIM_LANE_FREE ||
 			    o->is_ce || !o->hw.shared_tsg ||
-			    o->hw.h_tsg != owner_tsg)
+			    o->hw.h_tsg != owner_tsg ||
+			    (lane->hw.shared_tsg &&
+			     o->hw.h_ctxshare != lane->hw.h_ctxshare))
 				continue;
 			verbatim_lane_teardown_locked(o);
 		}
@@ -5927,6 +5940,8 @@ static bool verbatim_promote_gr_cand_locked(struct gsp_verbatim_cand *cand,
 	lane->h_gr3d = h_gr3d;
 	lane->h_tsg = cand->h_tsg;
 	lane->h_ctxshare = cand->h_ctxshare;
+	lane->subctx_id = cand->subctx_id;
+	lane->ch_flags = cand->ch_flags;
 	lane->h_vaspace = cand->h_vaspace;
 	lane->raw_engine_type = cand->raw_engine_type;
 	lane->internal_flags = cand->internal_flags;
@@ -5934,6 +5949,7 @@ static bool verbatim_promote_gr_cand_locked(struct gsp_verbatim_cand *cand,
 	lane->guest_cid = cand->guest_cid;
 	lane->ch_class = cand->ch_class;
 	/* Always enable standard GL/Vulkan runlist-0 classes alongside 0xc597/0xc5c0. */
+	lane->guest_mask = cand->child_mask;
 	lane->child_mask = cand->child_mask | GSP_PHYS_HW_CHILD_GR3D |
 			   GSP_PHYS_HW_CHILD_COMPUTE |
 			   GSP_PHYS_HW_CHILD_2D | GSP_PHYS_HW_CHILD_I2M |
@@ -6105,6 +6121,8 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 		c->h_channel = desc->h_object;
 		c->h_tsg = desc->h_tsg;
 		c->h_ctxshare = desc->h_ctxshare;
+		c->subctx_id = desc->subctx_id;
+		c->ch_flags = desc->flags;
 		c->h_vaspace = desc->h_vaspace;
 		c->raw_engine_type = desc->raw_engine_type;
 		c->internal_flags = desc->internal_flags;
@@ -6234,6 +6252,7 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 		if (gsp_phys_hw_video_child(lane->raw_engine_type) != video)
 			goto out_unlock;
 		lane->child_mask |= bit;
+		lane->guest_mask |= bit;
 		if (verbatim_is_gr3d_class(class_id) && h_object)
 			lane->h_gr3d = h_object;
 		if (lane->is_ce && ce_eng >= 9u && ce_eng <= max_ce_eng)
@@ -9109,11 +9128,49 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 	return true;
 }
 
+/* GROUP_CHANNEL_RUNQUEUE 4:4 and GROUP_CHANNEL_THREAD 29:28 of NVOS04_FLAGS */
+#define GSP_VERBATIM_CH_FLAGS_JOIN	0x30000010u
+
+/* True if @lane is a compute queue that may join the group of a graphics queue. */
+static bool verbatim_join_tsg(const struct gsp_verbatim_lane *lane)
+{
+	int mode = READ_ONCE(gsp_phys_verb_join_tsg);
+
+	if (!(mode < 0 ? nv_vgpu_is_a4000_linux(lane->vgpu) : mode))
+		return false;
+	return lane->subctx_id && lane->subctx_id < 64u &&
+	       (lane->guest_mask & GSP_PHYS_HW_CHILD_COMPUTE) &&
+	       !(lane->guest_mask & GSP_PHYS_HW_CHILD_GR3D);
+}
+
 /*
  * ============================================================
  * Lazy Host VAS + Host Lane Bring-Up (under L1 verbatim_lock)
  * ============================================================
  */
+
+static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane);
+
+/* The host group belongs to the graphics queue: build that one first. */
+static void verbatim_build_group_locked(const struct gsp_verbatim_lane *lane)
+{
+	u32 i;
+
+	if (!lane->h_tsg || !verbatim_join_tsg(lane))
+		return;
+	for (i = 0; i < GSP_VERBATIM_MAX_GR_LANES; i++) {
+		struct gsp_verbatim_lane *o = &verbatim_lanes[i];
+
+		if (o != lane && o->state == VERBATIM_LANE_PROMOTED &&
+		    !o->is_ce && !o->retiring && o->vgpu == lane->vgpu &&
+		    o->h_client == lane->h_client && o->h_tsg == lane->h_tsg &&
+		    o->h_vaspace == lane->h_vaspace &&
+		    (o->guest_mask & GSP_PHYS_HW_CHILD_GR3D)) {
+			(void)verbatim_lane_ensure_hw_locked(o);
+			return;
+		}
+	}
+}
 
 static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 {
@@ -9127,6 +9184,7 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		return -EINVAL;
 	if (!gsp_phys_hw_verbatim_ready())
 		return -EAGAIN;
+	verbatim_build_group_locked(lane);
 
 	vas = lane->vas;
 	if (!vas) {
@@ -9364,23 +9422,53 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 			const struct gsp_verbatim_lane *o = &verbatim_lanes[oi];
 
 			if (o == lane || o->state != VERBATIM_LANE_READY ||
-			    o->is_ce || o->hw.shared_tsg || !o->hw.h_tsg ||
-			    !o->hw.h_ctxshare)
+			    o->is_ce || !o->hw.h_tsg || !o->hw.h_ctxshare ||
+			    (o->hw.shared_tsg && !o->hw.own_ctxshare) ||
+			    o->vgpu != lane->vgpu ||
+			    o->h_client != lane->h_client ||
+			    o->h_tsg != lane->h_tsg ||
+			    o->h_vaspace != lane->h_vaspace)
 				continue;
-			if (o->vgpu == lane->vgpu &&
-			    o->h_client == lane->h_client &&
-			    o->h_tsg == lane->h_tsg &&
-			    o->h_ctxshare == lane->h_ctxshare &&
-			    o->h_vaspace == lane->h_vaspace) {
+			if (o->h_ctxshare == lane->h_ctxshare) {
 				cfg.shared_h_tsg = o->hw.h_tsg;
 				cfg.shared_h_ctxshare = o->hw.h_ctxshare;
+				cfg.join_subctx = 0;
+				cfg.join_ch_flags = o->hw.own_ctxshare ?
+					lane->ch_flags &
+					GSP_VERBATIM_CH_FLAGS_JOIN : 0;
+				cfg.child_mask = o->hw.own_ctxshare ?
+						 lane->guest_mask :
+						 lane->child_mask;
 				break;
+			}
+			/*
+			 * Same group, other context: async compute. Give the
+			 * channel a context of its own in the host group. It
+			 * cannot have the graphics objects there.
+			 */
+			if (!o->hw.shared_tsg && !o->retiring &&
+			    (o->guest_mask & GSP_PHYS_HW_CHILD_GR3D) &&
+			    verbatim_join_tsg(lane)) {
+				cfg.shared_h_tsg = o->hw.h_tsg;
+				cfg.join_subctx = lane->subctx_id;
+				cfg.join_ch_flags = lane->ch_flags &
+						    GSP_VERBATIM_CH_FLAGS_JOIN;
+				cfg.child_mask = lane->guest_mask;
 			}
 		}
 	}
 
 	ret = lane->is_ce ? gsp_phys_hw_ce_lane_build(&cfg, &lane->hw) :
 			    gsp_phys_hw_lane_build(&cfg, &lane->hw);
+	if (ret && ret != -EUCLEAN && cfg.join_subctx) {
+		pr_warn("vgsp-verbatim: slot=%u cannot join host group 0x%x (%d); using its own\n",
+			lane->slot, cfg.shared_h_tsg, ret);
+		cfg.shared_h_tsg = 0;
+		cfg.join_subctx = 0;
+		cfg.join_ch_flags = 0;
+		cfg.child_mask = lane->child_mask;
+		ret = gsp_phys_hw_lane_build(&cfg, &lane->hw);
+	}
 	if (ret) {
 		pr_err("vgsp-verbatim: host %s lane build failed slot=%u hw_slot=%u eng=%u hc=0x%x hChan=0x%x ret=%d\n",
 		       lane->is_ce ? "CE" : "GR", lane->slot, lane->hw_slot,
@@ -9388,6 +9476,11 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 				     lane->raw_engine_type,
 		       lane->h_client, lane->h_channel, ret);
 		mutex_lock(&vas->mirror_lock);
+		/* A channel that is still live keeps its slots and pages. */
+		if (ret == -EUCLEAN) {
+			vas->hw_stuck = true;
+			lane->va_slot = GSP_VERBATIM_HW_SLOT_NONE;
+		}
 		if (lane->va_slot != GSP_VERBATIM_HW_SLOT_NONE) {
 			if (lane->is_ce && lane->va_slot < GSP_VERBATIM_CE_VA_SLOTS)
 				clear_bit(lane->va_slot, vas->ce_va_slots);
@@ -9403,6 +9496,8 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		mutex_unlock(&vas->mirror_lock);
 		lane->vas = NULL;
 		kref_put(&vas->ref, verbatim_vas_release);
+		if (ret == -EUCLEAN)
+			lane->hw_slot = GSP_VERBATIM_HW_SLOT_NONE;
 		if (lane->hw_slot != GSP_VERBATIM_HW_SLOT_NONE) {
 			if (lane->is_ce && lane->hw_slot < GSP_VERBATIM_HW_CE_MAX)
 				clear_bit(lane->hw_slot, verbatim_ce_hw_slots);
