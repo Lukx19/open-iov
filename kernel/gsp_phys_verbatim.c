@@ -96,6 +96,12 @@ module_param_named(gsp_phys_verb_pte_settle_ms, gsp_phys_verb_pte_settle_ms,
 MODULE_PARM_DESC(gsp_phys_verb_pte_settle_ms,
 	"Post-dirty settle window in ms before pte_smart may skip full PDB walk (default 100; covers post-RPC guest CPU PTE writes on GB10B)");
 
+static bool gsp_phys_verb_hw_nonstall = true;
+module_param_named(gsp_phys_verb_hw_nonstall, gsp_phys_verb_hw_nonstall,
+		   bool, 0644);
+MODULE_PARM_DESC(gsp_phys_verb_hw_nonstall,
+	"Forward the GR non-stall interrupt of the card to Linux guests while a batch is still in flight (default 1; 0 = only a pulse every 5 ms)");
+
 static bool gsp_phys_verb_pipeline = true;
 vgsp_dbg_param_named(gsp_phys_verb_pipeline, gsp_phys_verb_pipeline,
 		   bool, 0644);
@@ -270,6 +276,7 @@ vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_UNMAP_HOLD_MS	10u	/* wait for sibling lanes before an unmap */
 #define GSP_VERBATIM_RING_ENT		4096u	/* 8-page (32 KiB) host ring */
 #define GSP_VERBATIM_BATCH_MAX		4094u	/* leaves 1 tail + 1 full slot */
+#define GSP_VERBATIM_MID_IRQ_AGE_NS	50000u	/* below: the batch tail is near */
 #define GSP_VERBATIM_USERD_RELATCH_MS	3000u	/* bounded no-advance re-latch */
 #define GSP_VERBATIM_USERD_RELATCH_MAX	4u
 #define GSP_VERBATIM_USERD_REJECT_MAX	8u
@@ -725,6 +732,8 @@ static atomic_t verbatim_state_refs = ATOMIC_INIT(0);
 static atomic64_t verbatim_doorbell_pokes = ATOMIC64_INIT(0);
 static atomic64_t verbatim_pte_gen = ATOMIC64_INIT(1);
 static u64 verbatim_pte_dirty_ns;
+/* Non-stall interrupts seen on the card; written by the verbatim thread. */
+static u64 verbatim_hw_nonstall_gen;
 
 static DEFINE_SPINLOCK(verbatim_exempt_lock);		/* L6 */
 static struct gsp_verbatim_exempt_ent verbatim_exempt[GSP_VERBATIM_MAX_LANES];
@@ -10604,6 +10613,9 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 
 			if (verbatim_guest_wants_nonstall(vgpu)) {
 				do_nonstall_irq = true;
+				if (!lane->is_ce)
+					vgpu->verbatim_nonstall_gen =
+						READ_ONCE(verbatim_hw_nonstall_gen);
 				nonstall_is_ce = lane->is_ce;
 				nonstall_ce_eng = lane->ce_engine_type;
 			}
@@ -10900,9 +10912,23 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			 */
 			if (verbatim_guest_wants_nonstall(vgpu)) {
 				u64 mid_ns = ktime_get_ns();
+				u64 gen = READ_ONCE(verbatim_hw_nonstall_gen);
+				/*
+				 * The card has signalled since the last guest
+				 * interrupt, and this batch is not just about
+				 * to end: a job in the middle of it is done.
+				 */
+				bool hw_mid = !lane->is_ce &&
+					!vgpu->is_wddm_guest &&
+					gen != vgpu->verbatim_nonstall_gen &&
+					mid_ns - lane->inflight_since_ns >=
+					GSP_VERBATIM_MID_IRQ_AGE_NS;
 
-				if (mid_ns - lane->last_mid_irq_ns >= 5000000ULL &&
-				    mid_ns - vgpu->verbatim_last_mid_irq_ns >= 5000000ULL) {
+				if (hw_mid ||
+				    (mid_ns - lane->last_mid_irq_ns >= 5000000ULL &&
+				     mid_ns - vgpu->verbatim_last_mid_irq_ns >= 5000000ULL)) {
+					if (!lane->is_ce)
+						vgpu->verbatim_nonstall_gen = gen;
 					lane->last_mid_irq_ns = mid_ns;
 					vgpu->verbatim_last_mid_irq_ns = mid_ns;
 					do_nonstall_irq = true;
@@ -12010,6 +12036,11 @@ static int verbatim_kthread_fn(void *data)
 		}
 
 		last_pokes = atomic64_read(&verbatim_doorbell_pokes);
+		/* Before the lanes: their semaphores are then at least as new. */
+		if (READ_ONCE(gsp_phys_verb_hw_nonstall) &&
+		    gsp_phys_hw_take_gr_nonstall())
+			WRITE_ONCE(verbatim_hw_nonstall_gen,
+				   verbatim_hw_nonstall_gen + 1);
 
 		down_read(&verbatim_vgpu_rwsem);
 		mutex_lock(&verbatim_lock);
