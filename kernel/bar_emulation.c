@@ -547,6 +547,33 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x840118) = 0x00000002;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x841668) = 0x00000001;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0xad00bc) = 0x000000ff;
+		/*
+		 * PTOP (0x22400..0x225ff, DEVICE_INFO_CFG at 0x224fc) and the
+		 * device info table (0x22800..0x229ff). The Linux driver gets
+		 * the engines from GSP; the Windows driver reads these
+		 * registers and waits while DEVICE_INFO_CFG is 0. The guest
+		 * runs on the engines of the physical card, so copy them.
+		 */
+		if (nv_vgpu_is_a4000(vgpu) && vgpu->bars[0].vaddr) {
+			for (foff = 0x22400; foff < 0x22600; foff += 4)
+				*(u32 *)((u8 *)ctx->bar0_shadow + foff) =
+					readl((u8 __iomem *)vgpu->bars[0].vaddr + foff);
+			for (foff = 0x22800; foff < 0x22a00; foff += 4)
+				*(u32 *)((u8 *)ctx->bar0_shadow + foff) =
+					readl((u8 __iomem *)vgpu->bars[0].vaddr + foff);
+			/*
+			 * GA10x fuses (0x820000..0x823fff). The Windows driver
+			 * reads the SKU fuses before it picks its boot path;
+			 * GSP reads them for the Linux driver. Copy the card's
+			 * values, keep holes (0xbadf....) at 0.
+			 */
+			for (foff = 0x820000; foff < 0x824000; foff += 4) {
+				u32 fv = readl((u8 __iomem *)vgpu->bars[0].vaddr + foff);
+
+				if ((fv >> 16) != 0xbadf)
+					*(u32 *)((u8 *)ctx->bar0_shadow + foff) = fv;
+			}
+		}
 	} else {
 		u64 fb = nv_vgpu_fb_emul_size(ctx->vgpu);
 
