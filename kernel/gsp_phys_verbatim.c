@@ -2806,6 +2806,17 @@ void gsp_phys_verbatim_note_pte_dirty(void)
 }
 
 /*
+ * The guest has flushed its earlier page table writes. One walk sees them
+ * all, so this does not start the settle window that follows an RPC.
+ */
+void gsp_phys_verbatim_note_pte_flushed(void)
+{
+	/* Publish preceding stores before advancing shared index/flag */
+	smp_wmb();
+	atomic64_inc(&verbatim_pte_gen);
+}
+
+/*
  * ============================================================
  * Guest GMMU v2 Decode & Single-VA Walk (Authoritative per-VAS)
  * ============================================================
