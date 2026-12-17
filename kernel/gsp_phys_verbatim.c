@@ -265,6 +265,7 @@ vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_MAX_CE_LANES	192u	/* logical CE  lanes (lazy HW) */
 #define GSP_VERBATIM_MAX_LANES		(GSP_VERBATIM_MAX_GR_LANES + GSP_VERBATIM_MAX_CE_LANES)
 #define GSP_VERBATIM_MAX_CANDS		512u	/* tracked pre-promotion channels */
+#define GSP_VERBATIM_UNMAP_HOLD_MS	10u	/* wait for sibling lanes before an unmap */
 #define GSP_VERBATIM_RING_ENT		4096u	/* 8-page (32 KiB) host ring */
 #define GSP_VERBATIM_BATCH_MAX		4094u	/* leaves 1 tail + 1 full slot */
 #define GSP_VERBATIM_USERD_RELATCH_MS	3000u	/* bounded no-advance re-latch */
@@ -453,6 +454,8 @@ struct gsp_verbatim_vas {
 	u32 lane_refs;
 	atomic_t inflight_lanes;
 	bool unmap_deferred;
+	bool unmap_force;	/* this sync applies unmaps with lanes in flight */
+	u64 unmap_hold_ns;	/* start of a submission hold for unmap_deferred */
 	DECLARE_BITMAP(gr_va_slots, GSP_VERBATIM_GR_VA_SLOTS);
 	DECLARE_BITMAP(ce_va_slots, GSP_VERBATIM_CE_VA_SLOTS);
 	struct gsp_phys_hw_vas hw_vas;
@@ -3565,7 +3568,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	struct gsp_verbatim_unpin_vec unpins = { };
 	u32 n_new_ops = 0;
 	bool need_tlb_inval = force_tlb_inval;
-	bool defer_unmap = (atomic_read(&vas->inflight_lanes) > 0);
+	bool lanes_busy = (atomic_read(&vas->inflight_lanes) > 0);
+	bool defer_unmap = lanes_busy && !vas->unmap_force;
 	bool read_incomplete = false;
 	u64 sync_start_ns = ktime_get_ns();
 	u64 pte_gen_start = (u64)atomic64_read(&verbatim_pte_gen);
@@ -4775,7 +4779,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	}
 
 	/* ---- Phase 2: Commit new windows & invalidate host TLB ---- */
-	if (n_new_ops > 0 && defer_unmap)
+	if (n_new_ops > 0 && lanes_busy)
 		need_tlb_inval = true;
 	if (n_new_ops > 0 || need_tlb_inval) {
 		u32 i;
@@ -10096,9 +10100,26 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			}
 			if (!skip_mirror) {
 				verbatim_vas_rebase_if_stale(lane);
+				/*
+				 * The lane in flight may wait for a semaphore
+				 * of the batch we hold back. The guest has
+				 * unmapped the page for good when its PTE is
+				 * still clear after the hold: apply it now, as
+				 * the GPU would.
+				 */
+				lane->vas->unmap_force =
+					nv_vgpu_is_a4000_linux(vgpu) &&
+					lane->vas->unmap_hold_ns &&
+					ktime_get_ns() - lane->vas->unmap_hold_ns >
+					GSP_VERBATIM_UNMAP_HOLD_MS * 1000000ULL;
 				ret = verbatim_full_mirror_locked(lane->vas,
 								  "pre-submit",
 								  lane);
+				lane->vas->unmap_force = false;
+				if (ret || !READ_ONCE(lane->vas->unmap_deferred))
+					lane->vas->unmap_hold_ns = 0;
+				else if (!lane->vas->unmap_hold_ns)
+					lane->vas->unmap_hold_ns = ktime_get_ns();
 			} else {
 				if (!vgpu->is_gb10b)
 					verbatim_fb_reconcile_one_vas_locked(
