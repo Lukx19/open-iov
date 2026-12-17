@@ -85,6 +85,10 @@ enum vgsp_gpu_arch {
  *	of 32 (reserved guest VA up to 0xfc78000000).
  * VGSP_CAP_COHERENT_LADDER: the host lanes' system memory (page directory,
  *	probe pushbuffer, polled semaphore) is mapped coherent (SYS_COH, VOL).
+ * VGSP_CAP_PERF_DEFAULTS: the submit path defaults measured on this board
+ *	with Linux guests (page table walk skip, no settle window after queries,
+ *	async compute in the graphics TSG, GDDR6 from 2 MiB, BINAPI query 7
+ *	reply, interrupt view). Each has a module parameter that overrides it.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -92,6 +96,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_RUNLIST_TOKEN		BIT(3)
 #define VGSP_CAP_LANE_VA_EXT		BIT(4)
 #define VGSP_CAP_COHERENT_LADDER	BIT(5)
+#define VGSP_CAP_PERF_DEFAULTS		BIT(6)
 
 struct vgsp_ga10x_variant {
 	u16 pci_device;
@@ -133,7 +138,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vbios_fw = "ga104_vbios.bin",
 			.caps = VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS |
 				VGSP_CAP_HW_VIDEO | VGSP_CAP_RUNLIST_TOKEN |
-				VGSP_CAP_LANE_VA_EXT | VGSP_CAP_COHERENT_LADDER,
+				VGSP_CAP_LANE_VA_EXT | VGSP_CAP_COHERENT_LADDER |
+				VGSP_CAP_PERF_DEFAULTS,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},
@@ -634,6 +640,13 @@ static inline bool vgsp_wddm_ce(const struct nv_vgpu_device *vgpu)
 static inline bool vgsp_exact_guest(const struct nv_vgpu_device *vgpu)
 {
 	return vgsp_exact_channels(vgpu) || vgsp_wddm_ce(vgpu);
+}
+
+/* Linux guest on a board whose submit path defaults were measured. */
+static inline bool vgsp_perf_defaults(const struct nv_vgpu_device *vgpu)
+{
+	return vgsp_exact_channels(vgpu) &&
+	       vgsp_has_cap(vgpu, VGSP_CAP_PERF_DEFAULTS);
 }
 
 /*
