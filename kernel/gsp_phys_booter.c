@@ -99,6 +99,7 @@ static const char *const golden_mme_tu104_names[GOLDEN_MME_TU104_SLOTS] = { NULL
 #endif
 #include "gsp_rm_tu104.h"
 #include "gsp_phys_registry_img_srvctx.h"
+#include "vgsp_host_video.h"
 
 static bool gsp_phys_boot_param;
 module_param_named(gsp_phys_boot, gsp_phys_boot_param, bool, 0644);
@@ -137,11 +138,14 @@ module_param_named(gsp_phys_gddr6_vram, gsp_phys_gddr6_vram_param, bool, 0644);
 MODULE_PARM_DESC(gsp_phys_gddr6_vram,
 		 "Back eligible guest VIDMEM blocks (>= gsp_phys_gddr6_min_off) in real physical host GDDR6 FBMEM with L2-cacheable VIDMEM PTEs and coherent CE migration (default 1; 0 = legacy host DRAM SYSMEM)");
 
-static unsigned long long gsp_phys_gddr6_min_off_param = 0x2000000ULL;
+#define GSP_PHYS_GDDR6_MIN_OFF		0x2000000ULL
+#define GSP_PHYS_GDDR6_MIN_OFF_TUNED	0x200000ULL
+
+static unsigned long long gsp_phys_gddr6_min_off_param;
 vgsp_dbg_param_named(gsp_phys_gddr6_min_off, gsp_phys_gddr6_min_off_param,
-		   ullong, 0644);
+		   ullong, 0444);
 vgsp_dbg_param_desc(gsp_phys_gddr6_min_off,
-		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0x2000000 = 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM)");
+		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM)");
 
 /*
  * phys_gr_dump_push: development-only raw-push capture. Hexdump the captured
@@ -69147,10 +69151,20 @@ bool gsp_phys_gddr6_enabled(void)
 	       gsp_phys_hw_verbatim_ready();
 }
 
-u64 gsp_phys_gddr6_min_off(void)
+/*
+ * Small programs get their memory from the first 32 MiB, so their buffers and
+ * render targets stay behind PCIe while that range is excluded. On the RTX
+ * A4000 the page tables, USERD and BAR1 pages in it are pinned one by one.
+ */
+u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 {
 	u64 v = READ_ONCE(gsp_phys_gddr6_min_off_param);
 
+	if (!v)
+		/* Host display clients keep the wider range. */
+		v = vgsp_perf_defaults(vgpu) &&
+		    !vgsp_is_host_client(vgpu) ?
+		    GSP_PHYS_GDDR6_MIN_OFF_TUNED : GSP_PHYS_GDDR6_MIN_OFF;
 	/* Keep at least low 2 MiB aligned to 64 KiB boundary. */
 	return ALIGN(max_t(u64, v, 0x200000ULL), 0x10000ULL);
 }
@@ -69165,7 +69179,7 @@ static void gsp_phys_gddr6_state_show(struct seq_file *m)
 		   READ_ONCE(gddr6_pool.mig_ready) ? 1u : 0u,
 		   READ_ONCE(gddr6_pool.pma_base),
 		   READ_ONCE(gddr6_pool.total_bytes) >> 20,
-		   gsp_phys_gddr6_min_off(),
+		   gsp_phys_gddr6_min_off(NULL),
 		   READ_ONCE(gddr6_pool.stat_to_fb_ops),
 		   READ_ONCE(gddr6_pool.stat_to_fb_bytes),
 		   READ_ONCE(gddr6_pool.stat_from_fb_ops),
@@ -69365,7 +69379,7 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 	if (!pat || !rb) {
 		ret = -ENOMEM;
 	} else {
-		u64 test_off = gsp_phys_gddr6_min_off();
+		u64 test_off = gsp_phys_gddr6_min_off(NULL);
 
 		for (i = 0; i < GSP_PHYS_PAGE_SIZE / 4u; i++)
 			pat[i] = 0x5a3c9600u ^ (i * 0x01010101u);
@@ -69507,7 +69521,8 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 		off = gddr6_pool.slices[i].off;
 		bytes = gddr6_pool.slices[i].bytes;
 		if (gddr6_pool.ready && gddr6_pool.mig_ready) {
-			u64 min_off = gsp_phys_gddr6_min_off();
+			/* Lowest floor of any guest: leave nothing for the next. */
+			u64 min_off = GSP_PHYS_GDDR6_MIN_OFF_TUNED;
 			u64 zoff = (min_off < bytes) ? min_off : 0;
 
 			while (zoff + done < bytes) {
