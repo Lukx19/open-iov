@@ -84,11 +84,11 @@ module_param_named(gsp_phys_verbatim_cuda, gsp_phys_verbatim_cuda, uint, 0644);
 MODULE_PARM_DESC(gsp_phys_verbatim_cuda,
 	"Promote standalone CUDA user compute (0xc5c0) and CE pools directly onto USER host verbatim lanes with lazy HW-slot allocation on first kick (default 1; 0 = legacy V7 bounce)");
 
-static int gsp_phys_verb_pte_smart = -1;
+static int gsp_phys_verb_pte_smart;
 module_param_named(gsp_phys_verb_pte_smart, gsp_phys_verb_pte_smart,
 		   int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_pte_smart,
-	"Optional event-driven pre-submit PDB mirror skip (0 = always walk with 2M/64K/4K fast-skip; 1 = skip when pte_gen unchanged past settle window; 2 = walk anyway and report each change that 1 would have missed; default -1 = 1 for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS, else 0)");
+	"Optional event-driven pre-submit PDB mirror skip (0 = always walk with 2M/64K/4K fast-skip; 1 = skip when pte_gen unchanged past settle window; 2 = walk anyway and report each change that 1 would have missed; any other value = 0; default 0: a guest can write page tables without any event, e.g. for NVDEC surfaces)");
 
 static uint gsp_phys_verb_pte_settle_ms = 100u;
 module_param_named(gsp_phys_verb_pte_settle_ms, gsp_phys_verb_pte_settle_ms,
@@ -2531,11 +2531,21 @@ void gsp_phys_verbatim_doorbell_note(struct nv_vgpu_device *vgpu, u32 token)
 		wake_up_interruptible(&verbatim_wq);
 }
 
+/*
+ * Off by default. With 1, a Linux guest on a board with
+ * VGSP_CAP_PERF_DEFAULTS that runs a second
+ * hardware decode program got graphics work through before the walk saw
+ * its new page directory entries: FAULT_PDE, then the program hung. Mode 2
+ * shows these misses. Since sparse windows are skipped, the walk costs about
+ * 20 us per submission.
+ */
 static int verbatim_pte_smart(const struct nv_vgpu_device *vgpu)
 {
 	int mode = READ_ONCE(gsp_phys_verb_pte_smart);
 
-	return mode < 0 ? vgsp_perf_defaults(vgpu) : mode;
+	(void)vgpu;
+	/* Anything else, also the former default -1, means 0. */
+	return mode == 1 || mode == 2 ? mode : 0;
 }
 
 void gsp_phys_verbatim_note_pte_dirty(void)
@@ -4268,7 +4278,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	u32 root_entries, root_ap, i3;
 	u32 pinned_now = 0, pin_errs = 0, dirty_wins = 0, vanished = 0;
 
-	if (is_gb10b && verbatim_pte_smart(vas->vgpu) &&
+	if (is_gb10b && verbatim_pte_smart(vas->vgpu) == 1 &&
 	    !force_tlb_inval && vas->last_sync_ns &&
 	    vas->synced_pte_gen == pte_gen_start) {
 		u64 dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
@@ -10453,7 +10463,10 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
  */
 static void verbatim_check_skip_locked(struct gsp_verbatim_vas *vas, int ret)
 {
-	if (ret || !vas->last_changed) {
+	/* A failed walk proves nothing either way. */
+	if (ret)
+		return;
+	if (!vas->last_changed) {
 		atomic64_inc(&verbatim_pte_smart_hits);
 		return;
 	}
