@@ -1560,7 +1560,7 @@ static void vgsp_host_sync_scanout_to_gddr6(struct nv_vgpu_device *vgpu,
 		return;
 	hdev->scanout_sync_jiffies = jiffies;
 
-	min_off = gsp_phys_gddr6_min_off();
+	min_off = gsp_phys_gddr6_min_off(vgpu);
 	fb_sz = nv_vgpu_fb_emul_size(vgpu);
 	fb = (u8 *)vgpu->bars[1].vaddr;
 
