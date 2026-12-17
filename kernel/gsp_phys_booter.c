@@ -67177,7 +67177,7 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 					"channel") &&
 	    gsp_phys_rmcall_is_a4000())
 		hw->stuck = true;
-	if (!hw->shared_tsg && hw->h_ctxshare)
+	if ((!hw->shared_tsg || hw->own_ctxshare) && hw->h_ctxshare)
 		gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_ctxshare,
 					    "ctxshare");
 	if (!hw->shared_tsg && hw->h_tsg)
@@ -67255,7 +67255,8 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	u64 first_va, last_va;
 	bool notif_sys = vgsp_arch_is_blackwell(boot_stage.arch) ||
 			 (gsp_phys_rmcall_gr_notifier_sys_value() != 0);
-	bool shared_tsg = !!(cfg && cfg->shared_h_tsg && cfg->shared_h_ctxshare);
+	bool shared_tsg = !!(cfg && cfg->shared_h_tsg &&
+			     (cfg->shared_h_ctxshare || cfg->join_subctx));
 	int ret;
 
 	if (!cfg || !out || cfg->lane_slot >= GSP_PHYS_HW_LANE_SLOT_MAX ||
@@ -67415,6 +67416,24 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	if (shared_tsg) {
 		out->h_tsg = cfg->shared_h_tsg;
 		out->h_ctxshare = cfg->shared_h_ctxshare;
+		if (!out->h_ctxshare) {
+			/* Context 0 is the only one for graphics. */
+			memset(&cs, 0, sizeof(cs));
+			cs.h_va_space = cpu_to_le32(cfg->h_vas);
+			cs.flags = cpu_to_le32(2u); /* SUBCONTEXT_SPECIFIED */
+			cs.subctx_id = cpu_to_le32(cfg->join_subctx);
+			ret = gsp_phys_rmcall_alloc(bar0,
+					boot_stage.rmcall_client, out->h_tsg,
+					hb + 0x08u,
+					GSP_PHYS_RMCALL_CLASS_CTXSHARE, &cs,
+					sizeof(cs), false, NULL,
+					"verbatim async FERMI_CONTEXT_SHARE_A",
+					true, &rpc, &status);
+			if (ret)
+				goto err_rm;
+			out->h_ctxshare = hb + 0x08u;
+			out->own_ctxshare = true;
+		}
 	} else {
 		/* (2) TSG (GR0) bound to cfg->h_vas */
 		memset(&tsg, 0, sizeof(tsg));
@@ -67589,6 +67608,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		ch_flags = GSP_PHYS_RMCALL_CHANNEL_FLAG_PRIVILEGED;
 		int_flags = GSP_PHYS_RMCALL_CHANNEL_INTERNALFLAGS_USER_LANE;
 	}
+	ch_flags |= cfg->join_ch_flags;
 	memset(&ch, 0, sizeof(ch));
 	ch.h_object_error = cpu_to_le32(notif_sys ?
 					out->h_mem[GSP_PHYS_HW_C_NOTIF] :
@@ -67977,6 +67997,13 @@ err_rm:
 	gsp_phys_hw_lane_destroy_rm_locked(bar0, out);
 	mutex_unlock(&gsp_phys_rm_lock);
 	kvfree(p);
+	if (out->stuck) {
+		/* The channel may still be live: never reuse its pages. */
+		pr_err("vgsp-verbatim: slot %u keeps the pages of a channel that could not be freed\n",
+		       cfg->lane_slot);
+		memset(out, 0, sizeof(*out));
+		return -EUCLEAN;
+	}
 err_chunks:
 	gsp_phys_hw_lane_free_chunks(out);
 	memset(out, 0, sizeof(*out));
