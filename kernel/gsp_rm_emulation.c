@@ -6655,13 +6655,26 @@ vgsp_dbg_param_desc(gsp_rm_binapi07_fwd,
  * 0x20810107. The guest GL client reads reply byte[1] as a feature flag
  * (glcore+0xFC74E1: setne <ctx>+0x203 after cmpb $0x0,reply[1]) and the
  * flag gates method emission at glcore+0xB5B48B (see the control handler).
- * 0x0101 sets both bytes; 0x0100 sets byte[1] only. Default 0 = the
- * historical {0,0} reply.
+ * 0x0101 sets both bytes; 0x0100 sets byte[1] only.
+ *
+ * The flag makes the client start each compute pipeline bind with macro call
+ * 0xf020010e66: 240 times PIPE_NOP + WAIT_FOR_IDLE, about 150 us on GA104. A
+ * real RTX A4000 replies {0,0} and its client does not emit the loop.
  */
-static uint gsp_rm_binapi07_rep = 0x0101;
+#define GSP_RM_BINAPI07_REP_AUTO	(~0u)
+static uint gsp_rm_binapi07_rep = GSP_RM_BINAPI07_REP_AUTO;
 vgsp_dbg_param_named(binapi07_rep, gsp_rm_binapi07_rep, uint, 0644);
 vgsp_dbg_param_desc(binapi07_rep,
-	"reply word (LE u16) for BINAPI cmd 0x20810107; the GL client reads byte[1] as a feature flag (default 0x0101; 0 = legacy disabled)");
+	"reply word (LE u16) for BINAPI cmd 0x20810107; the GL client reads byte[1] as a feature flag (default 0xffffffff = auto: 0 as on the real card for the RTX A4000 with Linux guests, else 0x0101)");
+
+static u32 gsp_rm_binapi07_reply(struct nv_vgpu_device *vgpu)
+{
+	u32 rep = READ_ONCE(gsp_rm_binapi07_rep);
+
+	if (rep != GSP_RM_BINAPI07_REP_AUTO)
+		return rep;
+	return nv_vgpu_is_a4000_linux(vgpu) ? 0 : 0x0101;
+}
 
 /*
  * session 75: reply words for the client-pending control 0x2080a097 (the
@@ -8485,8 +8498,10 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			 * NV2081_BINAPI method 7: libnvidia-glcore reads byte[1]
 			 * as a feature gate for 3D rasterization method emission.
 			 */
-			reply[hdr_sz + 0] = gsp_rm_binapi07_rep & 0xffu;
-			reply[hdr_sz + 1] = (gsp_rm_binapi07_rep >> 8) & 0xffu;
+			u32 rep = gsp_rm_binapi07_reply(ctx->vgpu);
+
+			reply[hdr_sz + 0] = rep & 0xffu;
+			reply[hdr_sz + 1] = (rep >> 8) & 0xffu;
 		} else if (req.cmd == 0x90960106u && out_params_size >= 12) {
 			/* GF100_ZBC_CLEAR / table index range (matches Turing). */
 			*(u32 *)(reply + hdr_sz + 0) = gsp_rm_9096_lo;
@@ -10169,15 +10184,17 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		 * channel, no pushes, black window). binapi07_rep selects the
 		 * reply word (LE u16) at runtime so one boot can test the
 		 * feature without a rebuild: 0x0101 = both bytes set,
-		 * 0x0100 = byte[1] only. Default 0 reproduces {0,0}.
+		 * 0x0100 = byte[1] only, 0 = {0,0}. The default depends on the
+		 * card, see gsp_rm_binapi07_reply().
 		 */
 		u8 *rp = reply + ctrl_hdr;
 		const u8 *pp = req_data + ctrl_hdr;
+		u32 rep = gsp_rm_binapi07_reply(ctx->vgpu);
 
 		if (req.paramsSize >= 2 && req.paramsSize <= 16) {
 			memcpy(rp, pp, req.paramsSize);
-			rp[0] = gsp_rm_binapi07_rep & 0xff;
-			rp[1] = (gsp_rm_binapi07_rep >> 8) & 0xff;
+			rp[0] = rep & 0xff;
+			rp[1] = (rep >> 8) & 0xff;
 			out_params_size = req.paramsSize;
 		} else {
 			out_params_size = 0;
@@ -10185,7 +10202,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		if (gsp_sema_dbg)
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm: BINAPI 0x20810107 reply in=%u rep=0x%04x bytes=%02x %02x",
-				     req.paramsSize, gsp_rm_binapi07_rep,
+				     req.paramsSize, rep,
 				     rp[0], rp[1]);
 		out_status = 0;
 		break;
