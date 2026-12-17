@@ -951,6 +951,8 @@ struct gsp_phys_hw_lane_cfg {
 	u32 h_vas;		/* parent host FERMI_VASPACE_A handle */
 	u32 shared_h_tsg;	/* optional existing host TSG to join */
 	u32 shared_h_ctxshare;	/* optional existing host ContextShare to join */
+	u32 join_subctx;	/* else: own ContextShare in it with this number, not 0 */
+	u32 join_ch_flags;	/* runqueue and thread of that channel */
 	u32 child_mask;		/* GSP_PHYS_HW_CHILD_* bitmask */
 	u32 ce_engine_type;	/* COPYn, NVENC0 or NVDEC0 on shared async slots */
 	u32 gp_fifo_entries;	/* 4096 (8-page ring = 32 KiB; 512 fallback) */
@@ -975,7 +977,8 @@ enum gsp_phys_hw_lane_chunk_id {
 struct gsp_phys_hw_lane {
 	u32 lane_slot;
 	bool is_ce;
-	bool shared_tsg;	/* joined another lane's h_tsg/h_ctxshare */
+	bool shared_tsg;	/* joined another lane's h_tsg */
+	bool own_ctxshare;	/* h_ctxshare is ours although h_tsg is not */
 	u32 engine_type;	/* GR0, COPYn, NVENC0 or NVDEC0 */
 	u32 h_vas, h_tsg, h_ctxshare, h_channel;
 	u32 h_obj_2d, h_obj_ce, h_obj_i2m, h_obj_3d, h_obj_compute;
