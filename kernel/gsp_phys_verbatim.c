@@ -5913,36 +5913,32 @@ static int verbatim_lane_userd_write32(struct gsp_verbatim_lane *lane,
 
 /*
  * RTX A4000: true if the guest has cleared or reused the USERD. GP_GET is
- * written only by this lane, so another value there is not ours. GP_PUT must
- * not be inside [@start..@end), which the guest had submitted already.
+ * written only by this lane, so another value there is not ours. GP_PUT says
+ * nothing: the guest follows its own semaphores and can fill the ring again
+ * before GP_GET is written.
  */
-static bool verbatim_lane_userd_lost_locked(struct gsp_verbatim_lane *lane,
-					    u32 start, u32 end)
+static bool verbatim_lane_userd_lost_locked(struct gsp_verbatim_lane *lane)
 {
-	u32 n = lane->guest_gpfifo_entries, get = 0, put = 0;
+	u32 get = 0;
 
 	if (verbatim_lane_userd_read32(lane, lane->guest_userd_pa,
 				       lane->guest_userd_as,
-				       GSP_VERBATIM_USERD_GPGET_OFF, &get) ||
-	    verbatim_lane_userd_read32(lane, lane->guest_userd_pa,
-				       lane->guest_userd_as,
-				       GSP_VERBATIM_USERD_GPPUT_OFF, &put))
+				       GSP_VERBATIM_USERD_GPGET_OFF, &get))
 		return true;	/* not readable now: try again later */
-	if (get != lane->userd_get || put >= n ||
-	    (put + n - start) % n < (end + n - start) % n)
+	if (get != lane->userd_get)
 		lane->userd_lost = true;
 	return lane->userd_lost;
 }
 
 /*
- * Tell the guest that the entries from @start to @get are done. On the RTX
- * A4000, do not write to a USERD that is no longer ours.
+ * Tell the guest that the entries up to @get are done. On the RTX A4000, do
+ * not write to a USERD that is no longer ours.
  */
 static void verbatim_lane_publish_get_locked(struct gsp_verbatim_lane *lane,
-					     u32 start, u32 get)
+					     u32 get)
 {
 	if (nv_vgpu_is_a4000_linux(lane->vgpu) &&
-	    verbatim_lane_userd_lost_locked(lane, start, get))
+	    verbatim_lane_userd_lost_locked(lane))
 		return;
 	if (!verbatim_lane_userd_write32(lane, lane->guest_userd_pa,
 					 lane->guest_userd_as,
@@ -5962,16 +5958,13 @@ static bool verbatim_lane_userd_recycled_locked(struct gsp_verbatim_lane *lane,
 	if (!nv_vgpu_is_a4000_linux(lane->vgpu) || !lane->batches_submitted ||
 	    !lane->guest_userd_latched || lane->inflight || lane->burst_active)
 		return false;
-	/* A failed write is retried here, with the range it was for. */
+	/* A failed write is retried here. */
 	if (!lane->userd_lost && lane->userd_get != lane->guest_get)
-		verbatim_lane_publish_get_locked(lane,
-			lane->userd_get < lane->guest_gpfifo_entries ?
-			lane->userd_get : 0, lane->guest_get);
+		verbatim_lane_publish_get_locked(lane, lane->guest_get);
 	if (guest_put == lane->guest_get)
 		return false;
 	if (!lane->userd_lost && lane->userd_get == lane->guest_get &&
-	    !verbatim_lane_userd_lost_locked(lane, lane->guest_get,
-					     lane->guest_get))
+	    !verbatim_lane_userd_lost_locked(lane))
 		return false;
 	if (lane->userd_recycled_put != guest_put + 1u) {
 		lane->userd_recycled_put = guest_put + 1u;
@@ -10457,8 +10450,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		u32 sem_val = READ_ONCE(*(u32 *)lane->hw.c[GSP_PHYS_HW_C_SEM].va);
 		u32 hmask = lane->hw.gp_fifo_entries - 1u;
 		bool completed = false;
-		u32 start = lane->guest_get;
-		u32 gget = start;
+		u32 gget = lane->guest_get;
 		u64 now_ns = 0;
 
 		dma_rmb();
@@ -10508,8 +10500,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			now_ns = ktime_get_ns();
 			WRITE_ONCE(lane->last_activity_ns, now_ns);
 			if (lane->guest_userd_latched) {
-				verbatim_lane_publish_get_locked(lane, start,
-								 gget);
+				verbatim_lane_publish_get_locked(lane, gget);
 			}
 			if (lane->is_ce) {
 				gsp_sema_service_verbatim_ce_witness(vgpu,
@@ -11079,7 +11070,6 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			 * in-pushbuffer fences order the real work.
 			 */
 			if (READ_ONCE(gsp_phys_verbatim_no_tail)) {
-				u32 start = lane->guest_get;
 				u32 gget = lane->burst_target_put;
 
 				lane->guest_get = gget;
@@ -11087,7 +11077,6 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				lane->burst_cursor = gget;
 				if (lane->guest_userd_latched) {
 					verbatim_lane_publish_get_locked(lane,
-									 start,
 									 gget);
 				}
 				do_drain = true;
