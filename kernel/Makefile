@@ -6,6 +6,7 @@ vgsp-y := \
 	bar_init.o \
 	bar_emulation.o \
 	bar1_mmu.o \
+	intr_view.o \
 	gsp_comm.o \
 	gsp_emulation.o \
 	gsp_rm_emulation.o \
