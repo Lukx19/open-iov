@@ -29699,6 +29699,8 @@ static bool svc_notify2d_write(struct nv_vgpu_device *vgpu,
 	u8 zero[16] = { 0 };
 	u64 pa = 0;
 	int ap = SVC_APERTURE_SYS;
+	bool auth_pa = false;
+	bool pin_ok = true;
 
 	if (!ch->notify2d_va) {
 		/*
@@ -29725,7 +29727,45 @@ static bool svc_notify2d_write(struct nv_vgpu_device *vgpu,
 		}
 		return false;
 	}
-	if (svc_lookup(vgpu, ch->notify2d_va, &pa, &ap)) {
+	/*
+	 * RC watchdog (0x31415900) has vas=0 and places its class-2D notifier
+	 * at VA 0x120000450 on its declared notifier_pa page. Global
+	 * svc_lookup() resolves 0x120000450 through svc.pin[0x120000000] into
+	 * UVM's live CE0 pushbuffer page (overwriting idx=10's 16-byte
+	 * semaphore release tail with zeros -> 25s stall + skipped PD0[6]
+	 * write -> FAULT_PDE @ 0x2_00c00000). Resolve RC watchdog strictly via
+	 * ch->notifier_pa and never pollute global svc.pin[0x120000000].
+	 */
+	if (ch->h_object == 0x31415900u) {
+		u32 noff = (u32)(ch->notify2d_va & (SEMA_PAGE_SIZE - 1));
+		u32 base_off = (u32)(ch->notifier_pa & (SEMA_PAGE_SIZE - 1));
+
+		if (!ch->notifier_pa || noff < base_off ||
+		    noff + sizeof(zero) > SEMA_PAGE_SIZE)
+			return false;
+		pa = (ch->notifier_pa & ~(u64)(SEMA_PAGE_SIZE - 1)) | noff;
+		ap = ch->notifier_as;
+		auth_pa = true;
+		pin_ok = false;
+	} else if (ch->h_vaspace) {
+		u64 wpage = 0;
+
+		if (svc_walk_vas_by_handle(vgpu, ch->h_vaspace,
+					   ch->notify2d_va &
+					   ~(u64)(SEMA_PAGE_SIZE - 1),
+					   &wpage, &ap)) {
+			pa = wpage | (ch->notify2d_va & (SEMA_PAGE_SIZE - 1));
+			auth_pa = true;
+		}
+	}
+	if (!auth_pa && svc_kick_family(ch) && ch->notifier_pa) {
+		pa = (ch->notifier_pa & ~(u64)(SEMA_PAGE_SIZE - 1)) |
+		     (ch->notify2d_va & (SEMA_PAGE_SIZE - 1));
+		ap = ch->notifier_as;
+		auth_pa = true;
+		pin_ok = false;
+	}
+	if (!auth_pa && svc_lookup(vgpu, ch->notify2d_va, &pa, &ap)) {
 		if (gsp_sema_dbg && (svc_notify2d_log < 64 ||
 				     ch->h_object == 0xbfef0002)) {
 			svc_notify2d_log++;
@@ -29735,15 +29775,28 @@ static bool svc_notify2d_write(struct nv_vgpu_device *vgpu,
 		return false;
 	}
 	/*
-	 * SESSION 153-CONTINUED-18: read the first word for the witness
-	 * (the kick member's timestamp slot: 0 = never GPU-written; the
-	 * completed write makes it nonzero - see svc_kick_notify_exec).
+	 * SESSION 153-CONTINUED-18: read the 16-byte NvNotification before
+	 * zeroing. For periodic keepalives (!completion) or unverified global
+	 * svc_lookup() fallbacks (!auth_pa), require an armed status word
+	 * (0xFFFF or bit 15 set) so a stale/aliased VA can never overwrite
+	 * live foreign pushbuffer or kernel data.
 	 */
 	{
+		u8 cur[16];
 		u32 o0 = 0;
+		u16 st = 0;
+		int rrc;
 
-		if (svc_read_ap(vgpu, pa, svc_ap_of(ap), &o0, sizeof(o0)))
+		rrc = svc_read_ap(vgpu, pa, svc_ap_of(ap), cur, sizeof(cur));
+		if (!rrc) {
+			memcpy(&o0, cur, sizeof(o0));
+			memcpy(&st, cur + 14, sizeof(st));
+		} else {
 			o0 = 0xffffffff;
+		}
+		if ((!completion || !auth_pa) &&
+		    (rrc || (st != 0xffff && !(st & 0x8000))))
+			return false;
 		if (svc_write_ap(vgpu, pa, svc_ap_of(ap), zero, sizeof(zero)))
 			return false;
 		svc_notify2d_done++;
@@ -29756,10 +29809,12 @@ static bool svc_notify2d_write(struct nv_vgpu_device *vgpu,
 	}
 	/*
 	 * r834: pin the page that accepted the ack; the same stale-map
-	 * defense as the push-side pin in the decode.
+	 * defense as the push-side pin in the decode. Skip for RC watchdog
+	 * and kick channels whose pages come directly from notifier_pa.
 	 */
-	svc_pin_store(ch->notify2d_va & ~(u64)(SEMA_PAGE_SIZE - 1),
-		      pa & ~(u64)(SEMA_PAGE_SIZE - 1), svc_ap_of(ap));
+	if (pin_ok && auth_pa)
+		svc_pin_store(ch->notify2d_va & ~(u64)(SEMA_PAGE_SIZE - 1),
+			      pa & ~(u64)(SEMA_PAGE_SIZE - 1), svc_ap_of(ap));
 	/*
 	 * r934: a NOTIFY decoded from a push is that push's completion
 	 * edge on real hardware - post the channel event so the submitting
@@ -31672,7 +31727,8 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				 * staging exactly the starvation the ack must
 				 * not depend on.
 				 */
-				if (svc_read_last_pa)
+				if (svc_read_last_pa &&
+				    ch->h_object != 0x31415900u)
 					svc_pin_store(push_va &
 						      ~(u64)(SEMA_PAGE_SIZE - 1),
 						      svc_read_last_pa &
@@ -36551,6 +36607,29 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 
 	/* r820: per-read; the decode reads it right after the call. */
 	svc_read_last_promote = false;
+
+	/*
+	 * RC watchdog (0x31415900) has vas=0 and places its pushbuffer,
+	 * GPFIFO ring (0x120000400), and class-2D notifier (0x120000450)
+	 * on its single declared notifier_pa page. Read directly from
+	 * notifier_pa so 0x31415900 neither reads UVM's aliased 0x120000000
+	 * pushbuffer nor pollutes global svc.pin/lat.
+	 */
+	if (ch && ch->h_object == 0x31415900u && ch->notifier_pa) {
+		u64 rc_va_page = ch->gpfifo_va & ~(u64)(SEMA_PAGE_SIZE - 1);
+		u64 rc_pa_page = ch->notifier_pa & ~(u64)(SEMA_PAGE_SIZE - 1);
+		u64 rc_off = va & (SEMA_PAGE_SIZE - 1);
+
+		if ((va & ~(u64)(SEMA_PAGE_SIZE - 1)) != rc_va_page ||
+		    rc_off + len > SEMA_PAGE_SIZE)
+			return -ENOENT;
+		if (svc_read_ap(vgpu, rc_pa_page | rc_off,
+				svc_ap_of(ch->notifier_as), buf, len))
+			return -ENOENT;
+		svc_read_last_src = 6;
+		svc_read_last_pa = rc_pa_page | rc_off;
+		return 0;
+	}
 
 	while (len) {
 		u64 page_va = va & ~(u64)(SEMA_PAGE_SIZE - 1);
@@ -44291,7 +44370,7 @@ static void svc_pin_gr_range(struct nv_vgpu_device *vgpu,
 	u64 npages, i;
 	int pinned = 0;
 
-	if (!ring_pa || !ch->gpfifo_va)
+	if (!ring_pa || !ch->gpfifo_va || ch->h_object == 0x31415900u)
 		return;
 	npages = DIV_ROUND_UP(nbytes, (u64)SEMA_PAGE_SIZE);
 	if (npages > 64)
@@ -44324,7 +44403,7 @@ static void svc_pin_ring_pushes(struct nv_vgpu_device *vgpu,
 	u32 base = 0, ent = ch->gpfifo_entries;
 	static unsigned long last_log;
 
-	if (!gsp_sema_pin_pushes)
+	if (!gsp_sema_pin_pushes || ch->h_object == 0x31415900u)
 		return;
 	/*
 	 * Pin the LIVE window starting at ch->last_get (not hardcoded 0..31):
@@ -44837,7 +44916,8 @@ static void svc_gr_ring_stale_heal(struct nv_vgpu_device *vgpu,
 	u64 wpa = 0, cpa = 0;
 	int wap = SVC_APERTURE_SYS, cap = SVC_APERTURE_SYS;
 
-	if (!ch->gpfifo_va || ch->engine_type || ch->gr_index >= 32)
+	if (!ch->gpfifo_va || ch->engine_type || ch->gr_index >= 32 ||
+	    ch->h_object == 0x31415900u)
 		return;
 	if (!time_after(jiffies, svc_gr_heal_at[ch->gr_index]))
 		return;
@@ -46572,8 +46652,12 @@ static void svc_gr_ring_autopin(struct nv_vgpu_device *vgpu,
 
 		if (svc_gr_ring_candidate(vgpu, ch, rpa, SVC_APERTURE_SYS,
 					  &va, &len, &put, &get)) {
-			svc_pin_store(ch->gpfifo_va, rpa, SVC_APERTURE_SYS);
-			svc_lat_store(ch->gpfifo_va, rpa, SVC_APERTURE_SYS);
+			if (ch->h_object != 0x31415900u) {
+				svc_pin_store(ch->gpfifo_va, rpa,
+					      SVC_APERTURE_SYS);
+				svc_lat_store(ch->gpfifo_va, rpa,
+					      SVC_APERTURE_SYS);
+			}
 			if (ch->userd_reg)
 				ch->userd_ok = true;
 			else {
@@ -67073,7 +67157,16 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 		 */
 		svc_gr_ring_stale_heal(vgpu, ch);
 
-		rrc = svc_lookup(vgpu, ch->gpfifo_va, &ring_pa, &ring_ap);
+		if (ch->h_object == 0x31415900u && ch->notifier_pa) {
+			ring_pa = (ch->notifier_pa &
+				   ~(u64)(SEMA_PAGE_SIZE - 1)) |
+				  (ch->gpfifo_va & (SEMA_PAGE_SIZE - 1));
+			ring_ap = ch->notifier_as;
+			rrc = 0;
+		} else {
+			rrc = svc_lookup(vgpu, ch->gpfifo_va,
+					 &ring_pa, &ring_ap);
+		}
 		/*
 		 * X-DDX ring resolution: the nvPush channel's GPFIFO VA is
 		 * mapped only by the client's own VAS (measured:
@@ -68546,10 +68639,19 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 				break;
 			}
 
-			if (svc_read_va(vgpu,
-					ch->gpfifo_va +
-					idx * SVC_GPFIFO_ENTRY_SIZE,
-					entry, sizeof(entry))) {
+			if (ch->h_object == 0x31415900u && ch->notifier_pa) {
+				if (svc_read_ap(vgpu,
+						ring_pa +
+						idx * SVC_GPFIFO_ENTRY_SIZE,
+						svc_ap_of(ring_ap),
+						entry, sizeof(entry))) {
+					svc.gpfifo_nomap++;
+					break;
+				}
+			} else if (svc_read_va(vgpu,
+					       ch->gpfifo_va +
+					       idx * SVC_GPFIFO_ENTRY_SIZE,
+					       entry, sizeof(entry))) {
 				if (gsp_sema_dbg)
 					pr_info_ratelimited("sema-chan: ring entry unreadable h=0x%x idx=%llu va=0x%llx ring_pa=0x%llx ap=%d\n",
 							    (u32)ch->h_object, idx,
