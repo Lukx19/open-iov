@@ -1735,7 +1735,7 @@ retry_fault:
 
 	ret = vmf_insert_pfn(vma, vmf->address, pfn);
 	up_read(&vgpu->pramin_sem);
-	return ret;
+	return nv_vgpu_fault_done(vgpu, vmf, ret);
 }
 
 static const struct vm_operations_struct nv_vgpu_pramin_vm_ops = {

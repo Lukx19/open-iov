@@ -454,6 +454,8 @@ void nv_vgpu_bar1_on_mmu_invalidate(struct nv_vgpu_device *vgpu, u64 pdb_gpa,
 void nv_vgpu_bar1_unpin_for_gddr6(struct nv_vgpu_device *vgpu);
 bool nv_vgpu_bar1_mmu_active(const struct nv_vgpu_device *vgpu);
 int nv_vgpu_bar1_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
+vm_fault_t nv_vgpu_fault_done(struct nv_vgpu_device *vgpu,
+			      struct vm_fault *vmf, vm_fault_t ret);
 void nv_vgpu_bar2_set_root(struct nv_vgpu_device *vgpu, u64 pd3_entry);
 void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
 		     size_t len, bool write);
