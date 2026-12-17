@@ -66103,7 +66103,10 @@ static_assert(offsetof(struct gsp_phys_packed_registry_table, num_entries) == 4,
 #define GSP_PHYS_HW_VA_GR_EXT_BASE		0x000000fc00000000ULL	/* 1008 GiB */
 #define GSP_PHYS_HW_VA_GR_EXT_END		0x000000fc64000000ULL	/* +100 x 16 MiB */
 #define GSP_PHYS_HW_CE_SLOT_MAX			192u
-#define GSP_PHYS_HW_CE_VA_SLOT_MAX		32u
+#define GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX		32u
+#define GSP_PHYS_HW_CE_VA_SLOT_MAX		192u	/* RTX A4000; others: low slots only */
+#define GSP_PHYS_HW_VA_CE_EXT_BASE		GSP_PHYS_HW_VA_GR_EXT_END
+#define GSP_PHYS_HW_VA_CE_EXT_END		0x000000fc78000000ULL	/* +160 x 2 MiB */
 #define GSP_PHYS_HW_VA_CE_BASE			0x11c000000ULL
 #define GSP_PHYS_HW_VA_CE_SLOT_STRIDE		0x00200000ULL	/* 2 MiB */
 #define GSP_PHYS_HW_VAS_SLOT_MAX		64u
@@ -66188,9 +66191,13 @@ static_assert(GSP_PHYS_HW_VA_GR_EXT_BASE +
 	      GSP_PHYS_HW_VA_SLOT_STRIDE <= GSP_PHYS_HW_VA_GR_EXT_END,
 	      "verbatim host GR0 extended VA slices must fit in [1008 GiB, 1009.5625 GiB)");
 static_assert(GSP_PHYS_HW_VA_CE_BASE +
-	      GSP_PHYS_HW_CE_VA_SLOT_MAX * GSP_PHYS_HW_VA_CE_SLOT_STRIDE <=
+	      GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX * GSP_PHYS_HW_VA_CE_SLOT_STRIDE <=
 	      GSP_PHYS_HW_VA_RESERVED_END,
 	      "verbatim host CE VA slices must fit inside [4 GiB, 4.5 GiB)");
+static_assert(GSP_PHYS_HW_VA_CE_EXT_BASE +
+	      (GSP_PHYS_HW_CE_VA_SLOT_MAX - GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX) *
+	      GSP_PHYS_HW_VA_CE_SLOT_STRIDE <= GSP_PHYS_HW_VA_CE_EXT_END,
+	      "verbatim host CE extended VA slices must fit behind the GR0 ones");
 static_assert(GSP_PHYS_HW_HANDLE_LANE_BASE +
 	      GSP_PHYS_HW_LANE_SLOT_MAX * GSP_PHYS_HW_HANDLE_LANE_STRIDE <=
 	      GSP_PHYS_HW_HANDLE_CE_BASE,
@@ -68429,6 +68436,20 @@ static int gsp_phys_hw_video_promote_locked(void __iomem *bar0,
 	return ret;
 }
 
+/* Copy and video lanes that one address space can hold. */
+u32 gsp_phys_hw_ce_va_slots(void)
+{
+	return gsp_phys_rmcall_is_a4000() ? GSP_PHYS_HW_CE_VA_SLOT_MAX :
+					    GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX;
+}
+
+/* End of the VA range at 1008 GiB that is reserved for host lanes. */
+u64 gsp_phys_hw_va_ext_end(void)
+{
+	return gsp_phys_rmcall_is_a4000() ? GSP_PHYS_HW_VA_CE_EXT_END :
+					    GSP_PHYS_HW_VA_GR_EXT_END;
+}
+
 /*
  * M1b USER-privilege async-CE host lane builder: reuses an existing host
  * FERMI_VASPACE_A handle (sharing the 128 TiB mirrored VAS 1:1 with GR0) and
@@ -68459,7 +68480,7 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	int ret;
 
 	if (!cfg || !out || cfg->lane_slot >= GSP_PHYS_HW_CE_SLOT_MAX ||
-	    cfg->va_slot >= GSP_PHYS_HW_CE_VA_SLOT_MAX || !cfg->h_vas)
+	    cfg->va_slot >= gsp_phys_hw_ce_va_slots() || !cfg->h_vas)
 		return -EINVAL;
 	video = gsp_phys_hw_video_find(cfg->ce_engine_type);
 	if (video) {
@@ -68484,8 +68505,13 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	out->gp_fifo_entries = entries;
 	out->ring_pages = DIV_ROUND_UP(entries * 8u, GSP_PHYS_PAGE_SIZE);
 
-	out->va_base = GSP_PHYS_HW_VA_CE_BASE +
-		       (u64)cfg->va_slot * GSP_PHYS_HW_VA_CE_SLOT_STRIDE;
+	if (cfg->va_slot < GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX)
+		out->va_base = GSP_PHYS_HW_VA_CE_BASE +
+			       (u64)cfg->va_slot * GSP_PHYS_HW_VA_CE_SLOT_STRIDE;
+	else
+		out->va_base = GSP_PHYS_HW_VA_CE_EXT_BASE +
+			       (u64)(cfg->va_slot - GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX) *
+			       GSP_PHYS_HW_VA_CE_SLOT_STRIDE;
 	out->va_ring = out->va_base + 0x0ULL;
 	out->va_pb_tail = out->va_base + 0x8000ULL;
 	out->va_sem = out->va_base + 0x10000ULL;
