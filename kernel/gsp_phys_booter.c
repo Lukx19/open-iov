@@ -67052,6 +67052,85 @@ static void gsp_phys_hw_lane_free_chunks(struct gsp_phys_hw_lane *hw)
 			       DIV_ROUND_UP(GSP_PHYS_GB10B_PATCH_SIZE, GSP_PHYS_PAGE_SIZE));
 }
 
+/*
+ * Error notifiers of the hardware lanes. The RM rounds an allocation in video
+ * memory up to 64 KiB, and only about 16 MiB are left for it next to the
+ * guests' memory, so one block for each 4 KiB notifier ran out at about 220
+ * channels. On the RTX A4000, 16 lanes share a block. The host does not read
+ * these notifiers.
+ */
+#define GSP_PHYS_HW_HANDLE_NOTIF_BASE	0xcaf60000u
+#define GSP_PHYS_HW_NOTIF_PER_BLK	16u
+
+static struct {
+	u64 pa;
+	u16 used;
+} gsp_phys_hw_notif_blk[24];	/* under the RM call mutex */
+
+static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
+					struct gsp_phys_hw_lane *hw,
+					const char *what)
+{
+	u32 i, n, free = ARRAY_SIZE(gsp_phys_hw_notif_blk);
+	int ret;
+
+	if (!gsp_phys_rmcall_is_a4000()) {
+		ret = gsp_phys_rmcall_alloc_fb_mem(bar0, h_own,
+						   GSP_PHYS_RMCALL_NOTIFIER_SIZE,
+						   &hw->notif_pa, what);
+		if (!ret)
+			hw->h_fb_notif = h_own;
+		return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(gsp_phys_hw_notif_blk); i++) {
+		if (!gsp_phys_hw_notif_blk[i].used)
+			free = min(free, i);
+		else if (gsp_phys_hw_notif_blk[i].used != U16_MAX)
+			break;
+	}
+	if (i == ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
+		i = free;
+		if (i == ARRAY_SIZE(gsp_phys_hw_notif_blk))
+			return -ENOSPC;
+		ret = gsp_phys_rmcall_alloc_fb_mem(bar0,
+				GSP_PHYS_HW_HANDLE_NOTIF_BASE + i,
+				GSP_PHYS_HW_NOTIF_PER_BLK *
+				GSP_PHYS_RMCALL_NOTIFIER_SIZE,
+				&gsp_phys_hw_notif_blk[i].pa, what);
+		if (ret)
+			return ret;
+	}
+	n = ffz(gsp_phys_hw_notif_blk[i].used);
+	gsp_phys_hw_notif_blk[i].used |= BIT(n);
+	hw->h_fb_notif = GSP_PHYS_HW_HANDLE_NOTIF_BASE + i;
+	hw->notif_pa = gsp_phys_hw_notif_blk[i].pa +
+		       (u64)n * GSP_PHYS_RMCALL_NOTIFIER_SIZE;
+	return 0;
+}
+
+static void gsp_phys_hw_notif_put_locked(void __iomem *bar0,
+					 struct gsp_phys_hw_lane *hw)
+{
+	u32 i = hw->h_fb_notif - GSP_PHYS_HW_HANDLE_NOTIF_BASE;
+
+	if (!hw->h_fb_notif)
+		return;
+	if (i < ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
+		/* A channel that is still live keeps its notifier. */
+		if (hw->stuck)
+			return;
+		gsp_phys_hw_notif_blk[i].used &=
+			~BIT((hw->notif_pa - gsp_phys_hw_notif_blk[i].pa) /
+			     GSP_PHYS_RMCALL_NOTIFIER_SIZE);
+		if (gsp_phys_hw_notif_blk[i].used)
+			return;
+	}
+	if (gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
+					hw->h_fb_notif, "fb_notif") &&
+	    i < ARRAY_SIZE(gsp_phys_hw_notif_blk))
+		gsp_phys_hw_notif_blk[i].used = U16_MAX; /* do not use it again */
+}
+
 static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 					       struct gsp_phys_hw_lane *hw)
 {
@@ -67104,9 +67183,7 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 	if (!hw->shared_tsg && hw->h_tsg)
 		gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
 					    hw->h_tsg, "tsg");
-	if (hw->h_fb_notif)
-		gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
-					    hw->h_fb_notif, "fb_notif");
+	gsp_phys_hw_notif_put_locked(bar0, hw);
 	if (hw->h_fb_fault[1])
 		gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
 					    hw->h_fb_fault[1], "fb_fault1");
@@ -67502,12 +67579,10 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		out->notif_pa = (u64)out->c[GSP_PHYS_HW_C_NOTIF].dma;
 		aspace = GSP_PHYS_RMCALL_ADDR_SYSMEM;
 	} else {
-		ret = gsp_phys_rmcall_alloc_fb_mem(bar0, hb + 0x24u,
-				GSP_PHYS_RMCALL_NOTIFIER_SIZE, &out->notif_pa,
-				"verbatim error notifier");
+		ret = gsp_phys_hw_notif_get_locked(bar0, hb + 0x24u, out,
+						   "verbatim error notifier");
 		if (ret)
 			goto err_rm;
-		out->h_fb_notif = hb + 0x24u;
 		aspace = GSP_PHYS_RMCALL_ADDR_FBMEM;
 	}
 
@@ -68672,12 +68747,10 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		out->notif_pa = (u64)out->c[GSP_PHYS_HW_C_NOTIF].dma;
 		aspace = GSP_PHYS_RMCALL_ADDR_SYSMEM;
 	} else {
-		ret = gsp_phys_rmcall_alloc_fb_mem(bar0, hb + 0x24u,
-				GSP_PHYS_RMCALL_NOTIFIER_SIZE, &out->notif_pa,
-				"verbatim CE error notifier");
+		ret = gsp_phys_hw_notif_get_locked(bar0, hb + 0x24u, out,
+						   "verbatim CE error notifier");
 		if (ret)
 			goto err_rm;
-		out->h_fb_notif = hb + 0x24u;
 		aspace = GSP_PHYS_RMCALL_ADDR_FBMEM;
 	}
 
