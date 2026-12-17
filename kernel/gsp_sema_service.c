@@ -2903,7 +2903,7 @@ static u32 svc_scrub_ring_cum(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		return s->ring_cum;
 	s->ring_at = jiffies;
 	if (!snap) {
-		snap = kcalloc(SVC_SCRUB_RING_ENTRIES, sizeof(u64), GFP_KERNEL);
+		snap = kvcalloc(SVC_SCRUB_RING_ENTRIES, sizeof(u64), GFP_KERNEL);
 		if (!snap)
 			return s->ring_cum;
 		svc_scrub_ring_snap[s - svc_scrubs] = snap;
@@ -7317,7 +7317,7 @@ static int svc_targeted_resolve(struct nv_vgpu_device *vgpu, u64 gpu_va,
 		return -ENOENT;
 	}
 
-	buf = kmalloc(SVC_TR_CHUNK, GFP_KERNEL);
+	buf = kvmalloc(SVC_TR_CHUNK, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 
@@ -7363,13 +7363,13 @@ static int svc_targeted_resolve(struct nv_vgpu_device *vgpu, u64 gpu_va,
 			tr_scans++;
 			pr_info("sema-svc: targeted resolve va=0x%llx -> pa=0x%llx (gpa=0x%llx off=%u, scan #%llu)\n",
 				page_va, pa, gpa, off, tr_scans);
-			kfree(buf);
+			kvfree(buf);
 			return 0;
 		}
 	}
 
 	tr_cursor = end;
-	kfree(buf);
+	kvfree(buf);
 	if (tr_cursor >= svc_pa_max()) {
 		pr_info("sema-svc: targeted resolve va=0x%llx: full RAM scan found nothing (scan #%llu)\n",
 			page_va, tr_scans);
@@ -10409,7 +10409,7 @@ static void svc_rebuild(struct nv_vgpu_device *vgpu)
 
 	if (!buf) {
 		/* r534: sized for svc_scan_pass's 64 KB chunked guest reads. */
-		buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
+		buf = kvmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 		if (!buf)
 			return;
 	}
@@ -35509,7 +35509,7 @@ static void svc_apply_pushes(struct nv_vgpu_device *vgpu)
 	}
 
 	if (!buf) {
-		buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
+		buf = kvmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 		if (!buf)
 			return;
 	}
@@ -35596,7 +35596,7 @@ static void svc_apply_sweep_slice(struct nv_vgpu_device *vgpu)
 	}
 
 	if (!buf) {
-		buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
+		buf = kvmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 		if (!buf)
 			return;
 	}
@@ -35797,7 +35797,7 @@ static void svc_pb_discover(struct nv_vgpu_device *vgpu)
 		svc_pb_last_n = svc_pb_n;
 	}
 
-	buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
+	buf = kvmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 	if (!buf)
 		return;
 
@@ -35819,7 +35819,7 @@ static void svc_pb_discover(struct nv_vgpu_device *vgpu)
 		for (o = 0; o < SVC_SCAN_CHUNK; o += SEMA_PAGE_SIZE)
 			svc_pb_note(vgpu, buf + o, gpa + o);
 	}
-	kfree(buf);
+	kvfree(buf);
 	if (READ_ONCE(svc_sess_flush) ||
 	    atomic_read(&vgpu->vfio_dev_open_count) <= 0) {
 		svc_pb_cursor = 0;
@@ -38944,7 +38944,7 @@ static void svc_ddx_head_decode(struct nv_vgpu_device *vgpu,
 			continue;
 		}
 		if (!buf) {
-			buf = kmalloc(0x10000, GFP_KERNEL);
+			buf = kvmalloc(0x10000, GFP_KERNEL);
 			if (!buf) {
 				reason = "unreadable";
 				head_unreadable = true;
@@ -39222,7 +39222,7 @@ static void svc_ddx_tail_decode(struct nv_vgpu_device *vgpu,
 	n = min_t(u32, 32u, min(put, entries));
 	first = (put - n) % entries;
 	if (!tbuf) {
-		tbuf = kmalloc(0x10000, GFP_KERNEL);
+		tbuf = kvmalloc(0x10000, GFP_KERNEL);
 		if (!tbuf)
 			return;
 	}
@@ -43662,7 +43662,7 @@ static void svc_gr_content_discover(struct nv_vgpu_device *vgpu)
 	 * RAM ring candidates (the session-2 path) are still recorded here for
 	 * boots whose ring is not in FB.
 	 */
-	buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
+	buf = kvmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 	if (!buf)
 		return;
 
@@ -43730,7 +43730,7 @@ next_chunk:
 		if (!gpa)
 			break;
 	}
-	kfree(buf);
+	kvfree(buf);
 	svc_gr_content_pair(vgpu, gva, ent);
 }
 
@@ -44556,7 +44556,7 @@ static bool svc_gr_ram_ring_scan(struct nv_vgpu_device *vgpu,
 	if (end > top)
 		end = top;
 	if (!buf) {
-		buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
+		buf = kvmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 		if (!buf)
 			return false;
 	}
@@ -45075,7 +45075,7 @@ static bool svc_gr_ram_userd_scan(struct nv_vgpu_device *vgpu,
 	if (end > top)
 		end = top;
 	if (!buf) {
-		buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
+		buf = kvmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 		if (!buf)
 			return false;
 	}
@@ -45671,7 +45671,7 @@ static bool svc_gr_anchor_scan(struct nv_vgpu_device *vgpu,
 	if (end > top)
 		end = top;
 	if (!buf) {
-		buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
+		buf = kvmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 		if (!buf)
 			return false;
 	}
@@ -48637,7 +48637,7 @@ static int svc_rescue_push_page(struct nv_vgpu_device *vgpu,
 	ch->rescue_last = jiffies;
 
 	kfree(buf);
-	buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
+	buf = kvmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 
@@ -48664,7 +48664,7 @@ static int svc_rescue_push_page(struct nv_vgpu_device *vgpu,
 		if (lo <= hi &&
 		    !svc_rescue_scan_range(vgpu, ch, entry_va, entry_len,
 					   slot, hi, lo, buf, cand, cand_va)) {
-			kfree(buf);
+			kvfree(buf);
 			return 0;
 		}
 	}
@@ -48687,7 +48687,7 @@ static int svc_rescue_push_page(struct nv_vgpu_device *vgpu,
 	i = svc_rescue_scan_range(vgpu, ch, entry_va, entry_len, slot,
 				  svc_pa_max() - SVC_SCAN_CHUNK, 0, buf, cand,
 				  cand_va);
-	kfree(buf);
+	kvfree(buf);
 	if (!i)
 		return 0;
 
@@ -49352,7 +49352,7 @@ static void svc_pub_scan(struct nv_vgpu_device *vgpu,
 	if (!vgpu || !sess || vgsp_is_host_client(vgpu) ||
 	    vgpu->is_wddm_guest || vgpu->is_gb10b)
 		return;
-	buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
+	buf = kvmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 	if (!buf)
 		return;
 	sess->pub_attempts++;
@@ -49380,7 +49380,7 @@ static void svc_pub_scan(struct nv_vgpu_device *vgpu,
 			break;
 	}
 out:
-	kfree(buf);
+	kvfree(buf);
 	if (sess->pub_pa_a || sess->pub_pa_b)
 		pr_info("sema-pubadv: publish pages discovered a=0x%llx b=0x%llx (attempt %u)\n",
 			sess->pub_pa_a, sess->pub_pa_b, sess->pub_attempts);
@@ -66476,7 +66476,7 @@ static void svc_ce_pool_ring_attach(struct nv_vgpu_device *vgpu,
 	svc_cepool_scan_at = jiffies;
 	svc_cepool_scan_n++;
 	{
-		u8 *buf = kmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
+		u8 *buf = kvmalloc(SVC_SCAN_CHUNK, GFP_KERNEL);
 		u32 n;
 
 		if (!buf)
@@ -66516,14 +66516,14 @@ static void svc_ce_pool_ring_attach(struct nv_vgpu_device *vgpu,
 					vgpu, ch, page_va, gpa + o,
 					SVC_APERTURE_SYS, push_va,
 					push_len, "guest ram");
-				kfree(buf);
+				kvfree(buf);
 				return;
 			}
 next_chunk:
 			if (!gpa)
 				break;
 		}
-		kfree(buf);
+		kvfree(buf);
 	}
 }
 
@@ -74431,7 +74431,7 @@ void gsp_sema_service_stop(void)
 		int i;
 
 		for (i = 0; i < SVC_MAX_GUESTS * SVC_SCRUB_RECS; i++) {
-			kfree(svc_scrub_ring_snap[i]);
+			kvfree(svc_scrub_ring_snap[i]);
 			svc_scrub_ring_snap[i] = NULL;
 		}
 	}

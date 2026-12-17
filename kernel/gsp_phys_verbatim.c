@@ -3612,7 +3612,7 @@ static void verbatim_vas_release(struct kref *kref)
 		container_of(kref, struct gsp_verbatim_vas, ref);
 
 	verbatim_scratch_free(vas);
-	kfree(vas);
+	kvfree(vas);
 	atomic_dec(&verbatim_state_refs);
 }
 
@@ -5432,7 +5432,12 @@ verbatim_vas_upsert_locked(struct nv_vgpu_device *vgpu, u32 h_client,
 			}
 		}
 	}
-	vas = kzalloc(sizeof(*vas), GFP_KERNEL);
+	/*
+	 * struct gsp_verbatim_vas embeds win_ht/pt_cache_ht/pd0_snap_ht
+	 * (~168 KiB -> order-6 under kmalloc). Use kvzalloc() so host
+	 * memory fragmentation never fails VAS creation with -ENOMEM.
+	 */
+	vas = kvzalloc(sizeof(*vas), GFP_KERNEL);
 	if (!vas)
 		return NULL;
 	kref_init(&vas->ref);
@@ -5867,6 +5872,30 @@ verbatim_vas_alias_alloc_slot_locked(void)
 	return a;
 }
 
+static struct gsp_verbatim_vas *
+verbatim_vas_find_client_or_unscoped_locked(struct nv_vgpu_device *vgpu,
+					    u32 h_client, u32 h_vaspace)
+{
+	struct gsp_verbatim_vas *vas;
+
+	vas = verbatim_vas_find_direct_locked(vgpu, h_client, h_vaspace);
+	if (vas || !h_client)
+		return vas;
+	/*
+	 * Only fall back to entries registered without a client handle
+	 * (vas->h_client == 0). Never match a different non-zero client's
+	 * VAS sharing a constant Linux handle (e.g. 0xfade0003).
+	 */
+	list_for_each_entry(vas, &verbatim_vas_list, list) {
+		if (vas->dead || vas->vgpu != vgpu ||
+		    vas->h_vaspace != h_vaspace)
+			continue;
+		if (vas->h_client == 0)
+			return vas;
+	}
+	return NULL;
+}
+
 void gsp_phys_verbatim_vas_alias(struct nv_vgpu_device *vgpu,
 				 u32 h_dst_client, u32 h_dst_obj,
 				 u32 h_src_client, u32 h_src_obj)
@@ -5946,12 +5975,10 @@ void gsp_phys_verbatim_vas_alias(struct nv_vgpu_device *vgpu,
 		a->src_obj = h_src_obj;
 	}
 
-	src = verbatim_vas_find_direct_locked(vgpu, h_src_client, h_src_obj);
-	if (!src && h_src_client)
-		src = verbatim_vas_find_direct_locked(vgpu, 0, h_src_obj);
-	dst = verbatim_vas_find_direct_locked(vgpu, h_dst_client, h_dst_obj);
-	if (!dst && h_dst_client)
-		dst = verbatim_vas_find_direct_locked(vgpu, 0, h_dst_obj);
+	src = verbatim_vas_find_client_or_unscoped_locked(vgpu, h_src_client,
+							  h_src_obj);
+	dst = verbatim_vas_find_client_or_unscoped_locked(vgpu, h_dst_client,
+							  h_dst_obj);
 
 	if (src && src->guest_pdb_pa) {
 		verbatim_vas_upsert_locked(vgpu, h_dst_client, h_dst_obj,

@@ -66,6 +66,7 @@
 #include <linux/module.h>
 #include "vgsp_debug.h"
 #include <linux/kernel.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/jiffies.h>
@@ -2060,7 +2061,7 @@ int gsp_disp_engine_init(void)
 	disp.pbuf = kmalloc(4096, GFP_KERNEL);
 	if (!disp.pbuf)
 		return -ENOMEM;
-	disp.ibuf = kmalloc(GSP_DISP_INST_OBJ_END, GFP_KERNEL);
+	disp.ibuf = kvmalloc(GSP_DISP_INST_OBJ_END, GFP_KERNEL);
 	if (!disp.ibuf) {
 		kfree(disp.pbuf);
 		disp.pbuf = NULL;
@@ -2088,7 +2089,7 @@ void gsp_disp_engine_fini(void)
 	gsp_disp_dbg_dir = NULL;
 	kfree(disp.pbuf);
 	disp.pbuf = NULL;
-	kfree(disp.ibuf);
+	kvfree(disp.ibuf);
 	disp.ibuf = NULL;
 	memset(disp.ch, 0, sizeof(disp.ch));
 	memset(disp.note, 0, sizeof(disp.note));
