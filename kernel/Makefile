@@ -6,6 +6,7 @@ vgsp-y := \
 	bar_init.o \
 	bar_emulation.o \
 	bar1_mmu.o \
+	intr_view.o \
 	gsp_comm.o \
 	gsp_emulation.o \
 	gsp_rm_emulation.o \
@@ -72,12 +73,15 @@ install:
 
 # Verify release builds (VGSP_DEBUG=0) strip arbitrary guest memory, fault
 # injection, and diagnostic debugfs/module_param attack surfaces.
+# Debug info is stripped first: member names of kernel headers (for example
+# kvm_x86_ops.inject_irq) are not hooks of this module.
 elf-audit: vgsp.ko
 	@echo "Auditing vgsp.ko (VGSP_DEBUG=$(VGSP_DEBUG))..."
 	@if [ "$(VGSP_DEBUG)" != "0" ]; then \
 		echo "SKIP: elf-audit enforces release surface (VGSP_DEBUG=0)"; \
 	else \
-		BAD=$$(strings vgsp.ko | grep -E '^(parm=)?(poke_guest|dump_guest|scan_guest_ram|scan_vidmem|scan_seq|shadow_dump|shadow_scan|poke_fill|poke_vidmem|fill_vidmem|dump_vidmem|dump_bar0|scan_bar0|gsp_phys_fault_inject|grfaultpoke|oserrlog|inject_irq|rmpost|vgsp-vdisp|gsp-phys-va-read|gsp-phys-pgraph-rw|gsp-phys-gr-raw|gsp-phys-gr-override|gsp-phys-mme-dump|gsp-phys-ds-spy|gsp-phys-ctx-read|gsp-phys-ctx-dump|gsp-phys-pbdma|gsp-phys-userd-set)(:|$$)' | sort -u); \
+		objcopy --strip-debug vgsp.ko vgsp-audit.ko || exit 1; \
+		BAD=$$(strings vgsp-audit.ko | grep -E '^(parm=)?(poke_guest|dump_guest|scan_guest_ram|scan_vidmem|scan_seq|shadow_dump|shadow_scan|poke_fill|poke_vidmem|fill_vidmem|dump_vidmem|dump_bar0|scan_bar0|gsp_phys_fault_inject|grfaultpoke|oserrlog|inject_irq|rmpost|vgsp-vdisp|gsp-phys-va-read|gsp-phys-pgraph-rw|gsp-phys-gr-raw|gsp-phys-gr-override|gsp-phys-mme-dump|gsp-phys-ds-spy|gsp-phys-ctx-read|gsp-phys-ctx-dump|gsp-phys-pbdma|gsp-phys-userd-set)(:|$$)' | sort -u); \
 		if [ -n "$$BAD" ]; then \
 			echo "ELF AUDIT FAIL: forbidden debug hooks present in release vgsp.ko:"; \
 			echo "$$BAD"; \
