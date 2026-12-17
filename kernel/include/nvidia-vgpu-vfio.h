@@ -2,6 +2,7 @@
 #ifndef _NVIDIA_VGPU_VFIO_H_
 #define _NVIDIA_VGPU_VFIO_H_
 
+#include <linux/eventfd.h>
 #include <linux/types.h>
 #include <linux/mutex.h>
 #include <linux/rwsem.h>
@@ -256,6 +257,7 @@ struct nv_vgpu_device {
 
 	struct nv_vgpu_bar bars[NV_VGPU_MAX_REGIONS];
 	struct nv_vgpu_irq irqs[NV_VGPU_MAX_IRQS];
+	spinlock_t trigger_lock;	/* irqs[].trigger: signal vs. replace */
 	struct nv_vgpu_region regions[NV_VGPU_MAX_REGIONS];
 
 	struct nv_vgpu_migration_state migration;
@@ -483,6 +485,33 @@ int nv_vgpu_register_type_info(struct nv_vgpu_type_info *info);
 struct nv_vgpu_type_info *nv_vgpu_find_type_info(const char *name);
 int nv_vgpu_create_mdev_types(void);
 void nv_vgpu_free_type_info(void);
+
+/* Signal vector @idx. Returns false if nothing is wired to it. */
+static inline bool nv_vgpu_trigger_signal(struct nv_vgpu_device *vgpu, u32 idx)
+{
+	struct eventfd_ctx *trigger;
+	unsigned long flags;
+
+	spin_lock_irqsave(&vgpu->trigger_lock, flags);
+	trigger = vgpu->irqs[idx].trigger;
+	if (trigger)
+		eventfd_signal(trigger);
+	spin_unlock_irqrestore(&vgpu->trigger_lock, flags);
+	return trigger;
+}
+
+/* Wire @trigger (NULL = nothing) to vector @idx and drop the old one. */
+static inline void nv_vgpu_trigger_set(struct nv_vgpu_device *vgpu, u32 idx,
+				       struct eventfd_ctx *trigger)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&vgpu->trigger_lock, flags);
+	swap(vgpu->irqs[idx].trigger, trigger);
+	spin_unlock_irqrestore(&vgpu->trigger_lock, flags);
+	if (trigger)
+		eventfd_ctx_put(trigger);
+}
 
 /* A Linux guest on the RTX A4000, the only GA104 board validated so far. */
 static inline bool nv_vgpu_is_a4000_linux(const struct nv_vgpu_device *vgpu)

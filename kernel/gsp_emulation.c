@@ -844,8 +844,6 @@ static int gsp_emu_dispatch_rpc(struct gsp_emu_context *ctx,
 
 void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id)
 {
-	struct eventfd_ctx *trigger = NULL;
-
 	/* Write to MSI-X PBA (BAR0+0x3000 on TU104, BAR0+0xba0000 on GB10B) */
 	if (ctx->bar0_vaddr) {
 		u32 pba_off = (ctx->vgpu && ctx->vgpu->is_gb10b) ? 0x00ba0000u :
@@ -861,11 +859,7 @@ void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id
 	 * would be stale (NULL).
 	 */
 	if (ctx->vgpu)
-		trigger = ctx->vgpu->irqs[0].trigger;
-
-	/* Signal eventfd for VFIO interrupt delivery */
-	if (trigger)
-		eventfd_signal(trigger);
+		nv_vgpu_trigger_signal(ctx->vgpu, 0);
 }
 
 /*
