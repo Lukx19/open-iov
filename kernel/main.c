@@ -754,6 +754,7 @@ static int nv_vgpu_mdev_create(struct mdev_device *mdev)
 			(unsigned long long)(vgpu->fb_emul_size >> 20));
 	}
 	mutex_init(&vgpu->lock);
+	spin_lock_init(&vgpu->trigger_lock);
 	INIT_WORK(&vgpu->init_work, nv_vgpu_device_init_work);
 	INIT_WORK(&vgpu->cleanup_work, nv_vgpu_device_cleanup_work);
 
@@ -990,12 +991,8 @@ static void nv_vgpu_vfio_dev_close(struct vfio_device *vdev)
 	 * Release eventfd trigger references wired via SET_IRQS; the next
 	 * opener re-wires its own. Prevents fd/ctx leaks across VM restarts.
 	 */
-	for (i = 0; i < NV_VGPU_MAX_IRQS; i++) {
-		if (vgpu->irqs[i].trigger) {
-			eventfd_ctx_put(vgpu->irqs[i].trigger);
-			vgpu->irqs[i].trigger = NULL;
-		}
-	}
+	for (i = 0; i < NV_VGPU_MAX_IRQS; i++)
+		nv_vgpu_trigger_set(vgpu, i, NULL);
 
 	wake_up_all(&vgpu->vfio_dev_close_wait);
 }
@@ -1721,16 +1718,11 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 						       fds[i], idx);
 						continue;
 					}
-					if (vgpu->irqs[idx].trigger)
-						eventfd_ctx_put(vgpu->irqs[idx].trigger);
-					vgpu->irqs[idx].trigger = trigger;
+					nv_vgpu_trigger_set(vgpu, idx, trigger);
 					vgpu->irqs[idx].type = irq_set_ptr->index;
 					wired++;
 				} else if (fds[i] == -1) {
-					if (vgpu->irqs[idx].trigger) {
-						eventfd_ctx_put(vgpu->irqs[idx].trigger);
-						vgpu->irqs[idx].trigger = NULL;
-					}
+					nv_vgpu_trigger_set(vgpu, idx, NULL);
 				}
 			}
 
@@ -4811,7 +4803,7 @@ static int nv_vgpu_inject_irq_set(const char *val, const struct kernel_param *kp
 
 	mutex_lock(&nv_vgpu_driver.lock);
 	list_for_each_entry(vgpu, &nv_vgpu_driver.devices, list) {
-		struct eventfd_ctx *trigger;
+		bool trigger;
 
 		if (atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 			continue;
@@ -4825,9 +4817,7 @@ static int nv_vgpu_inject_irq_set(const char *val, const struct kernel_param *kp
 					       &bit, sizeof(bit));
 		}
 
-		trigger = vgpu->irqs[idx].trigger;
-		if (trigger)
-			eventfd_signal(trigger);
+		trigger = nv_vgpu_trigger_signal(vgpu, idx);
 		pr_info("vgsp: inject_irq %lu (trigger %s)\n",
 			idx, trigger ? "fired" : "missing");
 		ret = 0;
