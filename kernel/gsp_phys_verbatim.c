@@ -407,6 +407,7 @@ struct gsp_verbatim_win {
 	u64 pinned_pa_min;		/* inclusive min pinned_pa in window */
 	u64 pinned_pa_max;		/* exclusive max pinned_pa + PAGE_SIZE */
 	bool gb10b_huge;		/* mapped via huge_sgt as 2 MiB huge leaf */
+	bool gb10b_batch_pinned;	/* 4K split window still holding batch VFIO pins */
 	struct sg_table huge_sgt;	/* 512-page SMMUv3 scatter-gather table */
 	dma_addr_t huge_dma;		/* 2 MiB-aligned contiguous SMMUv3 IOVA */
 	u64 huge_pte;			/* Blackwell GMMU v3 2 MiB leaf PTE */
@@ -2689,6 +2690,7 @@ static u32 verbatim_gb10b_unmap_huge_sgt(struct nv_vgpu_device *vgpu,
 	w->pinned_pa_min = 0;
 	w->pinned_pa_max = 0;
 	w->gb10b_huge = false;
+	w->gb10b_batch_pinned = false;
 	w->huge_dma = 0;
 	w->huge_pte = 0;
 	return unpinned;
@@ -3146,6 +3148,8 @@ static int verbatim_gb10b_split_huge_win_locked(struct gsp_verbatim_vas *vas,
 
 	w->pinned_pa_min = pa_min;
 	w->pinned_pa_max = pa_max;
+	w->gb10b_batch_pinned = vgpu && !vgsp_is_host_client(vgpu) &&
+				survive > 0u;
 	verbatim_pd0_snap_inval_locked(vas, w->pde_index >> 8);
 	w->fast_shape = 0u;
 	w->pte_hash = verbatim_hash_ptes(w->guest_pte);
@@ -3169,6 +3173,163 @@ err_unmap_dma:
 	kfree(new_dma);
 	kfree(new_host_pte);
 	return ret;
+}
+
+/*
+ * Unmap 4 KiB SMMUv3 DMA mappings and release batch VFIO pins for a GB10B
+ * window that was split out of a 2 MiB huge-leaf window.
+ *
+ * Linux iommufd tracks pinned intervals per iopt_area in access_itree and
+ * requires each vfio_unpin_pages() call to match the exact pinned interval
+ * boundaries. Coalescing contiguous guest IOVA runs preserves exact iopt_area
+ * boundaries across partial dma_unmap, window vanish, and VAS teardown.
+ */
+static u32 verbatim_gb10b_unmap_4k_batch_pinned(struct nv_vgpu_device *vgpu,
+						struct gsp_verbatim_win *w,
+						u64 lo, u64 hi)
+{
+	struct device *dma_dev = gsp_phys_hw_dma_dev();
+	bool full = (lo == 0 && hi == U64_MAX);
+	u64 pa_min = 0, pa_max = 0;
+	u32 s, unpinned = 0, remain = 0;
+
+	for (s = 0; s < 512u; ) {
+		u64 base_pa;
+		u32 run = 1u, k;
+
+		if (!w->pinned[s] ||
+		    (!full && (w->pinned_pa[s] < lo || w->pinned_pa[s] >= hi))) {
+			s++;
+			continue;
+		}
+		base_pa = w->pinned_pa[s] & PAGE_MASK;
+		while (s + run < 512u && w->pinned[s + run] &&
+		       (full || (w->pinned_pa[s + run] >= lo &&
+				 w->pinned_pa[s + run] < hi)) &&
+		       (w->pinned_pa[s + run] & PAGE_MASK) ==
+		       base_pa + ((u64)run << PAGE_SHIFT))
+			run++;
+		for (k = 0; k < run; k++) {
+			struct page *pg = w->pinned[s + k];
+
+			if (dma_dev && w->pinned_dma[s + k])
+				dma_unmap_page(dma_dev, w->pinned_dma[s + k],
+					       PAGE_SIZE, DMA_BIDIRECTIONAL);
+			if (w->pinned_ap[s + k])
+				verbatim_page_own_del(vgpu, w->pinned_pa[s + k],
+						      w->pinned_ap[s + k]);
+			w->pinned[s + k] = NULL;
+			w->pinned_dma[s + k] = 0;
+			w->pinned_pa[s + k] = 0;
+			w->pinned_ap[s + k] = 0;
+			w->guest_pte[s + k] = 0;
+			w->host_pte[s + k] = full ? 0 : cpu_to_le64(0x8ULL);
+			if (vgpu && vgsp_is_host_client(vgpu) && pg)
+				put_page(pg);
+		}
+		if (vgpu && vgsp_is_host_client(vgpu)) {
+			atomic_sub((int)run, &verbatim_gb10b_pinned_pages);
+		} else if (vgpu && base_pa) {
+			vfio_unpin_pages(&vgpu->vfio_dev,
+					 (dma_addr_t)base_pa, run);
+			atomic_sub((int)run, &verbatim_gb10b_pinned_pages);
+		}
+		unpinned += run;
+		s += run;
+	}
+
+	if (full) {
+		for (s = 0; s < 512u; s++) {
+			w->guest_pte[s] = 0;
+			w->host_pte[s] = 0;
+		}
+		w->pinned_pa_min = 0;
+		w->pinned_pa_max = 0;
+		w->gb10b_batch_pinned = false;
+		return unpinned;
+	}
+
+	for (s = 0; s < 512u; s++) {
+		if (!w->pinned[s])
+			continue;
+		remain++;
+		if (!pa_max || w->pinned_pa[s] < pa_min)
+			pa_min = w->pinned_pa[s];
+		if (w->pinned_pa[s] + PAGE_SIZE > pa_max)
+			pa_max = w->pinned_pa[s] + PAGE_SIZE;
+	}
+	w->pinned_pa_min = pa_min;
+	w->pinned_pa_max = pa_max;
+	if (!remain)
+		w->gb10b_batch_pinned = false;
+	return unpinned;
+}
+
+/*
+ * Convert a split GB10B window from batch VFIO pins to per-page (4 KiB) VFIO
+ * pins strictly OUTSIDE dma_unmap callbacks before sync_vas mutates individual
+ * 4 KiB slots. Adds each 1-page pin before removing the original batch runs so
+ * no page ever loses its pin while mapped in the GPU page table.
+ */
+static int verbatim_gb10b_convert_batch_pins_to_4k_locked(
+	struct gsp_verbatim_vas *vas, struct gsp_verbatim_win *w)
+{
+	struct nv_vgpu_device *vgpu = vas->vgpu;
+	u32 s, k;
+
+	if (!w->gb10b_batch_pinned)
+		return 0;
+	if (!vgpu || vgsp_is_host_client(vgpu)) {
+		w->gb10b_batch_pinned = false;
+		return 0;
+	}
+	if (atomic_read(&vgpu->vfio_closing) ||
+	    atomic_read(&vgpu->vfio_dev_open_count) <= 0)
+		return -ENODEV;
+
+	for (s = 0; s < 512u; s++) {
+		struct page *pg = NULL;
+		u64 pa;
+		int n;
+
+		if (!w->pinned[s])
+			continue;
+		pa = w->pinned_pa[s] & PAGE_MASK;
+		n = vfio_pin_pages(&vgpu->vfio_dev, (dma_addr_t)pa, 1,
+				   IOMMU_READ | IOMMU_WRITE, &pg);
+		if (n != 1 || !pg) {
+			for (k = 0; k < s; k++) {
+				if (!w->pinned[k])
+					continue;
+				vfio_unpin_pages(
+					&vgpu->vfio_dev,
+					(dma_addr_t)(w->pinned_pa[k] &
+						     PAGE_MASK),
+					1);
+			}
+			return (n < 0) ? n : -EFAULT;
+		}
+	}
+
+	for (s = 0; s < 512u; ) {
+		u64 base_pa;
+		u32 run = 1u;
+
+		if (!w->pinned[s]) {
+			s++;
+			continue;
+		}
+		base_pa = w->pinned_pa[s] & PAGE_MASK;
+		while (s + run < 512u && w->pinned[s + run] &&
+		       (w->pinned_pa[s + run] & PAGE_MASK) ==
+		       base_pa + ((u64)run << PAGE_SHIFT))
+			run++;
+		vfio_unpin_pages(&vgpu->vfio_dev, (dma_addr_t)base_pa, run);
+		s += run;
+	}
+
+	w->gb10b_batch_pinned = false;
+	return 0;
 }
 
 static bool verbatim_gb10b_prepare_huge_change_locked(struct gsp_verbatim_vas *vas,
@@ -3568,6 +3729,9 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 		hash_del(&w->node);
 		if (w->gb10b_huge) {
 			unpinned += verbatim_gb10b_unmap_huge_sgt(vas->vgpu, w);
+		} else if (w->gb10b_batch_pinned) {
+			unpinned += verbatim_gb10b_unmap_4k_batch_pinned(
+					vas->vgpu, w, 0, U64_MAX);
 		} else {
 			for (s = 0; s < 512u; s++) {
 				if (w->pinned[s]) {
@@ -4280,7 +4444,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					    !verbatim_gb10b_prepare_huge_change_locked(
 						    vas, w, defer_unmap))
 						continue;
-					if (is_gb10b && !w->installed) {
+					if (is_gb10b && !w->installed &&
+					    !w->gb10b_batch_pinned) {
 						int hrc = verbatim_gb10b_try_map_huge_win(
 								vas, w, sc->eff_pte);
 
@@ -4354,6 +4519,11 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						verbatim_fb_prepromote_win_locked(
 							vas, sc->eff_pte,
 							allow_promote);
+
+					if (is_gb10b && w->gb10b_batch_pinned &&
+					    verbatim_gb10b_convert_batch_pins_to_4k_locked(
+						    vas, w))
+						continue;
 
 					for (s = 0; s < 512u; s++) {
 						u64 e = sc->eff_pte[s];
@@ -4885,6 +5055,21 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 			if (w->gb10b_huge) {
 				verbatim_gb10b_demote_huge_win_locked(vas, w,
 								      false);
+				vanished++;
+				continue;
+			}
+			if (w->gb10b_batch_pinned) {
+				if (w->installed && w->pt.va) {
+					memset(w->pt.va, 0, PAGE_SIZE);
+					dma_wmb();
+				}
+				if (vas->hw_vas.active && vas->hw_vas.h_vas)
+					gsp_phys_hw_tlb_invalidate(
+						vas->hw_vas.h_vas);
+				verbatim_gb10b_unmap_4k_batch_pinned(
+					vas->vgpu, w, 0, U64_MAX);
+				w->fast_shape = 0u;
+				w->pte_hash = 0;
 				vanished++;
 				continue;
 			}
@@ -11331,6 +11516,38 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 								vas, w, true);
 						vas->last_sync_ns = 0;
 					}
+				}
+				continue;
+			}
+
+			if (w->gb10b_batch_pinned) {
+				bool hit = false;
+
+				for (s = 0; s < 512u; s++) {
+					if (!w->pinned[s] ||
+					    w->pinned_pa[s] < iova ||
+					    w->pinned_pa[s] >= end)
+						continue;
+					w->host_pte[s] = cpu_to_le64(0x8ULL);
+					hit = true;
+				}
+				if (hit) {
+					verbatim_pd0_snap_inval_locked(
+						vas, w->pde_index >> 8);
+					if (w->installed && w->pt.va)
+						memcpy(w->pt.va, w->host_pte,
+						       sizeof(w->host_pte));
+					dma_wmb();
+					if (vas->hw_vas.active &&
+					    vas->hw_vas.h_vas)
+						gsp_phys_hw_tlb_invalidate(
+							vas->hw_vas.h_vas);
+					data_unpinned +=
+						verbatim_gb10b_unmap_4k_batch_pinned(
+							vgpu, w, iova, end);
+					w->fast_shape = 0u;
+					w->pte_hash = 0;
+					vas->last_sync_ns = 0;
 				}
 				continue;
 			}
