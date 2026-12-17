@@ -654,6 +654,30 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		}
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_WPR2_ADDR_LO,
 				       ctx->wpr2_addr_lo);
+		/*
+		 * FWSEC leaves its status in MAILBOX0, 0 = success. The
+		 * Windows driver presets 0xfe and checks it; the Linux driver
+		 * leaves 0 there and ignores it.
+		 */
+		if (nv_vgpu_is_a4000(ctx->vgpu) &&
+		    gsp_emu_shadow_read32(ctx, GSP_EMU_REG_GSP_MAILBOX0)) {
+			nv_vgpu_info(ctx->vgpu, "GSP-BOOT: FWSEC status 0x%x in MAILBOX0 -> 0",
+				     gsp_emu_shadow_read32(ctx, GSP_EMU_REG_GSP_MAILBOX0));
+			gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_MAILBOX0, 0);
+		}
+		/*
+		 * The Windows driver waits after FWSEC until VBIOS scratch 5
+		 * holds what a real FWSEC leaves there (0x8000 on the card of
+		 * the test). Take the word of the physical card.
+		 */
+		if (nv_vgpu_is_a4000(ctx->vgpu) && ctx->vgpu->bars[0].vaddr) {
+			u32 v = readl((u8 __iomem *)ctx->vgpu->bars[0].vaddr +
+				      GSP_EMU_REG_VBIOS_SCRATCH_05);
+
+			if (v != 0xffffffffu)
+				gsp_emu_shadow_write32(ctx,
+						       GSP_EMU_REG_VBIOS_SCRATCH_05, v);
+		}
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_CPUCTL,
 				       GSP_EMU_CPUCTL_HALTED);
 		ctx->boot_stage = GSP_BOOT_STAGE_FWSEC_DONE;
@@ -1129,7 +1153,16 @@ static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 	val = ctx->ptimer_base + (now - ctx->ptimer_t0);
 	gsp_emu_shadow_write32(ctx, 0x9400, (u32)val & ~0x1fu);
 	gsp_emu_shadow_write32(ctx, 0x9410, (u32)(val >> 32));
-	if (ctx->vgpu && ctx->vgpu->is_gb10b) {
+	/*
+	 * NV_USERMODE_TIME_0/1 (0xbb0080/0xbb0084) show the same clock. The
+	 * Windows driver waits on it; it stayed 0, so its waits never ended.
+	 * TIME_0 bits 4:0 read as 0, as on the hardware. High word first:
+	 * a reader checks it again after the low word.
+	 */
+	if (nv_vgpu_is_a4000(ctx->vgpu)) {
+		gsp_emu_shadow_write32(ctx, 0xbb0084, (u32)(val >> 32));
+		gsp_emu_shadow_write32(ctx, 0xbb0080, (u32)val & ~0x1fu);
+	} else if (ctx->vgpu && ctx->vgpu->is_gb10b) {
 		gsp_emu_shadow_write32(ctx, 0xbb0080, (u32)val & ~0x1fu);
 		gsp_emu_shadow_write32(ctx, 0xbb0084, (u32)(val >> 32));
 	}

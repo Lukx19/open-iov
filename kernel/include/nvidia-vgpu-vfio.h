@@ -542,12 +542,20 @@ static inline void nv_vgpu_trigger_set(struct nv_vgpu_device *vgpu, u32 idx,
 		eventfd_ctx_put(trigger);
 }
 
-/* A Linux guest on the RTX A4000, the only GA104 board validated so far. */
+/* Any guest on the RTX A4000, the only GA104 board validated so far. */
+static inline bool nv_vgpu_is_a4000(const struct nv_vgpu_device *vgpu)
+{
+	return vgpu && vgpu->arch == VGSP_ARCH_GA102 && vgpu->pdev &&
+	       vgpu->pdev->device == VGSP_PCI_DEVICE_GA104_RTXA4000;
+}
+
+/*
+ * A Linux guest on the RTX A4000. Before its first RPC a Windows guest is
+ * not known as such yet, so boot code sees it as Linux here.
+ */
 static inline bool nv_vgpu_is_a4000_linux(const struct nv_vgpu_device *vgpu)
 {
-	return vgpu && !vgpu->is_wddm_guest &&
-	       vgpu->arch == VGSP_ARCH_GA102 && vgpu->pdev &&
-	       vgpu->pdev->device == VGSP_PCI_DEVICE_GA104_RTXA4000;
+	return nv_vgpu_is_a4000(vgpu) && !vgpu->is_wddm_guest;
 }
 
 /*
