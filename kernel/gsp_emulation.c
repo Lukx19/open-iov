@@ -1081,13 +1081,12 @@ static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 	/*
 	 * NV_USERMODE_TIME_0/1 (0xbb0080/0xbb0084) show the same clock. The
 	 * Windows driver waits on it; it stayed 0, so its waits never ended.
-	 * TIME_0 bits 4:0 read as 0, as on the hardware. High word first:
-	 * a reader checks it again after the low word.
+	 * TIME_0 bits 4:0 read as 0, as on the hardware. One aligned 64-bit
+	 * store, so a reader never sees a new high word with an old low word
+	 * when the low word wraps.
 	 */
-	if (nv_vgpu_is_a4000(ctx->vgpu)) {
-		gsp_emu_shadow_write32(ctx, 0xbb0084, (u32)(val >> 32));
-		gsp_emu_shadow_write32(ctx, 0xbb0080, (u32)val & ~0x1fu);
-	}
+	if (nv_vgpu_is_a4000(ctx->vgpu) && ctx->bar0_size >= 0xbb0088)
+		writeq(val & ~0x1fULL, ctx->bar0_vaddr + 0xbb0080);
 }
 
 static int gsp_emu_thread_fn(void *data)
