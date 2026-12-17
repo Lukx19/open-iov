@@ -1875,6 +1875,28 @@ void gsp_phys_verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
 						  pin_bar1, 0);
 }
 
+/*
+ * RTX A4000: a USERD lives in system memory. Move its whole block there before
+ * the RM clears it: a later move would bring back old data for every USERD in
+ * the block, also for those of channels that have not started yet.
+ */
+void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
+				 u32 userd_as)
+{
+	if (!vgpu || !userd_pa || userd_as != GSP_VERBATIM_AP_FB ||
+	    !nv_vgpu_is_a4000_linux(vgpu) || !gsp_phys_gddr6_enabled())
+		return;
+	if (gsp_phys_verbatim_fb_needs_sysmem(vgpu, userd_pa,
+					      GSP_VERBATIM_USERD_SIZE, false))
+		verbatim_fb_wait_unused(vgpu, userd_pa,
+					GSP_VERBATIM_USERD_SIZE);
+	mutex_lock(&verbatim_lock);
+	verbatim_fb_ensure_sysmem_locked(vgpu, userd_pa,
+					 GSP_VERBATIM_USERD_SIZE,
+					 GDDR6_BLK_PT_PIN, 0, NULL);
+	mutex_unlock(&verbatim_lock);
+}
+
 bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 					u64 fb_off, size_t len)
 {

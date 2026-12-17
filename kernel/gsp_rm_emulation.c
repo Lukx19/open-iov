@@ -5624,6 +5624,7 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 	 * Evaluate verbatim candidate exemption BEFORE registering in svc.chan[]
 	 * so the software pump never races between ALLOC(0xc46f) and child alloc.
 	 */
+	gsp_phys_verbatim_pin_userd(desc.vgpu, desc.userd_pa, desc.userd_as);
 	gsp_phys_verbatim_on_chan_alloc(&desc);
 	gsp_sema_service_channel_add(&desc);
 	/*
