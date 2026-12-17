@@ -439,8 +439,12 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 				vgsp_host_sync_bar2_to_fb(ctx->vgpu);
 				vgsp_host_sync_disp_inst_mem(ctx->vgpu);
 			}
+			/* Before the guest sees that the flush is complete. */
+			if (nv_vgpu_is_a4000_linux(ctx->vgpu))
+				gsp_phys_verbatim_note_pte_flushed();
 			gsp_emu_shadow_write32(ctx, uflush_regs[i], 0);
-			gsp_phys_verbatim_note_pte_dirty();
+			if (!nv_vgpu_is_a4000_linux(ctx->vgpu))
+				gsp_phys_verbatim_note_pte_dirty();
 			pr_info_ratelimited("vgsp-boot: UFLUSH[0x%x] 0x%x auto-cleared\n",
 					    uflush_regs[i], val);
 		}

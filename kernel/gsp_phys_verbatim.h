@@ -79,6 +79,8 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 					 bool all_pdb);
 /* Mark guest page tables potentially modified (UFLUSH / UVM CE vidmem write). */
 void gsp_phys_verbatim_note_pte_dirty(void);
+/* All earlier guest page table writes are complete; none follow this event. */
+void gsp_phys_verbatim_note_pte_flushed(void);
 /* Sync all active host VASes for @vgpu if guest page tables changed (WDDM paging fence). */
 void gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu);
 
