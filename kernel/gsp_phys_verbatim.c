@@ -4189,8 +4189,10 @@ static inline void verbatim_lane_set_inflight(struct gsp_verbatim_lane *lane,
 }
 
 /*
- * RTX A4000: a part of a long burst is on the hardware. It has no semaphore of
- * its own, so the lane counts as in flight until the tail of the burst.
+ * RTX A4000: the next part of a burst goes to the hardware. Until the tail, it
+ * has no semaphore of its own. Count the lane as in flight from the check of
+ * the mappings on, so that an unmap cannot come between the check and the
+ * doorbell. verbatim_lane_set_inflight() ends it.
  */
 static void verbatim_lane_set_partial(struct gsp_verbatim_lane *lane)
 {
@@ -10944,6 +10946,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		int scan_err = 0;
 		bool append_tail = false, tail_decided = false, scan_ok = false;
 		bool want_tail_log = false;
+		bool was_partial = false;
 		u64 perf_start_ns = ktime_get_ns();
 		u64 perf_first_ns = 0, perf_last_ns = 0;
 
@@ -11213,7 +11216,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				       fi.valid ? fi.err : "none");
 				WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 				WRITE_ONCE(lane->burst_active, false);
-				verbatim_lane_set_inflight(lane, false);
+				if (lane->burst_partial)
+					verbatim_lane_set_inflight(lane, false);
 				lane->ring_frontier_active = false;
 				lane->ce_cov_pending = false;
 				do_wake_event = true;
@@ -11399,7 +11403,9 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 					       e0, e1);
 					WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 					WRITE_ONCE(lane->burst_active, false);
-					verbatim_lane_set_inflight(lane, false);
+					if (lane->burst_partial)
+						verbatim_lane_set_inflight(
+							lane, false);
 					lane->ring_frontier_active = false;
 					lane->ce_cov_pending = false;
 					do_wake_event = true;
@@ -11483,6 +11489,9 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 					break;
 				}
 			}
+			was_partial = lane->burst_partial;
+			if (!miss_va)
+				verbatim_lane_set_partial(lane);
 			mutex_unlock(&lane->vas->mirror_lock);
 
 			if (miss_va) {
@@ -11516,6 +11525,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 						    miss_va, lane->slot);
 			}
 			lane->pb_wait_since = 0;
+			verbatim_lane_set_partial(lane);
 		}
 
 		chunk_end = (lane->burst_cursor + n_orig) % entries;
@@ -11710,6 +11720,9 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			kvfree(wddm_stripped);
 		}
 		if (ret) {
+			/* This part is not on the hardware. */
+			if (lane->burst_partial && !was_partial)
+				verbatim_lane_set_inflight(lane, false);
 			lane->ce_cov_pending = false;
 			pr_warn_ratelimited("vgsp-verbatim: ring_submit failed slot=%u ret=%d\n",
 					    lane->slot, ret);
@@ -11765,7 +11778,6 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		} else {
 			lane->burst_cursor = chunk_end;
 			lane->burst_since = jiffies;
-			verbatim_lane_set_partial(lane);
 		}
 
 		if (want_tail_log) {
