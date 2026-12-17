@@ -25550,6 +25550,40 @@ static noinline void svc_ro_decode_end(struct nv_vgpu_device *vgpu,
 	svc_ro_stash.n = 0;
 }
 
+/*
+ * A4000 WDDM: a one-word, non-reducing CE release aimed at the status word of
+ * a 16-byte NvNotification (offset 0xc) in the guest's release arenas.
+ */
+static bool svc_wddm_notif_status_va(const struct nv_vgpu_device *vgpu,
+				     u32 dma, u64 va)
+{
+	return vgpu && vgpu->is_wddm_guest && nv_vgpu_is_a4000(vgpu) &&
+	       DMA_SEMAPHORE_TYPE(dma) == SEM_RELEASE_ONE_WORD &&
+	       !DMA_SEM_REDUCTION_EN(dma) &&
+	       (va & 0xfULL) == 0xcULL &&
+	       va >= SVC_LOW_REL_VA_LO && va < SEMA_VA_HI;
+}
+
+static u64 svc_wddm_notif_n, svc_wddm_notif_held;
+
+static void svc_wddm_notif_note(u32 h, u64 va, u32 cur, bool clear)
+{
+	static u32 log;
+
+	if (clear)
+		svc_wddm_notif_n++;
+	else
+		svc_wddm_notif_held++;
+	if (log < 16 || !clear) {
+		if (log < 16)
+			log++;
+		pr_info_ratelimited("vgsp-sema: WDDM notifier %s h=0x%x va=0x%llx cur=0x%x n=%llu held=%llu\n",
+				    clear ? "clear" : "clear-unordered (ops not run)",
+				    h, va, cur, svc_wddm_notif_n,
+				    svc_wddm_notif_held);
+	}
+}
+
 static bool svc_rel_apply_launch(struct nv_vgpu_device *vgpu,
 				 const struct svc_channel *ch, u64 sem_va,
 				 u32 payload, u32 cur, bool pending,
@@ -33720,6 +33754,8 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				bool have_cur = false;
 				bool pool_stale_drop = false;
 				bool inc, inc_apply = false;
+				bool notif_arm = false, notif_clear = false;
+				bool ops_ran = false;
 
 				if (page_pa)
 					svc_mark_hot(page_pa);
@@ -33751,6 +33787,26 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				 * work, so the fence cannot clear before
 				 * the copy lands.
 				 */
+				/*
+				 * A4000 WDDM: the Windows Vulkan driver ends
+				 * a submission by clearing an NvNotification
+				 * status word (notifier + 0xc) that it armed
+				 * as 0xffff0000 (in progress): a one-word CE
+				 * release of payload 0. Payload 0 is not a
+				 * forward step, so the gate below dropped it
+				 * and the driver waited forever (vulkaninfo
+				 * hung on device creation). Apply it as an
+				 * absolute write.
+				 */
+				if (st.have_sem && !st.sem_payload &&
+				    svc_wddm_notif_status_va(vgpu, dma, sem_va) &&
+				    !svc_sem_read(vgpu, sem_va, &cur) &&
+				    (cur >> 16) == 0xffffu) {
+					have_cur = true;
+					pending = 1;
+					notif_arm = true;
+				}
+
 				if (st.have_sem && st.sem_payload &&
 				    ((sem_va >= SEMA_VA_LO &&
 				      sem_va < SEMA_VA_HI) ||
@@ -34051,6 +34107,20 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 						    entry_idx, svc_pass_hash);
 					svc.ring_ops++;
 					ops_runs++;
+					ops_ran = true;
+				}
+
+				/*
+				 * The notifier clear may go out now only when
+				 * the push's copies have already run; the
+				 * pending pass cannot carry a payload of 0.
+				 */
+				if (notif_arm) {
+					notif_clear = !n_ops || ops_ran;
+					if (!notif_clear)
+						pending = 0;
+					svc_wddm_notif_note(ch->h_object, sem_va,
+							    cur, notif_clear);
 				}
 
 				/*
@@ -34157,8 +34227,9 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 							 * release through the pending
 							 * pass instead.
 							 */
-							if (n_ops > 0 ||
-							    svc.op_tr_pending) {
+							if (!notif_clear &&
+							    (n_ops > 0 ||
+							     svc.op_tr_pending)) {
 								/*
 								 * r316 (CONT.60):
 								 * op_tr_pending covers
@@ -34221,7 +34292,7 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 						 * pending copy ops must run
 						 * them before its fence clears.
 						 */
-						if (n_ops > 0) {
+						if (n_ops > 0 && !notif_clear) {
 							svc_pending_add(sem_va,
 									st.sem_payload,
 									inc ? 1u : 0u);
