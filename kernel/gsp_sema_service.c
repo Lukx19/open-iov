@@ -491,6 +491,10 @@ struct svc_channel {
 				 * fresh channel by submissions - but it still
 				 * is by this flag.
 				 */
+	bool	ce_initrel_done;
+	unsigned long ce_initrel_until;
+	unsigned long ce_initrel_next;
+	u32	ce_initrel_val;
 	u64	instance_pa;
 	u64	notifier_pa;	/* error notifier: NvNotification slots */
 	u64	notify_cand_pa[4];	/* r82: RM class-0x3e notifier pages */
@@ -1379,21 +1383,13 @@ static struct completion svc_sess_flush_done;	/* a pending flush has executed */
 static DECLARE_BITMAP(svc_ring_done, SVC_MAX_CHANNELS);	/* CE ranks whose ring is pinned (session state) */
 /*
  * r1644: one-shot authoring of the UVM channel-pool init-push tracker
- * release, keyed by CE rank. A UVM CE channel's first submission releases
- * its own tracking semaphore -- pool slot rank (channel-creation order) in
- * the page mapped at 0x121000000 -- with payload 1, and channel_init()
- * waits on that value.
- * The GPFIFO entry is regularly invisible at the registered VA/PA at the
- * instant the guest waits for it (r1644: rank 1 read zero at 0x22b0000 and
- * only later translated to 0x2640000, after the notifier clear), so the
- * release is authored from the rank + pool mapping when the work-submit
- * notifier edge proves the submission exists. Session state; re-armed per
- * channel registration and cleared by svc_session_flush.
+ * release. A UVM CE channel's first submission releases its own tracking
+ * semaphore -- pool slot rank (channel-creation order) in the page mapped at
+ * 0x121000000 -- with payload 1, and channel_init() waits on that value.
+ * Per-channel state lives on struct svc_channel (ce_initrel_*) so concurrent
+ * guests and host clients sharing numeric ce_index values never cross-trigger
+ * re-fan writes into another tenant's UVM tracking-semaphore pool.
  */
-static DECLARE_BITMAP(svc_ce_initrel_done, SVC_MAX_CHANNELS);
-static unsigned long svc_ce_initrel_until[SVC_MAX_CHANNELS];	/* re-fan-out window per rank */
-static unsigned long svc_ce_initrel_next[SVC_MAX_CHANNELS];	/* next retry per rank */
-static u32 svc_ce_initrel_val[SVC_MAX_CHANNELS];		/* last value authored per rank */
 static u32 svc_ce_initrel_log;
 
 /* Per-guest session records (one per open mdev; see SVC_MAX_CHANNELS for the channel cap). */
@@ -3094,10 +3090,10 @@ static void svc_chan_rearm_rank(struct svc_channel *ch)
 	if (ch->engine_type) {
 		clear_bit(ch->ce_index, svc_ring_done);
 		clear_bit(ch->ce_index, svc_pb_done);
-		clear_bit(ch->ce_index, svc_ce_initrel_done);
-		svc_ce_initrel_until[ch->ce_index] = 0;
-		svc_ce_initrel_next[ch->ce_index] = 0;
-		svc_ce_initrel_val[ch->ce_index] = 0;
+		ch->ce_initrel_done = false;
+		ch->ce_initrel_until = 0;
+		ch->ce_initrel_next = 0;
+		ch->ce_initrel_val = 0;
 	} else {
 		clear_bit(ch->gr_index, svc_gr_ring_done);
 		/*
@@ -3586,6 +3582,10 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		u64 keep_release_va = 0;
 		u8 keep_gr_index = 0, keep_ce_index = 0;
 		bool keep_pub_armed = false;
+		bool keep_ce_initrel_done = false;
+		unsigned long keep_ce_initrel_until = 0;
+		unsigned long keep_ce_initrel_next = 0;
+		u32 keep_ce_initrel_val = 0;
 		u32 keep_counter_gen = 0;
 		/*
 		 * r1780 round-7: the DDX channel is re-created between its
@@ -3636,6 +3636,10 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 			 * 3 s cycles with the client polling forever).
 			 */
 			keep_pub_armed = ch->gr_pub_armed;
+			keep_ce_initrel_done = ch->ce_initrel_done;
+			keep_ce_initrel_until = ch->ce_initrel_until;
+			keep_ce_initrel_next = ch->ce_initrel_next;
+			keep_ce_initrel_val = ch->ce_initrel_val;
 			keep_counter_gen = ch->counter_gen;
 			keep_ddx_cache_va = ch->ddx_cache_va;
 			bitmap_copy(keep_rel_done, ch->rel_done,
@@ -3656,6 +3660,10 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 			bitmap_copy(ch->rel_done, keep_rel_done,
 				    SVC_GPFIFO_MAX_BITS);
 			ch->gr_pub_armed = keep_pub_armed;
+			ch->ce_initrel_done = keep_ce_initrel_done;
+			ch->ce_initrel_until = keep_ce_initrel_until;
+			ch->ce_initrel_next = keep_ce_initrel_next;
+			ch->ce_initrel_val = keep_ce_initrel_val;
 			ch->counter_gen = keep_counter_gen;
 			/*
 			 * r1780 round-7: carry only the client-authored
@@ -34045,8 +34053,7 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 					    svc_pool_sem_va(sem_va)) {
 						svc_rel_va_seen = sem_va;
 						svc_rel_count++;
-						svc_ce_initrel_until[
-							ch->ce_index] = 0;
+						ch->ce_initrel_until = 0;
 					}
 					/*
 					 * ISSUE-0002 r70: the residue rule
@@ -34876,10 +34883,14 @@ static void svc_session_flush(void)
 	memset(svc_ce_firstsub_n, 0, sizeof(svc_ce_firstsub_n));
 	memset(svc_ce_hold_since, 0, sizeof(svc_ce_hold_since));
 	memset(svc_ce_firstsub_off, 0, sizeof(svc_ce_firstsub_off));
-	bitmap_zero(svc_ce_initrel_done, SVC_MAX_CHANNELS);
-	memset(svc_ce_initrel_until, 0, sizeof(svc_ce_initrel_until));
-	memset(svc_ce_initrel_next, 0, sizeof(svc_ce_initrel_next));
-	memset(svc_ce_initrel_val, 0, sizeof(svc_ce_initrel_val));
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
+		svc.chan[i].ce_initrel_done = false;
+		svc.chan[i].ce_initrel_until = 0;
+		svc.chan[i].ce_initrel_next = 0;
+		svc.chan[i].ce_initrel_val = 0;
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
 	svc_ce_initrel_log = 0;
 	svc_fb_claim_reset();
 	svc_ram_ring_owner_reset();
@@ -42119,7 +42130,7 @@ static void svc_ce_init_rel_author(struct nv_vgpu_device *vgpu,
 	 */
 	if (!svc_ce_uvm_pool_channel(ch))
 		return;
-	if (test_bit(ch->ce_index, svc_ce_initrel_done))
+	if (ch->ce_initrel_done)
 		return;
 
 	upa = ch->userd_pa;
@@ -42181,8 +42192,9 @@ static void svc_ce_init_rel_author(struct nv_vgpu_device *vgpu,
 		return;
 	if (!submitted)
 		return;
-	if (test_and_set_bit(ch->ce_index, svc_ce_initrel_done))
+	if (ch->ce_initrel_done)
 		return;
+	ch->ce_initrel_done = true;
 	/*
 	 * r1650: keep re-fanning the rank slot for a short window. The UVM
 	 * pool page can move (and a per-client VAS directory can be
@@ -42190,9 +42202,8 @@ static void svc_ce_init_rel_author(struct nv_vgpu_device *vgpu,
 	 * one-shot write can race the translation; the counter is
 	 * forward-only, so the pump's periodic re-write is harmless.
 	 */
-	svc_ce_initrel_until[ch->ce_index] = jiffies + 10 * HZ;
-	svc_ce_initrel_next[ch->ce_index] =
-		jiffies + msecs_to_jiffies(250);
+	ch->ce_initrel_until = jiffies + 10 * HZ;
+	ch->ce_initrel_next = jiffies + msecs_to_jiffies(250);
 
 	/*
 	 * UVM's per-channel tracking semaphore is pool slot rank (allocation
@@ -42208,8 +42219,7 @@ static void svc_ce_init_rel_author(struct nv_vgpu_device *vgpu,
 	svc.cur_ch = ch->h_object;
 	wrc = svc_ce_pool_slot_write(vgpu, ch->h_object, ch->h_vaspace,
 				     ch->ce_index, 1, "init push release");
-	svc_ce_initrel_val[ch->ce_index] =
-		(wrc == 0 || wrc == 1) ? 1 : 0;
+	ch->ce_initrel_val = (wrc == 0 || wrc == 1) ? 1 : 0;
 	pr_info("sema-ceinit: h=0x%x vash=0x%x rank=%u tracker=0x%llx val=1 %s (%s; init push release)\n",
 		ch->h_object, ch->h_vaspace, ch->ce_index, tva,
 		wrc == 0 ? "ok" : (wrc == 1 ? "ahead" :
@@ -49001,9 +49011,11 @@ static bool svc_fake_release(struct nv_vgpu_device *vgpu, struct svc_channel *ch
 		 * the operator gates, and an unknown slot (slot model off, or
 		 * ce_index outside the tracked range) still refuses.
 		 */
-		if (!gsp_sema_fake_rel && !gsp_sema_rel_recover &&
-		    !(gsp_sema_pool_rank_rel && gsp_sema_pool_slot_model &&
-		      ch->ce_index < 32 && svc_ce_uvm_pool_channel(ch)))
+		if ((vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
+			      vgsp_is_host_client(vgpu))) ||
+		    (!gsp_sema_fake_rel && !gsp_sema_rel_recover &&
+		     !(gsp_sema_pool_rank_rel && gsp_sema_pool_slot_model &&
+		       ch->ce_index < 32 && svc_ce_uvm_pool_channel(ch))))
 			return false;
 		pool_va = 0x121000000ULL + 4ULL * ch->ce_index;
 		if (!ch->pool_rank_rel_log &&
@@ -67852,16 +67864,16 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 		 * real CE push decode and are not authored here.
 		 */
 		if (ch->engine_type && ch->ce_index < 32 &&
-		    test_bit(ch->ce_index, svc_ce_initrel_done) &&
-		    time_before(jiffies, svc_ce_initrel_until[ch->ce_index]) &&
-		    time_after_eq(jiffies,
-				  svc_ce_initrel_next[ch->ce_index])) {
+		    !(vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
+			       vgsp_is_host_client(vgpu))) &&
+		    ch->ce_initrel_done &&
+		    time_before(jiffies, ch->ce_initrel_until) &&
+		    time_after_eq(jiffies, ch->ce_initrel_next)) {
 			u32 target = (ch->userd_ok && put > 0) ?
 				     min_t(u32, put, 4u) : 1u;
 			int wrc2;
 
-			svc_ce_initrel_next[ch->ce_index] =
-				jiffies + msecs_to_jiffies(250);
+			ch->ce_initrel_next = jiffies + msecs_to_jiffies(250);
 			/*
 			 * Re-fan up to min(put, 4) for 10 s after first
 			 * submission: never exceeds the guest's live GP_PUT
@@ -67875,7 +67887,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 				vgpu, ch->h_object, ch->h_vaspace,
 				ch->ce_index, target, "re-fan");
 			if (wrc2 == 0 || wrc2 == 1)
-				svc_ce_initrel_val[ch->ce_index] = target;
+				ch->ce_initrel_val = target;
 		}
 
 		/*
