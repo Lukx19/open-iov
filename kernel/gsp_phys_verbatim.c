@@ -999,7 +999,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	blk = READ_ONCE(vgpu->gddr6_blk);
 	blk_cnt = READ_ONCE(vgpu->gddr6_blk_count);
 	slice_ok = READ_ONCE(vgpu->gddr6_slice_valid);
-	min_off = gsp_phys_gddr6_min_off();
+	min_off = gsp_phys_gddr6_min_off(vgpu);
 	pte_low = (READ_ONCE(gsp_phys_verbatim_pte_mode) == 2u) ?
 		  0x5ULL : 0xdULL;
 
@@ -1372,7 +1372,7 @@ static void verbatim_fb_ensure_sysmem_locked(
 		u8 min_state, u64 bar1_epoch,
 		struct gsp_verbatim_vas *locked_vas)
 {
-	u64 min_off = gsp_phys_gddr6_min_off();
+	u64 min_off = gsp_phys_gddr6_min_off(vgpu);
 	u64 end;
 	u32 b0, b1;
 	bool demoted;
@@ -1572,7 +1572,7 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 	if (!gsp_phys_gddr6_enabled() || !vgpu || !vgpu->bars[1].vaddr)
 		return false;
 	fb_size = nv_vgpu_fb_emul_size(vgpu);
-	min_off = gsp_phys_gddr6_min_off();
+	min_off = gsp_phys_gddr6_min_off(vgpu);
 	/*
 	 * On Windows WDDM, nvlddmkm places global KMD engine fences,
 	 * semaphore pages (e.g. 0xf8ba0xxx), KMD page tables, and instance
@@ -1798,7 +1798,7 @@ bool gsp_phys_verbatim_fb_needs_sysmem_epoch(struct nv_vgpu_device *vgpu,
 
 	if (!vgpu || !len || !gsp_phys_gddr6_enabled())
 		return false;
-	min_off = gsp_phys_gddr6_min_off();
+	min_off = gsp_phys_gddr6_min_off(vgpu);
 	if (fb_off + len < fb_off || fb_off + len <= min_off)
 		return false;
 	if (!pin_bar1 && !atomic_read(&vgpu->gddr6_active_blks))
@@ -1921,7 +1921,7 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 	if (!vgpu || !len || !gsp_phys_gddr6_enabled() ||
 	    !atomic_read(&vgpu->gddr6_active_blks))
 		return false;
-	min_off = gsp_phys_gddr6_min_off();
+	min_off = gsp_phys_gddr6_min_off(vgpu);
 	if (fb_off < min_off || fb_off + len < fb_off ||
 	    fb_off + len > nv_vgpu_fb_emul_size(vgpu))
 		return false;
@@ -2021,7 +2021,7 @@ static int verbatim_guest_read_locked(struct nv_vgpu_device *vgpu,
 		return 0;
 
 	if (ap == GSP_VERBATIM_AP_FB) {
-		u64 min_off = gsp_phys_gddr6_min_off();
+		u64 min_off = gsp_phys_gddr6_min_off(vgpu);
 
 		if (gsp_phys_gddr6_enabled() && pa + len > min_off) {
 			u8 *blk = READ_ONCE(vgpu->gddr6_blk);
@@ -2788,7 +2788,7 @@ static int verbatim_pt_fb_cmp_locked(struct gsp_verbatim_vas *vas,
 	if (!base || pa + len > fb_sz)
 		return -ENOENT;
 	if (gsp_phys_gddr6_enabled()) {
-		u64 min_off = gsp_phys_gddr6_min_off();
+		u64 min_off = gsp_phys_gddr6_min_off(vgpu);
 
 		if (pa + len > min_off) {
 			u8 *blk = READ_ONCE(vgpu->gddr6_blk);
@@ -4499,7 +4499,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 							g_pa = verbatim_entry_addr_ex(e, true, is_v3);
 							blk = (u32)(g_pa >> GSP_GDDR6_BLK_SHIFT);
-							if (g_pa >= gsp_phys_gddr6_min_off() &&
+							if (g_pa >= gsp_phys_gddr6_min_off(vas->vgpu) &&
 							    gblk && blk < gblk_cnt &&
 							    READ_ONCE(vas->vgpu->gddr6_slice_valid) &&
 							    READ_ONCE(gblk[blk]) == GDDR6_BLK_GDDR6 &&
@@ -4669,7 +4669,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						if (promote_later &&
 						    gap == 0u &&
 						    gsp_phys_gddr6_enabled() &&
-						    g_pa >= gsp_phys_gddr6_min_off() &&
+						    g_pa >= gsp_phys_gddr6_min_off(vas->vgpu) &&
 						    !(vas->vgpu->is_wddm_guest &&
 						      vas->h_vaspace == 0xff000870u)) {
 							w->promote_pending = true;
@@ -6805,13 +6805,13 @@ static int verbatim_read_guest_va_pb(struct gsp_verbatim_lane *lane, u64 va,
 
 					if (gsp_phys_gddr6_enabled() &&
 					    fboff + chunk >
-					    gsp_phys_gddr6_min_off()) {
+					    gsp_phys_gddr6_min_off(lane->vgpu)) {
 						u8 *blk = READ_ONCE(
 							lane->vgpu->gddr6_blk);
 						u32 bcnt = READ_ONCE(
 							lane->vgpu->gddr6_blk_count);
 						u32 b0 = (u32)(max_t(u64, fboff,
-							gsp_phys_gddr6_min_off()) >>
+							gsp_phys_gddr6_min_off(lane->vgpu)) >>
 							GSP_GDDR6_BLK_SHIFT);
 						u32 b1 = (u32)((fboff + chunk - 1ULL) >>
 							GSP_GDDR6_BLK_SHIFT);
