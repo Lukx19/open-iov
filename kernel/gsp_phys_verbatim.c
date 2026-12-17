@@ -259,7 +259,7 @@ vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_HW_GR_MAX		128u	/* global GR0 HW RM slots 0..127 */
 #define GSP_VERBATIM_HW_CE_MAX		GSP_PHYS_GDDR6_MIG_CE_SLOT	/* the last one is GDDR6 mig */
 #define GSP_VERBATIM_GR_VA_SLOTS	128u	/* per-VAS GR0 VA slices 0..127 (0..27 @4GiB, 28..127 @1008GiB) */
-#define GSP_VERBATIM_CE_VA_SLOTS	32u	/* per-VAS CE  VA slices 0..31 */
+#define GSP_VERBATIM_CE_VA_SLOTS	192u	/* per-VAS CE  VA slices, see gsp_phys_hw_ce_va_slots() */
 #define GSP_VERBATIM_HW_SLOT_NONE	(~0u)
 #define GSP_VERBATIM_MAX_GR_LANES	128u	/* logical GR0 lanes (lazy HW) */
 #define GSP_VERBATIM_MAX_CE_LANES	192u	/* logical CE  lanes (lazy HW) */
@@ -282,7 +282,7 @@ vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_RSVD_PDE_LO	2048u
 #define GSP_VERBATIM_RSVD_PDE_HI	2303u
 #define GSP_VERBATIM_RSVD_EXT_VA_LO	0x000000fc00000000ULL /* 1008 GiB */
-#define GSP_VERBATIM_RSVD_EXT_VA_HI	0x000000fc64000000ULL /* +100 x 16 MiB (1009.5625 GiB) */
+#define GSP_VERBATIM_RSVD_EXT_VA_HI	gsp_phys_hw_va_ext_end()
 #define GSP_VERBATIM_RSVD_EXT_PDE_LO	((u32)(GSP_VERBATIM_RSVD_EXT_VA_LO >> 21))
 #define GSP_VERBATIM_RSVD_EXT_PDE_HI	((u32)((GSP_VERBATIM_RSVD_EXT_VA_HI >> 21) - 1u))
 #define GSP_VERBATIM_CUDA_POOL_VA_LO	0x200000000ULL    /* 8 GiB */
@@ -532,7 +532,7 @@ struct gsp_verbatim_lane {
 	enum gsp_verbatim_lane_state state;
 	u32 slot;			/* 0..63 = GR0, 64..127 = async CE */
 	u32 hw_slot;			/* global host RM slot or NONE */
-	u32 va_slot;			/* per-VAS VA slice (0..27 GR0 / 0..31 CE) or NONE */
+	u32 va_slot;			/* per-VAS VA slice (0..127 GR0 / 0..191 CE) or NONE */
 	bool is_ce;
 	bool lazy_on_kick;		/* defer HW build until wire GP_PUT != 0 */
 
@@ -9144,7 +9144,7 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 
 	mutex_lock(&vas->mirror_lock);
 	if (lane->va_slot == GSP_VERBATIM_HW_SLOT_NONE) {
-		u32 va_max = lane->is_ce ? GSP_VERBATIM_CE_VA_SLOTS :
+		u32 va_max = lane->is_ce ? gsp_phys_hw_ce_va_slots() :
 					   GSP_VERBATIM_GR_VA_SLOTS;
 		unsigned long *vbm = lane->is_ce ? vas->ce_va_slots :
 						   vas->gr_va_slots;
