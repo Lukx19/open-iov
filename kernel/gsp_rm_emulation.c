@@ -8595,6 +8595,26 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	kvfree(reply);
 }
 
+/*
+ * Linux guests on RTX A4000 send these about 4 times a second while a program
+ * uses the GPU. The guest does not write page tables after them, so they must
+ * not start the settle window, in which each job waits for a full walk.
+ */
+static bool gsp_rm_control_keeps_ptes(struct gsp_emu_context *ctx,
+				      const u8 *elem, size_t elem_bytes)
+{
+	size_t off = gsp_rm_elem_hdr_size(ctx->rm_emu) +
+		     sizeof(struct gsprm_rpc_header);
+	struct gsp_rm_control_req req;
+
+	if (!nv_vgpu_is_a4000_linux(ctx->vgpu) ||
+	    elem_bytes < off + sizeof(req))
+		return false;
+	memcpy(&req, elem + off, sizeof(req));
+	return req.cmd == 0x20800a70u ||	/* BUS_FLUSH_WITH_SYSMEMBAR */
+	       req.cmd == 0x2080a0d1u;		/* performance query */
+}
+
 static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 				     const u8 *elem, size_t elem_bytes,
 				     u32 sequence)
@@ -10886,6 +10906,15 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 			     hdr->length, extra0, extra1, extra2);
 	}
 
+	/*
+	 * The handlers below send the reply. Start the settle window first, or
+	 * a job sent right after the reply could still skip its walk.
+	 */
+	if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
+	    !(function == GSPRM_RPC_FUNC_GSP_RM_CONTROL &&
+	      gsp_rm_control_keeps_ptes(ctx, elem, elem_bytes)))
+		gsp_phys_verbatim_note_pte_dirty();
+
 	switch (function) {
 	case GSPRM_RPC_FUNC_GSP_SET_SYSTEM_INFO:
 	case GSPRM_RPC_FUNC_SET_REGISTRY:
@@ -11006,7 +11035,10 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 
 	case GSPRM_RPC_FUNC_GSP_RM_CONTROL:
 		gsp_rm_handle_rm_control(ctx, elem, elem_bytes, sequence);
-		gsp_phys_verbatim_note_pte_dirty();
+		if (gsp_rm_control_keeps_ptes(ctx, elem, elem_bytes))
+			gsp_phys_verbatim_note_pte_flushed();
+		else
+			gsp_phys_verbatim_note_pte_dirty();
 		return;
 
 	case GSPRM_RPC_FUNC_FREE:
