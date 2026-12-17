@@ -1261,6 +1261,27 @@ static void nv_vgpu_bar1_vma_close(struct vm_area_struct *vma)
 		mmdrop(drop_mm);
 }
 
+/*
+ * Finish a fault that mapped a page into a VMA we may zap at any moment.
+ *
+ * KVM looks the PTE up again after fixup_user_fault(). If a zap (TLB
+ * invalidate, GDDR6 promotion, PRAMIN window move) removed it in between, the
+ * second lookup fails, KVM_RUN returns -EFAULT and QEMU stops the VM. Report
+ * the first attempt as VM_FAULT_RETRY with the mmap lock dropped: KVM then
+ * starts its lookup over instead of trusting the PTE.
+ */
+vm_fault_t nv_vgpu_fault_done(struct nv_vgpu_device *vgpu,
+			      struct vm_fault *vmf, vm_fault_t ret)
+{
+	if (ret != VM_FAULT_NOPAGE || !nv_vgpu_is_a4000_linux(vgpu))
+		return ret;
+	if (!fault_flag_allow_retry_first(vmf->flags) ||
+	    (vmf->flags & (FAULT_FLAG_RETRY_NOWAIT | FAULT_FLAG_VMA_LOCK)))
+		return ret;
+	mmap_read_unlock(vmf->vma->vm_mm);
+	return VM_FAULT_RETRY;
+}
+
 static vm_fault_t nv_vgpu_bar1_vma_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -1350,7 +1371,7 @@ retry_fault:
 
 	ret = vmf_insert_pfn(vma, vmf->address & PAGE_MASK, pfn);
 	up_read(&vgpu->bar1_mmu_sem);
-	return ret;
+	return nv_vgpu_fault_done(vgpu, vmf, ret);
 }
 
 static const struct vm_operations_struct nv_vgpu_bar1_vm_ops = {
