@@ -1429,6 +1429,8 @@ struct svc_guest_sess {
 	u32			pub_retired_n;
 	u32			pub_gone_pending;
 	u32			pub_wit_h;
+	u32			pool_vas_drop_seen;
+	bool			seen_pool_vas;
 	u32			pcfg_snap[SVC_BAR0_PCFG_WORDS];
 	bool			pcfg_have;	/* snapshot taken for this guest */
 };
@@ -1815,6 +1817,7 @@ struct sema_svc {
 
 	/* VA spaces whose page directory the driver published */
 	spinlock_t		vas_lock;
+	atomic_t		vas_drop_seq;
 	struct svc_vaspace	vas[SVC_MAX_VASPACES];
 	struct svc_lat		lat[SVC_LAT_MAX];
 	struct svc_pin		pin[SVC_PIN_SLOTS];
@@ -5114,6 +5117,7 @@ void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace)
 			svc.vas[i].fb_sys_pdb = 0;
 			svc.vas[i].fb_sys_entries = 0;
 			svc.vas[i].fb_sys_ap = 0;
+			atomic_inc(&svc.vas_drop_seq);
 			svc_lat_flush_vgpu_locked(vgpu);
 			pr_info("sema-svc: VA space 0x%x page directory dropped\n",
 				h_vaspace);
@@ -5660,8 +5664,17 @@ void gsp_sema_service_vas_force(u32 h_vas, u64 pdb, u32 entries, bool vid)
  * duplicate, and whichever page the guest reads gets the value. Used only
  * by the pool release/tracker writers, never by the general resolver.
  */
-static int svc_walk_vaspaces_collect(struct nv_vgpu_device *vgpu, u64 va,
-				     u64 *pas, int *aps, int max)
+static inline bool svc_is_gfx_vas(u32 h_vaspace)
+{
+	return h_vaspace == 0x10005u ||
+	       (h_vaspace & 0xffff0000u) == 0xbfef0000u ||
+	       (h_vaspace & 0xfff00000u) == 0xbee00000u ||
+	       (h_vaspace & 0xffff0000u) == 0xfade0000u;
+}
+
+static int svc_walk_vaspaces_collect_ex(struct nv_vgpu_device *vgpu, u64 va,
+					u64 *pas, int *aps, int max,
+					bool skip_gfx)
 {
 	unsigned long flags;
 	struct svc_vaspace *local;
@@ -5678,6 +5691,8 @@ static int svc_walk_vaspaces_collect(struct nv_vgpu_device *vgpu, u64 va,
 		bool dup = false;
 
 		if (!svc.vas[i].valid || !svc_vgpu_match(svc.vas[i].vgpu, vgpu))
+			continue;
+		if (skip_gfx && svc_is_gfx_vas(svc.vas[i].h_vaspace))
 			continue;
 		for (d = 0; d < n; d++) {
 			if (local[d].pdb == svc.vas[i].pdb &&
@@ -5738,6 +5753,12 @@ static int svc_walk_vaspaces_collect(struct nv_vgpu_device *vgpu, u64 va,
 	}
 	kfree(local);
 	return count;
+}
+
+static int svc_walk_vaspaces_collect(struct nv_vgpu_device *vgpu, u64 va,
+				     u64 *pas, int *aps, int max)
+{
+	return svc_walk_vaspaces_collect_ex(vgpu, va, pas, aps, max, false);
 }
 
 static u32 svc_cur_vas;
@@ -5830,15 +5851,12 @@ static int svc_walk_vaspaces_ex(struct nv_vgpu_device *vgpu, u64 va,
 		if (va >> SVC_MMU_VA_BITS)
 			break;
 		/*
-		 * GB10B 0FB coexistence: Xorg/GL/Vulkan map 0x121000000 into
-		 * SYSMEM (unlike discrete GPUs where it is VIDMEM). Never let
-		 * those foreign graphics VASes answer a sys_only UVM semaphore
-		 * pool lookup and poison UVM's bootcache.
+		 * Xorg/GL/Vulkan coexistence: graphics clients can map
+		 * 0x121000000 into SYSMEM (both on GB10B 0FB and on discrete
+		 * 620+ drivers). Never let foreign graphics VASes answer a
+		 * sys_only UVM semaphore pool lookup.
 		 */
-		if (vgpu->is_gb10b && sys_only &&
-		    (local[i].h_vaspace == 0x10005u ||
-		     (local[i].h_vaspace & 0xffff0000u) == 0xbfef0000u ||
-		     (local[i].h_vaspace & 0xfff00000u) == 0xbee00000u))
+		if (sys_only && svc_is_gfx_vas(local[i].h_vaspace))
 			continue;
 		if (trace)
 			pr_info("sema-walk[%d]: va=0x%llx pdb=0x%llx entries=%u\n",
@@ -8288,6 +8306,83 @@ out:
 	kfree(new_buf);
 }
 
+static bool svc_vas_maps_pool_pa(struct nv_vgpu_device *vgpu, u64 va_page,
+				 u64 pa_page)
+{
+	u64 pas[SVC_WALK_COLLECT_MAX];
+	int aps[SVC_WALK_COLLECT_MAX];
+	int n, i;
+
+	if (!vgpu || !va_page || !pa_page)
+		return false;
+	va_page &= ~(u64)(SEMA_PAGE_SIZE - 1);
+	pa_page &= ~(u64)(SEMA_PAGE_SIZE - 1);
+	n = svc_walk_vaspaces_collect_ex(vgpu, va_page, pas, aps,
+					 SVC_WALK_COLLECT_MAX, true);
+	for (i = 0; i < n; i++) {
+		if (svc_ap_of(aps[i]) == SVC_APERTURE_SYS &&
+		    (pas[i] & ~(u64)(SEMA_PAGE_SIZE - 1)) == pa_page)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Evict cached UVM pool translations whenever any VAS on this vGPU was
+ * torn down (DMA_UNSET_PAGE_DIRECTORY) and the cached guest PA is no longer
+ * mapped by any live non-graphics VAS. Prevents stale-pool write-after-free
+ * into freed/reused guest kernel pages across consecutive CUDA sessions.
+ */
+static void svc_pool_revalidate_vgpu(struct nv_vgpu_device *vgpu)
+{
+	struct svc_guest_sess *gs;
+	u32 seq;
+	u32 i;
+
+	if (!vgpu || vgsp_is_host_client(vgpu) || vgpu->is_wddm_guest)
+		return;
+	gs = svc_guest_get(vgpu, true);
+	if (!gs)
+		return;
+	seq = (u32)atomic_read(&svc.vas_drop_seq);
+	if (gs->pool_vas_drop_seen == seq)
+		return;
+	gs->pool_vas_drop_seen = seq;
+
+	for (i = 0; i < svc_pool_boot_n; i++) {
+		if (!svc_pool_boot[i].va_page ||
+		    !svc_vgpu_match(svc_pool_boot[i].vgpu, vgpu))
+			continue;
+		if (!svc_vas_maps_pool_pa(vgpu, svc_pool_boot[i].va_page,
+					  svc_pool_boot[i].pa_page)) {
+			svc_pool_boot[i].va_page = 0;
+			svc_pool_boot[i].pa_page = 0;
+			svc_pool_boot[i].pa2_page = 0;
+			svc_pool_boot[i].ap2 = 0;
+			svc_pool_boot[i].seen = 0;
+			svc_pool_boot[i].seen2 = 0;
+		} else if (svc_pool_boot[i].pa2_page &&
+			   !svc_vas_maps_pool_pa(vgpu,
+						 svc_pool_boot[i].va_page,
+						 svc_pool_boot[i].pa2_page)) {
+			svc_pool_boot[i].pa2_page = 0;
+			svc_pool_boot[i].ap2 = 0;
+			svc_pool_boot[i].seen2 = 0;
+		}
+	}
+	for (i = 0; i < svc_pool_pa_n; i++) {
+		if (!svc_pool_pa[i].va_page ||
+		    svc_pool_pa[i].va_page == ~0ULL ||
+		    !svc_vgpu_match(svc_pool_pa[i].vgpu, vgpu))
+			continue;
+		if (!svc_vas_maps_pool_pa(vgpu, svc_pool_pa[i].va_page,
+					  svc_pool_pa[i].pa_page)) {
+			svc_pool_pa[i].va_page = 0;
+			svc_pool_pa[i].vgpu = NULL;
+		}
+	}
+}
+
 static void svc_pool_boot_store(struct nv_vgpu_device *vgpu, u64 va, u64 pa,
 				int ap)
 {
@@ -8313,14 +8408,16 @@ static void svc_pool_boot_store(struct nv_vgpu_device *vgpu, u64 va, u64 pa,
 				/*
 				 * The previously-secondary page is the
 				 * freshest proof: promote it, demote the
-				 * old primary if still fresh within TTL.
+				 * old primary ONLY while still mapped by a
+				 * live VAS and fresh within TTL.
 				 */
 				u64 op = svc_pool_boot[i].pa_page;
 				int oap = svc_pool_boot[i].ap;
 				unsigned long oseen = svc_pool_boot[i].seen;
 				bool fresh = oseen &&
 					!time_after(jiffies, oseen +
-						    msecs_to_jiffies(SVC_POOL_DUAL_TTL_MS));
+						    msecs_to_jiffies(SVC_POOL_DUAL_TTL_MS)) &&
+					svc_vas_maps_pool_pa(vgpu, page, op);
 
 				svc_pool_boot[i].pa_page = pa_page;
 				svc_pool_boot[i].ap = ap;
@@ -8341,9 +8438,10 @@ static void svc_pool_boot_store(struct nv_vgpu_device *vgpu, u64 va, u64 pa,
 			/*
 			 * r539: a second, DIFFERENT page. Keep the old
 			 * primary as secondary ONLY while it is fresh within
-			 * SVC_POOL_DUAL_TTL_MS; an expired old primary belongs
-			 * to a previous UVM session whose page may have been
-			 * freed and reused by the OS.
+			 * SVC_POOL_DUAL_TTL_MS AND still mapped by a live
+			 * non-graphics VAS; once the previous UVM VAS tore
+			 * down, the old page may already be reused by the
+			 * guest kernel (e.g. struct Queue / PTE / slab).
 			 */
 			svc_pool_boot_conflicts++;
 			pr_info_ratelimited("sema-svc: pool-boot second candidate va=0x%llx primary=0x%llx -> 0x%llx\n",
@@ -8354,7 +8452,8 @@ static void svc_pool_boot_store(struct nv_vgpu_device *vgpu, u64 va, u64 pa,
 				unsigned long oseen = svc_pool_boot[i].seen;
 				bool fresh = oseen &&
 					!time_after(jiffies, oseen +
-						    msecs_to_jiffies(SVC_POOL_DUAL_TTL_MS));
+						    msecs_to_jiffies(SVC_POOL_DUAL_TTL_MS)) &&
+					svc_vas_maps_pool_pa(vgpu, page, op);
 
 				svc_pool_boot[i].pa_page = pa_page;
 				svc_pool_boot[i].ap = ap;
@@ -8393,9 +8492,10 @@ static void svc_pool_boot_store(struct nv_vgpu_device *vgpu, u64 va, u64 pa,
  * r539: fan one applied pool release out to the secondary candidate page
  * (see struct svc_pool_boot_pa). Forward-only and read-back proven, exactly
  * like the primary write; a failure is counted, never propagated - the
- * primary write already landed. A secondary that stopped being readable is
- * dropped; one that was not re-proven by any source for
- * SVC_POOL_DUAL_TTL_MS is left alone (the guest may have reused the page).
+ * primary write already landed. A secondary that stopped being readable, is
+ * no longer mapped by any live non-graphics VAS, or aged past
+ * SVC_POOL_DUAL_TTL_MS is dropped immediately so freed guest pages are
+ * never clobbered.
  */
 static void svc_pool_boot_fanout(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 				 u32 val)
@@ -8409,6 +8509,7 @@ static void svc_pool_boot_fanout(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 
 	if (!vgpu || vgsp_is_host_client(vgpu) || vgpu->is_gb10b)
 		return;
+	svc_pool_revalidate_vgpu(vgpu);
 	for (i = 0; i < svc_pool_boot_n; i++)
 		if (svc_pool_boot[i].va_page == page &&
 		    svc_vgpu_match(svc_pool_boot[i].vgpu, vgpu))
@@ -8417,8 +8518,13 @@ static void svc_pool_boot_fanout(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 		return;
 	if (!svc_pool_boot[i].seen2 ||
 	    time_after(jiffies, svc_pool_boot[i].seen2 +
-		       msecs_to_jiffies(SVC_POOL_DUAL_TTL_MS)))
+		       msecs_to_jiffies(SVC_POOL_DUAL_TTL_MS)) ||
+	    !svc_vas_maps_pool_pa(vgpu, page, svc_pool_boot[i].pa2_page)) {
+		svc_pool_boot[i].pa2_page = 0;
+		svc_pool_boot[i].ap2 = 0;
+		svc_pool_boot[i].seen2 = 0;
 		return;
+	}
 	pa = svc_pool_boot[i].pa2_page | (va & (SEMA_PAGE_SIZE - 1));
 	ap = svc_pool_boot[i].ap2;
 	if (svc_ap_of(ap) != SVC_APERTURE_SYS)
@@ -8462,10 +8568,19 @@ static void svc_pool_write_all_vas(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	u64 pas[SVC_WALK_COLLECT_MAX];
 	int aps[SVC_WALK_COLLECT_MAX];
 	u64 off = va & (u64)(SEMA_PAGE_SIZE - 1);
+	bool is_pool = svc_pool_sem_va(va);
 	int n, i;
 
-	n = svc_walk_vaspaces_collect(vgpu, va & ~(u64)(SEMA_PAGE_SIZE - 1),
-				      pas, aps, SVC_WALK_COLLECT_MAX);
+	/*
+	 * Host bare-metal UVM resolves its own live VAS directly in
+	 * svc_pool_pa_resolve(); fanning out to every host VAS would also
+	 * hit host Xorg/GL mappings that happen to share VA 0x121000000.
+	 */
+	if (vgsp_is_host_client(vgpu) && is_pool)
+		return;
+	n = svc_walk_vaspaces_collect_ex(vgpu, va & ~(u64)(SEMA_PAGE_SIZE - 1),
+					 pas, aps, SVC_WALK_COLLECT_MAX,
+					 is_pool);
 	for (i = 0; i < n; i++) {
 		u64 a = (pas[i] & ~(u64)(SEMA_PAGE_SIZE - 1)) | off;
 		u32 cur = 0, back = 0;
@@ -8940,28 +9055,45 @@ static int svc_pool_pa_resolve(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 		return -ENOENT;
 	}
 
-	/*
-	 * GB10B 0FB: the guest publishes its live 5-level Blackwell GMMU v3
-	 * page directory for every UVM/kernel VAS via COPY_SERVER_PDES /
-	 * DMA_SET_PAGE_DIRECTORY. Walking it directly avoids stale bootcache
-	 * entries from earlier CUDA runs whose freed sysmem pages may have
-	 * been reused by graphics clients.
-	 */
-	if (vgpu && vgpu->is_gb10b &&
-	    !svc_walk_vaspaces_sys(vgpu, page, &wpa, &wap) &&
-	    svc_ap_of(wap) == SVC_APERTURE_SYS) {
-		u64 exact = (wpa & ~(u64)(SEMA_PAGE_SIZE - 1)) |
-			    (va & (SEMA_PAGE_SIZE - 1));
+	svc_pool_revalidate_vgpu(vgpu);
 
-		if (!svc_pool_pa_identity(va, exact) &&
-		    !svc_read_ap(vgpu, exact, SVC_APERTURE_SYS, &probe,
-				 sizeof(probe))) {
-			if (src)
-				*src = "gb10b-vas";
-			*addr = exact;
-			*ap = SVC_APERTURE_SYS;
-			return 0;
+	/*
+	 * Live Linux guests (both GB10B 0FB and discrete Turing/Ampere/etc.)
+	 * publish live GMMU page directories for every UVM/kernel VAS via
+	 * COPY_SERVER_PDES / DMA_SET_PAGE_DIRECTORY. Walking them directly
+	 * FIRST prevents stale bootcache/svc_pool_pa/RAM-scan entries from
+	 * writing into freed/reused guest kernel pages across CUDA sessions.
+	 * Once a guest has resolved a pool page via live VAS tables
+	 * (gs->seen_pool_vas), never fall back to stale caches on a transient
+	 * miss between UVM teardown and re-init.
+	 */
+	if (vgpu && !vgpu->is_wddm_guest) {
+		struct svc_guest_sess *gs = svc_guest_get(vgpu, true);
+
+		if (!svc_walk_vaspaces_sys(vgpu, page, &wpa, &wap) &&
+		    svc_ap_of(wap) == SVC_APERTURE_SYS) {
+			u64 exact = (wpa & ~(u64)(SEMA_PAGE_SIZE - 1)) |
+				    (va & (SEMA_PAGE_SIZE - 1));
+
+			if (!svc_pool_pa_identity(va, exact) &&
+			    !svc_read_ap(vgpu, exact, SVC_APERTURE_SYS, &probe,
+					 sizeof(probe))) {
+				if (gs)
+					gs->seen_pool_vas = true;
+				if (!vgpu->is_gb10b)
+					svc_pool_pa_store(vgpu, va, exact,
+							  SVC_APERTURE_SYS);
+				svc_tr_clear_failure(page);
+				if (src)
+					*src = vgpu->is_gb10b ? "gb10b-vas" :
+								"vaspaces";
+				*addr = exact;
+				*ap = SVC_APERTURE_SYS;
+				return 0;
+			}
 		}
+		if (gs && gs->seen_pool_vas)
+			return -ENOENT;
 	}
 
 	if (!svc_ipin_lookup(va, &pa, &a) &&
@@ -9018,19 +9150,6 @@ static int svc_pool_pa_resolve(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 
 				if (!svc_read_ap(vgpu, exact, SVC_APERTURE_SYS,
 						 &wprobe, sizeof(wprobe))) {
-					/*
-					 * r539: record the PIN as the
-					 * secondary candidate before the walk
-					 * page becomes the primary. The walk
-					 * is not infallible (the r538 boot:
-					 * pin and walk flapped on every
-					 * resolve and the client polled the
-					 * pin's page); keeping both means the
-					 * release fan-out reaches whichever
-					 * page the client actually polls.
-					 */
-					svc_pool_boot_store(vgpu, va, pa,
-							    SVC_APERTURE_SYS);
 					svc_pool_pa_store(vgpu, va, exact,
 							  SVC_APERTURE_SYS);
 					svc_tr_clear_failure(page);
@@ -9103,8 +9222,6 @@ static int svc_pool_pa_resolve(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 
 				if (!svc_read_ap(vgpu, exact, SVC_APERTURE_SYS,
 						 &bprobe, sizeof(bprobe))) {
-					svc_pool_boot_store(vgpu, va, pa,
-							    SVC_APERTURE_SYS);
 					svc_pool_pa_store(vgpu, va, exact,
 							  SVC_APERTURE_SYS);
 					svc_tr_clear_failure(page);
@@ -9461,7 +9578,7 @@ static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
 	u32 back = 0;
 	u32 cur = 0;
 	const char *src = "fallback";
-	bool is_pool = svc_pool_sem_va(va);
+	bool is_pool = !(vgpu && vgpu->is_wddm_guest) && svc_pool_sem_va(va);
 	int wap, rc;
 	bool verified = false;
 	bool rb_ok = false;
@@ -48824,9 +48941,14 @@ static bool svc_fake_release(struct nv_vgpu_device *vgpu, struct svc_channel *ch
 	 */
 	if (svc_pool_sem_va(pool_va)) {
 		if (svc_pool_pa_resolve(vgpu, ch->h_object, pool_va, &spa,
-					&sap, NULL) &&
-		    svc_lookup_trusted(vgpu, pool_va, &spa, &sap))
-			have_pa = false;
+					&sap, NULL)) {
+			struct svc_guest_sess *gs = svc_guest_get(vgpu, false);
+
+			if (vgsp_is_host_client(vgpu) ||
+			    (gs && gs->seen_pool_vas) ||
+			    svc_lookup_trusted(vgpu, pool_va, &spa, &sap))
+				have_pa = false;
+		}
 		if (have_pa && svc_ap_of(sap) != SVC_APERTURE_SYS)
 			have_pa = false;
 	} else if (svc_lookup_trusted(vgpu, pool_va, &spa, &sap)) {
