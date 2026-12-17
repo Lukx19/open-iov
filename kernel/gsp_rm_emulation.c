@@ -11452,6 +11452,15 @@ static u32 gsp_rm_encode_sci_nvkv(struct gsp_emu_context *ctx,
 	eng_masks[9]  = 0x1ULL;                    /* SW */
 	eng_masks[13] = 0x1ULL;                    /* SEC2 */
 	eng_masks[14] = 0x1ULL;                    /* HOST */
+	/*
+	 * R620 reads the decoded engine types a second time as NV2080 types:
+	 * NVDEC0 (0x13) and NVENC0 (0x1b) are only seen if COPY10 and COPY18,
+	 * which have these numbers in the RM list, are set. Drivers that do not
+	 * do this take the entries above; they get the copy engines from the
+	 * device info table, so the two extra bits do not add any.
+	 */
+	if (nv_vgpu_is_a4000_linux(ctx->vgpu))
+		eng_masks[2] |= BIT_ULL(10) | BIT_ULL(18);
 	nvkv_put_array64(&e, 0, 0x1100u, eng_masks, ARRAY_SIZE(eng_masks));
 
 	/* VGX RPC IP version: major=0x30 (48), minor=0x0C (12) -> 0x300C0000 */
