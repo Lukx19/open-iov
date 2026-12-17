@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
      width="1200" height="1068" viewBox="0 0 1200 1068" role="img" aria-labelledby="title desc">
   <title id="title">Open-IOV vGSP: Share the GPU. Keep your drivers.</title>
-  <desc id="desc">License-free, open-source vGPU that works on hardware you own: Type-1 GPU virtualization for NVIDIA hardware on x86-64 and Arm64 Linux hosts. The GMMU performs logical to physical translation through isolated per-context page tables coupled to the GPU's onboard control processor. First, vgsp.ko loads first, owns the GPU and boots its control processor. Second, virtual GPUs appear with isolated GMMU tables. Third, stock drivers bind and run CUDA and shaders natively. One hybrid workstation example shows Windows Direct3D and Linux CUDA in KVM guests alongside native Linux OpenGL.</desc>
+  <desc id="desc">License-free, open-source vGPU that works on hardware you own: Type-1 GPU virtualization for NVIDIA hardware on x86-64 and Arm64 Linux hosts. The GMMU performs logical to physical translation through isolated per-context page tables coupled to the GPU's onboard control processor. First, vgsp.ko loads first, owns the GPU and boots its control processor. Second, virtual GPUs appear with isolated GMMU tables. Third, stock drivers bind and run CUDA and shaders natively. One hybrid workstation example shows Windows Direct3D and Linux CUDA in KVM guests alongside native Linux OpenGL and CUDA.</desc>
   <!-- Render in assets/: rsvg-convert -w 2400 readme-topology.svg -o readme-topology.png -->
   <defs>
     <style>
@@ -460,7 +460,7 @@
       <text class="module" x="44" y="302">nvidia.ko + nvidia-uvm</text>
     </g>
 
-    <!-- Card 3: Linux host (Bare metal · OpenGL, real frame) -->
+    <!-- Card 3: Linux host (Bare metal · OpenGL · CUDA, real frame) -->
     <g transform="translate(800 638)">
       <use xlink:href="#card"/>
       <g transform="translate(18 13)" fill="none" stroke="#9a5119" stroke-width="2.2" stroke-linecap="round">
@@ -470,9 +470,9 @@
       <text class="mode" x="335" y="30">BARE METAL</text>
       <image y="48" width="352" height="198" xlink:href="host-opengl.png"/>
       <use xlink:href="#foot" color="#9a5119"/>
-      <text class="api" x="19" y="224">OpenGL</text>
+      <text class="api" x="19" y="224">OpenGL · CUDA</text>
       <text class="bind-top" x="44" y="275">Virtual PCIe · 8000:00:00.0</text>
-      <text class="module" x="44" y="302">nvidia.ko + nvidia-drm</text>
+      <text class="module" x="44" y="302">nvidia.ko + drm + uvm</text>
     </g>
 
     <!-- Sleek archival footer credential bar (moved out of crowded hero-left; crisp & unmistakable) -->
