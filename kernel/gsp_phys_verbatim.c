@@ -6215,6 +6215,31 @@ out_unlock:
 	return promoted;
 }
 
+/*
+ * RTX A4000: the service clears the USERD of a channel before its lane is torn
+ * down. A batch that completes in between would take the cleared GP_PUT for a
+ * ring wrap, so tell the lane first.
+ */
+void gsp_phys_verbatim_before_free(struct nv_vgpu_device *vgpu, u32 h_root,
+				   u32 h_object)
+{
+	u32 i;
+
+	if (!vgpu || !h_root || !nv_vgpu_is_a4000_linux(vgpu) ||
+	    !atomic_read(&verbatim_active_lanes))
+		return;
+	mutex_lock(&verbatim_lock);
+	for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++) {
+		struct gsp_verbatim_lane *lane = &verbatim_lanes[i];
+
+		if (lane->state != VERBATIM_LANE_FREE && lane->vgpu == vgpu &&
+		    lane->h_client == h_root &&
+		    (h_object == h_root || lane->h_channel == h_object))
+			lane->userd_lost = true;
+	}
+	mutex_unlock(&verbatim_lock);
+}
+
 void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 			       u32 h_obj_old)
 {

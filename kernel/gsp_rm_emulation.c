@@ -10381,6 +10381,7 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 	 * verbatim host lane/VAS (which may sleep on host GSP-RM RPCs), so
 	 * the software pump can never sweep or rebuild a dying verbatim channel.
 	 */
+	gsp_phys_verbatim_before_free(ctx->vgpu, hRoot, hObjOld);
 	gsp_sema_service_channel_del_client(ctx->vgpu, hRoot, hObjOld);
 	/*
 	 * On GB10B (580 0FB), kernel CeUtils scrubber (hClient=0xc1e00008,

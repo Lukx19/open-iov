@@ -70,6 +70,8 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 				      const void *params, u32 params_size);
 void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 			       u32 h_obj_old);
+void gsp_phys_verbatim_before_free(struct nv_vgpu_device *vgpu, u32 h_root,
+				   u32 h_object);
 
 /* Synchronous guest MMU_INVALIDATE hook (called before clearing TRIGGER). */
 void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
