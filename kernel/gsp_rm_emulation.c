@@ -7603,6 +7603,38 @@ static bool gsp_rm_floorsweep_decode(u32 sz, u32 *max_gpc, u32 *max_tpc,
 }
 
 /*
+ * Copy the parameters of a control (src_len bytes present of src_sz) to the
+ * size that is tried on the host (dst_sz, zeroed). Returns false if they do not
+ * fit in that size.
+ */
+static bool gsp_rm_copy_ctrl_request(u32 cmd, const u8 *src, u32 src_len,
+				     u32 src_sz, u8 *dst, u32 dst_sz)
+{
+	/* GPU_GET_INFO_V2: {u32 listSize, {u32 index, u32 data}[]} */
+	if (cmd == 0x20800102u && dst_sz < src_sz) {
+		u32 n = 0;
+
+		if (src_len >= 4u)
+			memcpy(&n, src, 4);
+		if (dst_sz < 4u || n > (dst_sz - 4u) / 8u)
+			return false;
+	}
+
+	if (src_len)
+		memcpy(dst, src, min(src_len, dst_sz));
+
+	/* MSENC_GET_CAPS_V2: {u8 caps[4 or 6], u32 instanceId} */
+	if (cmd == 0x00801b02u &&
+	    ((src_sz == 8u && dst_sz == 12u) ||
+	     (src_sz == 12u && dst_sz == 8u))) {
+		memset(dst + 4, 0, dst_sz - 4u);
+		if (src_len >= src_sz)
+			memcpy(dst + dst_sz - 4u, src + src_sz - 4u, 4);
+	}
+	return true;
+}
+
+/*
  * Translate version-sensitive control payloads between a host physical GSP-RM
  * reply (src, src_sz) and a guest OpenRM expecting req_sz bytes (570..610+).
  * Returns true if translated into dst (dst_sz = req_sz); false means copy verbatim.
@@ -8153,9 +8185,20 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			memcpy(fwd_req + 8, &req.cmd, 4);
 			memcpy(fwd_req + 16, &fwd_ps, 4);
 			memcpy(fwd_req + 20, &req.flags, 4);
-			if (copy_in)
+			if (nv_vgpu_is_a4000_linux(ctx->vgpu)) {
+				if (!gsp_rm_copy_ctrl_request(req.cmd,
+							      req_data + hdr_sz,
+							      copy_in,
+							      req.paramsSize,
+							      fwd_req + host_hdr,
+							      fwd_ps)) {
+					kvfree(fwd_req);
+					continue;
+				}
+			} else if (copy_in) {
 				memcpy(fwd_req + host_hdr, req_data + hdr_sz,
 				       min(copy_in, fwd_ps));
+			}
 			kfree(rsp);
 			rsp = NULL;
 			rsp_len = 0;
