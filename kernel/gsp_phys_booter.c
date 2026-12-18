@@ -6175,6 +6175,8 @@ vgsp_dbg_param_desc(sema_mme_forensic,
  * A read is: index = nvclass(15:0) | method_addr(27:16) | READ(30), then
  * read data. Bounded by the caller; host-side diagnostic only.
  */
+static inline u32 gsp_phys_rmcall_class_gr_3d(void);
+
 static u32 gsp_phys_mme_shadow_read(void __iomem *bar0, u32 nvclass, u32 mthd)
 {
 	iowrite32(nvclass | (((mthd >> 2) & 0xfffu) << 16) | (1u << 30),
@@ -6226,14 +6228,14 @@ static void gsp_phys_store_side_log(void __iomem *bar0, const char *tag,
 	 */
 	pr_info("vgsp-store: %s h=0x%x shadow[c597] 0x114=%08x 0x11c=%08x 0x124=%08x 0x260=%08x 0x840=%08x 0xd74=%08x 0xd78=%08x 0x1618=%08x\n",
 		tag, h_object,
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x114u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x11cu),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x124u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x260u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x840u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0xd74u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0xd78u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1618u));
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x114u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x11cu),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x124u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x260u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x840u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0xd74u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0xd78u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1618u));
 	/*
 	 * r1453 capture (LOG-ONLY, zero behaviour change): the engine's own
 	 * macro-state shadow values for the slow-path STATE 0xD24/0xD25
@@ -6253,10 +6255,10 @@ static void gsp_phys_store_side_log(void __iomem *bar0, const char *tag,
 			d24_d25_cap_n++;
 			pr_info("vgsp-store: %s h=0x%x shadow[c597] d24d25 0x3490=%08x 0x3494=%08x 0xd24=%08x 0xd25=%08x\n",
 				tag, h_object,
-				gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x3490u),
-				gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x3494u),
-				gsp_phys_mme_shadow_read(bar0, 0xc597u, 0xd24u),
-				gsp_phys_mme_shadow_read(bar0, 0xc597u, 0xd25u));
+				gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3490u),
+				gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3494u),
+				gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0xd24u),
+				gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0xd25u));
 		}
 	}
 	/*
@@ -6267,15 +6269,15 @@ static void gsp_phys_store_side_log(void __iomem *bar0, const char *tag,
 	 */
 	pr_info("vgsp-store: %s h=0x%x shadow2[c597] 0x3800=%08x 0x3810=%08x 0x3910=%08x 0x3938=%08x 0x3940=%08x 0x840r=%08x 0xd74dw=%08x 0x840dw=%08x 0x1618r=%08x\n",
 		tag, h_object,
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x3800u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x3810u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x3910u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x3938u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x3940u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x840u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0xd74u >> 2),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x840u >> 2),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1618u >> 2));
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3800u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3810u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3910u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3938u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3940u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x840u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0xd74u >> 2),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x840u >> 2),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1618u >> 2));
 }
 
 /*
@@ -6349,50 +6351,50 @@ static void gsp_phys_draw_state_log_at(void __iomem *bar0, u32 h_object,
 		(unsigned long long)ladder_ctx);
 	pr_info("vgsp-draw: DRAW-STATE when=%s h=0x%x push=0x%llx RT0=%08x/%08x/%08x/%08x/%08x RT1=%08x/%08x/%08x/%08x/%08x\n",
 		when, h_object, (unsigned long long)push_va,
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0800u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0804u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0808u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x080cu),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0810u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0840u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0844u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0848u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x084cu),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0850u));
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0800u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0804u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0808u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x080cu),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0810u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0840u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0844u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0848u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x084cu),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0850u));
 	pr_info("vgsp-draw: DRAW-STATE when=%s h=0x%x VS0=%08x/%08x/%08x/%08x VS1=%08x/%08x/%08x VS3=%08x/%08x/%08x VP0=%08x/%08x/%08x/%08x DRAW=%08x/%08x VA=%08x/%08x\n",
 		when, h_object,
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1c00u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1c04u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1c08u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1c0cu),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1c10u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1c14u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1c18u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1c30u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1c34u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1c38u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0a00u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0a04u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0a0cu),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0a10u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0270u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0274u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0d74u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0d78u));
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1c00u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1c04u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1c08u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1c0cu),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1c10u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1c14u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1c18u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1c30u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1c34u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1c38u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0a00u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0a04u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0a0cu),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0a10u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0270u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0274u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0d74u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0d78u));
 	pr_info("vgsp-draw: DRAW-STATE when=%s h=0x%x SZ0=%08x/%08x SZ1=%08x/%08x SZ3=%08x/%08x ATTR0=%08x/%08x/%08x/%08x CTL114=%08x CTL124=%08x\n",
 		when, h_object,
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0600u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0604u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0608u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x060cu),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0618u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x061cu),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1160u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1164u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1170u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x1174u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0114u),
-		gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x0124u));
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0600u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0604u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0608u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x060cu),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0618u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x061cu),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1160u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1164u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1170u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1174u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0114u),
+		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x0124u));
 }
 
 /*
@@ -20475,7 +20477,7 @@ static int gsp_phys_rmcall_publish_lane_locked(void __iomem *bar0,
 		 */
 		doorbell = lane->token;
 	} else {
-		doorbell = ((runlist_id << 16) & 0x7f00000u) | (ch_id & 0xfffu);
+		doorbell = ((runlist_id << 16) & 0x007f0000u) | (ch_id & 0xfffu);
 		if (doorbell != lane->token)
 			pr_warn("vgsp-boot: rm-call: %s token 0x%x carries bits outside runlistId[22:16]|chId[11:0]; writing the recomposed doorbell 0x%x\n",
 				lane->tag, lane->token, doorbell);
@@ -22460,7 +22462,23 @@ int gsp_phys_backend_guest_ce_copy(u64 src_hpa, u32 src_off, u64 dst_hpa,
 #define GSP_PHYS_RMCALL_GR_SPA_VERSION			0x0705u
 #define GSP_PHYS_RMCALL_GR_CWD_REFCOUNT			1536u
 #define GSP_PHYS_RMCALL_GR_CWD_LEVELS			64u
-#define GSP_PHYS_RMCALL_GR_MAX_SM_COUNT			24u
+#define GSP_PHYS_RMCALL_GR_MAX_SM_COUNT			24u	/* TU104: 24 TPCs */
+
+/*
+ * SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C carries the TPC count that the
+ * per-TPC local memory budget is sized for. On GA10x it comes from the die:
+ * GA104 (RTX A4000) 6 x 4 = 24, GA102 (RTX 3090) 7 x 6 = 42.
+ */
+static u32 gsp_phys_rmcall_gr_tpc_count(void)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (boot_stage.arch != VGSP_ARCH_GA102 || !boot_stage.pdev)
+		return GSP_PHYS_RMCALL_GR_MAX_SM_COUNT;
+	v = vgsp_ga10x_variant(boot_stage.pdev->device);
+	return v && v->n_gpc && v->tpc_per_gpc ?
+	       (u32)v->n_gpc * v->tpc_per_gpc : GSP_PHYS_RMCALL_GR_MAX_SM_COUNT;
+}
 /*
  * r434 CWD-slot-count path: the falcon PRI write (CUDA's
  * turingFalconPRIWriteMasked: flag/data/mask through SET_MME_SHADOW_SCRATCH
@@ -22724,7 +22742,7 @@ static u32 *gsp_phys_rmcall_build_gr_init(u32 *p)
 	 * state-bearing methods remain in this block.
 	 */
 	p = gsp_phys_rmcall_push_gr(p, GSP_PHYS_RMCALL_GR_INIT_NON_THROTTLED_C,
-				    GSP_PHYS_RMCALL_GR_MAX_SM_COUNT);
+				    gsp_phys_rmcall_gr_tpc_count());
 	/*
 	 * r434 CWD-slot-count path (gsp_phys_rmcall_gr_cwd_slot >= 0): masked
 	 * PRI write of SKED_DEBUG_1.ENABLE_CWD_SLOT_COUNT (bit 11) through the
@@ -38075,8 +38093,19 @@ static bool gsp_phys_gr_fault_active(void)
 #define GSP_PHYS_GR_PFB_PRI_MMU_CTRL	0x00100C80u
 #define GSP_PHYS_GR_GPC0_MMU_CTRL	0x00500880u
 #define GSP_PHYS_GR_GPC_MMU_STRIDE	0x8000u
-#define GSP_PHYS_GR_GPC_COUNT		6u
+#define GSP_PHYS_GR_GPC_COUNT		6u	/* TU104 */
 #define GSP_PHYS_GR_GPC_MMU_MATCH_MASK	0x0b00087du
+
+/* GA10x: the die's GPC count (GA104 6, GA102 7); TU104 and others: 6. */
+static unsigned int gsp_phys_gr_gpc_count(void)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (boot_stage.arch != VGSP_ARCH_GA102 || !boot_stage.pdev)
+		return GSP_PHYS_GR_GPC_COUNT;
+	v = vgsp_ga10x_variant(boot_stage.pdev->device);
+	return v && v->n_gpc ? v->n_gpc : GSP_PHYS_GR_GPC_COUNT;
+}
 
 static void gsp_phys_rmcall_gr_gpc_mmu_init(void __iomem *bar0)
 {
@@ -38084,7 +38113,7 @@ static void gsp_phys_rmcall_gr_gpc_mmu_init(void __iomem *bar0)
 	u32 wr = hub & GSP_PHYS_GR_GPC_MMU_MATCH_MASK;
 	unsigned int g;
 
-	for (g = 0; g < GSP_PHYS_GR_GPC_COUNT; g++) {
+	for (g = 0; g < gsp_phys_gr_gpc_count(); g++) {
 		void __iomem *reg = bar0 + GSP_PHYS_GR_GPC0_MMU_CTRL +
 				    (unsigned long)g * GSP_PHYS_GR_GPC_MMU_STRIDE;
 		u32 old = readl(reg);
@@ -38344,7 +38373,7 @@ static int gsp_phys_rmcall_gr_resched_locked(void __iomem *bar0)
 	runlist_id = (boot_stage.rmcall_token >> 16) & 0x7fu;
 	ch_id = boot_stage.rmcall_token & 0xfffu;
 	doorbell = boot_stage.is_gb10b ? boot_stage.rmcall_token :
-		(((runlist_id << 16) & 0x7f00000u) | (ch_id & 0xfffu));
+		(((runlist_id << 16) & 0x007f0000u) | (ch_id & 0xfffu));
 	/* Ensure preceding writes complete before device MMIO/doorbell */
 	wmb();
 	writel(doorbell, bar0 + GSP_PHYS_RMCALL_DOORBELL_OFF);
@@ -39832,8 +39861,8 @@ static noinline void gsp_phys_gr_state_rb_log(u32 h_object)
 	if (beef)
 		pr_info("vgsp-gr: GR-STATE region-shadow h=0x%x scratch[0x78]=%08x scratch[0x79]=%08x\n",
 			h_object,
-			gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x35e0u),
-			gsp_phys_mme_shadow_read(bar0, 0xc597u, 0x35e4u));
+			gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x35e0u),
+			gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x35e4u));
 }
 
 /*
@@ -50813,9 +50842,9 @@ gr_page_unmapped:
 			    (req->h_object & 0xfffff000u) == 0xbeef0000u) {
 				void __iomem *vbar0 = gsp_phys_gpu_bar0();
 				u32 rtw = vbar0 ? gsp_phys_mme_shadow_read(
-						vbar0, 0xc597u, 0x0808u) : 0u;
+						vbar0, gsp_phys_rmcall_class_gr_3d(), 0x0808u) : 0u;
 				u32 rth = vbar0 ? gsp_phys_mme_shadow_read(
-						vbar0, 0xc597u, 0x080cu) : 0u;
+						vbar0, gsp_phys_rmcall_class_gr_3d(), 0x080cu) : 0u;
 				u32 fx, fy, fy_off, fz = 0x3f000000u; /* 0.5f */
 
 				if (rtw < 16u || rtw > 16384u)
@@ -54340,7 +54369,7 @@ draw_iab_done:
 			    el_ms >= READ_ONCE(gsp_phys_gr_ddx_kick_ms)) {
 				u32 rl = (boot_stage.rmcall_token >> 16) & 0x7fu;
 				u32 chid = boot_stage.rmcall_token & 0xfffu;
-				u32 db = ((rl << 16) & 0x7f00000u) |
+				u32 db = ((rl << 16) & 0x007f0000u) |
 					 (chid & 0xfffu);
 
 				ddx_kicked = true;
@@ -54412,7 +54441,7 @@ draw_iab_done:
 						  16) & 0x7fu;
 					u32 chid = boot_stage.rmcall_token &
 						   0xfffu;
-					u32 db = ((rl << 16) & 0x7f00000u) |
+					u32 db = ((rl << 16) & 0x007f0000u) |
 						 (chid & 0xfffu);
 					bool moved;
 
@@ -54467,7 +54496,7 @@ draw_iab_done:
 				     READ_ONCE(gsp_phys_gr_beef_kick_ms)) {
 				u32 rl = (boot_stage.rmcall_token >> 16) & 0x7fu;
 				u32 chid = boot_stage.rmcall_token & 0xfffu;
-				u32 db = ((rl << 16) & 0x7f00000u) |
+				u32 db = ((rl << 16) & 0x007f0000u) |
 					 (chid & 0xfffu);
 
 				beef_fetch_kicks++;
@@ -54485,7 +54514,7 @@ draw_iab_done:
 			    el_ms >= READ_ONCE(gsp_phys_gr_beef_kick_ms)) {
 				u32 rl = (boot_stage.rmcall_token >> 16) & 0x7fu;
 				u32 chid = boot_stage.rmcall_token & 0xfffu;
-				u32 db = ((rl << 16) & 0x7f00000u) |
+				u32 db = ((rl << 16) & 0x007f0000u) |
 					 (chid & 0xfffu);
 
 				beef_kicked = true;
@@ -58974,7 +59003,7 @@ static u32 gsp_phys_s0_doorbell(u32 token)
 {
 	u32 runlist_id = (token >> 16) & 0x7fu;
 
-	return ((runlist_id << 16) & 0x7f00000u) | (token & 0xfffu);
+	return ((runlist_id << 16) & 0x007f0000u) | (token & 0xfffu);
 }
 
 /* Bounded poll of one host word; returns the last value seen. */
