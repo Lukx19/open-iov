@@ -1782,6 +1782,7 @@ void nv_vgpu_bar2_set_root(struct nv_vgpu_device *vgpu, u64 pd3_entry)
 	}
 	vgpu->bar2_pd2_ap = (u32)ap;
 	vgpu->bar2_pd2_pa = gmmu_v2_addr_4k(pd3_entry, ap == BAR1_AP_FB);
+	/* Publish pd2_ap/pd2_pa before bar2_root_valid; pairs with nv_vgpu_bar2_rw(). */
 	smp_wmb();
 	WRITE_ONCE(vgpu->bar2_root_valid, true);
 	pr_info("vgsp-bar2: BAR2 root pd3e=0x%llx -> PD2 %s 0x%llx (BAR3 accesses now translated)\n",
@@ -1796,6 +1797,7 @@ void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
 	struct bar1_translation tr = { .kind = BAR1_TGT_SPARSE };
 
 	if (READ_ONCE(vgpu->bar2_root_valid)) {
+		/* Read pd2_ap/pd2_pa after the flag; pairs with the smp_wmb() above. */
 		smp_rmb();
 		bar1_walk_pd2(vgpu, vgpu->bar2_pd2_pa, vgpu->bar2_pd2_ap, off,
 			      true, &tr);
