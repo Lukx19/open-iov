@@ -33,6 +33,7 @@ KVER ?= $(shell uname -r)
 KDIR ?= /lib/modules/$(KVER)/build
 
 VGSP_DEBUG ?= 0
+VGSP_NOVA_CORE ?= 1
 VGSP_EXP_HOST_VIDEO ?= 0
 VGSP_HOST_ARCH := $(if $(ARCH),$(ARCH),$(shell uname -m))
 VGSP_KVM_INTR_VIEW ?= $(if $(filter x86 x86_64 i386 i686,$(VGSP_HOST_ARCH)),1,0)
@@ -40,6 +41,11 @@ VGSP_KVM_INTR_VIEW ?= $(if $(filter x86 x86_64 i386 i686,$(VGSP_HOST_ARCH)),1,0)
 ifeq ($(VGSP_KVM_INTR_VIEW),1)
 vgsp-y += intr_view.o
 ccflags-y += -DCONFIG_VFIO_VGSP_KVM_INTR_VIEW=1
+endif
+
+ifeq ($(VGSP_NOVA_CORE),1)
+vgsp-y += vgsp_nova_core.o
+ccflags-y += -DCONFIG_VFIO_VGSP_NOVA_CORE=1
 endif
 
 ifeq ($(VGSP_EXP_HOST_VIDEO),1)
