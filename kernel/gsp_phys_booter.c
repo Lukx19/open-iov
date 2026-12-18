@@ -67509,12 +67509,12 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			cs.flags = cpu_to_le32(2u); /* SUBCONTEXT_SPECIFIED */
 			cs.subctx_id = cpu_to_le32(cfg->join_subctx);
 			ret = gsp_phys_rmcall_alloc(bar0,
-					boot_stage.rmcall_client, out->h_tsg,
-					hb + 0x08u,
-					GSP_PHYS_RMCALL_CLASS_CTXSHARE, &cs,
-					sizeof(cs), false, NULL,
-					"verbatim async FERMI_CONTEXT_SHARE_A",
-					true, &rpc, &status);
+						    boot_stage.rmcall_client,
+						    out->h_tsg, hb + 0x08u,
+						    GSP_PHYS_RMCALL_CLASS_CTXSHARE,
+						    &cs, sizeof(cs), false, NULL,
+						    "verbatim async FERMI_CONTEXT_SHARE_A",
+						    true, &rpc, &status);
 			if (ret)
 				goto err_rm;
 			out->h_ctxshare = hb + 0x08u;

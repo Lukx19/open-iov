@@ -99,13 +99,13 @@ MODULE_PARM_DESC(gsp_phys_verb_pte_settle_ms,
 static int gsp_phys_verb_join_tsg = -1;
 module_param_named(gsp_phys_verb_join_tsg, gsp_phys_verb_join_tsg, int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_join_tsg,
-	"Put compute queues into the host channel group of the graphics queue when the guest does, so that the GPU needs no context switch between them (0 = off, 1 = on; default -1 = on for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS)");
+		 "Put compute queues into the host channel group of the graphics queue when the guest does, so that the GPU needs no context switch between them (0 = off, 1 = on; default -1 = on for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS)");
 
 static bool gsp_phys_verb_hw_nonstall = true;
 module_param_named(gsp_phys_verb_hw_nonstall, gsp_phys_verb_hw_nonstall,
 		   bool, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_hw_nonstall,
-	"Forward the GR non-stall interrupt of the card to Linux guests while a batch is still in flight (default 1; 0 = only a pulse every 5 ms)");
+		 "Forward the GR non-stall interrupt of the card to Linux guests while a batch is still in flight (default 1; 0 = only a pulse every 5 ms)");
 
 static bool gsp_phys_verb_pipeline = true;
 vgsp_dbg_param_named(gsp_phys_verb_pipeline, gsp_phys_verb_pipeline,
@@ -414,7 +414,8 @@ struct gsp_verbatim_win {
 	bool installed;
 	bool live;		/* currently has valid mirrored mapping(s) */
 	bool promote_pending;	/* deferred SYSMEM -> GDDR6 promote on next L1 sync */
-	u8 fast_shape;		/* 2 = 2M huge leaf, 3 = 64K leaf table, 4 = 4K leaf table, 5 = all sparse */
+	/* 2 = 2M huge leaf, 3 = 64K leaf table, 4 = 4K leaf table, 5 = all sparse */
+	u8 fast_shape;
 	u64 fast_big;		/* big PDE (shape 2/3) or small PDE (shape 4) */
 	u64 fast_pt64k[32];
 	u64 pte_hash;
@@ -5148,11 +5149,13 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							u64 host_fb_pa = 0;
 							u8 *gblk = READ_ONCE(vas->vgpu->gddr6_blk);
 							u32 gblk_cnt = READ_ONCE(vas->vgpu->gddr6_blk_count);
+							u64 min_off =
+								gsp_phys_gddr6_min_off(vas->vgpu);
 							u32 blk;
 
 							g_pa = verbatim_entry_addr_ex(e, true, is_v3);
 							blk = (u32)(g_pa >> GSP_GDDR6_BLK_SHIFT);
-							if (g_pa >= gsp_phys_gddr6_min_off(vas->vgpu) &&
+							if (g_pa >= min_off &&
 							    gblk && blk < gblk_cnt &&
 							    READ_ONCE(vas->vgpu->gddr6_slice_valid) &&
 							    READ_ONCE(gblk[blk]) == GDDR6_BLK_GDDR6 &&
