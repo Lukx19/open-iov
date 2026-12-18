@@ -1547,6 +1547,27 @@ struct svc_scrub {
 	u32	exec_next;	/* first ring slot whose copy has not run */
 	u32	exec_fails;	/* consecutive passes stuck at exec_next */
 	unsigned long exec_retry_at;	/* earliest retry of a stuck slot */
+	/*
+	 * A4000 WDDM: the method state of the channel, kept across pushes as
+	 * the hardware keeps it, and where a wait or a failure stopped the
+	 * push at exec_next (exec_dw = header index + 1, 0 = none). With
+	 * exec_skip_copy the launch there has copied, and only its release is
+	 * still to do.
+	 */
+	struct svc_scrub_mstate {
+		u32	src_mode, dst_mode, line_len;
+		u32	const_a, const_b, comps;
+		u64	off_in, off_out;
+		u32	host_sem_a, host_sem_b, host_sem_c;
+		u32	sem_addr_lo, sem_addr_hi, sem_payload_lo;
+		u32	ce_sem_a, ce_sem_b, ce_sem_payload;
+	} ms;
+	u32	exec_dw;
+	u32	exec_k;
+	u64	exec_pb_va;	/* the push exec_dw belongs to */
+	u32	exec_len;
+	bool	exec_skip_copy;
+	u32	exec_waits;	/* bounded wait log */
 };
 /*
  * One scrubber record per guest-channel buffer: every guest's PMA has its
@@ -4214,6 +4235,10 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 				s->authored_gen = 0;
 				s->exec_next = 0;
 				s->exec_fails = 0;
+				s->exec_dw = 0;
+				s->exec_skip_copy = false;
+				s->exec_waits = 0;
+				memset(&s->ms, 0, sizeof(s->ms));
 			}
 			if (ga10x) {
 				s->h_client = desc->h_client;
@@ -73572,9 +73597,14 @@ int gsp_sema_service_scrubbuf_add(u64 fin_pa, u64 hsem_pa)
  * walk success (newest VAS first) therefore picked a vidmem page and the
  * authored finish word never reached the guest. Returns true on a RAM hit.
  */
-static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu,
-				 const struct svc_scrub *s, u64 va,
-				 u64 *pa, int *ap, u32 *hvas)
+/*
+ * @allow_fb: also accept a video-memory translation. The A4000 WDDM driver
+ * keeps the push buffers of its kernel copy channels in video memory; only
+ * reads of the ring and pushes use it, the progress words stay RAM-only.
+ */
+static bool svc_scrub_resolve_va_ap(struct nv_vgpu_device *vgpu,
+				    const struct svc_scrub *s, u64 va,
+				    u64 *pa, int *ap, u32 *hvas, bool allow_fb)
 {
 	struct svc_vaspace local[SVC_LOCAL_VASPACES];
 	unsigned long flags;
@@ -73591,7 +73621,8 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu,
 
 		if (svc_gmmu_walk(vgpu, s->vas_pdb, s->vas_entries, va,
 				  s->vas_ap, &wpa, &wap, false) || !wpa ||
-		    svc_ap_of(wap) != SVC_APERTURE_SYS)
+		    (svc_ap_of(wap) != SVC_APERTURE_SYS &&
+		     !(allow_fb && svc_ap_of(wap) == SVC_APERTURE_FB)))
 			return false;
 		*pa = wpa;
 		*ap = wap;
@@ -73618,7 +73649,8 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu,
 				    SVC_APERTURE_SYS, &wpa, &wap, false))) ||
 		    !wpa)
 			continue;
-		if (svc_ap_of(wap) != SVC_APERTURE_SYS)
+		if (svc_ap_of(wap) != SVC_APERTURE_SYS &&
+		    !(allow_fb && svc_ap_of(wap) == SVC_APERTURE_FB))
 			continue;
 		if (pref_hvas && local[i].h_vaspace == pref_hvas) {
 			*pa = wpa;
@@ -73646,6 +73678,13 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu,
 		*hvas = best_h;
 	}
 	return found;
+}
+
+static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu,
+				 const struct svc_scrub *s, u64 va,
+				 u64 *pa, int *ap, u32 *hvas)
+{
+	return svc_scrub_resolve_va_ap(vgpu, s, va, pa, ap, hvas, false);
 }
 
 /*
@@ -73687,11 +73726,38 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu,
  */
 #define SVC_SCRUB_EXEC_MAX_PUSH	512u
 
+/* Diagnostic: the first other VA space of this guest that maps @va. */
+static u32 svc_scrub_other_vas(struct nv_vgpu_device *vgpu,
+			       const struct svc_scrub *s, u64 va)
+{
+	struct svc_vaspace local[SVC_LOCAL_VASPACES];
+	unsigned long flags;
+	int i, n = 0;
+
+	spin_lock_irqsave(&svc.vas_lock, flags);
+	for (i = 0; i < SVC_MAX_VASPACES && n < SVC_LOCAL_VASPACES; i++)
+		if (svc.vas[i].valid && svc_vgpu_match(svc.vas[i].vgpu, vgpu) &&
+		    svc.vas[i].pdb != s->vas_pdb)
+			local[n++] = svc.vas[i];
+	spin_unlock_irqrestore(&svc.vas_lock, flags);
+	for (i = 0; i < n; i++) {
+		u64 wpa = 0;
+		int wap = 0;
+
+		if (!svc_gmmu_walk(vgpu, local[i].pdb, local[i].entries, va,
+				   local[i].ap, &wpa, &wap, false) && wpa)
+			return local[i].h_vaspace;
+	}
+	return 0;
+}
+
 static int svc_scrub_read_va(struct nv_vgpu_device *vgpu,
 			     const struct svc_scrub *s, u64 va, void *buf,
 			     size_t len)
 {
 	u8 *p = buf;
+	bool fb = vgpu->is_wddm_guest && nv_vgpu_is_a4000(vgpu);
+	static u32 miss_log;
 
 	while (len) {
 		size_t n = min_t(size_t, len,
@@ -73700,17 +73766,101 @@ static int svc_scrub_read_va(struct nv_vgpu_device *vgpu,
 		int ap = SVC_APERTURE_SYS;
 		u32 hv = 0;
 
-		if (!svc_scrub_resolve_va(vgpu, s,
-					  va & ~(u64)(SEMA_PAGE_SIZE - 1), &pa, &ap, &hv) || !pa)
+		if (!svc_scrub_resolve_va_ap(vgpu, s,
+					     va & ~(u64)(SEMA_PAGE_SIZE - 1),
+					     &pa, &ap, &hv, fb) || !pa) {
+			if (miss_log < 16) {
+				u32 other = 0;
+
+				miss_log++;
+				if (fb && s->vas_pdb)
+					other = svc_scrub_other_vas(vgpu, s, va);
+				pr_info("sema-svc: scrub read miss client=0x%x va=0x%llx vas_pdb=0x%llx/%u fb=%d mapped_in=0x%x\n",
+					s->h_client, va, s->vas_pdb,
+					s->vas_ap, fb, other);
+			}
 			return -ENOENT;
-		if (svc_read_ap(vgpu, pa + (va & (SEMA_PAGE_SIZE - 1)),
-				svc_ap_of(ap), p, n))
+		}
+		pa += va & (SEMA_PAGE_SIZE - 1);
+		/* A GDDR6 block would leave the shadow stale: bring it back. */
+		if (svc_ap_of(ap) == SVC_APERTURE_FB)
+			gsp_phys_verbatim_fb_require_sysmem(vgpu, pa, n, false);
+		if (svc_read_ap(vgpu, pa, svc_ap_of(ap), p, n))
 			return -EIO;
 		va += n;
 		p += n;
 		len -= n;
 	}
 	return 0;
+}
+
+/*
+ * The A4000's WDDM driver also runs its own kernel copy channels through the
+ * CeUtils path. Their pushes order the copies with semaphores and signal the
+ * scheduler's fences with releases and non-stall interrupts.
+ */
+static bool svc_scrub_wddm(const struct nv_vgpu_device *vgpu)
+{
+	return vgpu->is_wddm_guest && nv_vgpu_is_a4000(vgpu);
+}
+
+static int svc_scrub_write32_va(struct nv_vgpu_device *vgpu,
+				const struct svc_scrub *s, u64 va, u32 val)
+{
+	u64 pa = 0;
+	int ap = SVC_APERTURE_SYS;
+	u32 hv = 0;
+
+	if ((va & 3u) ||
+	    !svc_scrub_resolve_va_ap(vgpu, s, va & ~(u64)(SEMA_PAGE_SIZE - 1),
+				     &pa, &ap, &hv, true) || !pa)
+		return -ENOENT;
+	return svc_write_ap(vgpu, pa + (va & (SEMA_PAGE_SIZE - 1)),
+			    svc_ap_of(ap), &val, sizeof(val)) ? -EIO : 0;
+}
+
+/*
+ * Acquires use the C56F SEM_EXECUTE opcodes of svc_wait_satisfied(): 0 EQ,
+ * 2 strict GEQ, 3 circular GEQ, 4 AND, 5 NOR. Reductions are not emulated.
+ */
+#define SVC_SCRUB_SEM_RELEASE	0x100u
+#define SVC_SCRUB_SEM_UNSUPP	0x101u
+
+/* Returns -EAGAIN while an acquire is not satisfied. */
+static int svc_scrub_sem(struct nv_vgpu_device *vgpu, struct svc_scrub *s,
+			 u64 va, u32 op, u32 payload)
+{
+	u32 cur = 0;
+	int ret;
+
+	if (op == SVC_SCRUB_SEM_UNSUPP) {
+		if (s->exec_waits < 16) {
+			s->exec_waits++;
+			pr_info("sema-svc: scrub h=0x%x va=0x%llx: semaphore reduction not supported\n",
+				s->h_object, va);
+		}
+		return -EOPNOTSUPP;
+	}
+	if (op == SVC_SCRUB_SEM_RELEASE) {
+		ret = svc_scrub_write32_va(vgpu, s, va, payload);
+		if (ret && s->exec_waits < 16) {
+			s->exec_waits++;
+			pr_info("sema-svc: scrub release h=0x%x va=0x%llx val=0x%x failed (%d)\n",
+				s->h_object, va, payload, ret);
+		}
+		return ret;
+	}
+	ret = svc_scrub_read_va(vgpu, s, va, &cur, sizeof(cur));
+	if (ret)
+		return ret;
+	if (svc_wait_satisfied(cur, (u8)op, payload))
+		return 0;
+	if (s->exec_waits < 16) {
+		s->exec_waits++;
+		pr_info("sema-svc: scrub wait h=0x%x slot %u va=0x%llx op=%u want=0x%x cur=0x%x\n",
+			s->h_object, s->exec_next, va, op, payload, cur);
+	}
+	return -EAGAIN;
 }
 
 /* 0 = not an aperture this emulation can copy (peer memory). */
@@ -73853,11 +74003,20 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 {
 	u32 buf[SVC_SCRUB_EXEC_MAX_PUSH / 4];
 	u32 n = len / 4, i = 0;
-	u32 src_mode = 0, dst_mode = 0, line_len = 0;
-	u32 const_a = 0, const_b = 0, comps = 0;
-	u64 off_in = 0, off_out = 0;
+	bool wddm = svc_scrub_wddm(vgpu);
+	struct svc_scrub_mstate local = {};
+	struct svc_scrub_mstate *ms = wddm ? &s->ms : &local;
+	bool resume = false, irq = false, skip_copy = false;
+	u32 k0 = 0;
 	int ret;
 
+	/* A saved position belongs to one push; any other starts afresh. */
+	if (s->exec_dw && (s->exec_pb_va != pb_va || s->exec_len != len)) {
+		s->exec_dw = 0;
+		s->exec_skip_copy = false;
+	}
+	s->exec_pb_va = pb_va;
+	s->exec_len = len;
 	if (!len)
 		return 0;
 	if (len > sizeof(buf))
@@ -73865,47 +74024,135 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 	ret = svc_scrub_read_va(vgpu, s, pb_va, buf, len);
 	if (ret)
 		return ret;
+	if (wddm && s->exec_dw && s->exec_dw <= n) {
+		/* Continue at the method that waited. */
+		i = s->exec_dw - 1;
+		k0 = s->exec_k;
+		resume = true;
+		skip_copy = s->exec_skip_copy;
+	}
+	s->exec_dw = 0;
+	s->exec_skip_copy = false;
 	while (i < n) {
+		u32 hi = i;
 		u32 hdr = buf[i++];
 		u32 op = hdr >> 29, cnt = (hdr >> 16) & 0x1fffu;
-		u32 m = (hdr & 0xfffu) << 2, k;
+		u32 m = (hdr & 0xfffu) << 2, k = 0;
 
 		if (op == 4)		/* IMMD: data in the header */
 			continue;
 		if (op != 1 && op != 3 && op != 5)
 			break;
-		for (k = 0; k < cnt && i < n; k++, i++) {
+		if (resume) {
+			resume = false;
+			k = min(k0, cnt);
+			i += k;
+			if (op == 1)
+				m += 4 * k;
+			else if (op == 5 && k)
+				m += 4;
+		}
+		for (; k < cnt && i < n; k++, i++) {
 			u32 v = buf[i];
+			int sem_op = -1;
+			u64 sem_va = 0;
+			u32 sem_pay = 0;
+
+			/* Host methods: the WDDM driver's ordering and fences. */
+			if (wddm && m < 0x100u) {
+				switch (m) {
+				case 0x10: ms->host_sem_a = v; break;
+				case 0x14: ms->host_sem_b = v; break;
+				case 0x18: ms->host_sem_c = v; break;
+				case 0x1c:	/* SEMAPHORED */
+					sem_va = ((u64)(ms->host_sem_a & 0x1ffffffu) << 32) |
+						 (ms->host_sem_b & ~3u);
+					sem_pay = ms->host_sem_c;
+					switch (v & 0x1fu) {
+					case 1: sem_op = 0; break;	/* ACQUIRE: == */
+					case 2: sem_op = SVC_SCRUB_SEM_RELEASE; break;
+					case 4: sem_op = 3; break;	/* ACQ_GEQ: circular */
+					case 8: sem_op = 4; break;	/* ACQ_AND */
+					case 0x10: sem_op = SVC_SCRUB_SEM_UNSUPP; break;
+					}
+					break;
+				case 0x20:	/* NON_STALL_INTERRUPT */
+					irq = true;
+					break;
+				case HOST_M_SEM_ADDR_LO: ms->sem_addr_lo = v; break;
+				case 0x60: ms->sem_addr_hi = v; break;
+				case 0x64: ms->sem_payload_lo = v; break;
+				case 0x6c:	/* SEM_EXECUTE */
+					sem_va = ((u64)(ms->sem_addr_hi & 0x1ffffffu) << 32) |
+						 (ms->sem_addr_lo & ~3u);
+					sem_pay = ms->sem_payload_lo;
+					switch (v & 0x7u) {
+					case 1: sem_op = SVC_SCRUB_SEM_RELEASE; break;
+					case 6: sem_op = SVC_SCRUB_SEM_UNSUPP; break;
+					case 7: break;
+					default: sem_op = v & 0x7u; break;	/* acquires */
+					}
+					break;
+				}
+			}
+			if (wddm) {
+				switch (m) {
+				case CE_M_SET_SEMAPHORE_A: ms->ce_sem_a = v; break;
+				case CE_M_SET_SEMAPHORE_B: ms->ce_sem_b = v; break;
+				case CE_M_SET_SEMAPHORE_PAY: ms->ce_sem_payload = v; break;
+				}
+			}
+			if (sem_op >= 0) {
+				ret = svc_scrub_sem(vgpu, s, sem_va, sem_op, sem_pay);
+				if (ret) {
+					/* Retry here, not the slot's earlier work. */
+					s->exec_dw = hi + 1;
+					s->exec_k = k;
+					goto out;
+				}
+			}
 
 			switch (m) {
-			case CE_M_SET_SRC_PHYS_MODE: src_mode = v; break;
-			case CE_M_SET_DST_PHYS_MODE: dst_mode = v; break;
+			case CE_M_SET_SRC_PHYS_MODE: ms->src_mode = v; break;
+			case CE_M_SET_DST_PHYS_MODE: ms->dst_mode = v; break;
 			case CE_M_OFFSET_IN_UPPER:
-				off_in = (off_in & 0xffffffffULL) | ((u64)v << 32);
+				ms->off_in = (ms->off_in & 0xffffffffULL) | ((u64)v << 32);
 				break;
 			case CE_M_OFFSET_IN_LOWER:
-				off_in = (off_in & ~0xffffffffULL) | v;
+				ms->off_in = (ms->off_in & ~0xffffffffULL) | v;
 				break;
 			case CE_M_OFFSET_OUT_UPPER:
-				off_out = (off_out & 0xffffffffULL) | ((u64)v << 32);
+				ms->off_out = (ms->off_out & 0xffffffffULL) | ((u64)v << 32);
 				break;
 			case CE_M_OFFSET_OUT_LOWER:
-				off_out = (off_out & ~0xffffffffULL) | v;
+				ms->off_out = (ms->off_out & ~0xffffffffULL) | v;
 				break;
-			case CE_M_LINE_LENGTH_IN: line_len = v; break;
-			case CE_M_SET_REMAP_CONST_A: const_a = v; break;
-			case CE_M_SET_REMAP_CONST_B: const_b = v; break;
-			case CE_M_SET_REMAP_COMPONENTS: comps = v; break;
+			case CE_M_LINE_LENGTH_IN: ms->line_len = v; break;
+			case CE_M_SET_REMAP_CONST_A: ms->const_a = v; break;
+			case CE_M_SET_REMAP_CONST_B: ms->const_b = v; break;
+			case CE_M_SET_REMAP_COMPONENTS: ms->comps = v; break;
 			case CE_M_LAUNCH_DMA:
-				if ((v & 3u) && line_len &&
+				/* Refuse a reduction before any of the launch runs. */
+				if (wddm && DMA_SEMAPHORE_TYPE(v) &&
+				    DMA_SEM_REDUCTION_EN(v)) {
+					ret = svc_scrub_sem(vgpu, s, 0,
+						SVC_SCRUB_SEM_UNSUPP, 0);
+					s->exec_dw = hi + 1;
+					s->exec_k = k;
+					goto out;
+				}
+				/* Its copy ran already; only the release failed. */
+				if (skip_copy) {
+					skip_copy = false;
+				} else if ((v & 3u) && ms->line_len &&
 				    (!DMA_DST_TYPE_PHYSICAL(v) ||
 				     (!DMA_REMAP_ENABLE(v) &&
 				      !DMA_SRC_TYPE_PHYSICAL(v)))) {
 					struct svc_scrub_opnd src = {
-						off_in, svc_scrub_ce_ap(src_mode),
+						ms->off_in, svc_scrub_ce_ap(ms->src_mode),
 						DMA_SRC_TYPE_PHYSICAL(v) };
 					struct svc_scrub_opnd dst = {
-						off_out, svc_scrub_ce_ap(dst_mode),
+						ms->off_out, svc_scrub_ce_ap(ms->dst_mode),
 						DMA_DST_TYPE_PHYSICAL(v) };
 					int rc;
 
@@ -73914,40 +74161,93 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 						rc = -EOPNOTSUPP;
 					else if (DMA_REMAP_ENABLE(v))
 						rc = svc_scrub_virt_fill(vgpu, s,
-							&dst, comps, const_a,
-							const_b, line_len);
+							&dst, ms->comps, ms->const_a,
+							ms->const_b, ms->line_len);
 					else
 						rc = svc_scrub_virt_copy(vgpu, s,
-							&dst, &src, line_len);
+							&dst, &src, ms->line_len);
 					if (s->log_budget < 64) {
 						s->log_budget++;
 						pr_info("sema-svc: scrub CE %s launch=0x%x src=0x%llx dst=0x%llx count=%u rc=%d\n",
 							DMA_REMAP_ENABLE(v) ?
 							"virtual memset" :
 							"virtual copy", v,
-							off_in, off_out,
-							line_len, rc);
+							ms->off_in, ms->off_out,
+							ms->line_len, rc);
 					}
-					if (rc)
-						return rc;
-				} else if (!DMA_REMAP_ENABLE(v) && !(v & BIT(23)) &&
+					if (rc) {
+						/* Retry the copy, not earlier work. */
+						ret = rc;
+						if (wddm) {
+							s->exec_dw = hi + 1;
+							s->exec_k = k;
+						}
+						goto out;
+					}
+				} else if ((v & 3u) &&
+				    !DMA_REMAP_ENABLE(v) && !(v & BIT(23)) &&
 				    !(v & BIT(9)) &&
 				    DMA_SRC_TYPE_PHYSICAL(v) &&
-				    DMA_DST_TYPE_PHYSICAL(v) && line_len &&
-				    line_len <= SZ_16M) {
-					int rc = svc_scrub_ce_copy(vgpu, off_out,
-						svc_scrub_ce_ap(dst_mode), off_in,
-						svc_scrub_ce_ap(src_mode), line_len);
+				    DMA_DST_TYPE_PHYSICAL(v) && ms->line_len &&
+				    ms->line_len <= SZ_16M) {
+					int rc = svc_scrub_ce_copy(vgpu, ms->off_out,
+						svc_scrub_ce_ap(ms->dst_mode), ms->off_in,
+						svc_scrub_ce_ap(ms->src_mode), ms->line_len);
 
 					if (s->log_budget < 64) {
 						s->log_budget++;
 						pr_info("sema-svc: scrub CE copy src=0x%llx/%u dst=0x%llx/%u len=%u rc=%d\n",
-							off_in, src_mode & 3u, off_out,
-							dst_mode & 3u, line_len, rc);
+							ms->off_in, ms->src_mode & 3u, ms->off_out,
+							ms->dst_mode & 3u, ms->line_len, rc);
 					}
-					if (rc)
-						return rc;
+					if (rc) {
+						/* Retry the copy, not earlier work. */
+						ret = rc;
+						if (wddm) {
+							s->exec_dw = hi + 1;
+							s->exec_k = k;
+						}
+						goto out;
+					}
 				}
+				if (wddm && (DMA_SEMAPHORE_TYPE(v) == SEM_RELEASE_ONE_WORD ||
+					     DMA_SEMAPHORE_TYPE(v) == SEM_RELEASE_FOUR_WORD)) {
+					u64 sva = ((u64)(ms->ce_sem_a & 0x1ffffffu) << 32) |
+						  (ms->ce_sem_b & ~3u);
+
+					ret = 0;
+					/*
+					 * Four words: payload, 0, then the 64-bit
+					 * timestamp. The payload goes last, so a
+					 * reader of it sees the rest.
+					 */
+					if (DMA_SEMAPHORE_TYPE(v) ==
+					    SEM_RELEASE_FOUR_WORD) {
+						u64 ts = ktime_get_real_ns();
+
+						if ((sva & 0xfu) ||
+						    svc_scrub_write32_va(vgpu, s,
+							sva + 4, 0) ||
+						    svc_scrub_write32_va(vgpu, s,
+							sva + 8, (u32)ts) ||
+						    svc_scrub_write32_va(vgpu, s,
+							sva + 12, (u32)(ts >> 32)))
+							ret = -ENOENT;
+					}
+					if (!ret)
+						ret = svc_scrub_sem(vgpu, s, sva,
+							SVC_SCRUB_SEM_RELEASE,
+							ms->ce_sem_payload);
+					if (ret) {
+						/* Retry the release alone. */
+						s->exec_dw = hi + 1;
+						s->exec_k = k;
+						s->exec_skip_copy = true;
+						goto out;
+					}
+				}
+				if (wddm && ((v >> 5) & 3u))
+					irq = true;
 				break;
 			}
 			/* INC: every word; ONE_INC: only after the first. */
@@ -73955,7 +74255,11 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 				m += 4;
 		}
 	}
-	return 0;
+	ret = 0;
+out:
+	if (irq)
+		svc_wddm_release_irq(vgpu, s->h_object);
+	return ret;
 }
 
 /*
@@ -73988,6 +74292,8 @@ static u32 svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
 					((u64)(e[1] & 0xffu) << 32) |
 					(e[0] & 0xfffffffcu),
 					((e[1] >> 10) & 0x1fffffu) << 2);
+		if (ret == -EAGAIN)	/* a semaphore wait: same slot next pass */
+			break;
 		if (ret) {
 			s->exec_retry_at = jiffies +
 				msecs_to_jiffies(SVC_SCRUB_EXEC_RETRY_MS);
