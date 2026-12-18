@@ -4745,7 +4745,7 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 			    ctx->vgpu->is_wddm_guest ||
 			    vgsp_is_host_client(ctx->vgpu) ||
 			    /* RM-generated handle: UVM's internal channel VAS. */
-			    (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
+			    (vgsp_exact_channels(ctx->vgpu) &&
 			     (h_object & 0xfff00000u) == 0xcaf00000u)) &&
 			   rm->pt.levels[0].page_shift == 47 &&
 			   rm->pt.levels[0].phys != 0) {
@@ -4755,7 +4755,7 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 			 * (0xff000870 / 0xff000850 / any subsequent WDDM
 			 * client VAS): register the L0 page directory directly
 			 * so svc_scrub_pass and GPFIFO/pushbuffer VA walks
-			 * resolve immediately. A UVM channel on the A4000 needs
+			 * resolve immediately. A UVM channel of an exact guest needs
 			 * that too: if the content scan misses its ring, the
 			 * guest spins in UVM_REGISTER_GPU.
 			 */
@@ -8571,8 +8571,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 				if (st == 0x57u &&
 				    (req.cmd == 0x20801211u ||
 				     req.cmd == 0x20801111u) &&
-				    nv_vgpu_is_a4000(ctx->vgpu) &&
-				    ctx->vgpu->is_wddm_guest) {
+				    vgsp_wddm_ce(ctx->vgpu)) {
 					if (vgsp_rm_log_all)
 						nv_vgpu_info(ctx->vgpu,
 							     "vgsp-gb10b-rm: WDDM cmd=0x%08x params=%*phN",
@@ -11695,7 +11694,8 @@ static u32 gsp_rm_encode_sci_nvkv(struct gsp_emu_context *ctx,
 	 * do this take the entries above; they get the copy engines from the
 	 * device info table, so the two extra bits do not add any.
 	 */
-	if (nv_vgpu_is_a4000_linux(ctx->vgpu))
+	if (vgsp_has_cap(ctx->vgpu, VGSP_CAP_HW_VIDEO) &&
+	    !ctx->vgpu->is_wddm_guest)
 		eng_masks[2] |= BIT_ULL(10) | BIT_ULL(18);
 	nvkv_put_array64(&e, 0, 0x1100u, eng_masks, ARRAY_SIZE(eng_masks));
 
