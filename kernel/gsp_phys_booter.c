@@ -69180,6 +69180,9 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 
 	if (gddr6_pool.mig_ready)
 		return 0;
+	/* An earlier migration channel was never freed. */
+	if (gddr6_pool.mig_ce.stuck)
+		return -EIO;
 
 	ret = gsp_phys_hw_vas_create(GSP_PHYS_GDDR6_MIG_VAS_SLOT,
 				     &gddr6_pool.mig_vas);
@@ -69250,9 +69253,14 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 	cfg.user_auth = true;
 
 	ret = gsp_phys_hw_ce_lane_build(&cfg, &gddr6_pool.mig_ce);
-	if (ret) {
+	if (ret && !gddr6_pool.mig_ce.stuck) {
 		cfg.ce_engine_type = GSP_PHYS_RMCALL_ENGINE_COPY0;
 		ret = gsp_phys_hw_ce_lane_build(&cfg, &gddr6_pool.mig_ce);
+	}
+	if (ret && gddr6_pool.mig_ce.stuck) {
+		/* RM may still run the channel: keep what it can reach. */
+		pr_err("vgsp-gddr6: migration channel was not freed, its VAS and buffers are kept\n");
+		return ret;
 	}
 	if (ret)
 		goto err_fbpt;
@@ -69671,8 +69679,13 @@ void gsp_phys_gddr6_pool_teardown(void)
 	WRITE_ONCE(gddr6_pool.failed, false);
 	memset(gddr6_pool.slices, 0, sizeof(gddr6_pool.slices));
 
-	if (gddr6_pool.mig_ready) {
-		gsp_phys_hw_ce_lane_destroy(&gddr6_pool.mig_ce);
+	if (gddr6_pool.mig_ready &&
+	    gsp_phys_hw_ce_lane_destroy(&gddr6_pool.mig_ce)) {
+		/* RM may still run the channel: keep what it can reach. */
+		pr_err("vgsp-gddr6: migration channel was not freed, its VAS and buffers are kept\n");
+		gddr6_pool.mig_ready = false;
+		gddr6_pool.mig_ce.stuck = true;
+	} else if (gddr6_pool.mig_ready) {
 		gsp_phys_hw_vas_destroy(&gddr6_pool.mig_vas);
 		gsp_phys_hw_pt_free(&gddr6_pool.mig_fb_pt);
 		gsp_phys_hw_pt_free(&gddr6_pool.mig_sys_pt);
