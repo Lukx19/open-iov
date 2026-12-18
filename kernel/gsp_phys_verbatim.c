@@ -72,7 +72,7 @@ MODULE_PARM_DESC(gsp_phys_verbatim_gl,
 static bool gsp_phys_verbatim_video;
 module_param_named(gsp_phys_verbatim_video, gsp_phys_verbatim_video, bool, 0444);
 MODULE_PARM_DESC(gsp_phys_verbatim_video,
-	"Experimental RTX A4000 NVENC0 and NVDEC0 user channels (Linux and Windows guests); needs gsp_phys_verbatim_gl and gsp_phys_verbatim_ce (default off)");
+	"Experimental NVENC0 and NVDEC0 user channels on boards with VGSP_CAP_HW_VIDEO (Linux and Windows guests); needs gsp_phys_verbatim_gl and gsp_phys_verbatim_ce (default off)");
 
 uint gsp_phys_verbatim_ce = 1u;
 module_param_named(gsp_phys_verbatim_ce, gsp_phys_verbatim_ce, uint, 0644);
@@ -1336,7 +1336,7 @@ static bool verbatim_fb_vas_maps_gddr6_locked(struct gsp_verbatim_vas *vas,
 }
 
 /*
- * RTX A4000: wait up to @us for the batches that can reach the GDDR6 blocks
+ * Exact channels: wait up to @us for the batches that can reach the GDDR6 blocks
  * [b0..b1], not for every lane. Returns false if they are still running.
  * Caller holds verbatim_lock and no mirror_lock.
  */
@@ -1410,7 +1410,7 @@ static void verbatim_fb_ensure_sysmem_locked(
 				}
 			}
 		}
-		if (need_quiesce && !nv_vgpu_is_a4000_linux(vgpu))
+		if (need_quiesce && !vgsp_exact_channels(vgpu))
 			verbatim_fb_quiesce_gpu_locked(vgpu);
 		else if (need_quiesce &&
 			 !verbatim_fb_quiesce_range_locked(vgpu, b0, b1,
@@ -1504,7 +1504,7 @@ static bool verbatim_fb_vas_maps_locked(struct gsp_verbatim_vas *vas,
 }
 
 /*
- * RTX A4000: wait for the batches that may use the blocks of @eff_pte. A batch can
+ * Exact channels: wait for the batches that may use the blocks of @eff_pte. A batch can
  * reach them only through a mapping in its own VAS, so the other lanes do not
  * matter. One may be parked on a semaphore that another lane releases, and
  * that lane needs verbatim_lock to be submitted: do not wait long. Returns
@@ -1657,7 +1657,7 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 		}
 		if (!need_promote)
 			return false;
-		if (nv_vgpu_is_a4000_linux(vgpu)) {
+		if (vgsp_exact_channels(vgpu)) {
 			if (ktime_get_ns() < vas->promote_retry_ns)
 				return true;
 			if (!verbatim_fb_quiesce_users_locked(vas, eff_pte)) {
@@ -1839,7 +1839,7 @@ bool gsp_phys_verbatim_fb_needs_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 }
 
 /*
- * RTX A4000: let the batches that use the GDDR6 blocks of [fb_off, fb_off+len)
+ * Exact channels: let the batches that use the GDDR6 blocks of [fb_off, fb_off+len)
  * finish before a demotion. One may be parked on a semaphore that another lane
  * releases, and that lane needs verbatim_lock: drop it between the attempts.
  */
@@ -1869,7 +1869,7 @@ void gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
 	if (!gsp_phys_verbatim_fb_needs_sysmem_epoch(vgpu, fb_off, len,
 						     pin_bar1, bar1_epoch))
 		return;
-	if (nv_vgpu_is_a4000_linux(vgpu))
+	if (vgsp_exact_channels(vgpu))
 		verbatim_fb_wait_unused(vgpu, fb_off, len);
 	mutex_lock(&verbatim_lock);
 	verbatim_fb_ensure_sysmem_locked(vgpu, fb_off, len,
@@ -1941,7 +1941,7 @@ void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
 #endif
 
 /*
- * RTX A4000: a USERD lives in system memory. Move its whole block there before
+ * Exact channels: a USERD lives in system memory. Move its whole block there before
  * the RM clears it: a later move would bring back old data for every USERD in
  * the block, also for those of channels that have not started yet.
  */
@@ -1949,7 +1949,7 @@ void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
 				 u32 userd_as)
 {
 	if (!vgpu || !userd_pa || userd_as != GSP_VERBATIM_AP_FB ||
-	    !nv_vgpu_is_a4000_linux(vgpu) || !gsp_phys_gddr6_enabled())
+	    !vgsp_exact_channels(vgpu) || !gsp_phys_gddr6_enabled())
 		return;
 	if (gsp_phys_verbatim_fb_needs_sysmem(vgpu, userd_pa,
 					      GSP_VERBATIM_USERD_SIZE, false))
@@ -1992,10 +1992,10 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 			return false;
 	}
 
-	if (nv_vgpu_is_a4000_linux(vgpu))
+	if (vgsp_exact_channels(vgpu))
 		verbatim_fb_wait_unused(vgpu, fb_off, len);
 	mutex_lock(&verbatim_lock);
-	if (nv_vgpu_is_a4000_linux(vgpu) &&
+	if (vgsp_exact_channels(vgpu) &&
 	    !verbatim_fb_quiesce_range_locked(vgpu, b0, b1, 0)) {
 		mutex_unlock(&verbatim_lock);
 		return false;
@@ -2008,7 +2008,7 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 		if (blk[b] != GDDR6_BLK_GDDR6)
 			goto out_unlock;
 	}
-	if (!nv_vgpu_is_a4000_linux(vgpu))
+	if (!vgsp_exact_channels(vgpu))
 		verbatim_fb_quiesce_gpu_locked(vgpu);
 	if (!gsp_phys_gddr6_zero_fb(vgpu->gddr6_slice_off,
 				    vgpu->gddr6_slice_bytes, fb_off,
@@ -4190,14 +4190,14 @@ static inline void verbatim_lane_set_inflight(struct gsp_verbatim_lane *lane,
 }
 
 /*
- * RTX A4000: the next part of a burst goes to the hardware. Until the tail, it
+ * Exact channels: the next part of a burst goes to the hardware. Until the tail, it
  * has no semaphore of its own. Count the lane as in flight from the check of
  * the mappings on, so that an unmap cannot come between the check and the
  * doorbell. verbatim_lane_set_inflight() ends it.
  */
 static void verbatim_lane_set_partial(struct gsp_verbatim_lane *lane)
 {
-	if (!nv_vgpu_is_a4000_linux(lane->vgpu) || lane->burst_partial)
+	if (!vgsp_exact_channels(lane->vgpu) || lane->burst_partial)
 		return;
 	if (!lane->inflight && lane->vas)
 		atomic_inc(&lane->vas->inflight_lanes);
@@ -5999,7 +5999,7 @@ static int verbatim_lane_userd_write32(struct gsp_verbatim_lane *lane,
 }
 
 /*
- * RTX A4000: true if the guest has cleared or reused the USERD. GP_GET is
+ * Exact channels: true if the guest has cleared or reused the USERD. GP_GET is
  * written only by this lane, so another value there is not ours. GP_PUT says
  * nothing: the guest follows its own semaphores and can fill the ring again
  * before GP_GET is written.
@@ -6018,13 +6018,13 @@ static bool verbatim_lane_userd_lost_locked(struct gsp_verbatim_lane *lane)
 }
 
 /*
- * Tell the guest that the entries up to @get are done. On the RTX A4000, do
+ * Tell the guest that the entries up to @get are done. With exact channels, do
  * not write to a USERD that is no longer ours.
  */
 static void verbatim_lane_publish_get_locked(struct gsp_verbatim_lane *lane,
 					     u32 get)
 {
-	if (nv_vgpu_is_a4000_linux(lane->vgpu) &&
+	if (vgsp_exact_channels(lane->vgpu) &&
 	    verbatim_lane_userd_lost_locked(lane))
 		return;
 	if (!verbatim_lane_userd_write32(lane, lane->guest_userd_pa,
@@ -6042,7 +6042,7 @@ static void verbatim_lane_publish_get_locked(struct gsp_verbatim_lane *lane,
 static bool verbatim_lane_userd_recycled_locked(struct gsp_verbatim_lane *lane,
 						u32 guest_put)
 {
-	if (!nv_vgpu_is_a4000_linux(lane->vgpu) || !lane->batches_submitted ||
+	if (!vgsp_exact_channels(lane->vgpu) || !lane->batches_submitted ||
 	    !lane->guest_userd_latched || lane->inflight || lane->burst_active)
 		return false;
 	/* A failed write is retried here. */
@@ -6465,12 +6465,13 @@ static bool verbatim_vas_has_gr_lane_locked(struct nv_vgpu_device *vgpu,
 static bool verbatim_guest_wants_nonstall(const struct nv_vgpu_device *vgpu)
 {
 	return vgpu->is_gb10b || vgpu->is_wddm_guest ||
-	       nv_vgpu_is_a4000_linux(vgpu);
+	       vgsp_exact_channels(vgpu);
 }
 
 static bool verbatim_video_allowed(const struct nv_vgpu_device *vgpu)
 {
-	return gsp_phys_verbatim_video && nv_vgpu_is_a4000(vgpu);
+	return gsp_phys_verbatim_video &&
+	       vgsp_has_cap(vgpu, VGSP_CAP_HW_VIDEO);
 }
 
 /* The allocation parameters are optional. Only instance 0 exists here. */
@@ -6690,23 +6691,25 @@ static bool verbatim_promote_gr_cand_locked(struct gsp_verbatim_cand *cand,
 	return true;
 }
 
-void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
+/*
+ * The lane admission gate: true when the channel may become a GR0 or async
+ * (copy / video) candidate.
+ */
+static bool verbatim_cand_kind(const struct sema_channel_desc *desc,
+			       uint mode, uint ce_mode, bool *is_gr, bool *is_ce)
 {
-	uint mode = READ_ONCE(gsp_phys_verbatim_gl);
-	uint ce_mode = READ_ONCE(gsp_phys_verbatim_ce);
 	uint pid_filter = READ_ONCE(gsp_phys_verbatim_pid);
-	struct gsp_verbatim_cand *c = NULL;
-	bool is_gr_cand, is_ce_cand, direct_promoted = false;
-	u32 i;
 
+	*is_gr = false;
+	*is_ce = false;
 	if (!mode || !desc || !desc->vgpu || !desc->h_object)
-		return;
+		return false;
 
 	/* Deterministic M0/M1 GR0 & user async-CE candidate gate. */
 	if (!verbatim_is_ch_class(desc->ch_class))
-		return;
+		return false;
 	if (!desc->gpfifo_va || desc->gpfifo_entries < 4u)
-		return;
+		return false;
 	/*
 	 * On Linux, exclude kernel-privileged RM channels (internal_flags==2).
 	 * On Windows WDDM, nvlddmkm.sys allocates all DWM/D3D11/DXGI/OpenGL/
@@ -6714,11 +6717,11 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	 * lazy_on_kick=true so idle WDDM channels consume zero HW slots).
 	 */
 	if (!desc->vgpu->is_wddm_guest && (desc->internal_flags & 0x3u) == 2u)
-		return;
+		return false;
 	if (desc->internal_flags & 0x80u) /* exclude UVM_OWNED */
-		return;
+		return false;
 	if (pid_filter && desc->process_id != pid_filter)
-		return;
+		return false;
 	/*
 	 * CUDA user compute channel pool lives in [0x200000000, 0x300000000)
 	 * with UVM_OWNED=0. When gsp_phys_verbatim_cuda == 0, leave both GR0
@@ -6729,9 +6732,9 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	if (!READ_ONCE(gsp_phys_verbatim_cuda) &&
 	    desc->gpfifo_va >= GSP_VERBATIM_CUDA_POOL_VA_LO &&
 	    desc->gpfifo_va < GSP_VERBATIM_CUDA_POOL_VA_HI)
-		return;
+		return false;
 
-	is_gr_cand = (desc->raw_engine_type == 1u) &&
+	*is_gr = (desc->raw_engine_type == 1u) &&
 		     (mode != 1u || (desc->h_tsg && desc->h_ctxshare));
 	/*
 	 * Windows WDDM VidMm paging CE channels (KMD VAS 0xff000870) emit
@@ -6744,7 +6747,7 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	 * eng=10 COPY1 initial-data block-linear/3D texture upload queue and
 	 * eng=12 COPY3 async-CE queue) onto real physical CE lanes.
 	 */
-	is_ce_cand = (ce_mode != 0u) &&
+	*is_ce = (ce_mode != 0u) &&
 		     desc->h_vaspace != 0u &&
 		     ((!desc->vgpu->is_wddm_guest &&
 		       desc->raw_engine_type >= 9u &&
@@ -6762,15 +6765,26 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	if (ce_mode && desc->h_vaspace && verbatim_video_allowed(desc->vgpu) &&
 	    desc->ch_class == GSP_VERBATIM_CLASS_CH_AMPERE &&
 	    gsp_phys_hw_video_child(desc->raw_engine_type))
-		is_ce_cand = true;
-	if (!is_gr_cand && !is_ce_cand)
-		return;
+		*is_ce = true;
+	return *is_gr || *is_ce;
+}
+
+bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
+{
+	uint mode = READ_ONCE(gsp_phys_verbatim_gl);
+	uint ce_mode = READ_ONCE(gsp_phys_verbatim_ce);
+	struct gsp_verbatim_cand *c = NULL;
+	bool is_gr_cand, is_ce_cand, direct_promoted = false;
+	u32 i;
+
+	if (!verbatim_cand_kind(desc, mode, ce_mode, &is_gr_cand, &is_ce_cand))
+		return false;
 
 	mutex_lock(&verbatim_lock);
 	if (verbatim_lane_find_locked(desc->vgpu, desc->h_client,
 				      desc->h_object)) {
 		mutex_unlock(&verbatim_lock);
-		return;
+		return true;
 	}
 	c = verbatim_cand_find_locked(desc->vgpu, desc->h_client,
 				      desc->h_object);
@@ -6872,6 +6886,10 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 			desc->process_id, desc->internal_flags,
 			desc->gpfifo_va, desc->gpfifo_entries,
 			desc->userd_pa, desc->userd_as);
+	if (!c)
+		pr_warn_ratelimited("vgsp-verbatim: no free candidate slot for hChan=0x%x; the software service keeps it\n",
+				    desc->h_object);
+	return c != NULL;
 }
 
 static u32 verbatim_child_bit(u32 class_id)
@@ -9733,7 +9751,7 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			upgraded = lane->ring_frontier_active;
 			lane->guest_userd_pa = lane->guest_userd_wire_pa;
 			lane->guest_userd_as = lane->guest_userd_wire_as;
-			restore = nv_vgpu_is_a4000_linux(vgpu) &&
+			restore = vgsp_exact_channels(vgpu) &&
 				  lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
 				  gsp_phys_verbatim_fb_needs_sysmem(
 					vgpu, lane->guest_userd_pa,
@@ -9742,7 +9760,7 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			    gsp_phys_gddr6_enabled())
 				verbatim_fb_ensure_sysmem_locked(
 					vgpu, lane->guest_userd_pa,
-					nv_vgpu_is_a4000_linux(vgpu) ?
+					vgsp_exact_channels(vgpu) ?
 					GSP_VERBATIM_USERD_SIZE : PAGE_SIZE,
 					GDDR6_BLK_PT_PIN, 0, NULL);
 			/*
@@ -9809,10 +9827,10 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 		}
 	}
 	/*
-	 * The RTX A4000 always declares its USERD: with many clients the scan
+	 * A Linux guest always declares its USERD: with many clients the scan
 	 * found another client's USERD and this channel never ran again.
 	 */
-	if (nv_vgpu_is_a4000_linux(vgpu)) {
+	if (vgsp_exact_channels(vgpu)) {
 		if (!lane->guest_userd_wire_pa && !lane->userd_scan_tries)
 			pr_warn("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x has no USERD, not started\n",
 				lane->slot, lane->h_client, lane->h_channel);
@@ -10425,7 +10443,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			   !(vgpu->is_wddm_guest &&
 			     lane->guest_userd_as == GSP_VERBATIM_AP_SYS) &&
 			   !((nv_vgpu_bar1_mmu_active(vgpu) ||
-			      nv_vgpu_is_a4000_linux(vgpu)) &&
+			      vgsp_exact_channels(vgpu)) &&
 			     lane->guest_userd_pa == lane->guest_userd_wire_pa) &&
 			   guest_put == lane->guest_get &&
 			   !lane->userd_put_advanced &&
@@ -10486,7 +10504,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			}
 		}
 	} else if (verbatim_lane_is_mode2_dev_gr(lane) &&
-		   !nv_vgpu_is_a4000_linux(vgpu)) {
+		   !vgsp_exact_channels(vgpu)) {
 		/*
 		 * Fix B: zero-stall ring-frontier fallback for mode=2
 		 * Device-parented GR0 channels while real USERD has not
@@ -11047,7 +11065,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				 * the GPU would.
 				 */
 				lane->vas->unmap_force =
-					nv_vgpu_is_a4000_linux(vgpu) &&
+					vgsp_exact_channels(vgpu) &&
 					lane->vas->unmap_hold_ns &&
 					ktime_get_ns() - lane->vas->unmap_hold_ns >
 					GSP_VERBATIM_UNMAP_HOLD_MS * 1000000ULL;
