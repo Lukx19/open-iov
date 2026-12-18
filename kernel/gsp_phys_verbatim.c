@@ -5477,8 +5477,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 		if (ret && vas->hw_vas.active)
 			irc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
-		/* Any A4000 guest: never unpin pages the GPU may still cache. */
-		if (irc && nv_vgpu_is_a4000(vas->vgpu))
+		/* Never unpin pages the GPU may still cache. */
+		if (irc)
 			pr_err("vgsp-verbatim: TLB invalidate failed (%d), %u unmapped pages are kept\n",
 			       irc, unpins.n);
 		else
@@ -10197,6 +10197,12 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 				     lane->raw_engine_type,
 		       lane->h_client, lane->h_channel, ret);
 		mutex_lock(&vas->mirror_lock);
+		if (lane->hw.stuck) {
+			/* RM may still run it: keep both slots taken. */
+			vas->hw_stuck = true;
+			lane->va_slot = GSP_VERBATIM_HW_SLOT_NONE;
+			lane->hw_slot = GSP_VERBATIM_HW_SLOT_NONE;
+		}
 		if (lane->va_slot != GSP_VERBATIM_HW_SLOT_NONE) {
 			if (lane->is_ce && lane->va_slot < GSP_VERBATIM_CE_VA_SLOTS)
 				clear_bit(lane->va_slot, vas->ce_va_slots);

@@ -1273,7 +1273,7 @@ static void nv_vgpu_bar1_vma_close(struct vm_area_struct *vma)
 vm_fault_t nv_vgpu_fault_done(struct nv_vgpu_device *vgpu,
 			      struct vm_fault *vmf, vm_fault_t ret)
 {
-	if (ret != VM_FAULT_NOPAGE || !nv_vgpu_is_a4000_linux(vgpu))
+	if (ret != VM_FAULT_NOPAGE)
 		return ret;
 	if (!fault_flag_allow_retry_first(vmf->flags) ||
 	    (vmf->flags & (FAULT_FLAG_RETRY_NOWAIT | FAULT_FLAG_VMA_LOCK)))
