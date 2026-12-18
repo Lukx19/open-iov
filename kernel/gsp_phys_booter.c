@@ -4864,12 +4864,12 @@ static int gsp_phys_seq_execute_req(struct gsp_phys_boot *boot,
 			 */
 			if (boot_stage.arch == VGSP_ARCH_GA102)
 				ret = gsp_phys_ga10x_reset_falcon(bar0,
-						GSP_PHYS_GSP_BASE,
+								  GSP_PHYS_GSP_BASE,
 						GSP_PHYS_GA102_GSP_RISCV_BASE,
 						readl(bar0 + 0x0u /* NV_PMC_BOOT_0 */));
 			else
 				ret = gsp_phys_falcon_reset(bar0,
-						GSP_PHYS_GSP_BASE);
+							    GSP_PHYS_GSP_BASE);
 			if (ret) {
 				pr_err("vgsp-boot: sequencer CORE_RESET failed (%d)\n",
 				       ret);
@@ -4952,7 +4952,7 @@ static int gsp_phys_seq_run_buffer(struct gsp_phys_boot *boot,
 		 * candidate must parse in range on its own.
 		 */
 		if (elem_count == 1 && (ref_buffer_size == 0 ||
-		    ref_buffer_size > GSP_PHYS_SEQ_MAX_BUFFER_DWORDS)) {
+					ref_buffer_size > GSP_PHYS_SEQ_MAX_BUFFER_DWORDS)) {
 			/*
 			 * Legacy fallback: payload at element+68, length
 			 * payload-only.
@@ -12031,6 +12031,7 @@ static inline u32 gsp_phys_rmcall_ladder_class_##name(void)		\
 	return boot_stage.arch == VGSP_ARCH_GA102 ?			\
 	       gsp_phys_rmcall_class_##name() : (turing);		\
 }
+
 GSP_PHYS_RMCALL_LADDER_CLASS(channel, GSP_PHYS_RMCALL_CLASS_CHANNEL)
 GSP_PHYS_RMCALL_LADDER_CLASS(ce, GSP_PHYS_RMCALL_CLASS_CE)
 GSP_PHYS_RMCALL_LADDER_CLASS(gr_3d, GSP_PHYS_RMCALL_CLASS_GR_3D)
@@ -65025,9 +65026,10 @@ static int ga10x_program_sysmem_flush(struct pci_dev *pdev, void __iomem *bar0)
 	 * Keep the page through falcon shutdown, even on a failed boot.
 	 */
 	if (!boot_stage.ga102_flush_va) {
-		boot_stage.ga102_flush_va = dma_alloc_coherent(&pdev->dev,
-				GSP_PHYS_PAGE_SIZE, &boot_stage.ga102_flush_dma,
-				GFP_KERNEL);
+		boot_stage.ga102_flush_va =
+			dma_alloc_coherent(&pdev->dev, GSP_PHYS_PAGE_SIZE,
+					   &boot_stage.ga102_flush_dma,
+					   GFP_KERNEL);
 		if (!boot_stage.ga102_flush_va)
 			return -ENOMEM;
 	}
@@ -66243,7 +66245,8 @@ static_assert(offsetof(struct gsp_phys_packed_registry_table, num_entries) == 4,
 #define GSP_PHYS_HW_VA_GR_EXT_END		0x000000fc64000000ULL	/* +100 x 16 MiB */
 #define GSP_PHYS_HW_CE_SLOT_MAX			192u
 #define GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX		32u
-#define GSP_PHYS_HW_CE_VA_SLOT_MAX		192u	/* VGSP_CAP_LANE_VA_EXT; others: low slots */
+/* VGSP_CAP_LANE_VA_EXT; other boards: the low slots only */
+#define GSP_PHYS_HW_CE_VA_SLOT_MAX		192u
 #define GSP_PHYS_HW_VA_CE_EXT_BASE		GSP_PHYS_HW_VA_GR_EXT_END
 #define GSP_PHYS_HW_VA_CE_EXT_END		0x000000fc78000000ULL	/* +160 x 2 MiB */
 #define GSP_PHYS_HW_VA_CE_BASE			0x11c000000ULL
@@ -67062,11 +67065,12 @@ static void gsp_phys_hw_lane_fill_ptes(struct gsp_phys_hw_lane *hw)
 			   ctl + ((hw->va_pb_tail >> 12) & 0x1ffu) * 8);
 	put_unaligned_le64(gsp_phys_rmcall_pte((u64)hw->c[GSP_PHYS_HW_C_SEM].dma),
 			   ctl + ((hw->va_sem >> 12) & 0x1ffu) * 8);
-	for (k = 0; k < hw->flcn_ctx_pages; k++)
-		put_unaligned_le64(
-			gsp_phys_rmcall_pte((u64)hw->flcn_ctx.dma +
-					    (u64)k * GSP_PHYS_PAGE_SIZE),
-			ctl + (((hw->va_flcn_ctx >> 12) & 0x1ffu) + k) * 8);
+	for (k = 0; k < hw->flcn_ctx_pages; k++) {
+		u64 pa = (u64)hw->flcn_ctx.dma + (u64)k * GSP_PHYS_PAGE_SIZE;
+		u32 pte_idx = ((hw->va_flcn_ctx >> 12) & 0x1ffu) + k;
+
+		put_unaligned_le64(gsp_phys_rmcall_pte(pa), ctl + pte_idx * 8);
+	}
 
 	if (vgsp_arch_is_blackwell(boot_stage.arch) && hw->ctxpt_pages) {
 		gsp_phys_hw_gb10b_map_chunk(hw, hw->va_base + GSP_PHYS_GB10B_OFF_UNR,
@@ -67247,7 +67251,7 @@ static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
 		if (i == ARRAY_SIZE(gsp_phys_hw_notif_blk))
 			return -ENOSPC;
 		ret = gsp_phys_rmcall_alloc_fb_mem(bar0,
-				GSP_PHYS_HW_HANDLE_NOTIF_BASE + i,
+						   GSP_PHYS_HW_HANDLE_NOTIF_BASE + i,
 				GSP_PHYS_HW_NOTIF_PER_BLK *
 				GSP_PHYS_RMCALL_NOTIFIER_SIZE,
 				&gsp_phys_hw_notif_blk[i].pa, what);
@@ -68514,7 +68518,7 @@ static int gsp_phys_runlist_token(void __iomem *bar0, u32 engine, u32 *token)
 		if (!table)
 			return -ENOMEM;
 		ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
-				TU104_CTRL_FIFO_GET_DEVICE_INFO_TABLE,
+					      TU104_CTRL_FIFO_GET_DEVICE_INFO_TABLE,
 				table, sizeof(*table), 24u + sizeof(*table),
 				table, sizeof(*table), &rpc, &status,
 				"physical FIFO table");
@@ -68583,6 +68587,7 @@ static const struct gsp_phys_hw_video {
 	{ GSP_PHYS_ENGINE_NVDEC0, TU104_ENG_NVDEC0, GSP_PHYS_CLASS_NVDEC_AMP,
 	  "NVDEC0" },
 };
+
 static_assert(ARRAY_SIZE(gsp_phys_hw_videos) == GSP_PHYS_VIDEO_ENGINES);
 
 static const struct gsp_phys_hw_video *gsp_phys_hw_video_find(u32 engine)
@@ -68776,9 +68781,10 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			}
 		} else if (i == GSP_PHYS_HW_C_MTHDBUF &&
 			   gsp_phys_hw_mthdbuf_size(true) > GSP_PHYS_PAGE_SIZE) {
-			ret = gsp_phys_hw_pages_alloc(&out->c[i],
-				DIV_ROUND_UP(gsp_phys_hw_mthdbuf_size(true),
-					     GSP_PHYS_PAGE_SIZE));
+			u32 pages = DIV_ROUND_UP(gsp_phys_hw_mthdbuf_size(true),
+						 GSP_PHYS_PAGE_SIZE);
+
+			ret = gsp_phys_hw_pages_alloc(&out->c[i], pages);
 		} else {
 			ret = gsp_phys_hw_pt_alloc(&out->c[i]);
 		}
@@ -68790,7 +68796,7 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		if (ret)
 			goto err_chunks;
 		ret = gsp_phys_hw_pages_alloc(&out->flcn_ctx,
-				DIV_ROUND_UP(flcn_size, GSP_PHYS_PAGE_SIZE));
+					      DIV_ROUND_UP(flcn_size, GSP_PHYS_PAGE_SIZE));
 		if (ret)
 			goto err_chunks;
 		out->flcn_ctx_pages = DIV_ROUND_UP(flcn_size,
