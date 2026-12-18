@@ -226,10 +226,10 @@ int gsp_sema_service_ctx_promote_get(u32 engine, u32 buffer_id, u64 *pa,
  * other clients' VAs in the walker's first-success order).
  */
 void gsp_sema_service_vaspace_candidate_add(struct nv_vgpu_device *vgpu,
-					    u32 h_vaspace, u64 pdb,
-					    u32 entries, bool vidmem);
+					    u32 h_client, u32 h_vaspace,
+					    u64 pdb, u32 entries, bool vidmem);
 bool gsp_sema_service_vaspace_pdb_for_va(struct nv_vgpu_device *vgpu,
-					 u32 h_vaspace, u64 va,
+					 u32 h_client, u32 h_vaspace, u64 va,
 					 u64 *pdb_out, u32 *entries_out,
 					 bool *vidmem_out);
 /*

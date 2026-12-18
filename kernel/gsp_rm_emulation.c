@@ -4791,7 +4791,8 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 			 */
 		} else {
 			gsp_sema_service_vaspace_candidate_add(
-				ctx->vgpu, h_object, rm->pt.levels[0].phys,
+				ctx->vgpu, h_client, h_object,
+				rm->pt.levels[0].phys,
 				(u32)(rm->pt.levels[0].size / 8), vidmem);
 			gsp_phys_verbatim_vas_note(ctx->vgpu, h_client, h_object,
 						   rm->pt.levels[0].phys,
