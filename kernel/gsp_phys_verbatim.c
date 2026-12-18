@@ -10198,6 +10198,12 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 				     lane->raw_engine_type,
 		       lane->h_client, lane->h_channel, ret);
 		mutex_lock(&vas->mirror_lock);
+		if (lane->hw.stuck) {
+			/* RM may still run it: keep both slots taken. */
+			vas->hw_stuck = true;
+			lane->va_slot = GSP_VERBATIM_HW_SLOT_NONE;
+			lane->hw_slot = GSP_VERBATIM_HW_SLOT_NONE;
+		}
 		if (lane->va_slot != GSP_VERBATIM_HW_SLOT_NONE) {
 			if (lane->is_ce && lane->va_slot < GSP_VERBATIM_CE_VA_SLOTS)
 				clear_bit(lane->va_slot, vas->ce_va_slots);

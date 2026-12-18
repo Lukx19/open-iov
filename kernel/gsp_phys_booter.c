@@ -67284,6 +67284,7 @@ int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			   struct gsp_phys_hw_lane *out)
 {
+	bool stuck;
 	struct gsp_phys_rmcall_tsg_params tsg;
 	struct gsp_phys_rmcall_fault_buffers_params fbp;
 	struct gsp_phys_rmcall_ctxshare_params cs;
@@ -68025,8 +68026,11 @@ err_rm:
 	mutex_unlock(&gsp_phys_rm_lock);
 	kvfree(p);
 err_chunks:
+	stuck = out->stuck;
 	gsp_phys_hw_lane_free_chunks(out);
 	memset(out, 0, sizeof(*out));
+	/* The caller must not reuse the slot of a channel RM did not free. */
+	out->stuck = stuck;
 	return ret;
 }
 
@@ -68594,6 +68598,7 @@ u64 gsp_phys_hw_va_ext_end(void)
 int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			      struct gsp_phys_hw_lane *out)
 {
+	bool stuck;
 	struct gsp_phys_rmcall_tsg_params tsg;
 	struct gsp_phys_rmcall_channel_params ch;
 	struct gsp_phys_hw_ce_alloc_params ce_p;
@@ -69036,8 +69041,11 @@ err_rm:
 	gsp_phys_hw_lane_destroy_rm_locked(bar0, out);
 	mutex_unlock(&gsp_phys_rm_lock);
 err_chunks:
+	stuck = out->stuck;
 	gsp_phys_hw_lane_free_chunks(out);
 	memset(out, 0, sizeof(*out));
+	/* The caller must not reuse the slot of a channel RM did not free. */
+	out->stuck = stuck;
 	return ret;
 }
 

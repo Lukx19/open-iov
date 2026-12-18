@@ -8333,6 +8333,22 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	if (avail_req > hdr_sz)
 		avail_params = avail_req - hdr_sz;
 	copy_in = min(req.paramsSize, avail_params);
+	/*
+	 * GPU_GET_INFO_V2 {u32 listSize, {u32 index, u32 data}[]}: the guest
+	 * must send the count and every record it names.
+	 */
+	if (req.cmd == 0x20800102u) {
+		u32 n = U32_MAX;
+
+		if (copy_in >= 4u)
+			memcpy(&n, req_data + hdr_sz, 4);
+		if (n > (copy_in - min(copy_in, 4u)) / 8u) {
+			gsp_rm_send_ctrl_error(ctx, sequence, &req, req_data,
+					       avail_req, hdr_sz,
+					       0x1fu /* NV_ERR_INVALID_ARGUMENT */);
+			return;
+		}
+	}
 
 	if (gb10b_ctrl_log < 128 || vgsp_rm_log_all) {
 		gb10b_ctrl_log++;
@@ -8353,12 +8369,19 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	/*
 	 * SET_ZBC_REFERENCED(false) means that this guest has no ZBC surfaces
 	 * left. All guests share one state in the firmware, so it stays set.
+	 * A truncated request is refused rather than padded with zeros.
 	 */
-	if (!ctx->vgpu->is_wddm_guest &&
-	    (req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED ||
-	     req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED_R620) &&
-	    copy_in && !req_data[hdr_sz])
-		zbc_unused = true;
+	if (req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED ||
+	    req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED_R620) {
+		if (!copy_in || copy_in < req.paramsSize) {
+			gsp_rm_send_ctrl_error(ctx, sequence, &req, req_data,
+					       avail_req, hdr_sz,
+					       0x1fu /* NV_ERR_INVALID_ARGUMENT */);
+			return;
+		}
+		if (!req_data[hdr_sz])
+			zbc_unused = true;
+	}
 
 	if (!zbc_unused &&
 	    gsp_rm_gb10b_ctrl_should_forward(req.cmd,
@@ -8370,7 +8393,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	    !gsp_phys_backend_static_get(snap) &&
 	    snap->h_internal_client && snap->h_internal_device &&
 	    snap->h_internal_subdevice) {
-		u32 try_sizes[12];
+		u32 try_sizes[16];
 		u32 n_tries = 0, ti;
 		void *rsp = NULL;
 		u32 rsp_len = 0;
