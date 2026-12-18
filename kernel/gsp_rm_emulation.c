@@ -4435,6 +4435,98 @@ static inline u32 gsp_rm_vas_key(struct nv_vgpu_device *vgpu, u32 h_client,
 	return h_object;
 }
 
+static bool gsp_rm_kern_vas_foreign(const struct gsp_rm_emu *rm, u32 h_client,
+				    u32 key);
+
+/*
+ * One record per client and kernel VAS handle (0xb or 0xc) it registered.
+ * A record is never evicted: it protects a live client's key. When the
+ * table is full, the new client is not recorded and probes like before.
+ */
+static void gsp_rm_kern_vas_note(struct gsp_rm_emu *rm, u32 h_client,
+				 u32 h_vas)
+{
+	struct gsp_rm_kern_vas *e = NULL, *vacant = NULL;
+	u32 i;
+
+	if (!h_client)
+		return;
+	for (i = 0; i < ARRAY_SIZE(rm->kern_vas); i++) {
+		if (rm->kern_vas[i].h_client == h_client &&
+		    rm->kern_vas[i].h_vas == h_vas)
+			e = &rm->kern_vas[i];
+		else if (!rm->kern_vas[i].h_client && !vacant)
+			vacant = &rm->kern_vas[i];
+	}
+	/* Needs a guest that uses both 0xb and 0xc; no driver does. */
+	if (gsp_rm_kern_vas_foreign(rm, h_client, h_client ^ h_vas))
+		pr_warn_ratelimited("vgsp-rm: kernel VAS key 0x%x of client 0x%x is also another client's\n",
+				    h_client ^ h_vas, h_client);
+	if (!e)
+		e = vacant;
+	if (!e) {
+		pr_warn_ratelimited("vgsp-rm: kernel VAS table full, client 0x%x VAS 0x%x not recorded\n",
+				    h_client, h_vas);
+		return;
+	}
+	e->h_client = h_client;
+	e->h_vas = h_vas;
+	e->seq = ++rm->kern_vas_seq;
+}
+
+/* The handle the client registered last, 0 if none. */
+static u32 gsp_rm_kern_vas_lookup(const struct gsp_rm_emu *rm, u32 h_client)
+{
+	u32 i, h_vas = 0, seq = 0;
+
+	for (i = 0; h_client && i < ARRAY_SIZE(rm->kern_vas); i++)
+		if (rm->kern_vas[i].h_client == h_client &&
+		    (!h_vas || (s32)(rm->kern_vas[i].seq - seq) > 0)) {
+			h_vas = rm->kern_vas[i].h_vas;
+			seq = rm->kern_vas[i].seq;
+		}
+	return h_vas;
+}
+
+/*
+ * True if a client other than h_client registered the VAS that has this
+ * key. The keys of 0xb and 0xc overlap across clients: (h ^ 0xb) is
+ * (h' ^ 0xc) for h' = h ^ 7.
+ */
+static bool gsp_rm_kern_vas_foreign(const struct gsp_rm_emu *rm, u32 h_client,
+				    u32 key)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(rm->kern_vas); i++)
+		if (rm->kern_vas[i].h_client &&
+		    rm->kern_vas[i].h_client != h_client &&
+		    (rm->kern_vas[i].h_client ^ rm->kern_vas[i].h_vas) == key)
+			return true;
+	return false;
+}
+
+/*
+ * The client is gone: drop both of its kernel VAS keys, except a key that
+ * a live client registered. A client that was not recorded (full table)
+ * still gets its keys dropped.
+ */
+static void gsp_rm_kern_vas_retire(struct gsp_rm_emu *rm,
+				   struct nv_vgpu_device *vgpu, u32 h_client)
+{
+	u32 i;
+
+	if (!h_client)
+		return;
+	for (i = 0; i < ARRAY_SIZE(rm->kern_vas); i++)
+		if (rm->kern_vas[i].h_client == h_client)
+			memset(&rm->kern_vas[i], 0, sizeof(rm->kern_vas[i]));
+	if (!gsp_rm_kern_vas_foreign(rm, h_client, h_client ^ 0xbu))
+		gsp_sema_service_vaspace_del(vgpu, h_client ^ 0xbu);
+	if (!gsp_rm_kern_vas_foreign(rm, h_client, h_client ^ 0xcu))
+		gsp_sema_service_vaspace_del(vgpu, h_client ^ 0xcu);
+}
+
 #define GSPRM_VASPACE_INDEX_GPU_DEVICE	3u
 
 #define GSPRM_DEV_VAS_KEY_BASE		0xdefa0000u
@@ -4671,6 +4763,8 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 
 			if (h_object == 0xff000870u || h_object == 0xff000850u)
 				ctx->vgpu->is_wddm_guest = true;
+			if (h_object == 0xbu || h_object == 0xcu)
+				gsp_rm_kern_vas_note(rm, h_client, h_object);
 			memset(&vdesc, 0, sizeof(vdesc));
 			vdesc.vgpu = ctx->vgpu;
 			vdesc.h_vaspace = gsp_rm_vas_key(ctx->vgpu, h_client,
@@ -5501,13 +5595,25 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 		 * attach to their client's own 0xb (R620+) or 0xc (R570/R580)
 		 * VAS; bind the per-client keyed handle so PMA objScrubber and
 		 * kmemmgr pCeUtils never walk each other's PDB.
+		 *
+		 * Use the handle this client registered. The keys can
+		 * collide: (h ^ 0xb) of client h is (h' ^ 0xc) of client
+		 * h' = h ^ 7, so on R570 kmemmgr's channel 0xc1e00014 got PMA
+		 * 0xc1e00013's VAS, its self-test copy never ran, and the
+		 * guest's RM init timed out. Without a record, probe the
+		 * keys but skip one that another client registered.
 		 */
-		if (gsp_sema_service_vaspace_known_vgpu(ctx->vgpu,
-							h_client ^ 0xbu))
-			desc.h_vaspace = h_client ^ 0xbu;
-		else if (gsp_sema_service_vaspace_known_vgpu(ctx->vgpu,
-							     h_client ^ 0xcu))
-			desc.h_vaspace = h_client ^ 0xcu;
+		u32 h_kvas = gsp_rm_kern_vas_lookup(ctx->rm_emu, h_client);
+		u32 kb = h_client ^ 0xbu, kc = h_client ^ 0xcu;
+
+		if (h_kvas)
+			desc.h_vaspace = h_client ^ h_kvas;
+		else if (!gsp_rm_kern_vas_foreign(ctx->rm_emu, h_client, kb) &&
+			 gsp_sema_service_vaspace_known_vgpu(ctx->vgpu, kb))
+			desc.h_vaspace = kb;
+		else if (!gsp_rm_kern_vas_foreign(ctx->rm_emu, h_client, kc) &&
+			 gsp_sema_service_vaspace_known_vgpu(ctx->vgpu, kc))
+			desc.h_vaspace = kc;
 	} else if (h_client &&
 		   (desc.h_vaspace == 0xbu || desc.h_vaspace == 0xcu)) {
 		desc.h_vaspace = h_client ^ desc.h_vaspace;
@@ -9542,6 +9648,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			if (!hvas && ctx->vgpu && ctx->vgpu->is_wddm_guest)
 				hvas = 0xff000850u;
 			vas_key = gsp_rm_vas_key(ctx->vgpu, req.hClient, hvas);
+			if (phys && nent && (hvas == 0xbu || hvas == 0xcu))
+				gsp_rm_kern_vas_note(rm, req.hClient, hvas);
 			vidmem = (fl & 0x3u) == 0;
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm: DMA_SET_PAGE_DIRECTORY hc=0x%x hVas=0x%x key=0x%x pdb=0x%llx entries=%u flags=0x%x (%s)",
@@ -10701,8 +10809,8 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 		if (ctx->vgpu->is_wddm_guest)
 			gsp_sema_service_vaspace_del(ctx->vgpu,
 						     hRoot ^ 0xff000850u);
-		gsp_sema_service_vaspace_del(ctx->vgpu, hRoot ^ 0xbu);
-		gsp_sema_service_vaspace_del(ctx->vgpu, hRoot ^ 0xcu);
+		/* Never a key that a live client registered, see above. */
+		gsp_rm_kern_vas_retire(rm, ctx->vgpu, hRoot);
 	}
 	if (hObjOld != hRoot &&
 	    !(hObjOld == 0xcu || hObjOld == 0xbu || hObjOld == 0xff000870u ||
@@ -10868,6 +10976,9 @@ static void gsp_rm_handle_set_page_directory(struct gsp_emu_context *ctx,
 
 	if (phys && num_entries) {
 		u32 vas_key = gsp_rm_vas_key(ctx->vgpu, h_client, h_vas);
+
+		if (h_vas == 0xbu || h_vas == 0xcu)
+			gsp_rm_kern_vas_note(ctx->rm_emu, h_client, h_vas);
 
 		memset(&desc, 0, sizeof(desc));
 		desc.vgpu = ctx->vgpu;
@@ -12073,6 +12184,8 @@ void gsp_rm_emu_reset(struct gsp_emu_context *ctx)
 	memset(rm->chan_objs, 0, sizeof(rm->chan_objs));
 	rm->chan_objs_next = 0;
 	memset(rm->dev_vas, 0, sizeof(rm->dev_vas));
+	memset(rm->kern_vas, 0, sizeof(rm->kern_vas));
+	rm->kern_vas_seq = 0;
 	if (stale)
 		nv_vgpu_info(ctx->vgpu,
 			     "vgsp-rm: reset dropped %u stale event record(s)",
