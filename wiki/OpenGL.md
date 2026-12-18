@@ -17,7 +17,7 @@ OpenGL / GLX / EGL Application (GZDoom, glmark2, XFCE compositor)
   -> libGL / libGLX_nvidia / libEGL_nvidia + libnvidia-glcore (stock NVIDIA)
   -> ioctls + mmaps -> stock nvidia.ko & nvidia-modeset.ko (NvKms)
   -> Xorg + stock NVIDIA DDX (screens, drawables, presents)
-  -> vgsp.ko Verbatim Execution Plane (28 GR0 + 32 CE physical hardware lanes)
+  -> vgsp.ko execution plane (graphics and copy channels)
 ```
 
 Both direct-rendering GLX clients (`0xbeef0100` GR + `0xbeef0101`/`0xbeef0102`

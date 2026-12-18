@@ -5,7 +5,7 @@
 > [`../docs/09-reference/glossary-and-faq.md`](../docs/09-reference/glossary-and-faq.md).
 > For questions, see [`FAQ.md`](FAQ.md).
 
-Status: **2026-12-08 (`master @ a224386c`)**.
+Reviewed for the **1.0.4** documentation on 16 December 2026.
 
 ---
 
@@ -15,13 +15,14 @@ Status: **2026-12-08 (`master @ a224386c`)**.
 |---|---|
 | **`vgsp.ko`** | Open-IOV's standalone Linux host kernel module implementing virtual GSP/GSP-RM mediation and verbatim hardware execution. |
 | **VFIO / `mdev`** | Linux Virtual Function I/O and Mediated Device framework presenting software-composed virtual PCIe devices (`mdev`) to VMs. |
-| **`mdev_compat.c`** | In-module Linux `7.0` compatibility shim inside `vgsp.ko` providing the standard VFIO `mdev` ABI on kernels where upstream `mdev.ko` was removed. |
-| **IOMMU / SMMUv3 / IOMMUFD** | Platform DMA translation and hardware isolation (Intel VT-d, AMD-Vi, ARM SMMUv3) and Linux's modern `IOMMUFD` userspace API. |
-| **BAR0 / BAR1 / BAR3** | GPU PCIe Base Address Registers: MMIO control registers (16 MiB), CPU-visible VRAM/framebuffer aperture (256 MiB, demand-paged via `bar1_mmu.c`), and instance/PRAMIN window. |
+| **`mdev_compat.c`** | [Compatibility implementation](../kernel/mdev_compat.c) for configurations without native mdev support, including the tested DGX Spark Linux 7.0 kernel. |
+| **MicroVM** | Here, a [single-purpose guest](GPU-Deployment-Models.md) with a PCIe and mediated-device attachment path. |
+| **IOMMU / SMMUv3 / IOMMUFD** | Hardware for device DMA translation, an Arm implementation of it, and a Linux userspace interface for managing I/O address spaces, respectively. |
+| **BAR0 / BAR1 / BAR3** | PCI base address registers for GPU control registers, a CPU-visible memory window and an instance-memory window. [Sizes and mappings](Host-Module.md) vary by device. |
 | **SR-IOV / SIOV** | Hardware PCIe virtualization standards: Single Root I/O Virtualization (Physical/Virtual Functions) and Scalable I/O Virtualization (PASID-tagged workqueues). |
 | **P2PDMA / `dma-buf`** | Linux PCIe Peer-to-Peer DMA (`CONFIG_PCI_P2PDMA`) and cross-device buffer sharing (`CONFIG_DMABUF_MOVE_NOTIFY`) for zero-copy NIC↔GPU transfers. |
 | **`vhost-blk-uring`** | Open-IOV's zero-dependency, multi-queue Linux `io_uring` `vhost-user-blk` daemon (`tools/vhost-blk-uring/`) bypassing QEMU's coroutine block layer (up to 351k random 4 KiB IOPS). |
-| **Looking Glass / KVMFR** | Zero-copy guest-to-host display presentation over Inter-VM Shared Memory (`IVSHMEM`) / `LGMP`. |
+| **Looking Glass / KVMFR** | [Guest-to-host frame transport](Looking-Glass-KVMFR.md) using shared memory. KVMFR is one possible backing for the shared region. |
 | **LIME** | *LIME Is Mediated Emulation*: ABI-isolation orchestration pattern combining GPU virtualization, VirtIO-FS, and KVMFR. |
 | **High Assurance Platform + AI** | Compartmentalized platform model isolating untrusted AI agents from local inference VMs and desktop compartments across VM boundaries. |
 
@@ -46,14 +47,17 @@ Status: **2026-12-08 (`master @ a224386c`)**.
 
 | Term | Meaning |
 |---|---|
-| **vEP (vGSP Execution Plane)** | `vgsp.ko`'s verbatim execution layer (`kernel/gsp_phys_verbatim.c`) that mirrors guest GMMU page tables and replays guest pushbuffers on physical GR0 (28 lanes) and CE (32 lanes) hardware channels. |
-| **GMMU (VER2 / VER3)** | GPU Memory Management Unit: 4-level 49-bit page tables on Turing (`VER2`) and 5-level 57-bit page tables on Blackwell (`VER3`) with 2 MiB `PD0.big` huge-leaf PTEs. |
-| **PDB / PDE / PTE** | Page Directory Base (per-VAS root), Page Directory Entry, and Page Table Entry. |
+| **vEP (vGSP execution plane)** | [Host execution path](Execution-Plane.md) that mirrors guest addresses, submits GPU commands and tracks completion. A lane is host bookkeeping for a channel, not a dedicated execution engine. |
+| **GMMU (VER2 / VER3)** | GPU memory management unit. The [worked page walks](GMMU-Page-Walks.md) use four directories for 49-bit TU104 addresses and five for 57-bit GB10 addresses. |
+| **PDB / PDE / PTE** | Page-directory base (the root), page-directory entry and page table entry. A leaf supplies the mapping instead of a pointer to another table. |
+| **Aperture / kind / PCF** | A target address space, a memory-layout classification and, in GMMUv3, page control flags. Decode them according to the entry type and generation. |
+| **VA / GPA / IOVA** | Virtual address, guest physical address and I/O virtual address. A GPU VA is relative to a GPU address space. An IOVA is relative to a DMA mapping. |
+| **TLB** | Translation lookaside buffer. A cache of address translations. A table update and invalidation of an old cached translation are distinct operations. |
 | **Host PMA (GDDR6)** | Physical Memory Allocator backing Turing guest VRAM allocations directly in coherent physical GDDR6 (`300.6 GB/s`) rather than host DRAM shadow memory. |
 | **`0FB` Unified Memory** | Zero-discrete-framebuffer coherent memory model used on NVIDIA DGX Spark GB10, where GPU, CPU, and VFIO ConnectX-7 NICs share LPDDR5X coherently. |
 | **GR / CE / SEC2** | Hardware execution engines: Graphics/Compute (`GR0`), Copy Engine (`CE`), and Secure Engine (`SEC2`). |
 | **GPFIFO / Pushbuffer / PBDMA** | Per-channel command ring (`GPFIFO`) pointing to method streams (`pushbuffers`) fetched by hardware `PBDMA`. |
-| **USERD** | Per-channel control page holding `GP_PUT` / `GP_GET` pointers; pinned in host RAM (`0.22 µs`) on the GB10B verbatim fast path. |
+| **USERD** | Per-channel control memory containing producer state. With the Blackwell `CA6F` path, vGSP tracks consumer progress using completion tails rather than assuming a readable `GP_GET`. |
 | **QMD** | Queue Meta Data: compute launch descriptor read by `GR` to dispatch a CUDA grid. |
 | **Runlist / TSG / ContextShare** | Hardware scheduler structures: eligible channel lists, Time-Slice Groups (`TSG`), and shared address-space contexts. |
 | **UVM (`nvidia_uvm.ko`)** | NVIDIA Unified Virtual Memory guest kernel module managing VA spaces, page trees, tracking semaphores, and fault buffers. |

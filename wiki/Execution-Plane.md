@@ -1,14 +1,10 @@
 # The vGSP Execution Plane (vEP)
 
-> **The data plane that turns guest-authored GPU work into bare-metal-speed
-> physical silicon execution.** Documents the live **Verbatim Execution Plane**
-> (`kernel/gsp_phys_verbatim.c`) across Turing (`TU104`) and Blackwell
-> (`DGX Spark GB10`), including pinned hot paths, 28 GR0 / 32 CE physical lanes,
-> 64-deep GPFIFO pipelining, VAS mirroring, and hardware completion wakeups.
-> Canonical source:
-> [`../docs/03-architecture/13-vexecution-plane.md`](../docs/03-architecture/13-vexecution-plane.md).
-
-Status: **2026-12-08 (`master @ a224386c`)**.
+The **vGSP execution plane** takes the method stream a guest driver has
+prepared and submits supported work to physical GPU engines. The expensive
+part is making the addresses and lifetimes correct. The host does not run a
+software implementation of each shader or CUDA instruction. Code links are
+pinned to 1.0.4. Timings below describe the recorded `a224386c` configuration.
 
 ![The vGSP Verbatim Execution Plane (vEP): Guest Work to Physical Silicon](diagrams/rendered/Open-IOV-vGSP-Execution-Plane.png)
 
@@ -21,18 +17,32 @@ and re-emitted translated launches through a single-in-flight ordered workqueue.
 That proved hardware contact, but serialized submissions and struggled with
 complex Vulkan/DXVK/CUDA-Graph method streams.
 
-The live `master @ a224386c` architecture replaces per-launch translation with
+The current architecture replaces per-launch translation with
 the **Verbatim Execution Plane (`kernel/gsp_phys_verbatim.c`)**:
 1. **Mirror the guest's GPU virtual address space (VAS)** onto a disjoint host
    hardware VAS backed by real physical **GDDR6** (Turing Host PMA) or
    **2 MiB-coalesced unified LPDDR5X** (Blackwell GB10 + ARM SMMUv3).
 2. **Replay guest pushbuffers verbatim** on dedicated USER-privilege physical
-   GR0 and CE hardware lanes (**28 GR0 + 32 CE slots**), preserving exact
+   graphics/compute (GR) and copy engine (CE) channels, preserving exact
    guest GPU virtual addresses so shaders, QMDs, constant banks, descriptors,
    and CUDA Graphs require zero binary rewriting.
-3. **Pin every hot-path metadata page** (`USERD`, `GPFIFO` rings, guest PT
-   pages) so steady-state submission and completion execute with zero
-   `vfio_dma_rw()` overhead.
+3. **Pin frequently read metadata** (user doorbell state, queue entries and
+   page-table pages) to avoid repeated VFIO memory accesses on the fast path.
+
+### Read a submission from producer to consumer
+
+1. The guest builds a pushbuffer, writes an entry to the GPU FIFO (GPFIFO) ring and advances its producer index in the channel's user data (USERD). A [doorbell](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_verbatim.c?id=1.0.4#n2128) wakes the worker. The ring, not the wakeup count, determines the work available.
+2. The [worker](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_verbatim.c?id=1.0.4#n10463) services channels. A lane is the host's record for a promoted guest channel. The host can allocate its physical resources lazily. See [copy promotion](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_verbatim.c?id=1.0.4#n5303) and [graphics promotion](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_verbatim.c?id=1.0.4#n5382).
+3. [Synchronize the mirror](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_verbatim.c?id=1.0.4#n3277). The guest GPU pointer stays the same, while its backing is resolved against the owner. [Commit the entries](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_booter.c?id=1.0.4#n67682) before the hardware can consume a new pointer.
+4. [Submit to the physical ring](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_booter.c?id=1.0.4#n67791). A host tail semaphore records completion separately from guest synchronization. This distinction matters when a ring wraps or the guest frees a channel.
+5. [Retire the lane](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_verbatim.c?id=1.0.4#n4998) and release pins after outstanding work is accounted for. An empty producer slot does not establish that an earlier DMA finished.
+
+**How many lanes?** In 1.0.4 the [logical arrays](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_verbatim.c?id=1.0.4#n259)
+have 128 GR and 128 CE entries. The [physical slot layout](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_booter.c?id=1.0.4#n65934)
+distinguishes 128 GR slots, 64 CE slots and 32 CE virtual-address slots.
+The first 28 GR address slots fit in the low window; the remainder use an
+extension. These are bookkeeping limits, not independent engines or a count
+of simultaneous VMs. Pipeline depth is a separate bound on in-flight tails.
 
 ---
 
@@ -51,21 +61,19 @@ the **Verbatim Execution Plane (`kernel/gsp_phys_verbatim.c`)**:
   ~45k `vfio_dma_rw()` calls per submit during large-model synchronization via
   zero-copy `memcmp()` against cached pinned guest page-table pages.
 
-### 2.2 O(1) VAS Mirroring & Large-Page Hardware Backing
+### 2.2 Address-space mirroring and large pages
 * **Scale:** Up to **8 GiB** per VAS (4,096 windows) on Turing TU104 and
   **128 GiB** per VAS (65,536 windows, lazy 4 KiB PTs) on Blackwell GB10
   (`nvidia-vgpu-gb10-128g`, `3fa61e99`).
-* **O(1) Ownership & Unmap Tracking (`0788e632`, `94b4dbdf`):** A 65,536-bucket
+* **Ownership and unmap tracking (`0788e632`, `94b4dbdf`):** A 65,536-bucket
   2 MiB page-ownership hash (`verbatim_page_ht`) and segregated PT-page
   aperture (`GSP_VERBATIM_AP_PT`) eliminate O(N²) spinlock stalls and 50k-window
   scans on 4 KiB unmaps.
-* **Race-Free `pte_smart=1` (`90619178`, `00e766fa`, `884db8f4`):** Tracks
+* **Selective synchronization (`90619178`, `00e766fa`, `884db8f4`):** Tracks
   `vas->live_wins` and applies a `100 ms` post-dirty settle window (`600 s`
   clean fallback on GB10B), cutting CUDA Graph capture time **18.4×** (`92 s -> 5 s`)
   with zero spurious `FULL-MIRROR` stalls during inference.
-* **Sparse PTE Parity (`038e573b`, `8676b681`):** Mirrors Turing sparse tiles
-  (`VALID=0, VOL=1 -> 0x8`) and Blackwell sparse tiles (`PCF=1 -> 0x8`) so
-  Vulkan/DXVK unbound sparse resources drop writes silently in hardware.
+* **Sparse PTEs (`038e573b`, `8676b681`):** The [decoder](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_phys_verbatim.c?id=1.0.4#n2220) treats an invalid v3 entry with `PCF=1` as sparse. `PCF=3` can instead allow a larger mapping to supply the bytes. See [page walks](GMMU-Page-Walks.md).
 
 ### 2.3 Shared Host TSGs, 64-Deep Pipelining & Safety Guards
 * **Shared Host TSG + ContextShare (`0c96d961`):** Sibling guest CUDA streams
@@ -103,9 +111,9 @@ the **Verbatim Execution Plane (`kernel/gsp_phys_verbatim.c`)**:
   Blackwell `0xca6f`/`0xce97`/`0xcec0`/`0xcab5` (`580.178.04`/`580.196.07`,
   2026-12) GPFIFO/USERD/method layouts, `VA_PB_TAIL` slot packing, and
   `NV902D` `0x02b8` behavior.
-* **Open hardening work:** Adversarial pushbuffer/GMMU fuzzing, per-mdev VRAM
-  quotas, strict cross-VM fair-share scheduling, and formal security audit
-  before untrusted multi-tenant production use.
+* **Open work:** The memory budget controls admission. Fair scheduling,
+  fault containment and independent isolation review need separate evidence.
+  [Project Status](Project-Status.md) records the teardown validation still open.
 
 ---
 

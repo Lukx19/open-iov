@@ -8,9 +8,10 @@
 > [`../docs/03-architecture/06-host-module-and-hybrid-model.md`](../docs/03-architecture/06-host-module-and-hybrid-model.md)
 > and [`../docs/03-architecture/10-interaction-and-scheduling.md`](../docs/03-architecture/10-interaction-and-scheduling.md).
 
-Status: **2026-12-08 (`master @ a224386c`)**.
+The code links use **1.0.4**. The scheduling measurements below are the
+December 8 observations at `a224386c`, not fixed timing guarantees.
 
-![vgsp.ko Internal Concurrency, Scheduling Cadences and Acyclic Lock Architecture](diagrams/rendered/Open-IOV-Internal-Scheduling-and-Threads.png)
+![Separate execution contexts handle management requests, GPU queue doorbells and CPU faults on the BAR1 window.](diagrams/rendered/Open-IOV-Internal-Scheduling-and-Threads.png)
 
 ---
 
@@ -23,12 +24,29 @@ Status: **2026-12-08 (`master @ a224386c`)**.
 | `bar_emulation.c`, `irq.c` | Virtual BAR0/3 & MSI-X | Trapped BAR0 registers, doorbells, GB10B `CPU_INTR` W1C/W1S non-stall IRQs, lockless `eventfd_signal()` MSI-X injection |
 | `bar1_mmu.c` | Demand-paged BAR1 GMMU (Turing) | `VM_PFNMAP` `.fault` walker for Turing VER2 BAR1 `PDB3`, `MMU_INVALIDATE` VMA zap, `bar1_epoch` GDDR6 coherence, read-only `/sys/kernel/debug/vgsp/gsp-phys-bar1` `mmap()` |
 | `gsp_emulation.c`, `gsp_rm_emulation.c`, `gsp_display_engine.c` | Emulated GSP-RM control plane | Per-mdev `gsp_emu_N` thread, FWSEC/Booter & SEC2 COT v2 boot emulation, pinned `cmdq` header, `CONTINUATION_RECORD` (fn 71), RM controls/objects, `NVA083`/`NVA080` display & KMS |
-| `gsp_phys_verbatim.c`, `gsp_sema_service.c` | Verbatim Execution Plane (vEP) | Dedicated `gsp-verbatim` kthread, pinned USERD/GPFIFO/PT caches, 4-level/5-level VAS mirror, 28 GR0 + 32 CE lanes, 64-deep GB10B pipelining, `NV902D` Z-clear guard, `CA6F` wrap, UVM CE bootstrap pump |
+| `gsp_phys_verbatim.c`, `gsp_sema_service.c` | Verbatim Execution Plane (vEP) | Dedicated worker, pinned queue and page-table caches, per-address-space mirrors, lazy GR and copy channels, GB10B pipelining and completion handling |
 | `gsp_phys_gpu.c`, `gsp_phys_boot.c`, `gsp_phys_booter.c`, `gsp_phys_fwsec.c`, `gsp_phys_vbios.c` | Physical GPU backend | Platform D0 power lock, real Turing/Blackwell GSP boot, P0 boost (`PERF_BOOST_SET_2X` / Tegra BPMP + `0x2080e0af`), Host PMA GDDR6 arena, eager GB10B golden GR0, clean suspend/rebind |
 
 ---
 
 ## 2. Virtual PCIe Device & Memory Architecture
+
+### Follow a VFIO file descriptor
+
+The [parent registration](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n651)
+exposes device types in sysfs. [Create](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n715)
+admits a particular profile. [Open and close](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n928)
+describe QEMU's use of that instance. [Remove](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n845)
+ends its lifetime. They are different transitions: a registered type need
+not have an instance, and an instance can exist without an open VM.
+
+* [Region and interrupt ioctls](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n1270) tell QEMU which resources it can present and how to deliver events.
+* [Device writes](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n1078) dispatch trapped operations such as doorbells. Mapping every register as ordinary RAM would miss their side effects.
+* [Device mmap](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n1688) serves regions that can be mapped. On Turing, the [BAR1 fault handler](https://git.vgpu.io/open-iov.git/tree/kernel/bar1_mmu.c?id=1.0.4#n1046) resolves a CPU access to a memory window. A BAR's size is not the size of the VM's VRAM allocation.
+
+The [experimental host device](Host-Video-Output.md) enters through a
+software PCI bus rather than a QEMU descriptor. The physical GPU still has
+one owner.
 
 | BAR | Turing TU104 (`x86_64`) | Blackwell GB10B (`aarch64`) |
 |---|---|---|
@@ -91,16 +109,18 @@ Independent Execution Path:
 
 ## 4. Key Runtime Parameters & Observability
 
-Module parameters under `/sys/module/vgsp/parameters/*` and debugfs files under
-`/sys/kernel/debug/vgsp/` are **explicitly non-stable bring-up / tuning
-surfaces** ([`Interfaces-and-Stability.md`](Interfaces-and-Stability.md)):
+Use `modinfo -p vgsp` for an installed module or `modinfo -p kernel/vgsp.ko`
+for a source build. Match the **running** build before interpreting a
+parameter. Debug-only controls are compiled out of release builds. Debugfs
+and tuning surfaces are [version-specific](Interfaces-and-Stability.md).
 
 | Surface | Role |
 |---|---|
 | `gsp_phys_gpu`, `gsp_phys_hazard_ack`, `gsp_phys_boot`, `gsp_phys_fw` | Supervised physical GPU claim & firmware selection (`570.144` TU104 / `580.178.04` GB10B) |
 | `bar1_mmu` (default `1`), `gsp_phys_gddr6_vram`, `gsp_phys_perf_boost` | Turing demand-paged BAR1 GMMU, Host PMA GDDR6 backing, and P0 boost clocks |
-| `gsp_phys_verbatim_gl`, `_ce`, `_cuda`, `_thread`, `_pipeline` | Verbatim GR0/CE/CUDA lane routing, dedicated kthread, and 64-deep GB10B pipelining |
-| `gsp_phys_verb_gb10b_huge`, `_pte_mode`, `_l2flush`, `gsp_phys_verb_pte_smart` | GB10B 2 MiB `PD0.big` huge leaves, PTE cache attributes, L2-flush skip, and smart PT sync |
+| `gsp_phys_verbatim_gl`, `gsp_phys_verbatim_ce`, `gsp_phys_verbatim_cuda` | Execution routing. A driver that probes is not proof that a particular engine ran. |
+| `gsp_phys_verb_pte_smart` | Address-space synchronization policy. [GB10 large leaves](GMMU-Page-Walks.md) also depend on attributes and DMA contiguity. |
+| `/sys/kernel/debug/vgsp/gsp-phys-state` | Read readiness, RM stage and fault counters before the workload and after device removal. |
 | `/sys/kernel/debug/vgsp/gsp-phys-bar1` | Read-only `mmap()` window for zero-copy 1080p60 virtual-display capture |
 
 ---

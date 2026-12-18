@@ -9,7 +9,9 @@
 > (`580.178.04`/`580.196.07`)**. Canonical source:
 > [`../docs/03-architecture/03-gsp-and-gsp-rm.md`](../docs/03-architecture/03-gsp-and-gsp-rm.md).
 
-Status: **2026-12-08 (`master @ a224386c`)**.
+Implementation links: **1.0.4**. Platform observations are tied to the
+specific driver and firmware builds below. See [NVIDIA's GSP overview](https://download.nvidia.com/XFree86/Linux-x86_64/560.28.03/README/gsp.html)
+for the role of the processor on a native system.
 
 ![Open-IOV Dual-Mode GSP-RM Control Plane: Emulated Server and Physical Client](diagrams/rendered/Open-IOV-GSP-Dual-Mode-Protocol.png)
 
@@ -86,7 +88,23 @@ GSP-RM's transport is a pair of non-contiguous 4 KiB-paged system-memory rings
 
 ---
 
-## 5. Related Pages
+## 5. Follow a channel request in the implementation
+
+The two RM sessions have separate queues, handles and lifetimes. The guest's
+request sequence identifies a reply in its own conversation. It is not a
+physical channel number and need not match a sequence on the host queue.
+
+1. The [queue parser](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_rm_emulation.c?id=1.0.4#n1651) discovers the guest queue pages. The [poller](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_rm_emulation.c?id=1.0.4#n11265) consumes records in the detected framing. Newer drivers can use a [GMCAPI message](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_rm_emulation.c?id=1.0.4#n11089) instead of the legacy envelope.
+2. [RM allocation](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_rm_emulation.c?id=1.0.4#n5705) interprets the class and parent. A channel, scheduling group and address space are different objects. Recording them gives the host enough context to resolve a later doorbell. A successful allocation alone does not mean hardware consumed a command.
+3. [Directory registration](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_rm_emulation.c?id=1.0.4#n10355) binds the driver's page-directory information to an address space. The [execution plane](Execution-Plane.md) uses the resulting association to construct hardware mappings. The GSP manages resources; the GMMU performs address translation.
+4. Some queries describe virtual state and are answered locally. The [forwarding path](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_rm_emulation.c?id=1.0.4#n6778) handles selected physical queries. A response has to describe this virtual device even when its data came from the physical session.
+5. [FREE](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_rm_emulation.c?id=1.0.4#n10203) ends the guest object's lifetime. Removing a guest does not unload the physical firmware while another guest is using it.
+
+When a new driver probes but cannot create a context, compare **framing,
+payload layout and object state separately**. [Porting vGSP](Porting-vGSP.md)
+works through the 24-byte and 40-byte control header case.
+
+## 6. Related Pages
 
 * [`Driver-Lifecycle-Field-Guide.md`](Driver-Lifecycle-Field-Guide.md): observed init sequence with real control IDs.
 * [`Physical-GPU-Backend.md`](Physical-GPU-Backend.md): physical ownership, D0 power lock, and clean hand-back.

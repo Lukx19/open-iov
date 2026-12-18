@@ -159,5 +159,27 @@ grep -q 'gsp_rm_patch_slice_static_info' "$REPO/kernel/gsp_rm_emulation.c" && \
     t_ok "No deprecated strncpy() calls remain in kernel/ (Linux 7.3+ compat)" || \
     t_not_ok "No deprecated strncpy() calls remain in kernel/ (Linux 7.3+ compat)" "found strncpy()"
 
+# Experimental host video output: dual-gated OFF by default + required safety invariants.
+grep -q '^VGSP_EXP_HOST_VIDEO ?= 0$' "$REPO/kernel/Makefile" && \
+    grep -q 'config VFIO_VGSP_EXP_HOST_VIDEO' "$REPO/kernel/Kconfig" && \
+    grep -q 'static bool vgsp_exp_host_video_param;' "$REPO/kernel/vgsp_host_video.c" && \
+    t_ok "Experimental host video output is dual-gated OFF by default (compile + runtime)" || \
+    t_not_ok "Experimental host video output is dual-gated OFF by default (compile + runtime)" "default gate mismatch"
+
+[ -f "$REPO/kernel/vgsp_host_video.c" ] && [ -f "$REPO/kernel/include/vgsp_host_video.h" ] && \
+    grep -q 'vgsp_host_iova_to_hpa' "$REPO/kernel/vgsp_host_video.c" && \
+    grep -q 'nv_vgpu_bar1_resolve_page_atomic' "$REPO/kernel/bar1_mmu.c" && \
+    grep -q 'vgsp_remap_pfn_pre' "$REPO/kernel/vgsp_host_video.c" && \
+    grep -q 'vgsp_vmf_insert_pfn_pre' "$REPO/kernel/vgsp_host_video.c" && \
+    grep -q 'vgsp_host_sync_scanout_to_gddr6' "$REPO/kernel/vgsp_host_video.c" && \
+    grep -q 'adapt_0a01_32' "$REPO/kernel/vgsp_host_video.c" && \
+    grep -q 'gsp_rm_vgpu_disp_enabled' "$REPO/kernel/gsp_rm_emulation.c" && \
+    t_ok "Experimental host video BAR0/BAR1 mmap redirect, GDDR6 scanout mirror, and R620 display bridge present" || \
+    t_not_ok "Experimental host video BAR0/BAR1 mmap redirect, GDDR6 scanout mirror, and R620 display bridge present" "missing"
+
+bash -n "$HERE/t/08-host-video.sh" 2>/dev/null && \
+    t_ok "host-video acceptance script (08-host-video.sh) parses" || \
+    t_not_ok "host-video acceptance script (08-host-video.sh) parses" "syntax error or missing"
+
 rm -rf "$REPO/scripts/__pycache__" "$REPO/tools/guest-diag/__pycache__" 2>/dev/null || true
 t_finish

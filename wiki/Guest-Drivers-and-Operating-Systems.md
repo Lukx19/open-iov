@@ -1,7 +1,10 @@
 # Guest Drivers and Operating Systems
 
-> **Unmodified guest OS and GPU driver compatibility matrix for Open-IOV `vgsp.ko` (`v1.0.2`, 2026-12-13).**
-> Open-IOV requires **zero guest driver patches** and **zero guest kernel modifications**: guests run stock NVIDIA OpenRM / WHQL drivers or open-source Rust drivers (`nvdriver` / `nvdriver-windows`) directly over standard VFIO-mdev passthrough.
+**Choose a guest driver independently of the firmware running on the physical
+board.** The tables preserve the December 12 and 13 measurements on 1.0.2.
+See [Project Status](Project-Status.md) for the 1.0.4 release. The normal
+path uses stock NVIDIA drivers over a VFIO mediated device. The Rust driver
+experiments below have separate coverage and prerequisites.
 
 See also: [Hardware and Software Matrix](Hardware-Software-Matrix.md), [Install and First Run](Install-and-First-Run.md), [Performance](Performance.md), and [DirectX](DirectX.md).
 
@@ -20,16 +23,20 @@ See also: [Hardware and Software Matrix](Hardware-Software-Matrix.md), [Install 
 
 ## 2. Verified Stock NVIDIA Guest Drivers
 
-Open-IOV's dual-mode GSP-RM control plane dynamically detects the guest's wire protocol at boot — supporting legacy `v0` queues (`570`–`610`) as well as R620+ `MSGQ v2.0` + `MCTP v2` + `GMCAPI`/`NVKV` framing (`620`–`621`) and translating version-sensitive control payloads across mismatched host firmware and guest driver generations.
+The [virtual RM server](https://git.vgpu.io/open-iov.git/tree/kernel/gsp_rm_emulation.c?id=1.0.4#n11265)
+handles multiple queue formats, including the `MSGQ v2.0` and `MCTP v2`
+framing observed with R620. The [porting guide](Porting-vGSP.md) explains
+how to distinguish a change to the message envelope from a change to its
+payload. A successful pair does not establish support for all intermediate builds.
 
 | Guest Driver Branch | OS & Arch | CUDA UMD | Verified Host Target | Host GSP Firmware | Status |
 |---|---|---|---|---|---|
-| **NVIDIA `570.144`** (OpenRM) | Linux `x86_64` | `12.8` | Turing `TU104` | `570.144` (`gsp-570.144.bin`) | **Reference** |
-| **NVIDIA `620.85.02`** (OpenRM, R620) | Linux `x86_64` | `13.5` | Turing `TU104` | `570.144` (`gsp-570.144.bin`) | **Reference (`v1.0.2`)** |
-| **NVIDIA WHQL `572.83`** (`nvlddmkm.sys`) | Windows 10 `x86_64` | `12.8` | Turing `TU104` | `570.144` (`gsp-570.144.bin`) | **Supported** |
-| **NVIDIA WHQL `621.47`** (`nvlddmkm.sys`, R620) | Windows 10 `x86_64` | `13.5` | Turing `TU104` | `570.144` (`gsp-570.144.bin`) | **Supported (`v1.0.2`)** |
-| **NVIDIA `580.196.07`** (OpenRM) | Linux `aarch64` | `13.0` | Blackwell `GB10` (DGX Spark) | `580.178.04` (`gsp_ga10x.bin`) | **Supported** |
-| **NVIDIA `620.85.02`** (OpenRM, R620) | Linux `aarch64` | `13.5` | Blackwell `GB10` (DGX Spark) | `580.178.04` (`gsp_ga10x.bin`) | **Supported (`v1.0.2`)** |
+| **NVIDIA `570.144`** (OpenRM) | Linux `x86_64` | `12.8` | Turing `TU104` | `570.144` | Reference |
+| **NVIDIA `620.85.02`** (OpenRM) | Linux `x86_64` | `13.5` | Turing `TU104` | `570.144` | Reference |
+| **NVIDIA WHQL `572.83`** | Windows 10 `x86_64` | `12.8` | Turing `TU104` | `570.144` | Supported |
+| **NVIDIA WHQL `621.47`** | Windows 10 `x86_64` | `13.5` | Turing `TU104` | `570.144` | Supported |
+| **NVIDIA `580.196.07`** (OpenRM) | Linux `aarch64` | `13.0` | Blackwell `GB10` | `580.178.04` | Supported |
+| **NVIDIA `620.85.02`** (OpenRM) | Linux `aarch64` | `13.5` | Blackwell `GB10` | `580.178.04` | Supported |
 
 ### Cross-Version R620 Translation Highlights (`v1.0.2`)
 
@@ -63,7 +70,7 @@ Open-IOV `v1.0.2` runs **unmodified upstream** [`nvdriver`](https://github.com/n
 | Metric | Stock OpenRM `620.85.02` | Rust `nvdriver` (`nvidia_rs.ko` + PR #1441) | Ratio |
 |---|---|---|---|
 | **D2D Bandwidth (GDDR6)** | `294.84 GB/s` | **`296.45 GB/s`** | **100.5%** |
-| **FP32 Compute (`bench`)** | `3975.0 GFLOPS` (base) | **`8100.9 GFLOPS`** (P0 boost; `3978` base) | **100%+** |
+| **FP32 Compute (`bench`)** | `3975.0 GFLOPS` (base) | `3978` base, `8100.9` at P0 boost | 100.1% at base clocks. Boost is a separate observation. |
 | **H2D / D2H Bandwidth** | `4.22 / 4.27 GB/s` | `4.12 / 4.11 GB/s` | 97% |
 | **64 MB × 10 Canary** | `57.9 ms` (`0` mismatches) | `182.0 ms` (`0` mismatches) | PASS |
 | **Kernel Stability** | `ZERO_OOPS`, `0` faults | `ZERO_OOPS`, `0` faults | PASS |
@@ -91,9 +98,9 @@ Open-IOV `v1.0.2` runs **unmodified upstream** [`nvdriver`](https://github.com/n
 
 ---
 
-## 5. Quick Setup Notes by Guest Driver
+## 5. Verify the selected stack
 
-* **Stock Linux OpenRM (`570.144` / `580.196.07` / `620.85.02`)**: Install with `-m=kernel-open`. When upgrading from a packaged `.ko.zst` driver on Ubuntu, remove stale `/lib/modules/$(uname -r)/updates/dkms/nvidia*.ko.zst` files before running `depmod -a && update-initramfs -u`.
-* **Stock Windows 10 WHQL (`572.83` / `621.47`)**: Load `vgsp.ko` with `vdisp_display_fuse=1 vdisp_pci_dev=0x1e81 vdisp_pci_subdev=0x13a0`, place `pcie-root-port` before `virtio-serial-pci`, install stock `nv_dispi.inf`, and preserve `RmForceGridDisplayless=1` and `GridSupportQuadro=1` for Looking Glass B8 DXGI capture.
-* **Rust `nvdriver` (Linux)**: Build unmodified upstream `make modules && make uvm-bridge` (PR `#1441` is optional), load with `compat_chardev_major=1 uvm_sysfs_compat=1 ga10x_gsp_rm=580 driver_version=620.85.02` (with `gsp_tu10x.bin` `580.178.04`), and bind the vGPU PCI BDF via `new_id`. Attach the VFIO mdev behind a QEMU `pcie-root-port` on `q35`.
-* **Rust `nvdriver-windows` (Windows 11 / Windows 10)**: Enable `bcdedit /set testsigning on`, install the test-signed `nvdriver_wddm.inf` package (unmodified upstream targets Windows 11 24H2/25H2 WDDM 3.2; PR `#56` adds optional Windows 10 `19044` WDDM 2.7 + `TU104` support), wire `UserModeDriverName` / `OpenGLDriverName` / `D3D12DriverName` to the local `621.47` DriverStore UMDs, and stage `nvcubins.bin` alongside `nvdriver_wddm.sys` for `nvcuda64.dll` initialization.
+* **Linux guest:** Check the running kernel and `modinfo -F version nvidia` against `nvidia-smi`. Use a single driver installation method. Run a [checked computation](Install-and-First-Run.md) to demonstrate execution.
+* **Windows guest:** Check the NVIDIA adapter in Device Manager and the selected device in `dxdiag`. A successful device probe or `cuInit` does not establish successful draws or CUDA kernel execution. See [DirectX](DirectX.md).
+* **Rust guests:** Keep the upstream revision and any optional PR revision distinct. In particular the Windows table separates control-path bring-up from hardware workload coverage.
+* **Experimental host:** Linux `620.73.04` on the TU104 virtual host function is a host driver observation, not another row in the guest matrix. See [host acceleration](Host-Video-Output.md).

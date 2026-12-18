@@ -11,8 +11,8 @@
 > the entire stock Linux guest stack: `nvidia.ko`, `nvidia-uvm.ko`,
 > `nvidia-modeset.ko`, `nvidia-drm.ko`, `libcuda.so`, PyTorch, vLLM,
 > `libGLX_nvidia`, and `nvidia_icd` (Vulkan 1.4 + DXVK-Native): runs
-> unmodified on real silicon with zero faults. Windows WDDM (`nvlddmkm.sys`)
-> and NVENC/NVDEC video engines remain roadmap targets.
+> unmodified on the tested configurations. For the later Windows 10 WDDM
+> results and newer Linux drivers see [the driver matrix](Guest-Drivers-and-Operating-Systems.md).
 
 ## 1. Vocabulary: what "CUDASW" means here
 
@@ -142,11 +142,11 @@ Two hard-won facts from this project:
 Windows brings its own kernel-mode driver, `nvlddmkm.sys`, which uses the same
 underlying GSP device/firmware model but different host interfaces (WDDM,
 MSI-X semantics, ROM/VBIOS quirks). The emulation target is the same: satisfy
-the firmware interface, forward the work. Windows support is a roadmap item
-([`Hardware-Software-Matrix.md`](Hardware-Software-Matrix.md)) [planned], and
-the design goal is that no Windows-specific code lives in the guest. The
-Windows/DirectX path: WDDM, the Direct3D user-/kernel-mode drivers, and what
-a bring-up requires: is described on [`DirectX.md`](DirectX.md).
+the firmware interface and forward the work. [Windows 10 on TU104](DirectX.md)
+has run with stock `572.83` and `621.47` drivers. The paging channel and
+per-process graphics channels can use different address spaces for the same
+backing. [Memory ownership](GMMU-Multi-Tenant-Protection.md) explains why
+the host has to reconcile their mappings.
 
 ## 8. Compatibility notes for versions
 

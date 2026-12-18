@@ -1,162 +1,405 @@
-# Open-IOV (`vgsp.ko`)
+# Open-IOV vGSP
 
-**Open-IOV** is an open-source, clean-room virtualization layer for NVIDIA GPUs.
-It runs **completely unmodified, stock NVIDIA Linux and Windows drivers inside
-virtual machines** with hardware-accelerated **CUDA, PyTorch, vLLM, Direct3D
-11/12, OpenGL 4.6, Vulkan 1.4, and DXVK**, on hardware you already own,
-**without proprietary vGPU licenses, without guest driver patches, without host
-driver patches, without firmware patches, and without hypervisor forks**.
+**Open-IOV is an open-source GMMU hypervisor for NVIDIA GPUs.** Share one
+physical GPU across Linux and Windows KVM guests with completely unmodified
+stock drivers and no proprietary vGPU license.
 
-> **Emulate the interface. Pass through the work. Never patch anyone.**
+Unlike API-remoting or paravirtualized GPUs that translate graphics and
+compute calls in host software, Open-IOV uses the GPU's own **GMMU page
+tables** and hardware channel scheduling to isolate guest memory and execute
+native CUDA, Direct3D, OpenGL and Vulkan directly on silicon. Unlike
+proprietary **NVIDIA vGPU (GRID / VGX)**, it needs no special guest drivers,
+no license server and no datacenter-only card: one open-source Linux module
+(`vgsp.ko`) runs on GPUs you already own.
 
-Instead of emulating a GPU in software or modifying vendor drivers, Open-IOV
-adds a single standalone Linux host kernel module (**`vgsp.ko`**) implementing
-NVIDIA's **GPU System Processor (GSP)** and **GSP-RM** firmware interface over
-VFIO mediated devices (`mdev`), while mediating memory translation, enforcing
-per-tenant VRAM budgets and post-teardown zero-scrub, and executing guest
-command streams verbatim on physical host silicon at full P0 boost clocks.
+[Quick start](#quick-start) · [Supported hardware](#supported-hardware) · [Choose where to run](#choose-where-to-run) · [Architecture](#how-it-works) · [Portability](#portability-across-gpus-and-firmware) · [Documentation](docs/README.md) · [Wiki](https://open-iov.org/) · [Contribute](#contribute)
 
----
+![Open-IOV vGSP. The vgsp.ko module loads first, boots the physical GSP and presents virtual GPUs to stock drivers. The GMMU separates their address spaces. One example shows Windows Direct3D and Linux CUDA in KVM guests alongside native Linux OpenGL and CUDA.](assets/readme-topology.png)
 
-## Current Status (`v1.0.1`, 2026-12-11)
+*One example with experimental host acceleration. The illustration includes a
+frame from the native OpenGL demo. [Looking Glass](wiki/Looking-Glass-KVMFR.md)
+can show each guest in a window on the Linux desktop.*
 
-Open-IOV **`1.0.1`** extends the `1.0.0` baseline (end-to-end validated on
-Turing Linux + Windows 10 WDDM and 2× DGX Spark Blackwell GB10, pure `-vga none`)
-with **in-tree C support for NVIDIA GeForce RTX 3090 (`GA102`) and RTX 5090
-(`GB202`)** ported from the community Rust implementation
-[`luke/open-iov-rs`](https://github.com/luke/open-iov-rs) (currently
-**Experimental — community physical hardware validation needed**; see
-[`docs/06-portability/04-rtx-3090-5090-testing-guide.md`](docs/06-portability/04-rtx-3090-5090-testing-guide.md)),
-plus a multi-VM VFIO close/teardown race fix in `gsp-sema-svc`:
+## Quick start
 
-| Platform | Host / Guest Stack | Validated Workloads & Headline Results |
-|---|---|---|
-| **x86_64 Turing (`TU104`) — Linux**<br/>RTX 2080 SUPER Max-Q (`Reference`) | Linux `6.8`, native `mdev.ko`<br/>Stock guest NVIDIA `570.144` (CUDA `12.8`) | **300.6–318.3 GB/s** physical GDDR6 D2D · **21.79 TFLOPS** FP16 GEMM · **104 / 439 tok/s** vLLM Qwen2.5-0.5B (B=1/B=4 CUDA Graphs) · **15/15 PASS** CUDA battery · **~244 FPS** DOOM OpenGL 4.6 · **~89 FPS** DOOM Vulkan 1.4 · **93–114 FPS** Half-Life 2 (DXVK-Native, 1080p) · **Multi-tenant PASS** (6/6 sysfs VRAM budget, `leaked_words=0` zero-scrub, 2-VM concurrent `4,482–10,101 GFLOP/s` & noisy-neighbor containment) · 0 faults · 229 ms clean host rebind |
-| **x86_64 Turing (`TU104`) — Windows 10**<br/>RTX 2080 SUPER Max-Q (`Supported`) | Linux `6.8` host + Looking Glass KVMFR<br/>Stock signed WHQL `572.83` (`nvlddmkm.sys`, WDDM) | **Direct3D 11 & 12, OpenGL 4.6, Vulkan 1.4, CUDA 12.8** · **Unigine Heaven 4.0** D3D11 (`60–77 FPS`) & OpenGL (`38+ FPS`) · **Crysis Remastered (Medium)** full Windows desktop launch through Mission 1 intro, HALO drop, splashdown & Lingshan beach gameplay (`~70–75 FPS` menu/cutscenes, `RESTART LEVEL` stress-tested, `0` GPU/MMU faults) · 128 GR0 lanes + user COPY1/async-CE physical promotion · physical GDDR6 PMA coherence |
-| **aarch64 Blackwell (`GB10 / GB20B`)**<br/>NVIDIA DGX Spark SM 12.1 (`Supported`) | Linux `7.0`, in-module `mdev_compat.c`, Secure Boot MOK-signed<br/>Stock guest NVIDIA `580.196.07` (CUDA `13.0`) | **glmark2 1,556** (3,139 FPS phong) · **vkmark 1,204** (1,276 FPS effect2d) · Geometry & Mesh Shaders · **64.65–67.28 TFLOPS** FP8 GEMM (101% BM) · **385 FPS** simultaneous OpenGL + Vulkan + PyTorch · **11 ms** clean host rebind |
-| **Multi-Node 2× DGX Spark (`TP=2`)**<br/>Dual-Rail ConnectX-7 RoCE + `vhost-blk-uring` | 117 GiB 2 MiB THP guest RAM · `nvidia-vgpu-gb10-128g` · VFIO ConnectX-7 (`216.85 Gb/s`) | **DeepSeek-V4.1-Flash (`TP=2`):** 8k/32k prefill **96%–103%** of bare metal (`588–737` / `674–706 tok/s`, peak `772.8`) · C=1/C=2 decode **113%–144%** BM (`12.77–16.15` / `11.73` / `18.54 tok/s`) · `vhost-blk-uring` **179k–351k** random 4 KiB IOPS · `smoke.py` **3/3 PASS** · 0 faults / 0 XIDs |
-| **x86_64 Ampere (`GA102`) — RTX 3090**<br/>`10de:2204`, `24 GiB` GDDR6X (`Experimental`) | In-tree `vgsp.ko` (`v1.0.1`), `570.144`<br/>Ported from [`luke/open-iov-rs`](https://github.com/luke/open-iov-rs) | FWSEC V3 RSA3K PKC BROM + `nvfw` Booter Load/Unload + `CORE_RESUME`, `0xc56f/0xc7b5/0xc797/0xc7c0`, `ga102-2g..20g` profiles, `32 GiB` Host PMA, ReBAR `256 MiB` BAR1 clamp — **awaiting community physical RTX 3090 validation** ([testing guide](docs/06-portability/04-rtx-3090-5090-testing-guide.md)) |
-| **x86_64 Blackwell PCIe (`GB202`) — RTX 5090**<br/>`10de:2b85`, `32 GiB` GDDR7 (`Experimental`) | In-tree `vgsp.ko` (`v1.0.1`), `570.144`<br/>Ported from [`luke/open-iov-rs`](https://github.com/luke/open-iov-rs) | FSP EMEM ch0 COT v2 (`fmc-570.144.bin` ECDSA P-384), `0xca6f/0xcab5/0xcd97/0xcdc0`, 5-level 57-bit GMMU v3 over discrete GDDR7 Host PMA, `XAL_EP_BAR0_WINDOW` (`0x10fd40`), `gb202-4g..28g` profiles — **awaiting community physical RTX 5090 validation** ([testing guide](docs/06-portability/04-rtx-3090-5090-testing-guide.md)) |
+Give **one powered-off Linux VM** a **2 GiB virtual GPU** in five steps.
+This walkthrough uses Ubuntu 24.04 on x86_64 with a Q35 guest and a Turing
+TU104 GPU. Keep the host desktop on an integrated GPU (or run headless) for
+your first run. On Arm64, follow the
+[DGX Spark instructions](docs/02-getting-started/01-install-and-first-run.md)
+for firmware, guest memory and `virtio-iommu-pci`.
 
-**Multi-tenant hardening & honest boundaries in `v1.0.0`:** `vgsp.ko` enforces
-global sysfs VRAM budget accounting across mixed mdev sizes (rejecting
-overcommit), per-tenant physical GDDR6 PMA / VAS / TSG isolation, synchronous
-post-teardown VRAM zero-scrubbing (`leaked_words=0` verified across sequential
-tenants), and noisy-neighbor containment (verified under 32-stream stress).
-Independent third-party security auditing and adversarial RPC/pushbuffer/GMMU
-fuzzing remain recommended before exposing hosts to hostile untrusted
-multi-tenant guests; guest `CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED` is currently
-`0` (not needed for 0FB unified-memory RoCE); Xen/Qubes transports and broader
-Ampere/Ada/Hopper/Blackwell PCIe profiles are post-`1.0.0` milestones. See
-[`STATE-CURRENT.md`](STATE-CURRENT.md) and
-[`docs/04-implementation/01-known-knowns-and-unknowns.md`](docs/04-implementation/01-known-knowns-and-unknowns.md).
+**Before you begin:**
+- Enable CPU virtualization and the IOMMU in your system firmware.
+- Check your GPU against [Supported hardware](#supported-hardware).
+- Have a guest VM you can already reach over SSH, then power it off.
 
----
-
-## Start Here (Progressive Disclosure)
-
-Jump directly to the entry point built for your role:
-
-* **New to Open-IOV or evaluating it?** Start at the documentation front door:
-  **[docs/README.md](docs/README.md)** or browse the live wiki at
-  **[open-iov.org](https://open-iov.org/)** and the technical launch article at
-  **[vgpu.io/blog/open-iov-vgsp](https://vgpu.io/blog/open-iov-vgsp/)**.
-* **Want first-principles theory first?** Read
-  [Virtualization Fundamentals](docs/01-orientation/03-virtualization-fundamentals.md)
-  and [Virtual I/O Internals](wiki/Virtual-IO-Internals.md).
-* **Want it running on your machine?** Follow
-  [Install and First Run](docs/02-getting-started/01-install-and-first-run.md)
-  and the live hardware safety checklist in
-  [Engineering Operations (Part II)](docs/eng-ops.md).
-* **Kernel / hypervisor / MMU engineer?** Read
-  [System Overview](docs/03-architecture/01-system-overview.md),
-  [Host Module (`vgsp.ko`)](docs/03-architecture/06-host-module-and-hybrid-model.md),
-  [GMMU, AMAPlib, HALs, Runlists & GR](docs/03-architecture/05-gmmu-amap-hal-gr.md),
-  and [The vGSP Execution Plane](docs/03-architecture/13-vexecution-plane.md).
-* **AI / vLLM / RDMA / storage infrastructure engineer?** Read
-  [P2PDMA, DMA-BUF, and RoCE RDMA](docs/03-architecture/15-p2pdma-and-roce-rdma.md),
-  [High-IOPS Virtual Storage (`vhost-blk-uring`)](docs/03-architecture/16-vhost-blk-uring-storage.md),
-  [`tools/vhost-blk-uring/README.md`](tools/vhost-blk-uring/README.md), and
-  [Multi-Tenant GMMU Protection](docs/03-architecture/14-multi-tenant-gmmu-protection.md).
-* **Firmware / reverse-engineering specialist?** Read
-  [GSP and GSP-RM](docs/03-architecture/03-gsp-and-gsp-rm.md) and
-  [risc-v-gsp-rm-debugger User Guide](docs/05-operations/04-risc-v-gsp-rm-debugger-user-guide.md).
-* **Want to contribute code, tests, or a new GPU port?** Read
-  [CONTRIBUTING.md](CONTRIBUTING.md),
-  [Developer Onboarding and Standards](docs/07-developers/onboarding-and-standards.md),
-  and the [Hardware and Software Matrix](docs/06-portability/hardware-software-matrix.md).
-
----
-
-## Quick Start (`v1.0.1` Build & Host Verification)
+### 1. Prepare the host and VM
 
 ```bash
-# Clone release tag 1.0.1 from GitHub or the self-hosted mirror:
-git clone --branch 1.0.1 https://github.com/arthurrasmusson/open-iov.git
-# Mirror: git clone --branch 1.0.1 https://git.vgpu.io/open-iov.git
-cd open-iov
-
-# Build host kernel module (works on x86_64 Linux 6.8 and aarch64 Linux 7.0)
-make kernel
-
-# Run fast rootless static & regression tests (40/40 assertions)
-make test-fast
-
-# Optional: build zero-coroutine io_uring vhost-user-blk daemon
-make -C tools/vhost-blk-uring
+sudo apt update
+sudo apt install git build-essential linux-headers-$(uname -r) uuid-runtime \
+  qemu-kvm libvirt-daemon-system libvirt-clients virt-manager
+sudo virt-host-validate qemu
+sudo virsh -c qemu:///system list --all
 ```
 
-For supervised physical-GPU claim, mdev creation, QEMU launch (`-vga none`),
-stock guest NVIDIA driver setup (Linux `570.144` / Windows 10 WHQL `572.83` +
-Looking Glass on Turing; Linux `580.196.07` on DGX Spark GB10), Secure Boot MOK
-signing on Linux 7.0, multi-tenant validation (`tools/test_multi_tenant.py`),
-and clean host driver hand-back, follow
-[docs/02-getting-started/01-install-and-first-run.md](docs/02-getting-started/01-install-and-first-run.md)
-and [docs/eng-ops.md](docs/eng-ops.md) (Part II).
+**New to KVM?** [Install libvirt](https://documentation.ubuntu.com/server/how-to/virtualisation/libvirt/)
+and use [virt-manager](https://virt-manager.org/) to create a VM on the
+**QEMU/KVM system** connection. Install the guest OS as usual, confirm you
+can reach it over SSH, then shut it down. Already have a VM? Use its name
+from `list --all` in step 4.
 
----
+### 2. Install Open-IOV and initialize the GPU
 
-## Repository Layout
+Build the [1.0.4 release](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.4)
+from source and run the rootless checks (this does not claim the GPU yet):
 
-| Path | Contents |
-|---|---|
-| `kernel/` | `vgsp.ko`; standalone host VFIO mdev driver: virtual PCIe device, BAR0/1/3 & demand-paged BAR1 GMMU (`bar1_mmu.c`), GSP/GSP-RM control plane (`gsp_emulation.c`, `gsp_rm_emulation.c`), verbatim execution plane (`gsp_phys_verbatim.c`, `gsp_sema_service.c`), physical Turing & Blackwell backend (`gsp_phys_gpu.c`, `gsp_phys_booter.c`), Linux 7.0 mdev shim (`mdev_compat.c`) |
-| `tools/vhost-blk-uring/` | Zero-dependency, multi-queue Linux `io_uring` `vhost-user-blk` daemon bypassing QEMU's coroutine block layer (up to 351k random 4 KiB IOPS) |
-| `tools/` | Guest diagnostics, acceptance harnesses, site publisher (`tools/site/`), firmware analysis helpers |
-| `userspace/` | `libiov.so` management library, examples, host regression tests (`userspace/tests/`) |
-| `tests/acceptance/` | Fast, live, and nightly TAP acceptance suites |
-| `debug/risc-v-gsp-rm-vm/` | `risc-v-gsp-rm-debugger`: host-side RISC-V firmware runtime workbench (dev-only) |
-| `docs/` | **Canonical documentation tree** (front door: [`docs/README.md`](docs/README.md)) |
-| `wiki/` | Curated public wiki sources + PlantUML architecture diagrams (`wiki/diagrams/`) published to [open-iov.org](https://open-iov.org/) |
-| `scripts/` | Build, stack management, GB20B firmware bundle extraction, link checking |
-| `config/` | Hardware, driver-version, and profile configuration schemas |
-| `SBOM.md`, `sbom/` | Human-readable and CycloneDX 1.6 software bill of materials |
+```bash
+git clone --branch 1.0.4 https://github.com/arthurrasmusson/open-iov.git
+cd open-iov
+make kernel
+make test-fast
+```
 
-Not tracked in git by design: proprietary NVIDIA firmware blobs, decompiled
-firmware output, VM disk images/ISOs, Ghidra databases, and local analysis
-material.
+**Prefer automatic kernel-upgrade rebuilds on Debian or Ubuntu?** Download
+the release's DKMS package and `.sha256` checksum instead, verify the digest,
+run `sudo apt install ./vgsp-dkms_1.0.4_all.deb`, and check `dkms status vgsp`.
+Secure Boot requires a module signed by an enrolled key.
 
----
+**Load `vgsp.ko` first for the shared GPU.** A running display server must
+release the physical card before the module can take ownership. See the
+[release walkthrough](wiki/Install-and-First-Run.md) and follow **Path B** in
+[Install and First Run](docs/02-getting-started/01-install-and-first-run.md)
+for the board-specific firmware and options to pass to `sudo insmod kernel/vgsp.ko`
+or `sudo modprobe vgsp` (DKMS). Complete the
+[physical startup checks](docs/eng-ops.md#103-the-routine-supervised-cycle),
+including the Turing RM steps `5 → 3 → 4`, then verify state:
 
-## Ecosystem & Related Projects
+```bash
+sudo grep -E '^(stage|rm_call|faults):' /sys/kernel/debug/vgsp/gsp-phys-state
+```
+
+On this Turing setup, look for `rm_init_done=1`, `stage=4`, `last_ret=0` and
+`faults: seen=0`. If a step fails, check the [runbook](docs/RUNBOOK.md) before
+proceeding.
+
+### 3. Create a virtual GPU
+
+Find the physical card with `lspci -Dnn` and substitute its address below.
+Each profile reports how many more instances fit in the remaining memory
+budget:
+
+```bash
+GPU=0000:01:00.0
+TYPES=/sys/bus/pci/devices/$GPU/mdev_supported_types
+for profile in "$TYPES"/*; do
+  printf '%s: %s available\n' "${profile##*/}" "$(cat "$profile/available_instances")"
+done
+```
+
+Pick an available profile, create a transient device and **save the printed
+UUID** (it identifies the GPU slice, independently of the VM's own UUID):
+
+```bash
+UUID=$(uuidgen)
+printf '%s\n' "$UUID" | sudo tee "$TYPES/pci-nvidia-vgpu-turing-2g/create"
+```
+
+### 4. Attach the slice to the guest
+
+```bash
+VM=ubuntu-gpu  # Replace with your VM name
+sudo virsh -c qemu:///system edit "$VM"
+```
+
+Add this [host device](https://libvirt.org/formatdomain.html#host-device-assignment)
+inside `<devices>`, replacing the example UUID with yours. The second address
+places the device behind an unused [Q35 PCIe root port](https://libvirt.org/pci-hotplug.html#q35-machine-type).
+Here the port has `index='2'`, so `bus='0x02'`. Match the
+[controller index](https://libvirt.org/pci-addresses.html) in your VM:
+
+```xml
+<hostdev mode='subsystem' type='mdev' model='vfio-pci' display='off'>
+  <source>
+    <address uuid='a834ab4c-9df2-4a86-bcc6-28c670dbeca1'/>
+  </source>
+  <address type='pci' domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+</hostdev>
+```
+
+<details>
+<summary>Using QEMU directly or configuring shared guest RAM?</summary>
+
+For a [direct QEMU launch](https://www.qemu.org/docs/master/system/introduction.html#running),
+these are the equivalent device arguments for an x86_64 Q35 machine. Use a
+free slot and a unique port ID. `-vga none` removes the emulated VGA fallback.
+
+```text
+-device pcie-root-port,id=vgpuport,chassis=1,slot=1,bus=pcie.0
+-device vfio-pci,bus=vgpuport,sysfsdev=/sys/bus/mdev/devices/$UUID,display=off
+-vga none
+```
+
+For the file-backed Turing setup, give each VM its own preallocated, shared
+RAM file. See [libvirt memory backing](https://libvirt.org/formatdomain.html#memory-backing).
+Start paused (`virsh start --paused` or QEMU `-S`). After VFIO opens the device,
+register the VM's actual RAM ranges in `gsp-phys-guest-ram`, keyed by its mdev
+UUID, before resuming. The [reference launcher](tools/test_multi_tenant.py#L296-L310)
+shows the low and high RAM ranges for its Q35 layout. Use the memory map of
+your own VM. This file is separate from the display's shared memory.
+
+</details>
+
+### 5. Start the guest and verify acceleration
+
+Start the VM with `sudo virsh -c qemu:///system start "$VM"` (use `resume` if
+already paused and configured). Install the stock NVIDIA driver **inside the
+guest** and run `nvidia-smi` to confirm the device and driver. Then verify
+your workload:
+
+| Goal | Check inside the VM |
+| --- | --- |
+| CUDA or inference | With CUDA-enabled PyTorch, run `python3 -c 'import torch; print(torch.ones(4, device="cuda").sum().item())'`. Expect `4.0`. |
+| Linux graphics | Run `glxinfo -B` or `vulkaninfo --summary` in the guest desktop. Check that the renderer is NVIDIA. |
+| Windows graphics | Install the signed Windows driver. Check the adapter in Device Manager and the Display tab in `dxdiag`. |
+
+**Viewing guest desktops:** Set up a separate [IVSHMEM region](https://looking-glass.io/docs/stable/install_libvirt/)
+per VM. The [Looking Glass capture app](https://looking-glass.io/docs/stable/install_host/)
+runs in the guest and its [viewer](https://looking-glass.io/docs/stable/install_client/)
+runs on the host (use a capture build compatible with each guest OS).
+`display='off'` disables QEMU's own display path for this device while
+leaving guest rendering available.
+
+**Adding more VMs or tearing down:** Repeat steps 3 and 4 with a fresh UUID
+for each additional VM. To keep a device across boots, see
+[persistent mediated devices](https://libvirt.org/drvnodedev.html#mediated-devices-mdevs).
+For a temporary setup, shut down the guest, remove its `<hostdev>` entry and
+[release the slice](docs/02-getting-started/01-install-and-first-run.md#7-observing-vgspko-telemetry--clean-teardown).
+After the last client exits, `vgsp.ko` can hand the physical GPU back to the
+stock host driver; verify the original PCI address with `nvidia-smi`.
+
+<details>
+<summary>Enable the experimental host device for bare-metal or hybrid use</summary>
+
+The [virtual host device](wiki/Host-Video-Output.md) is on the development branch. In a source checkout,
+switch branches **before** building in step 2. Build the opt-in variant
+**after** `make test-fast`, which restores the default build:
+
+```bash
+git switch exp/host-video-output
+make test-fast
+make -C kernel VGSP_EXP_HOST_VIDEO=1 VGSP_DEBUG=0
+```
+
+At physical GPU startup, add `vgsp_exp_host_video=1` to the board's module
+options. The [host device implementation](kernel/vgsp_host_video.c) creates a
+software PCI domain. Once it appears, the stock host `nvidia.ko` can bind to
+the new function. Use `nvidia-uvm` for CUDA and `nvidia-modeset` plus
+`nvidia-drm` for display. Check the binding with `lspci -Dnnk`.
+
+For host-only operation, run your application on Linux. For hybrid operation,
+attach guest slices as above. The [display acceptance checks](tests/acceptance/t/08-host-video.sh)
+cover the virtual device, CUDA initialization, display forwarding and GPU faults.
+
+</details>
+
+## Supported hardware
+
+| Hardware | Status | Documented configurations |
+| --- | --- | --- |
+| GeForce RTX 2080 SUPER, Turing TU104 | Reference | Linux 6.8 on x86_64. Linux CUDA, PyTorch, OpenGL, Vulkan and DXVK; Windows 10 WDDM, Direct3D 11/12 and CUDA. |
+| DGX Spark, Blackwell GB10 | Supported | Linux 7.0 on Arm64 with unified memory. Linux guests and two-node DeepSeek-V4.1-Flash-1017 inference with `TP=2`. |
+| RTX 3090 (GA102) and RTX 5090 (GB202) | Experimental | Community ports based on [Luke Hubbard's Rust implementation](https://github.com/luke/open-iov-rs). [Physical testing needed](docs/06-portability/04-rtx-3090-5090-testing-guide.md). |
+
+Check the [hardware and driver matrix](wiki/Hardware-Software-Matrix.md)
+for tested combinations. Host acceleration is experimental even on reference
+hardware. The Turing example uses Reverse PRIME for an external display. The
+GB10 host example is for compute.
+
+<details>
+<summary>What has run on real hardware?</summary>
+
+These are individual [reference runs](docs/README.md#2-where-is-the-project-today-v101-2026-12-11),
+not simultaneous results from the illustrated desktop. A memory quota does
+not reserve a fraction of the GPU's compute time.
+
+| Workload | Observation |
+| --- | --- |
+| Linux on TU104 | 15/15 CUDA checks passed. PyTorch FP16 matrix multiplication reached 21.79 TFLOPS. |
+| Windows 10 on TU104 | Unigine Heaven 4.0 ran at 60 to 77 FPS with Direct3D 11 and a stock WDDM driver. |
+| Two TU104 guests | The 64 MiB reuse test found zero words matching the previous tenant's pattern. The sibling VM's canary had zero mismatches under 32-stream load. |
+| Two DGX Spark guests | DeepSeek-V4.1-Flash with `TP=2` reached 96% to 103% of the paired bare-metal prefill rate at 8K and 32K tokens. |
+
+</details>
+
+## Choose where to run
+
+With whole-device PCI passthrough, one VM gets the card. With Open-IOV, each
+guest gets a **VFIO mediated device** (`mdev`). You choose its memory profile
+and attach it with QEMU or libvirt. The guests share the physical engines.
+The number of devices depends on the profiles and available memory.
+
+| Setup | What gets a GPU | When to use it |
+| --- | --- | --- |
+| **VMs** (standard build) | One `mdev` per guest | Run headless compute, a graphics workstation or both. Keep the host display on a separate GPU. |
+| **Per-application microVMs** (deployment pattern) | A small PCIe-capable KVM guest and its own `mdev` for each application | Give a renderer or a CUDA worker its own OS, dependencies and GPU memory budget. |
+| **Bare-metal host** (experimental) | A virtual PCIe device on the Linux host | Run applications directly on Linux through Open-IOV, without a VM or QEMU. |
+| **Hybrid** (experimental) | The host device and one `mdev` per guest | Keep a native desktop, a Windows graphics app and a Linux CUDA job running together. |
+| **Distributed compute** | A GPU on each node | Connect workers across hosts with [RoCE](wiki/P2PDMA-and-RoCE-RDMA.md). |
+
+**A microVM can live as long as one job.** For example, boot a minimal Linux
+guest with the stock driver, mount the input scene, run a renderer, collect
+the frames and release the device after shutdown. The VM is the unit of
+separation. Two programs inside one VM do not get independent vGPUs
+automatically. This [deployment pattern](wiki/GPU-Deployment-Models.md) needs
+a machine model with PCIe and VFIO `mdev` support, such as QEMU Q35.
+
+**Moving a CUDA job to the host?** Linux can use the same `nvidia.ko`,
+`nvidia-uvm.ko` and compatible CUDA libraries in either place. In the
+experimental host mode, the driver discovers a virtual PCIe function directly
+on Linux. QEMU is only in the guest path.
+
+## How it works
+
+Open-IOV is a **Type-1 GPU hypervisor**. Its Linux kernel module, `vgsp.ko`,
+owns the physical GPU and boots its firmware **before the NVIDIA drivers bind
+to their virtual devices**. That's what Type-1 means here: even the host's
+NVIDIA driver sits above the GPU hypervisor. KVM remains the system hypervisor,
+QEMU presents the VM's hardware, and libvirt manages its lifecycle.
+
+### One module, two roles
+
+On a supported NVIDIA GPU, the **GPU System Processor (GSP)** runs firmware
+called **GSP-RM**. Its Resource Manager (RM) handles requests such as creating
+a command channel or setting up an address space. Open-IOV speaks that protocol
+in both directions:
+
+1. **Server to the drivers.** Each guest sees a virtual GPU through VFIO.
+   Linux `nvidia.ko` and Windows `nvlddmkm.sys` act as RM clients of their own
+   virtual GSP (vGSP). In host mode, the host's `nvidia.ko` binds to a separate
+   virtual PCIe function, for example `8000:00:00.0`. It's an RM client of the
+   same emulated interface, with no VM in its path.
+2. **Client of the physical GSP.** `vgsp.ko` answers requests about virtual
+   state locally. When a driver needs a physical resource, the module translates
+   the request and issues it through its own RM session with the real GSP.
+
+**Emulate the interface. Pass through the work.** Once the channels and memory
+mappings are in place, the physical GPU executes the shaders, CUDA kernels and
+copies submitted by the applications. The host and guest drivers,
+GPU firmware, KVM and QEMU need no patches. No Open-IOV driver goes in the
+guest, and Open-IOV requires no proprietary vGPU license.
+
+[Follow a request from boot to shutdown](wiki/diagrams/rendered/Open-IOV-GSP-Dual-Mode-Protocol.png) · [GSP-RM protocol](wiki/GSP-and-GSP-RM.md) · [GPU execution](wiki/Execution-Plane.md)
+
+### Portability across GPUs and firmware
 
 Open-IOV is built as an independent IP block designed to compose cleanly with
-KVM/QEMU, Xen, Qubes OS / Qubes Air, OpenXT / Argo, TrenchBoot, Looking Glass
-KVMFR, vLLM, SGLang, TensorRT-LLM, and **High Assurance Platform + AI**
-architectures where untrusted AI-agent harnesses and local inference servers
-share physical silicon across hardware-enforced VM boundaries.
+KVM/QEMU, libvirt and [Looking Glass](wiki/Looking-Glass-KVMFR.md). The GPU
+interface lives in `vgsp.ko`. Other [integration targets](wiki/Projects.md)
+include Xen, Qubes OS / Qubes Air and OpenXT / Argo.
 
-* **Live Wiki & Architecture Portal:** [open-iov.org](https://open-iov.org/)
-* **Ecosystem & Community Projects:** [open-iov.org/index.php/Projects](https://open-iov.org/index.php/Projects)
-* **GitHub Repository:** [github.com/arthurrasmusson/open-iov](https://github.com/arthurrasmusson/open-iov)
-* **Self-Hosted Git Mirror:** [git.vgpu.io/open-iov.git](https://git.vgpu.io/open-iov.git/)
-* **Discord Community:** [discord.gg/Rb9K9DYxKK](https://discord.gg/Rb9K9DYxKK)
+Open-IOV shares one execution model across GPU microarchitectures: create a
+channel, give it an address space, execute commands and report completion.
+Three things can change independently:
 
----
+| What changes | What the implementation adapts |
+| --- | --- |
+| GPU and memory architecture | The [PCI device selection](kernel/include/nvidia-vgpu-vfio.h#L44-L88) distinguishes the GPU family from the memory system. Turing TU104 uses discrete GDDR6 and GMMUv2. Blackwell GB10 uses unified memory, GMMUv3 and an Arm SMMU. Both use the same VM attachment model. |
+| Guest driver | The [virtual RM server](kernel/gsp_rm_emulation.c#L6904-L6933) recognizes multiple message layouts. For example, it distinguishes 24-byte and 40-byte control headers using the message and parameter lengths. |
+| Physical GSP firmware | The [physical client](kernel/gsp_phys_booter.c) boots firmware matched to the board and speaks its version of the protocol. The guest driver and physical firmware can follow different release schedules. |
+
+**Future GSP firmware** follows the same [porting procedure](wiki/Porting-vGSP.md).
+Compare boot, queue framing, control layouts and replies with a known working
+pair. Adapt the affected path, then verify driver initialization, real
+workloads, memory isolation and clean teardown on the target hardware.
+These internal interfaces can change, so support applies to
+[tested combinations](#supported-hardware).
+
+### Same address, different memory
+
+Suppose a shader in Windows and a CUDA kernel in Linux both read GPU address
+`0x40002A`. Which byte comes back? **The active channel selects a page-table
+root.** Open-IOV preserves the virtual address embedded in the command or
+data structure, but builds the hardware mappings from the owning virtual
+GPU's backing pages. The GPU memory management unit (GMMU) can then translate
+the same number to a texture in one VM and a tensor in another.
+
+![A guest CPU uses its MMU and KVM second stage. A GPU uses its own GMMU to reach local VRAM or a DMA address. For translated DMA the IOMMU or Arm SMMU maps that address to system RAM. Two GPU page tables map 0x40002A to byte 42 of different pages.](assets/gmmu-isolation.svg)
+
+The **CPU MMU** translates a process address, with a second stage managed by
+KVM for a guest. The **GMMU** starts from a GPU address. Access to local VRAM
+stays on the GPU. For translated DMA to system RAM, the **IOMMU** (an **SMMU**
+on Arm) also checks the device's mapping. A device DMA domain can serve
+multiple GPU contexts, so the host still has to check page ownership.
+
+<details>
+<summary>Walk 0x40002A through GMMUv2 and GMMUv3</summary>
+
+For a 4 KiB page, the low 12 bits are the byte offset: `0x02A`, or 42.
+The next nine bits select page table entry (PTE) 0. Bits 28 through 21 select
+page directory entry (PDE) 2 at the last directory, PD0. All higher indices
+are zero in this example. Turing starts at PD3. Blackwell GB10 adds PD4
+and widens PD3, extending the virtual address from 49 to 57 bits.
+
+![GPU directory indices, page index and offset for 0x40002A. GMMUv2 stores the system page number at bits 53:8 and GMMUv3 at 51:12. Both give 0x1234502A for the example page base 0x12345000.](assets/gmmu-page-walk.svg)
+
+The [guest walker](kernel/gsp_phys_verbatim.c#L2979-L3110) resolves a single
+address. The [mirror builder](kernel/gsp_phys_verbatim.c#L3496) constructs
+the mappings the physical GPU uses. On GB10, [one 2 MiB leaf](kernel/gsp_phys_verbatim.c#L2791-L2941)
+can replace 512 small entries when attributes match and the DMA mapping is
+contiguous and aligned. The walk then ends at PD0. See the
+[worked page walks](wiki/GMMU-Page-Walks.md) for both entry formats and the
+64 KiB path.
+
+</details>
+
+**Quotas limit capacity. Page tables limit reach.** Before a page changes
+owners, the host needs to retire outstanding work, remove the old mapping
+and invalidate cached translations. On Turing the copy engine also scrubs
+eligible VRAM before reuse. The [multi-VM suite](tools/test_multi_tenant.py) checks budgets,
+reuse and integrity under load. These checks cover specific workloads;
+hostile multi-tenancy still needs independent review.
+[Isolation design](wiki/GMMU-Multi-Tenant-Protection.md) · [Security policy](SECURITY.md)
+
+## Contribute
+
+A useful first contribution can be as small as a reproducible observation.
+Pick a question close to your work:
+
+| Area | First contribution | Start here |
+| --- | --- | --- |
+| **NVIDIA drivers and firmware** | Compare the first channel allocation on two driver versions. Which requests can the virtual RM answer locally? | [NVIDIA GSP overview](https://download.nvidia.com/XFree86/Linux-x86_64/560.28.03/README/gsp.html) · [Driver lifecycle](docs/03-architecture/07-driver-lifecycle-field-guide.md) |
+| **Linux, KVM and libvirt** | Reproduce a guest boot and clean device release on Fedora or Red Hat Enterprise Linux. Share the kernel and QEMU versions, sanitized domain XML and binding results. | [VFIO mediated devices](https://docs.kernel.org/driver-api/vfio-mediated-device.html) · [Porting guide](docs/06-portability/03-device-validation-and-porting-sequence.md) |
+| **GPU and firmware ports** | Record the PCI ID, memory type, firmware version, kernel and guest driver. Identify the first point where behavior differs from a tested combination. | [Hardware matrix](wiki/Hardware-Software-Matrix.md) · [Firmware workflow](docs/05-operations/02-debugging-and-maintenance-workflows.md#41-new-firmware--driver-version-upgrade-runbook) |
+
+### A possible upstream integration: Nova-Core
+
+The Linux [Nova-Core (`nova-core`) driver](https://docs.kernel.org/gpu/nova/index.html#nova-core)
+provides common hardware and firmware interfaces for higher-level drivers.
+Today `vgsp.ko` initializes the physical GSP itself. An open question is whether
+Open-IOV could use upstream `nova-core` for GSP initialization while keeping
+virtual devices, per-client mappings and guest protocol handling in `vgsp.ko`.
+This is a [proposal](https://github.com/arthurrasmusson/open-iov/issues/10),
+not an installation requirement.
+
+[Open an issue](https://github.com/arthurrasmusson/open-iov/issues) · [Contributing guide](CONTRIBUTING.md) · [Testing and CI](docs/07-developers/04-testing-and-ci.md) · [Join the community](https://discord.gg/Rb9K9DYxKK)
+
+<details>
+<summary>Explore the source and engineering notes</summary>
+
+| Area | Code and reading |
+| --- | --- |
+| GPU ownership and virtual PCIe devices | [Host module](kernel/) · [Physical GPU integration](docs/03-architecture/08-physical-gpu-integration.md) · [Host device](kernel/vgsp_host_video.c) |
+| Address translation and command submission | [GPU page tables](docs/03-architecture/05-gmmu-amap-hal-gr.md) · [Execution plane](kernel/gsp_phys_verbatim.c) · [Scheduling](docs/03-architecture/10-interaction-and-scheduling.md) |
+| Building and testing | [DKMS](packaging/dkms/) · [Userspace tests](userspace/tests/) · [Acceptance suite](tests/acceptance/) · [Firmware workbench](docs/05-operations/04-risc-v-gsp-rm-debugger-user-guide.md) |
+| Project resources | [Wiki](https://open-iov.org/) · [Technical article](https://vgpu.io/blog/open-iov-vgsp/) · [Ecosystem](wiki/Projects.md) · [Git mirror](https://git.vgpu.io/open-iov.git/) · [Bill of materials](SBOM.md) |
+
+</details>
 
 ## License
 
-* **BSD 3-Clause** ([`LICENSE`](LICENSE)) for userspace libraries, tools (including `tools/vhost-blk-uring/`), scripts, configuration, and tooling.
-* **GPL-2.0** for Linux kernel modules (`kernel/**`) linking GPL-only kernel exports (`VFIO`, `mdev`, `IOMMU`). Per-file SPDX identifiers govern.
-* **CC-BY-4.0** for published documentation on [open-iov.org](https://open-iov.org/).
-* Unmodified NVIDIA software and firmware are never redistributed. See [`docs/09-reference/legal-and-licensing.md`](docs/09-reference/legal-and-licensing.md).
+[BSD-3-Clause](LICENSE) for userspace, tools and scripts. Linux kernel modules
+are GPL-2.0. Per-file SPDX identifiers govern. Published wiki content is
+CC-BY-4.0. NVIDIA drivers and firmware are distributed separately under their
+own terms. [Licensing details](docs/09-reference/legal-and-licensing.md)

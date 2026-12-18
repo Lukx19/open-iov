@@ -1,55 +1,50 @@
 # Project Status
 
-> **The honest, dated state of Open-IOV (`vgsp.ko`).** Every working claim
-> below maps to reproducible evidence on **`v1.0.0`** (2026-12-11), and every
-> open limitation is stated plainly. Canonical sources:
-> [`../STATE-CURRENT.md`](../STATE-CURRENT.md),
-> [`../docs/README.md`](../docs/README.md), and
-> [`../docs/04-implementation/01-known-knowns-and-unknowns.md`](../docs/04-implementation/01-known-knowns-and-unknowns.md).
+**Current release: [Open-IOV vGSP 1.0.4](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.4), 14 December 2026.**
+Status reviewed 16 December 2026. Use this release for KVM guests on the
+[tested combinations](Hardware-Software-Matrix.md). The optional virtual GPU
+for Linux host applications is on a separate development branch.
 
-Status: **`v1.0.0` (2026-12-11)**, mirrored identically on
-[GitHub](https://github.com/arthurrasmusson/open-iov) and
-[git.vgpu.io](https://git.vgpu.io/open-iov.git/). Tags: `[live]` verified with
-stock unmodified guest drivers; `[wip]` active engineering; `[target]` next
-milestone; `[planned]` roadmap.
+## What to install
 
----
+| Goal | Start here | What to expect |
+| --- | --- | --- |
+| Give a guest a GPU | [Install and First Run](Install-and-First-Run.md) | Linux host module from source or the release DKMS package. The VM uses its normal Linux or Windows NVIDIA driver. |
+| Run a small guest per job | [GPU Deployment Models](GPU-Deployment-Models.md) | One mdev and one memory budget per VM. The machine model must expose PCIe and VFIO. |
+| Run the host and guests together | [Experimental Host Acceleration](Host-Video-Output.md) | Opt-in development build. The driver on the host binds to a software PCIe function. This is not in the 1.0.4 package. |
+| Try a different board or firmware | [Porting vGSP](Porting-vGSP.md) | Compare with a working combination first. Discovery of a PCI ID alone does not establish support. |
 
-## 1. Milestone Ladder (`v1.0.0`, 2026-12-11)
+## What changed since 1.0.0
 
-| Area | State | Verified Evidence (`v1.0.0`) |
-|---|---|---|
-| **Emulated vGPU Device (PCIe, BARs, MSI-X, VFIO `mdev`)** | `[live]` | Native `mdev.ko` on Linux `6.8` (`x86_64`) and self-contained `kernel/mdev_compat.c` on Linux `7.0` (`aarch64`, Secure Boot MOK-signed) |
-| **Dual-Mode GSP Boot & GSP-RM Control Plane** | `[live]` | Turing FWSEC/Booter (`570.144` Linux / `572.83` Windows 10) + Blackwell SEC2 EMEM COT v2 (`580.178.04`/`580.196.07`), pinned `cmdq` header, `CONTINUATION_RECORD` (fn 71), 24-slot reply headroom, clean `11–229 ms` host rebind |
-| **Memory Translation & Physical VRAM** | `[live]` | Turing: host demand-paged BAR1 GMMU (`bar1_mmu.c`) + coherent Host PMA **GDDR6** (`300.6–318.3 GB/s` D2D) with multi-VAS residency coherence. Blackwell GB10: 5-level 57-bit **GMMU v3** + 2 MiB `PD0.big` huge-leaf PTEs + ARM SMMUv3 `sg_table` up to **128 GiB** |
-| **CUDA Compute & AI Frameworks (Turing `TU104`, `x86_64`)** | `[live]` | Stock `570.144` / CUDA `12.8`: **15/15 PASS** compute battery (`bad=0`), PyTorch **21.79 TFLOPS** FP16 (FP32 `max_abs_err=3.815e-05`), vLLM `Qwen2.5-0.5B` CUDA Graphs **104.0 / 439.0 tok/s** (B=1/B=4), 0 faults |
-| **Linux OpenGL 4.6, Vulkan 1.4 & DXVK (Turing `TU104`, `x86_64`)** | `[live]` | Pure `-vga none`, `1920×1080`: DOOM OpenGL **~244 FPS**, DOOM Vulkan **~89 FPS**, Half-Life 2 DXVK-Native **93–114 FPS**, zero-copy `1080p60` BAR1 virtual display (`0/17,323` black frames), same-boot 3D + CUDA coexistence |
-| **Windows 10 Guests (WDDM / Direct3D 11 & 12 / GL / VK / CUDA)** | `[live]` | Stock WHQL `572.83` (`nvlddmkm.sys`) on TU104 + Looking Glass KVMFR (`-vga none`, physical GDDR6 PMA, 128 GR0 lanes + user COPY1/async-CE promotion): **Unigine Heaven 4.0** D3D11 (`60–77 FPS`) & OpenGL (`38+ FPS`); **Crysis Remastered (Medium)** full Mission 1 desktop-to-beach gameplay & `RESTART LEVEL` with **0 graphical glitches and 0 GPU/MMU faults** ([`DirectX.md`](DirectX.md)) |
-| **Multi-Tenant VRAM Quotas, Zero-Scrub & Containment** | `[live]` | `tools/test_multi_tenant.py` **ALL PASS** on TU104: 6/6 sysfs global VRAM budget & overcommit rejection, post-teardown zero-scrub **`leaked_words=0`**, 2-VM concurrent **`10,101.1 GFLOP/s`** (`245.1%` scaling, agg D2D `351.75 GB/s`, `mismatches=0`), 32-stream noisy-neighbor fault containment PASS ([`GMMU-Multi-Tenant-Protection.md`](GMMU-Multi-Tenant-Protection.md)) |
-| **Blackwell GB10 / DGX Spark (`aarch64`, Linux `7.0`)** | `[live]` | Stock `580.196.07` / CUDA `13.0`, P0 `2418 MHz`: OpenGL `glmark2` **1,556** (3,139 FPS peak), Vulkan `vkmark` **1,204** (1,276 FPS peak), Geometry & Mesh Shaders, PyTorch SM 12.1 FP8 **64.65–67.28 TFLOPS** (101% BM), simultaneous triple coexistence (`0` faults), `11 ms` clean host rebind |
-| **Multi-Node 2× DGX Spark `DeepSeek-V4.1-Flash` (`TP=2`)** | `[live]` | Dual-rail VFIO ConnectX-7 RoCE (**`216.85 Gb/s`** = 100% BM) + **`tools/vhost-blk-uring`** (`179k–351k` 4 KiB IOPS) + 64-deep GB10B pipelining: 8k/32k prefill **96%–103%** BM (`588–737` / `674–706 tok/s`, peak `772.8`), C=1/C=2 decode **113%–144%** BM (`12.77–16.15` / `11.73` / `18.54 tok/s`), `smoke.py` **3/3 PASS**, `0` GPU/MMU faults |
-| **Community RTX 3090 Support (`GA102`)** | `[live]` (fork) | Community Rust fork by Luke Hubbard ([`luke/open-iov-rs`](https://github.com/luke/open-iov-rs)), see [`Projects.md`](Projects.md) |
-| **Host Automated Regression Suite** | `[live]` | `make test-fast` **36 / 36 PASSED** (x86_64 Linux 6.8 + aarch64 Linux 7.0 clean builds) |
-| **Formal Third-Party Security Audit & Adversarial Fuzzing** | `[wip]` | Independent security audit and continuous adversarial RPC/pushbuffer/GMMU fuzzing remain recommended before hostile untrusted multi-tenant production |
-| **Discrete-VRAM `dma-buf` / PCI P2PDMA Export** | `[wip]` | Unified-memory RoCE (`B12X_ROCENANTE` / `NCCL 2.30.7`) runs at 100% BM; guest `CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED` is currently `0` |
-| **Xen / Qubes OS Air / OpenXT (Argo) Transports** | `[planned]` | Emulation core is transport-independent; KVM/VFIO is reference today |
-| **NVENC / NVDEC Video & Live Migration** | `[planned]` | Hardware video engines and live VM migration protocol ([`Migration-Protocol.md`](Migration-Protocol.md)) |
+* **Packaging.** [The DKMS builder](https://git.vgpu.io/open-iov.git/tree/packaging/dkms/build-deb.sh?id=1.0.4) packages the module source. [The DKMS configuration](https://git.vgpu.io/open-iov.git/tree/kernel/dkms.conf?id=1.0.4) requires Linux 6.6 or newer. The release includes `vgsp-dkms_1.0.4_all.deb` and a SHA-256 checksum. That version floor is not a test result for every later kernel.
+* **Guest compatibility.** The [driver matrix](Guest-Drivers-and-Operating-Systems.md) includes Linux `620.85.02` and Windows 10 `621.47` on TU104. The board still runs its own GSP firmware. Queue framing, initialization payloads and control sizes are translated at the virtual interface.
+* **Device selection.** The [parent lookup](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n470) can select a PCI address. The [type table](https://git.vgpu.io/open-iov.git/tree/kernel/main.c?id=1.0.4#n506) includes experimental GA102 and GB202 profiles as well as TU104 and GB10. The new profiles need physical validation.
+* **Host lifecycle.** The release separates debug builds from operational builds, updates BAR1 snapshot handling and includes checks on control sizes and interrupt handling. See [The Host Module](Host-Module.md) and the [release changes](https://github.com/arthurrasmusson/open-iov/compare/1.0.0...1.0.4).
 
----
+## What has been measured
 
-## 2. How to Verify It Yourself
+These are separate reference runs from December 2026. Each result describes
+the listed setup. They are not a simultaneous performance claim or a retest
+of every configuration on the latest commit.
 
-* **Build & rootless verification (2 minutes):** `git clone --branch 1.0.0 https://github.com/arthurrasmusson/open-iov.git && cd open-iov && make kernel userspace && make test-fast` (36/36 PASS).
-* **Full supervised VM walkthrough:** [`Install-and-First-Run.md`](Install-and-First-Run.md) (covers Turing `x86_64` Linux & Windows 10, multi-tenant verification, and DGX Spark GB10 `aarch64`).
-* **Uncut showcase captures (SHA-256 verified):**
-  * Windows 10 WDDM Crysis Remastered (Medium, desktop-to-beach gameplay, Looking Glass): [`files.vgpu.io/files/crysis-remastered-win10-vgsp-medium-20261211`](https://files.vgpu.io/files/crysis-remastered-win10-vgsp-medium-20261211)
-  * Turing TU104 Linux (CUDA + PyTorch + vLLM + DOOM GL/VK + Half-Life 2): [`files.vgpu.io/files/open-iov-vgsp-1080p60-showcase-20261205`](https://files.vgpu.io/files/open-iov-vgsp-1080p60-showcase-20261205)
-  * Blackwell DGX Spark GB10 (`glmark2` + `vkmark` + simultaneous triple coexistence): [`files.vgpu.io/files/open-iov-vgsp-gb10-spark-1080p60-20261207`](https://files.vgpu.io/files/open-iov-vgsp-gb10-spark-1080p60-20261207)
+| Setup | Observation | Evidence and limits |
+| --- | --- | --- |
+| TU104, Linux `570.144` | 15/15 CUDA checks, FP16 GEMM 21.79 TFLOPS, device copies 300.6 to 318.3 GB/s | [Performance](Performance.md) and [Linux graphics and compute capture](https://files.vgpu.io/files/open-iov-vgsp-1080p60-showcase-20261205). |
+| TU104, Windows 10 `572.83` | Stock WDDM, Direct3D 11/12, CUDA. Unigine Heaven D3D11 ran at 60 to 77 FPS. | [Windows graphics](DirectX.md) and [Looking Glass capture](https://files.vgpu.io/files/crysis-remastered-win10-vgsp-medium-20261211). |
+| GB10, Linux `580.196.07` | OpenGL, Vulkan and CUDA ran on the unified memory platform. | [GB10 capture](https://files.vgpu.io/files/open-iov-vgsp-gb10-spark-1080p60-20261207). This is guest rendering, not physical host scanout. |
+| Two TU104 guests | Six admission checks, zero matching words in the reuse sample, and zero canary mismatches under the tested load. | [What the tests establish](GMMU-Multi-Tenant-Protection.md). Workload checks and a clean teardown are separate results. |
+| Two GB10 guests on separate hosts | Cold prefill at 8K and 32K reached 96% to 103% of the paired native measurements. | [Paired results and clock caveats](Performance.md), [RoCE](P2PDMA-and-RoCE-RDMA.md) and [storage](Vhost-Blk-Uring-Storage.md). |
 
----
+## Development and open work
 
-## 3. Related Pages
+The [development branch](https://github.com/arthurrasmusson/open-iov/tree/exp/host-video-output)
+has demonstrated a Linux host desktop alongside Windows and Linux KVM guests
+on TU104, and a host compute client on GB10. The 16 December two-VM run on
+`e573820` recorded GPU faults during teardown after workload checks passed.
+Clean removal, fault counters and driver hand-back must be verified on the
+same build before treating that configuration as release-ready.
 
-* [`Project-Goals.md`](Project-Goals.md) · [`Project-Plan.md`](Project-Plan.md) · [`Performance.md`](Performance.md)
-* [`Hardware-Software-Matrix.md`](Hardware-Software-Matrix.md) · [`P2PDMA-and-RoCE-RDMA.md`](P2PDMA-and-RoCE-RDMA.md) · [`Vhost-Blk-Uring-Storage.md`](Vhost-Blk-Uring-Storage.md)
-* [`Developer-Onboarding.md`](Developer-Onboarding.md) · [`FAQ.md`](FAQ.md)
+Independent isolation review, scheduling fairness, Windows on additional GPU
+families, discrete VRAM export for peer DMA, video engines, live migration
+and additional hypervisor transports remain distinct work items. See the
+[project plan](Project-Plan.md) for the evidence each needs.

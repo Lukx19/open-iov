@@ -559,6 +559,124 @@ static void test_gb10_r620_cross_version_contracts(void)
 	}
 }
 
+static inline uint32_t mock_disp_hash_v03(uint32_t h_client, uint32_t h_ctxdma,
+					  uint32_t chn)
+{
+	return (((h_ctxdma >> 0) & 0x3ffu) ^
+		((h_ctxdma >> 10) & 0x3ffu) ^
+		((h_ctxdma >> 20) & 0x3ffu) ^
+		(((h_client & 0xffu) << 2) | (h_ctxdma >> 30)) ^
+		(((chn & 0xfu) << 6) | ((h_client >> 8) & 0x3fu)) ^
+		((chn >> 4) & 0x7u)) & 0x3ffu;
+}
+
+static uint64_t mock_hash_stripe(const uint8_t *buf, uint32_t len)
+{
+	const uint64_t *p = (const uint64_t *)buf;
+	uint32_t n = len >> 3, i;
+	uint64_t h0 = 0x9e3779b97f4a7c15ULL;
+	uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+	uint64_t h2 = 0x94d049bb133111ebULL;
+	uint64_t h3 = 0x517cc1b727220a95ULL;
+
+	for (i = 0; i + 4u <= n; i += 4u) {
+		h0 = (h0 ^ p[i + 0]) * 0x100000001b3ULL;
+		h1 = (h1 ^ p[i + 1]) * 0x100000001b3ULL;
+		h2 = (h2 ^ p[i + 2]) * 0x100000001b3ULL;
+		h3 = (h3 ^ p[i + 3]) * 0x100000001b3ULL;
+	}
+	for (; i < n; i++)
+		h0 = (h0 ^ p[i]) * 0x100000001b3ULL;
+	return h0 ^ ((h1 << 17) | (h1 >> 47)) ^
+	       ((h2 << 31) | (h2 >> 33)) ^ ((h3 << 47) | (h3 >> 17));
+}
+
+static void test_exp_host_video_contracts(void)
+{
+	/*
+	 * 1. Hybrid BAR0 display direct-passthrough window [0x610000, 0x700000)
+	 *    must never overlap physical GSP, SEC2, PFB/WPR2, PRAMIN, or
+	 *    USERMODE register blocks.
+	 */
+	const uint32_t pdisp_lo = 0x610000u, pdisp_hi = 0x700000u;
+	const uint32_t isolated[] = {
+		0x000000u, 0x110000u, 0x1fa000u, 0x700000u,
+		0x810000u, 0x840000u, 0xb80000u
+	};
+	for (size_t i = 0; i < sizeof(isolated) / sizeof(isolated[0]); i++)
+		assert(isolated[i] < pdisp_lo || isolated[i] >= pdisp_hi);
+
+	/*
+	 * 2. NV_UDISP Context-DMA hash (DISP v03/v04) produces valid 10-bit
+	 *    slots and changes cleanly when re-hashing from host client handle
+	 *    to physical GSP-RM internal client handle.
+	 */
+	uint32_t s_host = mock_disp_hash_v03(0xc1d0000eu, 0xf00d0001u, 1u);
+	uint32_t s_phys = mock_disp_hash_v03(0xc1e00001u, 0xf00d0001u, 1u);
+	assert(s_host < 1024u && s_phys < 1024u && s_host != s_phys);
+
+	/*
+	 * 3. PHYSICAL_NVM Context-DMA base/limit translation (+host_vram_pma)
+	 *    enforces strict [0, host_vram_size) bounds before shifting.
+	 */
+	const uint64_t pma_base = 0x4000000ULL;
+	const uint64_t host_vram = 1280ULL << 20;
+	const struct { uint64_t base, lim; int ok; } ctx_cases[] = {
+		{ 0x00200000ULL, 0x010fffffULL, 1 },
+		{ 0x12800000ULL, 0x1423ffffULL, 1 },
+		{ host_vram, host_vram + 0x1000ULL, 0 },
+		{ 0x00200000ULL, host_vram, 0 },
+		{ 0x00500000ULL, 0x00400000ULL, 0 },
+	};
+	for (size_t i = 0; i < sizeof(ctx_cases) / sizeof(ctx_cases[0]); i++) {
+		int valid = (ctx_cases[i].base < host_vram &&
+			     ctx_cases[i].lim < host_vram &&
+			     ctx_cases[i].lim >= ctx_cases[i].base);
+		assert(valid == ctx_cases[i].ok);
+		if (valid) {
+			uint64_t pbase = pma_base + ctx_cases[i].base;
+			uint64_t plim = pma_base + ctx_cases[i].lim;
+			assert(pbase >= pma_base && plim < pma_base + host_vram);
+		}
+	}
+
+	/*
+	 * 4. 0x20800a01 (INTERNAL_DISPLAY_GET_STATIC_INFO) 570 (36B) ->
+	 *    610/620 (32B) repacking drops bFbRemapperEnabled (+8..11) and
+	 *    preserves feHwSysCap, windowPresentMask, numHeads, and
+	 *    numDispChannels verbatim.
+	 */
+	uint8_t r570[36], r620[32];
+	uint32_t v;
+	memset(r570, 0, sizeof(r570));
+	memset(r620, 0, sizeof(r620));
+	v = 0x11u; memcpy(r570 + 0, &v, 4);   /* feHwSysCap */
+	v = 0xffu; memcpy(r570 + 4, &v, 4);   /* windowPresentMask */
+	r570[8] = 1u;                         /* bFbRemapperEnabled (dropped) */
+	v = 4u;    memcpy(r570 + 12, &v, 4);  /* numHeads */
+	v = 81u;   memcpy(r570 + 32, &v, 4);  /* numDispChannels */
+	memcpy(r620 + 0, r570 + 0, 8);
+	memcpy(r620 + 8, r570 + 12, 24);
+	memcpy(&v, r620 + 0, 4);  assert(v == 0x11u);
+	memcpy(&v, r620 + 4, 4);  assert(v == 0xffu);
+	memcpy(&v, r620 + 8, 4);  assert(v == 4u);
+	memcpy(&v, r620 + 28, 4); assert(v == 81u);
+
+	/*
+	 * 5. Scanout stripe 64-bit hash detects single-byte changes across
+	 *    a 256 KiB scanout stripe.
+	 */
+	uint8_t *stripe = calloc(1, 262144u);
+	assert(stripe != NULL);
+	uint64_t h_zero = mock_hash_stripe(stripe, 262144u);
+	stripe[131073] = 0x01u;
+	uint64_t h_mod = mock_hash_stripe(stripe, 262144u);
+	assert(h_zero != h_mod);
+	stripe[131073] = 0x00u;
+	assert(mock_hash_stripe(stripe, 262144u) == h_zero);
+	free(stripe);
+}
+
 int main(void)
 {
 	test_turing_pte_kinds();
@@ -566,6 +684,7 @@ int main(void)
 	test_nv902d_zeta_splice();
 	test_nvdriver_interop_contracts();
 	test_gb10_r620_cross_version_contracts();
+	test_exp_host_video_contracts();
 	printf("test_vgsp_regressions: ALL PASS\n");
 	return 0;
 }

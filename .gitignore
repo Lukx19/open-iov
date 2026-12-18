@@ -189,3 +189,7 @@ tools/cuda-ab/run/
 # acceptance-suite run artifacts (JSON results + logs, never tracked)
 /artifacts/acceptance/
 /artifacts/ci/
+
+# SVG-derived PNGs rendered on demand by wiki/diagrams/Makefile for MediaWiki upload
+wiki/diagrams/rendered/Open-IOV-GPU-Address-Spaces.png
+wiki/diagrams/rendered/Open-IOV-GMMU-Page-Walk.png

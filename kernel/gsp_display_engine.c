@@ -66,6 +66,7 @@
 #include <linux/module.h>
 #include "vgsp_debug.h"
 #include <linux/kernel.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/jiffies.h>
@@ -80,6 +81,7 @@
 #include "gsp_display_engine.h"
 #include "gsp_rm_emulation.h"
 #include "gsp_sema_service.h"
+#include "vgsp_host_video.h"
 
 #define GSP_DISP_MAX_CHANNELS	24
 #define GSP_DISP_MAX_NOTES	24
@@ -484,12 +486,16 @@ void gsp_disp_engine_surface_cleanup(struct nv_vgpu_device *vgpu, u32 head)
 static int gsp_disp_read(struct nv_vgpu_device *vgpu, u64 gpa, void *buf,
 			 size_t len)
 {
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(gpa, buf, len, false);
 	return vfio_dma_rw(&vgpu->vfio_dev, gpa, buf, len, false);
 }
 
 static int gsp_disp_write(struct nv_vgpu_device *vgpu, u64 gpa, void *buf,
 			  size_t len)
 {
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(gpa, buf, len, true);
 	return vfio_dma_rw(&vgpu->vfio_dev, gpa, buf, len, true);
 }
 
@@ -700,6 +706,8 @@ static int gsp_disp_im_read(struct nv_vgpu_device *vgpu, u64 pa,
 		memcpy(buf, fb + pa + off, len);
 		return 0;
 	}
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(pa + off, buf, len, false);
 	return vfio_dma_rw(&vgpu->vfio_dev, pa + off, buf, len, false);
 }
 
@@ -822,10 +830,13 @@ static int gsp_disp_find_block_ram(struct nv_vgpu_device *vgpu, u32 handle,
 {
 	u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
 	const size_t chunk = 1 << 20;
-	u8 *buf = kmalloc(chunk, GFP_KERNEL);
+	u8 *buf;
 	u64 off;
 	int ret = -ENOENT;
 
+	if (vgsp_is_host_client(vgpu))
+		return -ENOENT;
+	buf = kmalloc(chunk, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 	for (off = 0; off + chunk <= fb_size; off += chunk) {
@@ -1369,7 +1380,11 @@ bool gsp_disp_engine_owns_object(struct nv_vgpu_device *vgpu, u32 h_object)
 	bool owned = false;
 	int i;
 
-	if (!gsp_disp_engine || !gsp_disp_events_strict || !vgpu || !h_object)
+	if (!vgpu || !h_object)
+		return false;
+	if (vgsp_host_disp_owns_object(vgpu, h_object))
+		return true;
+	if (!gsp_disp_engine || !gsp_disp_events_strict)
 		return false;
 
 	spin_lock_irqsave(&disp.lock, flags);
@@ -2046,7 +2061,7 @@ int gsp_disp_engine_init(void)
 	disp.pbuf = kmalloc(4096, GFP_KERNEL);
 	if (!disp.pbuf)
 		return -ENOMEM;
-	disp.ibuf = kmalloc(GSP_DISP_INST_OBJ_END, GFP_KERNEL);
+	disp.ibuf = kvmalloc(GSP_DISP_INST_OBJ_END, GFP_KERNEL);
 	if (!disp.ibuf) {
 		kfree(disp.pbuf);
 		disp.pbuf = NULL;
@@ -2074,7 +2089,7 @@ void gsp_disp_engine_fini(void)
 	gsp_disp_dbg_dir = NULL;
 	kfree(disp.pbuf);
 	disp.pbuf = NULL;
-	kfree(disp.ibuf);
+	kvfree(disp.ibuf);
 	disp.ibuf = NULL;
 	memset(disp.ch, 0, sizeof(disp.ch));
 	memset(disp.note, 0, sizeof(disp.note));

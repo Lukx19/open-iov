@@ -20,10 +20,10 @@ DEB_DIR="${STAGE}/DEBIAN"
 mkdir -p "${SRC_DEST}/include" "${SRC_DEST}/architecture" "${SRC_DEST}/version" \
 	 "${DOC_DEST}" "${DEB_DIR}" "${OUT_DIR}"
 
-# Copy clean kernel module sources only (no build artifacts or unit test modules)
+# Copy clean kernel module sources only (no build artifacts, local-only headers, or unit test modules)
 cp -a "${REPO_ROOT}/kernel/Makefile" "${REPO_ROOT}/kernel/Kconfig" "${SRC_DEST}/"
 cp -a "${REPO_ROOT}/kernel/"*.c "${REPO_ROOT}/kernel/"*.h "${SRC_DEST}/"
-rm -f "${SRC_DEST}/"*.mod.c
+rm -f "${SRC_DEST}/"*.mod.c "${SRC_DEST}/golden-mme-"*.h
 cp -a "${REPO_ROOT}/kernel/include/"*.h "${SRC_DEST}/include/"
 cp -a "${REPO_ROOT}/kernel/architecture/"*.c "${REPO_ROOT}/kernel/architecture/"*.h \
 	"${SRC_DEST}/architecture/"

@@ -8,7 +8,8 @@
 > Canonical source:
 > [`../docs/08-ecosystem/high-assurance-platform-ai-and-collaboration.md`](../docs/08-ecosystem/high-assurance-platform-ai-and-collaboration.md).
 
-Status: **2026-12-08 (`master @ a224386c`, `v1.0.0-prerelease`)**.
+**Architecture proposal, reviewed 16 December 2026.** Individual components
+have been exercised; this is not a certification of the complete platform.
 
 ![Open-IOV Multi-Tenant Hardware Isolation: Platform IOMMU/SMMUv3 + Disjoint GMMU PDBs](diagrams/rendered/Open-IOV-Multi-Tenant-Isolation.png)
 
@@ -22,15 +23,15 @@ Local inference servers, meanwhile, hold proprietary model weights, private
 context, and KV caches. Running both in a flat container/process environment
 shares a single host kernel and GPU driver boundary.
 
-**High Assurance Platform + AI** separates these roles across hardware-enforced
-VM boundaries on one node (or a multi-node cluster):
+**High Assurance Platform + AI** proposes separating these roles across
+VM boundaries on one node or a cluster:
 
 * **Inference VM:** Runs stock vLLM, SGLang, or TensorRT-LLM over an Open-IOV
-  `vgsp.ko` mediated GPU with its own disjoint host GMMU Page Directory Base
-  (`PDB`) and IOMMU/SMMU domain.
+  mediated GPU with owner-scoped mappings. The platform DMA domain is a
+  separate consideration from the GPU page directory.
 * **Agent VM(s):** Execute untrusted code inside strictly capability-constrained
   VMs that reach the Inference VM only over a local, policy-controlled API
-  channel, with zero visibility into weights, KV caches, or host memory.
+  channel. The design goal is to avoid mapping model state into an agent VM.
 * **Desktop / Infrastructure VMs:** Run in separate compartments with optional
   OpenGL/Vulkan/CUDA acceleration via their own mediated vGPUs.
 * **Attestable Boot Chain:** Designed to compose with measured boot
@@ -42,14 +43,14 @@ VM boundaries on one node (or a multi-node cluster):
 
 ---
 
-## 2. Trust Boundaries & Platform Roadmap (2026-12-08)
+## 2. Trust boundaries and platform roadmap
 
 | Milestone | Status | Details |
 |---|---|---|
 | Bare-metal-class CUDA, PyTorch, vLLM, OpenGL 4.6 & Vulkan 1.4 inside isolated Linux VMs | `[live]` | Verified on x86_64 Turing (`570.144`) and aarch64 Blackwell GB10 (`580.196.07`), including 2× DGX Spark `DeepSeek-V4.1-Flash-1017` (`TP=2`, ConnectX-7 RoCE `216.85 Gb/s` + `vhost-blk-uring`) at **96%–103%** BM prefill & **113%–144%** BM decode |
 | Adversarial security hardening & boundary audit | `[wip]` | Fuzzing guest GSP-RM RPCs, pushbuffer sanitizers, and GMMU mirrors; strict per-channel reset containment; formal third-party audit before untrusted multi-tenant production |
-| Hard multi-tenant VRAM quotas, fair-share scheduling & KV-cache separation | `[wip]` | Multi-mdev coexistence works; strict enforcement design in [`GMMU-Multi-Tenant-Protection.md`](GMMU-Multi-Tenant-Protection.md) |
-| Windows WDDM / DirectX guests | `[target]` | Unmodified `nvlddmkm.sys` bring-up ([`DirectX.md`](DirectX.md)) |
+| Capacity, fairness and scope | Mixed | [Memory admission](GMMU-Multi-Tenant-Protection.md) is implemented. Fairness and protection within a single shared application context are different problems. |
+| Windows WDDM / DirectX guests | Tested on TU104 | [Windows 10 with stock drivers](DirectX.md). Other operating system and GPU combinations need separate tests. |
 | Xen / OpenXT (Argo) / Qubes OS Air transports | `[planned]` | Emulation core is decoupled from VFIO/KVM transport |
 | TrenchBoot measured boot-to-inference chain | `[planned]` | Hardware root-of-trust attestation |
 
@@ -79,6 +80,6 @@ with no per-VM fees and no restrictive CLAs:
 ## 4. Related Pages
 
 * [`Projects.md`](Projects.md): ecosystem projects, community RTX 3090 Rust fork, Looking Glass KVMFR, LIME.
-* [`GMMU-Multi-Tenant-Protection.md`](GMMU-Multi-Tenant-Protection.md): hardware isolation model & PagedAttention protection.
+* [GMMU Multi-Tenant Protection](GMMU-Multi-Tenant-Protection.md): isolation scope, mapping lifetime and open questions.
 * [`Developer-Onboarding.md`](Developer-Onboarding.md): how to build, test, and contribute.
 * [`../docs/08-ecosystem/high-assurance-platform-ai-and-collaboration.md`](../docs/08-ecosystem/high-assurance-platform-ai-and-collaboration.md): full architecture & trust-boundary table.

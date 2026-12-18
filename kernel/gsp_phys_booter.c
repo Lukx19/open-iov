@@ -3465,7 +3465,9 @@ static int gsp_phys_chunk_alloc(struct pci_dev *pdev,
 
 	memset(c, 0, sizeof(*c));
 
-	c->va = dma_alloc_coherent(&pdev->dev, size, &c->dma, GFP_KERNEL);
+	if (size <= (4U << 20))
+		c->va = dma_alloc_coherent(&pdev->dev, size, &c->dma,
+					   GFP_KERNEL | __GFP_NOWARN);
 	if (c->va) {
 		c->pages = pages;
 		return 0;
@@ -47389,6 +47391,38 @@ static noinline void gsp_phys_gr_rel_order_note(
 		req->sem_payload);
 }
 
+/* Keep the optional page-directory RPC payloads off the GR submit frame. */
+static noinline_for_stack void gsp_phys_gr_recommit_pdb(void __iomem *bar0)
+{
+	struct gsp_phys_rmcall_pdb_params rp = {};
+	struct {
+		__le32 h_va_space;
+		__le32 ch_id;
+		__le32 sub_device_id;
+	} up = {};
+	u32 rr = 0, st = 0;
+	int rc;
+
+	rp.phys_address = cpu_to_le64(gsp_phys_chunk_page_dma(
+		&boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_VASPDB], 0));
+	rp.num_entries = cpu_to_le32(GSP_PHYS_RMCALL_PDB_NUM_ENTRIES);
+	rp.flags = cpu_to_le32(GSP_PHYS_RMCALL_PDB_FLAG_APERTURE_SYSMEM_NONCOH |
+			      GSP_PHYS_RMCALL_PDB_FLAG_ALL_CHANNELS);
+	rp.h_va_space = cpu_to_le32(boot_stage.rmcall_vas);
+	up.h_va_space = rp.h_va_space;
+	rc = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_device, 0x801814u,
+				     &up, sizeof(up), sizeof(up), NULL, 0,
+				     &rr, &st, "DMA_UNSET_PAGE_DIRECTORY");
+	pr_info("vgsp-gr: re-commit UNSET: ret=%d status=0x%x rpc=0x%x\n", rc, st, rr);
+	rr = 0;
+	st = 0;
+	rc = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_device,
+				     GSP_PHYS_RMCALL_CTRL_DMA_SET_PAGE_DIRECTORY,
+				     &rp, sizeof(rp), sizeof(rp), &rp, sizeof(rp),
+				     &rr, &st, "DMA_SET_PAGE_DIRECTORY re-commit");
+	pr_info("vgsp-gr: re-commit SET: ret=%d status=0x%x rpc=0x%x\n", rc, st, rr);
+}
+
 int gsp_phys_backend_guest_gr_submit(const struct gsp_phys_gr_submit *req,
 				     struct gsp_phys_backend_copy_result *out)
 {
@@ -47628,7 +47662,6 @@ int gsp_phys_backend_guest_gr_submit(const struct gsp_phys_gr_submit *req,
 	bool qmd_win_diag = false;
 	bool qmdwin_on = false;
 	u32 qw_bank = 0;
-	char qmdwin_note[32] = "";
 	bool rearmed = false;
 	bool ddx_kicked = false, ddx_rearmed = false;
 	bool beef_kicked = false, beef_rearmed = false;
@@ -49274,10 +49307,6 @@ gr_page_unmapped:
 		pr_info("vgsp-gr: inline-QMD dest va=0x%llx hpa=0x%llx -> 0x%llx (shadow=%u)\n",
 			req->qmd_va, req->qmd_hpa, qmd_dst, n_shadow);
 	}
-	if (qmdwin_on)
-		scnprintf(qmdwin_note, sizeof(qmdwin_note),
-			  " qmdwin=0x%llx", qmd_dst);
-
 	/*
 	 * Channel release: author it into the guest semaphore page when the
 	 * caller resolved one, else into the module semaphore's second word.
@@ -53169,48 +53198,9 @@ draw_iab_done:
 				le32_to_cpu(iv[172]), le32_to_cpu(iv[173]));
 		}
 	}
-	if (req->n_data && boot_stage.rmcall_gr_bounce.pages) {
-		if (gsp_phys_rmcall_gr_recommit_value()) {
-			struct gsp_phys_rmcall_pdb_params rp;
-			struct {
-				__le32 h_va_space;
-				__le32 ch_id;
-				__le32 sub_device_id;
-			} up;
-			u32 rr = 0, st = 0;
-			int rc;
-
-			memset(&rp, 0, sizeof(rp));
-			rp.phys_address = cpu_to_le64((u64)
-				gsp_phys_chunk_page_dma(
-					&boot_stage.rmcall_chunks
-					 [GSP_PHYS_RMCALL_BUF_VASPDB], 0));
-			rp.num_entries = cpu_to_le32(
-				GSP_PHYS_RMCALL_PDB_NUM_ENTRIES);
-			rp.flags = cpu_to_le32(
-				GSP_PHYS_RMCALL_PDB_FLAG_APERTURE_SYSMEM_NONCOH |
-				GSP_PHYS_RMCALL_PDB_FLAG_ALL_CHANNELS);
-			rp.h_va_space = cpu_to_le32(boot_stage.rmcall_vas);
-			memset(&up, 0, sizeof(up));
-			up.h_va_space = cpu_to_le32(boot_stage.rmcall_vas);
-			rc = gsp_phys_rmcall_control(bar0,
-					boot_stage.rmcall_device, 0x801814u,
-					&up, sizeof(up), sizeof(up), NULL, 0,
-					&rr, &st, "DMA_UNSET_PAGE_DIRECTORY");
-			pr_info("vgsp-gr: re-commit UNSET: ret=%d status=0x%x rpc=0x%x\n",
-				rc, st, rr);
-			rr = 0;
-			st = 0;
-			rc = gsp_phys_rmcall_control(bar0,
-					boot_stage.rmcall_device,
-					GSP_PHYS_RMCALL_CTRL_DMA_SET_PAGE_DIRECTORY,
-					&rp, sizeof(rp), sizeof(rp), &rp,
-					sizeof(rp), &rr, &st,
-					"DMA_SET_PAGE_DIRECTORY re-commit");
-			pr_info("vgsp-gr: re-commit SET: ret=%d status=0x%x rpc=0x%x\n",
-				rc, st, rr);
-		}
-	}
+	if (req->n_data && boot_stage.rmcall_gr_bounce.pages &&
+	    gsp_phys_rmcall_gr_recommit_value())
+		gsp_phys_gr_recommit_pdb(bar0);
 	if (gsp_phys_rmcall_gr_gpc_mmu_init_value())
 		gsp_phys_rmcall_gr_gpc_mmu_init(bar0);
 	/*
@@ -53369,14 +53359,15 @@ draw_iab_done:
 			}
 		}
 	}
-	pr_info("vgsp-gr: GR LAUNCH submitted h=0x%x push=0x%llx len=%u pages=%u shadow=%u qmd_va=0x%llx slot=%u gpget=%u gpput=%u words=%u e0=0x%08x e1=0x%08x prelude=%d qmdvirt=%d token=0x%x; polling qmd_rel=%u ch_rel=0x%08x (<=%u ms)%s\n",
+	/* Log zero for a disabled window without carrying a string on the stack. */
+	pr_info("vgsp-gr: GR LAUNCH submitted h=0x%x push=0x%llx len=%u pages=%u shadow=%u qmd_va=0x%llx slot=%u gpget=%u gpput=%u words=%u e0=0x%08x e1=0x%08x prelude=%d qmdvirt=%d token=0x%x; polling qmd_rel=%u ch_rel=0x%08x (<=%u ms) qmdwin=0x%llx\n",
 		req->h_object, req->push_va, req->push_len, req->n_pages,
 		n_shadow, req->qmd_va, sub.slot, sub.gpget, sub.gpput, words,
 		sub.e0, sub.e1,
 		gsp_phys_rmcall_gr_prelude_value(),
 		gsp_phys_rmcall_gr_qmdvirt_value(),
 		boot_stage.rmcall_token,
-		qmd_rel, want_ch, poll_ms, qmdwin_note);
+		qmd_rel, want_ch, poll_ms, qmdwin_on ? qmd_dst : 0ULL);
 	{
 		/*
 		 * r596 diag: the raw-prelude geometry the verbatim gate tests.
@@ -54807,14 +54798,14 @@ sem_gate_done:
 							 qmd_rel_off));
 				else if (qmd_rel)
 					relw = READ_ONCE(*(u32 *)sem_va);
-				pr_info("vgsp-gr: post-mortem gpget=%u->%u qmd_page w0=%08x w1=%08x w23..25=%08x %08x %08x w48..53=%08x %08x %08x %08x %08x %08x w63=%08x relw=%08x iq2m=%s%s\n",
+				pr_info("vgsp-gr: post-mortem gpget=%u->%u qmd_page w0=%08x w1=%08x w23..25=%08x %08x %08x w48..53=%08x %08x %08x %08x %08x %08x w63=%08x relw=%08x iq2m=%s qmdwin=0x%llx\n",
 					sub.gpget, gpget_post, q0, q1, q23, q24,
 					q25, q48, q49, q50, q51, q52, q53, q63,
 					relw,
 					q63 == GSP_PHYS_GR_QMD_SENTINEL ?
 						"not-run (sentinel intact)" :
 						"ran (page overwritten)",
-					qmdwin_note);
+					qmdwin_on ? qmd_dst : 0ULL);
 				{
 					u8 *qp = qmd_dst_mem ? qmd_dst_mem :
 						(req->qmd_hpa ?
@@ -66186,22 +66177,51 @@ static int gsp_phys_hw_v3_install_pt(struct gsp_phys_hw_vas *vas,
 	}
 
 	/*
-	 * PD0 dual PDE:
-	 * - huge_pte != 0: install 2 MiB huge leaf directly in big @ +0 (small = 0)
+	 * PD0 dual PDE (16-byte aligned in coherent SYSMEM):
+	 * - huge_pte != 0: install 2 MiB huge leaf or sparse PDE in big @ +0 (small = 0)
 	 * - pt_pa != 0:    install 4 KiB small PT in small @ +8 (big = 0, PCF=3)
 	 * - both 0:        unmap both big and small halves
+	 *
+	 * Never transition a live PD0 slot through transient (0, 0) while a
+	 * sibling lane on the same VAS may be walking the page table: on ARM64
+	 * (GB10B FEAT_LSE2) commit both 64-bit halves in a single 16-byte
+	 * aligned STP; elsewhere publish the new valid half before clearing
+	 * the old half.
 	 */
-	if (huge_pte) {
-		put_unaligned_le64(0ULL, tbl + (size_t)i0 * 16 + 8);
+	{
+		u64 big_val = huge_pte;
+		u64 small_val = (!huge_pte && pt_pa) ?
+				((pt_pa & 0x000ffffffffff000ULL) | 0x1cULL) :
+				0ULL;
+		void *slot = tbl + (size_t)i0 * 16;
+
 		dma_wmb();
-		put_unaligned_le64(huge_pte, tbl + (size_t)i0 * 16);
-	} else {
-		put_unaligned_le64(0ULL, tbl + (size_t)i0 * 16);
+#if defined(CONFIG_ARM64)
+		{
+			u64 big_le = (__force u64)cpu_to_le64(big_val);
+			u64 small_le = (__force u64)cpu_to_le64(small_val);
+
+			asm volatile("stp %0, %1, [%2]"
+				     :
+				     : "r"(big_le), "r"(small_le), "r"(slot)
+				     : "memory");
+		}
+#else
+		if (big_val) {
+			put_unaligned_le64(big_val, slot);
+			dma_wmb();
+			put_unaligned_le64(0ULL, slot + 8);
+		} else if (small_val) {
+			put_unaligned_le64(small_val, slot + 8);
+			dma_wmb();
+			put_unaligned_le64(0ULL, slot);
+		} else {
+			put_unaligned_le64(0ULL, slot);
+			put_unaligned_le64(0ULL, slot + 8);
+		}
+#endif
 		dma_wmb();
-		put_unaligned_le64(pt_pa ? ((pt_pa & 0x000ffffffffff000ULL) | 0x1cULL) : 0ULL,
-				   tbl + (size_t)i0 * 16 + 8);
 	}
-	dma_wmb();
 	return 0;
 }
 
@@ -67568,12 +67588,14 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		out->h_obj_ce = hb + 0x1cu;
 	}
 
-	/* (13) Post-construct PDE_2 re-install + leaf PTE refill */
+	/* (13) Post-construct PDE_2 re-install + leaf PTE refill + TLB inval */
 	ret = gsp_phys_hw_lane_install_windows_locked(bar0, out,
 						      "post-construct");
 	if (ret)
 		goto err_rm;
 	gsp_phys_hw_lane_fill_ptes(out);
+	gsp_phys_hw_inval_tlb_locked(bar0, out->h_vas,
+				     "verbatim lane post-construct TLB inval");
 
 	/* (14) BIND(GR0) -> GPFIFO_SCHEDULE -> TSG_GPFIFO_SCHEDULE -> TIMESLICE (NO CILP!) */
 	rpc = 0;
@@ -68317,12 +68339,14 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		}
 	}
 
-	/* (7) Post-construct ctl PDE_2 re-install + leaf PTE refill. */
+	/* (7) Post-construct ctl PDE_2 re-install + leaf PTE refill + TLB inval. */
 	ret = gsp_phys_hw_lane_install_windows_locked(bar0, out,
 						      "ce post-construct");
 	if (ret)
 		goto err_rm;
 	gsp_phys_hw_lane_fill_ptes(out);
+	gsp_phys_hw_inval_tlb_locked(bar0, out->h_vas,
+				     "verbatim CE lane post-construct TLB inval");
 
 	/* (8) BIND -> GPFIFO_SCHEDULE -> TSG_GPFIFO_SCHEDULE -> token. */
 	rpc = 0;

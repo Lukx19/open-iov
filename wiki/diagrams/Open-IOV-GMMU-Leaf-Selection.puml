@@ -1,0 +1,27 @@
+@startuml Open-IOV-GMMU-Leaf-Selection
+!include theme.iuml
+top to bottom direction
+skinparam defaultFontSize 15
+skinparam ArrowFontSize 13
+skinparam ranksep 38
+skinparam nodesep 25
+
+title Resolving one slot in a 2 MiB window
+
+rectangle "**PD0 slot  /  16 bytes**\nBase + 16 x VA[28:21]\nBig word at +0   /   Small word at +8" as SLOT #DBEAFE
+rectangle "**Check the small mapping first**\nIf present, index the 4 KiB table with VA[20:12]" as SMALL #E0E7FF
+rectangle "**4 KiB page**\nAdd VA[11:0]" as FOUR #99F6E4
+rectangle "**Explicit sparse entry**\nPreserve sparse behavior" as SPARSE #FEF3C7
+rectangle "**Consult the big word**\nLeaf or table pointer?" as BIG #E0E7FF
+rectangle "**2 MiB page**\nAdd VA[20:0]" as HUGE #99F6E4
+rectangle "**64 KiB table**\nIndex with VA[20:16]\nValid leaf: add VA[15:0]" as SIXTY #99F6E4
+rectangle "**No ordinary backing**\nKeep sparse and absent\nstates distinct" as NONE #FEF3C7
+
+SLOT -down-> SMALL
+SMALL -down-> FOUR : valid
+SMALL -down-> SPARSE : sparse
+SMALL -down-> BIG : no small mapping
+BIG -down-> HUGE : direct leaf
+BIG -down-> SIXTY : pointer
+BIG -down-> NONE : neither
+@enduml

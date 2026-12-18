@@ -83,6 +83,7 @@
 #include "gsp_phys_verbatim.h"
 #include "gsp_phys_fwsec.h"
 #include "gsp_sema_service.h"
+#include "vgsp_host_video.h"
 
 #define GSP_PHYS_VENDOR			0x10de
 #define GSP_PHYS_DEVICE			0x1ed3
@@ -2354,6 +2355,8 @@ int gsp_phys_gpa_to_hpa_vgpu(struct nv_vgpu_device *vgpu, u64 gpa,
 
 	if (!hpa_out)
 		return -EINVAL;
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_iova_to_hpa(gpa, hpa_out, NULL);
 
 	mutex_lock(&nv_vgpu_driver.lock);
 	list_for_each_entry(d, &nv_vgpu_driver.devices, list) {
@@ -2500,6 +2503,8 @@ int gsp_phys_gpa_to_hpa_pin_vgpu(struct nv_vgpu_device *vgpu, u64 gpa,
 
 	if (!vgpu || !hpa_out || !page_out)
 		return -EINVAL;
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_iova_to_hpa(gpa, hpa_out, page_out);
 
 	mutex_lock(&nv_vgpu_driver.lock);
 	list_for_each_entry(d, &nv_vgpu_driver.devices, list) {
@@ -2582,7 +2587,8 @@ static int gsp_phys_guest_ram_lookup_direct(struct nv_vgpu_device *vgpu,
 	struct gsp_phys_guest_ram_rec *rec;
 	unsigned int i;
 
-	if (!vgpu || atomic_read(&vgpu->vfio_dev_open_count) <= 0)
+	if (!vgpu || vgsp_is_host_client(vgpu) ||
+	    atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 		return -ENODEV;
 
 	mutex_lock(&guest_ram_lock);
@@ -2614,7 +2620,8 @@ bool gsp_phys_guest_ram_active_vgpu(struct nv_vgpu_device *vgpu)
 	struct gsp_phys_guest_ram_rec *rec;
 	bool active;
 
-	if (!vgpu || atomic_read(&vgpu->vfio_dev_open_count) <= 0)
+	if (!vgpu || vgsp_is_host_client(vgpu) ||
+	    atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 		return false;
 
 	mutex_lock(&guest_ram_lock);
@@ -2637,6 +2644,8 @@ int gsp_phys_gpa_pin_vgpu_direct(struct nv_vgpu_device *vgpu, u64 gpa,
 
 	if (!vgpu || !hpa_out || !page_out)
 		return -EINVAL;
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_iova_to_hpa(gpa, hpa_out, page_out);
 
 	ret = gsp_phys_guest_ram_lookup_direct(vgpu, gpa, &f, &file_off, NULL);
 	if (ret)
@@ -2683,6 +2692,23 @@ int gsp_phys_gpa_read_vgpu_direct(struct nv_vgpu_device *vgpu, u64 gpa,
 
 		run_rem = min_t(size_t, len - done,
 				(size_t)min_t(u64, avail, (u64)(len - done)));
+		if (!shmem_mapping(f->f_mapping) && run_rem > PAGE_SIZE) {
+			loff_t pos = (loff_t)file_off;
+
+			while (run_rem > 0) {
+				ssize_t n = kernel_read(f, (u8 *)buf + done,
+							run_rem, &pos);
+
+				if (n <= 0) {
+					fput(f);
+					return n < 0 ? (int)n : -EIO;
+				}
+				done += (size_t)n;
+				run_rem -= (size_t)n;
+			}
+			fput(f);
+			continue;
+		}
 		while (run_rem > 0) {
 			size_t pgoff = (size_t)(file_off & (PAGE_SIZE - 1));
 			size_t chunk = min_t(size_t, run_rem, PAGE_SIZE - pgoff);
@@ -3041,7 +3067,10 @@ static void gsp_phys_unmap(struct pci_dev *pdev)
 		phys.bar0 = NULL;
 	}
 	if (phys.regions) {
-		pci_release_regions(pdev);
+		if (vgsp_exp_host_video_enabled())
+			pci_release_region(pdev, 0);
+		else
+			pci_release_regions(pdev);
 		phys.regions = false;
 	}
 	if (phys.enabled) {
@@ -3155,7 +3184,15 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		pci_cmd & PCI_COMMAND_MEMORY ? "on" : "off",
 		pci_cmd & PCI_COMMAND_IO ? "on" : "off", pdev->is_busmaster);
 
-	ret = pci_request_regions(pdev, "open-iov-gsp-phys");
+	/*
+	 * When experimental host video output is enabled, claim only BAR0 so
+	 * the host virtual PCI bridge can carve non-overlapping BAR1/BAR3
+	 * child windows for stock host nvidia.ko / nvidia-drm.ko.
+	 */
+	if (vgsp_exp_host_video_enabled())
+		ret = pci_request_region(pdev, 0, "open-iov-gsp-phys");
+	else
+		ret = pci_request_regions(pdev, "open-iov-gsp-phys");
 	if (ret) {
 		pr_err("vgsp: pci_request_regions failed: %d\n", ret);
 		goto err_unmap;
@@ -3861,6 +3898,12 @@ int gsp_phys_gpu_claim(void)
 		gsp_phys_gpu_release();
 		return -EIO;
 	}
+	if (vgsp_exp_host_video_enabled() && gsp_phys_boot_rm_ready()) {
+		ret = vgsp_host_video_start(phys.pdev);
+		if (ret)
+			pr_warn("vgsp: experimental host video device start failed: %d (mdev path unaffected)\n",
+				ret);
+	}
 	return 0;
 
 err_board:
@@ -3907,6 +3950,12 @@ void gsp_phys_gpu_release(void)
 		gsp_phys_guest_ram_clear();
 		return;
 	}
+
+	/*
+	 * Tear down any experimental host virtual vGSP PCI device (and detach
+	 * host nvidia.ko if bound) BEFORE quiescing the physical backend.
+	 */
+	vgsp_host_video_stop();
 
 	/*
 	 * P5 wave 1: a shadow CE copy may be polling the ladder's module

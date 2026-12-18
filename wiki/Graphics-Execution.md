@@ -50,7 +50,7 @@ moved all 3D and compute graphics onto the **Verbatim Execution Plane
   Setting `bDisableCompbitBacking = 1` in `MEMSYS_GET_STATIC_CONFIG` routes 3D
   color/depth surfaces and textures into uncompressed real physical GDDR6
   (`300.6 GB/s`) instead of falling back to 7.3 GB/s PCIe SYSMEM.
-* **28 GR0 + 32 CE Hardware Lanes & Method Sanitization (`ed723114`):**
+* **Graphics and copy channels, with method sanitization (`ed723114`):**
   * `verbatim_sanitize_kind()` preserves uncompressed Turing kinds
     (`0x00..0x06`, `0x0f`) and remaps compressed kinds `0x08..0x0e`.
   * `verbatim_patch_2d_zeta_clear()` (`NV902D-ZETA-GUARD`) splices `0x02b8`

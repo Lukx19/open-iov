@@ -75,5 +75,5 @@ as an isolated, declaratively provisioned runtime backed by mediated hardware:
 
 * [`Projects.md`](Projects.md): full ecosystem & related projects index.
 * [`Looking-Glass-KVMFR.md`](Looking-Glass-KVMFR.md): shared-memory framebuffer relay.
-* [`DirectX.md`](DirectX.md): Open-IOV's Windows WDDM / DirectX roadmap.
+* [DirectX](DirectX.md): Windows 10 WDDM results and remaining platform work.
 * [`High-Assurance-Platform-AI-and-Collaboration.md`](High-Assurance-Platform-AI-and-Collaboration.md): compartmentalized AI & workstation architectures.

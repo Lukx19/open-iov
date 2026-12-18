@@ -23,6 +23,7 @@
 #include "nvidia-vgpu-vfio.h"
 #include "gsp_emulation.h"
 #include "gsp_rm_emulation.h"
+#include "vgsp_host_video.h"
 #include "gsp_phys_verbatim.h"
 #include "gsp_rpc_client.h"
 #include "bar_emulation.h"
@@ -251,6 +252,60 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		}
 	}
 
+	if (vgsp_is_host_client(ctx->vgpu)) {
+		u32 irqsclr = gsp_emu_shadow_read32(ctx,
+						    GSP_EMU_REG_FALCON_IRQSCLR);
+
+		if (irqsclr) {
+			struct nv_vgpu_bar_emul_ctx *bctx =
+				ctx->vgpu->bar_emul_ctx;
+			unsigned long flags;
+			u32 irqstat, gsp_vec, leaf_idx, leaf_bit;
+			u32 subtree, top_idx, top_bit, lreg, treg;
+			u32 lval, lpair, tval;
+
+			if (bctx)
+				spin_lock_irqsave(&bctx->shadow_lock, flags);
+			gsp_emu_shadow_write32(ctx, GSP_EMU_REG_FALCON_IRQSCLR,
+					       0);
+			irqstat = gsp_emu_shadow_read32(
+				ctx, GSP_EMU_REG_FALCON_IRQSTAT);
+			irqstat &= ~irqsclr;
+			if (!(irqstat & GSP_EMU_FALCON_IRQSTAT_SWGEN0)) {
+				gsp_vec = (ctx->vgpu->stall_vec_gsp < 512u) ?
+					  ctx->vgpu->stall_vec_gsp :
+					  GSP_EMU_GSP_EVENT_VECTOR;
+				leaf_idx = gsp_vec / 32u;
+				leaf_bit = gsp_vec % 32u;
+				subtree  = gsp_vec / 64u;
+				top_idx  = subtree / 32u;
+				top_bit  = subtree % 32u;
+				lreg = GSP_EMU_REG_CPU_INTR_LEAF_BASE +
+				       leaf_idx * 4u;
+				lval = gsp_emu_shadow_read32(ctx, lreg) &
+				       ~(1U << leaf_bit);
+				gsp_emu_shadow_write32(ctx, lreg, lval);
+				lpair = gsp_emu_shadow_read32(
+					ctx, GSP_EMU_REG_CPU_INTR_LEAF_BASE +
+					     (leaf_idx ^ 1u) * 4u);
+				if (!lval && !lpair) {
+					treg = GSP_EMU_REG_CPU_INTR_TOP_BASE +
+					       top_idx * 4u;
+					tval = gsp_emu_shadow_read32(ctx, treg) &
+					       ~(1U << top_bit);
+					gsp_emu_shadow_write32(ctx, treg, tval);
+				}
+				/* Order LEAF/TOP clear before IRQSTAT clear. */
+				smp_wmb();
+			}
+			gsp_emu_shadow_write32(ctx, GSP_EMU_REG_FALCON_IRQSTAT,
+					       irqstat);
+			if (bctx)
+				spin_unlock_irqrestore(&bctx->shadow_lock,
+						       flags);
+		}
+	}
+
 	/*
 	 * TLB invalidate auto-complete: the driver sets TRIGGER then spins
 	 * polling for it to clear (kgmmuCheckPendingInvalidates_TU102 reads
@@ -286,6 +341,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			pdb_sys = !!(lo & (1U << 1));
 			all_pdb = !!(val & (1U << 1));
 
+			vgsp_host_sync_bar2_to_fb(ctx->vgpu);
+			vgsp_host_sync_disp_inst_mem(ctx->vgpu);
 			nv_vgpu_bar1_on_mmu_invalidate(ctx->vgpu, pdb_gpa,
 						       pdb_sys, all_pdb, val);
 			if (gsp_phys_verbatim_active()) {
@@ -335,6 +392,11 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 
 			if (!val)
 				continue;
+			if (uflush_regs[i] == GSP_EMU_REG_UFLUSH_FB_FLUSH &&
+			    vgsp_is_host_client(ctx->vgpu)) {
+				vgsp_host_sync_bar2_to_fb(ctx->vgpu);
+				vgsp_host_sync_disp_inst_mem(ctx->vgpu);
+			}
 			gsp_emu_shadow_write32(ctx, uflush_regs[i], 0);
 			gsp_phys_verbatim_note_pte_dirty();
 			pr_info_ratelimited("vgsp-boot: UFLUSH[0x%x] 0x%x auto-cleared\n",
@@ -458,8 +520,10 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 
 			WRITE_ONCE(bctx->gb10b_cot_pending, false);
 			memset(fmc_buf, 0, sizeof(fmc_buf));
-			dret = vfio_dma_rw(&ctx->vgpu->vfio_dev, fmc_gpa,
-					   fmc_buf, sizeof(fmc_buf), false);
+			dret = vgsp_is_host_client(ctx->vgpu) ?
+				vgsp_host_mem_rw(fmc_gpa, fmc_buf, sizeof(fmc_buf), false) :
+				vfio_dma_rw(&ctx->vgpu->vfio_dev, fmc_gpa,
+					    fmc_buf, sizeof(fmc_buf), false);
 			if (!dret) {
 				u32 fmc_magic = 0;
 				u64 wpr_gpa = 0;
@@ -484,15 +548,21 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 				nv_vgpu_info(ctx->vgpu,
 					     "GB10B-BOOT: fmc_args@0x%llx magic=0x%08x wpr=0x%llx libos=0x%llx",
 					     fmc_gpa, fmc_magic, wpr_gpa, libos_gpa);
-				if (wpr_gpa && !vfio_dma_rw(&ctx->vgpu->vfio_dev, wpr_gpa,
-							    wbuf, sizeof(wbuf), false)) {
+				if (wpr_gpa &&
+				    !(vgsp_is_host_client(ctx->vgpu) ?
+				      vgsp_host_mem_rw(wpr_gpa, wbuf, sizeof(wbuf), false) :
+				      vfio_dma_rw(&ctx->vgpu->vfio_dev, wpr_gpa,
+						  wbuf, sizeof(wbuf), false))) {
 					nv_vgpu_info(ctx->vgpu, "GB10B-BOOT: wprMeta[0..64]=%*phN", 64, wbuf);
 					nv_vgpu_info(ctx->vgpu, "GB10B-BOOT: wprMeta[64..128]=%*phN", 64, wbuf + 64);
 					nv_vgpu_info(ctx->vgpu, "GB10B-BOOT: wprMeta[128..192]=%*phN", 64, wbuf + 128);
 					nv_vgpu_info(ctx->vgpu, "GB10B-BOOT: wprMeta[192..256]=%*phN", 64, wbuf + 192);
 				}
-				if (libos_gpa && !vfio_dma_rw(&ctx->vgpu->vfio_dev, libos_gpa,
-							      wbuf, sizeof(wbuf), false)) {
+				if (libos_gpa &&
+				    !(vgsp_is_host_client(ctx->vgpu) ?
+				      vgsp_host_mem_rw(libos_gpa, wbuf, sizeof(wbuf), false) :
+				      vfio_dma_rw(&ctx->vgpu->vfio_dev, libos_gpa,
+						  wbuf, sizeof(wbuf), false))) {
 					u32 li;
 
 					for (li = 0; li < 8; li++) {
@@ -809,6 +879,11 @@ void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id
 		writel(1, pba); /* Set pending bit for vector 0 */
 	}
 
+	if (vgsp_is_host_client(ctx->vgpu)) {
+		vgsp_host_inject_irq(ctx->vgpu);
+		return;
+	}
+
 	/*
 	 * Look up the vector-0 trigger LIVE: QEMU wires eventfds via
 	 * VFIO_DEVICE_SET_IRQS after gsp_emu_init runs, so an init-time copy
@@ -1012,8 +1087,12 @@ static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 	}
 
 	val = ctx->ptimer_base + (now - ctx->ptimer_t0);
-	gsp_emu_shadow_write32(ctx, 0x9400, (u32)val);
+	gsp_emu_shadow_write32(ctx, 0x9400, (u32)val & ~0x1fu);
 	gsp_emu_shadow_write32(ctx, 0x9410, (u32)(val >> 32));
+	if (ctx->vgpu && ctx->vgpu->is_gb10b) {
+		gsp_emu_shadow_write32(ctx, 0xbb0080, (u32)val & ~0x1fu);
+		gsp_emu_shadow_write32(ctx, 0xbb0084, (u32)(val >> 32));
+	}
 }
 
 static int gsp_emu_thread_fn(void *data)
@@ -1043,6 +1122,14 @@ static int gsp_emu_thread_fn(void *data)
 
 		/* Drive the guest's physical GSP boot to completion */
 		gsp_emu_poll_boot(ctx);
+
+		/* Forward physical NV_PDISP VBlank/AWAKEN IRQs & sync disp inst_mem */
+		if (vgsp_is_host_client(ctx->vgpu)) {
+			vgsp_host_poll_vblank(ctx->vgpu);
+			vgsp_host_poll_disp_events(ctx->vgpu);
+			if (ctx->poll_count == 0)
+				vgsp_host_sync_disp_inst_mem(ctx->vgpu);
+		}
 
 		/* GSP-RM msgq emulation (physical path: sysmem cmd/status queues) */
 		bool rm_handled = gsp_rm_emu_poll(ctx);

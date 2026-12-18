@@ -1,7 +1,7 @@
 {{About message}}
 
-== Join the Open-IOV <code>v1.0.0</code> Community ==
-Open-IOV '''<code>v1.0.0</code>''' is live and actively welcoming '''developers, kernel engineers, security researchers, and testers''' to run real Linux and Windows workloads, file bug reports across diverse AI/graphics virtualization setups, audit and fuzz the host/guest boundary, and help port additional GPU generations (Ampere, Ada Lovelace, Hopper, Blackwell) and hypervisor transports (Xen / Qubes OS Air / OpenXT).
+== Join the Open-IOV community ==
+An especially useful contribution is a reproducible result on a new GPU or a new driver pair. Include the board PCI ID, CPU architecture, host kernel, physical firmware version, guest driver, vGSP revision and the first check that changed. Use [[Project Status]] to distinguish the current release from a development branch.
 
 * '''GitHub (code, issues &amp; PRs):''' [https://github.com/arthurrasmusson/open-iov github.com/arthurrasmusson/open-iov]
 * '''Self-hosted Git mirror:''' [https://git.vgpu.io/open-iov.git/ git.vgpu.io/open-iov]
@@ -12,7 +12,7 @@ Open-IOV '''<code>v1.0.0</code>''' is live and actively welcoming '''developers,
 The most valuable contribution is reproducible evidence: a hardware or software workload tested on real silicon with host/guest logs, a security finding on the host/guest boundary, or a clean GPU/hypervisor port.
 
 * '''[[Developer Onboarding and Contributing]]''': build, <code>make test-fast</code>, coding standards, contribution tracks, and zero-regression merge rules.
-* '''[[Hardware and Software Matrix]]''': current Reference, Supported, Community (including [https://github.com/luke/open-iov-rs <code>luke/open-iov-rs</code>] for RTX 3090), and Target platforms.
+* '''[[Hardware and Software Matrix]]''' and '''[[Porting vGSP]]''': tested combinations, community work and the physical checks still needed for GA102 and GB202.
 * '''[[Projects]]''': companion ecosystem projects (Looking Glass KVMFR, LIME, hypervisors, AI serving stacks).
 * '''[[risc-v-gsp-rm-debugger]]''': host-side RISC-V firmware runtime workbench for off-hardware GSP analysis.
 

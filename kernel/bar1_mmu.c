@@ -11,14 +11,13 @@
  *
  * Lock DAG (strictly acyclic):
  *   vfio_iommu_type1.lock (vfio_dma_rw, outside all BAR1 locks)
- *     -> mm->mmap_lock (Linux mm / pin_user_pages_remote)
+ *     -> mm->mmap_lock (Linux mm / pin_user_pages_remote / bar1_zap_vmas)
  *       -> vgpu->bar1_mmu_sem (rwsem)
  *         -> vgpu->bar1_sys_pin_lock (leaf mutex)
  *         -> guest_ram_lock (leaf mutex; dropped before read_cache_page)
  *         -> ptl (leaf spinlock inside vmf_insert_pfn)
- *       -> vgpu->bar1_mapping_lock (mutex, never nested with bar1_mmu_sem)
- *         -> mapping->i_mmap_rwsem (inside unmap_mapping_range)
- *           -> ptl / kvm mmu_lock
+ *       -> vgpu->bar1_mapping_lock (leaf mutex; dropped before mmap_write_lock)
+ *       -> ptl / kvm mmu_lock (inside zap_vma_ptes)
  *
  * vfio_dma_rw() is NEVER called inside vm_ops->fault and NEVER called while
  * holding bar1_mmu_sem, bar1_mapping_lock, or bar1_sys_pin_lock.
@@ -28,6 +27,7 @@
 #include "vgsp_debug.h"
 #include <linux/kernel.h>
 #include <linux/mm.h>
+#include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/highmem.h>
@@ -41,6 +41,7 @@
 #include "nvidia-vgpu-vfio.h"
 #include "gsp_phys_gpu.h"
 #include "gsp_phys_verbatim.h"
+#include "vgsp_host_video.h"
 
 static bool nv_vgpu_bar1_mmu = true;
 module_param_named(bar1_mmu, nv_vgpu_bar1_mmu, bool, 0644);
@@ -170,6 +171,9 @@ static int bar1_read_mem(struct nv_vgpu_device *vgpu, u64 pa, u32 ap,
 		return 0;
 	}
 
+	if (vgsp_is_host_client(vgpu))
+		return vgsp_host_mem_rw(pa, buf, len, false);
+
 	if (gsp_phys_guest_ram_active_vgpu(vgpu))
 		return gsp_phys_gpa_read_vgpu_direct(vgpu, pa, buf, len);
 
@@ -233,16 +237,140 @@ static void bar1_sys_pins_release(struct page **pins, u32 count)
 	kvfree(pins);
 }
 
+static const struct vm_operations_struct nv_vgpu_bar1_vm_ops;
+
+void nv_vgpu_mm_track_add_locked(struct nv_vgpu_vma_mm_track *tr,
+				 struct mm_struct *mm)
+{
+	u32 i;
+	int empty = -1;
+
+	if (!tr || !mm)
+		return;
+	for (i = 0; i < NV_VGPU_MAX_ZAP_MMS; i++) {
+		if (tr->mms[i] == mm) {
+			tr->refs[i]++;
+			return;
+		}
+		if (!tr->mms[i] && empty < 0)
+			empty = (int)i;
+	}
+	if (empty >= 0) {
+		mmgrab(mm);
+		tr->mms[empty] = mm;
+		tr->refs[empty] = 1;
+	} else {
+		tr->overflow = true;
+	}
+}
+
+struct mm_struct *nv_vgpu_mm_track_del_locked(struct nv_vgpu_vma_mm_track *tr,
+					      struct mm_struct *mm)
+{
+	u32 i;
+
+	if (!tr || !mm)
+		return NULL;
+	for (i = 0; i < NV_VGPU_MAX_ZAP_MMS; i++) {
+		if (tr->mms[i] != mm)
+			continue;
+		if (tr->refs[i] > 1) {
+			tr->refs[i]--;
+			return NULL;
+		}
+		tr->mms[i] = NULL;
+		tr->refs[i] = 0;
+		return mm;
+	}
+	return NULL;
+}
+
+void nv_vgpu_mm_track_drain(struct nv_vgpu_vma_mm_track *tr,
+			    struct mutex *lock)
+{
+	struct mm_struct *drop[NV_VGPU_MAX_ZAP_MMS];
+	u32 i, n = 0;
+
+	if (!tr || !lock)
+		return;
+	mutex_lock(lock);
+	for (i = 0; i < NV_VGPU_MAX_ZAP_MMS; i++) {
+		if (tr->mms[i]) {
+			drop[n++] = tr->mms[i];
+			tr->mms[i] = NULL;
+			tr->refs[i] = 0;
+		}
+	}
+	tr->overflow = false;
+	mutex_unlock(lock);
+
+	for (i = 0; i < n; i++)
+		mmdrop(drop[i]);
+}
+
+/*
+ * Zap all VM_PFNMAP PTEs for one demand-paged BAR domain while holding each
+ * attached userspace mm's mmap_write_lock. Serializing against mmap_read_lock
+ * prevents PTE zaps from landing between fixup_user_fault() and KVM's second
+ * follow_pte() inside hva_to_pfn_remapped(), which otherwise turns the race
+ * into KVM_PFN_ERR_FAULT / -EFAULT ("kvm run failed Bad address").
+ */
+void nv_vgpu_zap_vmas_locked_mm(struct nv_vgpu_device *vgpu,
+				struct mutex *mapping_lock,
+				struct nv_vgpu_vma_mm_track *tr,
+				struct address_space **mapping_ptr,
+				u32 *vma_count_ptr,
+				const void *vm_ops,
+				u64 file_off, u64 size)
+{
+	struct mm_struct *snap[NV_VGPU_MAX_ZAP_MMS];
+	struct address_space *mapping = NULL;
+	bool overflow = false;
+	u32 i, n = 0;
+
+	if (!vgpu || !size || !READ_ONCE(*vma_count_ptr))
+		return;
+
+	mutex_lock(mapping_lock);
+	mapping = *mapping_ptr;
+	overflow = tr->overflow;
+	for (i = 0; i < NV_VGPU_MAX_ZAP_MMS; i++) {
+		if (tr->mms[i] && mmget_not_zero(tr->mms[i]))
+			snap[n++] = tr->mms[i];
+	}
+	mutex_unlock(mapping_lock);
+
+	for (i = 0; i < n; i++) {
+		struct mm_struct *mm = snap[i];
+		struct vm_area_struct *vma;
+		struct vma_iterator vmi;
+
+		mmap_write_lock(mm);
+		vma_iter_init(&vmi, mm, 0);
+		for_each_vma(vmi, vma) {
+			if (vma->vm_ops == vm_ops &&
+			    vma->vm_private_data == vgpu &&
+			    (vma->vm_flags & VM_PFNMAP))
+				zap_vma_ptes(vma, vma->vm_start,
+					     vma->vm_end - vma->vm_start);
+		}
+		mmap_write_unlock(mm);
+		mmput(mm);
+	}
+
+	if (unlikely(overflow) && mapping)
+		unmap_mapping_range(mapping, file_off, size, 1);
+}
+
 static void bar1_zap_vmas(struct nv_vgpu_device *vgpu)
 {
-	mutex_lock(&vgpu->bar1_mapping_lock);
-	if (vgpu->bar1_mapping && vgpu->bar1_vma_count > 0 &&
-	    vgpu->bars[1].size > 0) {
-		unmap_mapping_range(vgpu->bar1_mapping,
-			VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR1_REGION_INDEX),
-			vgpu->bars[1].size, 1);
-	}
-	mutex_unlock(&vgpu->bar1_mapping_lock);
+	if (!vgpu || !vgpu->bars[1].size)
+		return;
+	nv_vgpu_zap_vmas_locked_mm(vgpu, &vgpu->bar1_mapping_lock,
+		&vgpu->bar1_mm_track, &vgpu->bar1_mapping,
+		&vgpu->bar1_vma_count, &nv_vgpu_bar1_vm_ops,
+		VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR1_REGION_INDEX),
+		vgpu->bars[1].size);
 }
 
 /*
@@ -774,6 +902,89 @@ static void nv_vgpu_bar1_translate_locked(struct nv_vgpu_device *vgpu,
  * mmap_lock). Snapshots pd2 under down_read and drops bar1_mmu_sem before
  * walking so vfio_dma_rw() never runs while bar1_mmu_sem is held.
  */
+#ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
+bool nv_vgpu_bar1_resolve_vidmem_atomic(struct nv_vgpu_device *vgpu,
+					u64 bar1_off, u64 size,
+					u64 *fb_pa_out)
+{
+	u64 pd2_pa, fb_sz, base_pa = 0, off;
+	u32 pd2_ap;
+
+	if (!vgpu || !vgpu->bars[1].vaddr || !size || !fb_pa_out)
+		return false;
+	if (!READ_ONCE(vgpu->bar1_pd2_valid))
+		return false;
+
+	pd2_pa = READ_ONCE(vgpu->bar1_pd2_pa);
+	pd2_ap = READ_ONCE(vgpu->bar1_pd2_ap);
+	fb_sz = nv_vgpu_fb_emul_size(vgpu);
+
+	for (off = 0; off < size; off += PAGE_SIZE) {
+		struct bar1_translation tr;
+
+		bar1_walk_pd2(vgpu, pd2_pa, pd2_ap, bar1_off + off, false, &tr);
+		if (tr.kind != BAR1_TGT_VIDMEM || tr.pa >= fb_sz)
+			return false;
+		if (off == 0)
+			base_pa = tr.pa;
+		else if (tr.pa != base_pa + off)
+			return false;
+	}
+
+	if (base_pa + size > fb_sz)
+		return false;
+	gsp_phys_verbatim_fb_pin_bar1_atomic(vgpu, base_pa, size);
+	*fb_pa_out = base_pa;
+	return true;
+}
+
+bool nv_vgpu_bar1_resolve_page_atomic(struct nv_vgpu_device *vgpu,
+				      u64 bar1_off, unsigned long *pfn_out)
+{
+	struct bar1_translation tr;
+	u64 pd2_pa, fb_sz, hpa = 0;
+	u32 pd2_ap;
+
+	if (!vgpu || !vgpu->bars[1].vaddr || !pfn_out)
+		return false;
+
+	fb_sz = nv_vgpu_fb_emul_size(vgpu);
+	if (!READ_ONCE(vgpu->bar1_pd2_valid)) {
+		if (bar1_off + PAGE_SIZE <= fb_sz) {
+			u64 pa = bar1_off & PAGE_MASK;
+
+			gsp_phys_verbatim_fb_pin_bar1_atomic(vgpu, pa,
+							     PAGE_SIZE);
+			*pfn_out = vmalloc_to_pfn((u8 *)vgpu->bars[1].vaddr +
+						  pa);
+			return true;
+		}
+		if (vgpu->bar1_sparse_page)
+			*pfn_out = page_to_pfn(vgpu->bar1_sparse_page);
+		return false;
+	}
+
+	pd2_pa = READ_ONCE(vgpu->bar1_pd2_pa);
+	pd2_ap = READ_ONCE(vgpu->bar1_pd2_ap);
+	bar1_walk_pd2(vgpu, pd2_pa, pd2_ap, bar1_off & PAGE_MASK, false, &tr);
+
+	if (tr.kind == BAR1_TGT_VIDMEM &&
+	    tr.pa + PAGE_SIZE >= tr.pa && tr.pa + PAGE_SIZE <= fb_sz) {
+		gsp_phys_verbatim_fb_pin_bar1_atomic(vgpu, tr.pa, PAGE_SIZE);
+		*pfn_out = vmalloc_to_pfn((u8 *)vgpu->bars[1].vaddr + tr.pa);
+		return true;
+	}
+	if (tr.kind == BAR1_TGT_SYSMEM &&
+	    !vgsp_host_iova_to_hpa(tr.pa & PAGE_MASK, &hpa, NULL)) {
+		*pfn_out = (unsigned long)(hpa >> PAGE_SHIFT);
+		return true;
+	}
+	if (vgpu->bar1_sparse_page)
+		*pfn_out = page_to_pfn(vgpu->bar1_sparse_page);
+	return false;
+}
+#endif
+
 static void nv_vgpu_bar1_translate(struct nv_vgpu_device *vgpu, u64 bar1_off,
 				   bool allow_vfio_rw,
 				   struct bar1_translation *out)
@@ -1025,22 +1236,29 @@ static void nv_vgpu_bar1_vma_open(struct vm_area_struct *vma)
 	mutex_lock(&vgpu->bar1_mapping_lock);
 	if (vma->vm_file)
 		vgpu->bar1_mapping = vma->vm_file->f_mapping;
-	vgpu->bar1_vma_count++;
+	nv_vgpu_mm_track_add_locked(&vgpu->bar1_mm_track, vma->vm_mm);
+	WRITE_ONCE(vgpu->bar1_vma_count, vgpu->bar1_vma_count + 1);
 	mutex_unlock(&vgpu->bar1_mapping_lock);
 }
 
 static void nv_vgpu_bar1_vma_close(struct vm_area_struct *vma)
 {
 	struct nv_vgpu_device *vgpu = vma->vm_private_data;
+	struct mm_struct *drop_mm;
 
 	if (!vgpu)
 		return;
 	mutex_lock(&vgpu->bar1_mapping_lock);
+	drop_mm = nv_vgpu_mm_track_del_locked(&vgpu->bar1_mm_track, vma->vm_mm);
 	if (vgpu->bar1_vma_count > 0)
-		vgpu->bar1_vma_count--;
-	if (vgpu->bar1_vma_count == 0)
+		WRITE_ONCE(vgpu->bar1_vma_count, vgpu->bar1_vma_count - 1);
+	if (vgpu->bar1_vma_count == 0) {
 		vgpu->bar1_mapping = NULL;
+		vgpu->bar1_mm_track.overflow = false;
+	}
 	mutex_unlock(&vgpu->bar1_mapping_lock);
+	if (drop_mm)
+		mmdrop(drop_mm);
 }
 
 static vm_fault_t nv_vgpu_bar1_vma_fault(struct vm_fault *vmf)
@@ -1198,7 +1416,8 @@ int nv_vgpu_bar1_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma)
 	mutex_lock(&vgpu->bar1_mapping_lock);
 	if (vma->vm_file)
 		vgpu->bar1_mapping = vma->vm_file->f_mapping;
-	vgpu->bar1_vma_count++;
+	nv_vgpu_mm_track_add_locked(&vgpu->bar1_mm_track, vma->vm_mm);
+	WRITE_ONCE(vgpu->bar1_vma_count, vgpu->bar1_vma_count + 1);
 	mutex_unlock(&vgpu->bar1_mapping_lock);
 
 	return 0;
@@ -1241,7 +1460,10 @@ int nv_vgpu_bar1_read(struct nv_vgpu_device *vgpu, u64 bar1_off,
 				       (u8 *)vgpu->bars[1].vaddr + tr.pa, chunk);
 			}
 		} else if (tr.kind == BAR1_TGT_SYSMEM) {
-			if (gsp_phys_guest_ram_active_vgpu(vgpu))
+			if (vgsp_is_host_client(vgpu))
+				(void)vgsp_host_mem_rw(tr.pa,
+					(u8 *)dst + done, chunk, false);
+			else if (gsp_phys_guest_ram_active_vgpu(vgpu))
 				(void)gsp_phys_gpa_read_vgpu_direct(vgpu, tr.pa,
 					(u8 *)dst + done, chunk);
 			else
@@ -1288,7 +1510,11 @@ int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,
 				       (const u8 *)src + done, chunk);
 			}
 		} else if (tr.kind == BAR1_TGT_SYSMEM) {
-			if (gsp_phys_guest_ram_active_vgpu(vgpu))
+			if (vgsp_is_host_client(vgpu))
+				(void)vgsp_host_mem_rw(tr.pa,
+					(void *)((const u8 *)src + done),
+					chunk, true);
+			else if (gsp_phys_guest_ram_active_vgpu(vgpu))
 				(void)gsp_phys_gpa_write_vgpu_direct(vgpu, tr.pa,
 					(const u8 *)src + done, chunk);
 			else
@@ -1468,6 +1694,7 @@ int nv_vgpu_bar1_mmu_init(struct nv_vgpu_device *vgpu)
 	mutex_init(&vgpu->bar1_sys_pin_lock);
 	vgpu->bar1_mapping = NULL;
 	vgpu->bar1_vma_count = 0;
+	memset(&vgpu->bar1_mm_track, 0, sizeof(vgpu->bar1_mm_track));
 	vgpu->bar1_pd2_valid = false;
 	vgpu->bar1_pd2_pa = 0;
 	vgpu->bar1_pd2_ap = 0;
@@ -1499,6 +1726,7 @@ void nv_vgpu_bar1_mmu_cleanup(struct nv_vgpu_device *vgpu)
 		return;
 
 	nv_vgpu_bar1_reset(vgpu);
+	nv_vgpu_mm_track_drain(&vgpu->bar1_mm_track, &vgpu->bar1_mapping_lock);
 
 	__free_page(vgpu->bar1_sparse_page);
 	vgpu->bar1_sparse_page = NULL;
