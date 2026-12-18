@@ -69482,17 +69482,18 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 		return;
 	mutex_lock(&gsp_phys_gddr6_lock);
 	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
-		u64 off, bytes, done = 0;
+		u64 off, bytes, zoff, done = 0;
 
 		if (!gddr6_pool.slices[i].used ||
 		    gddr6_pool.slices[i].owner != owner)
 			continue;
 		off = gddr6_pool.slices[i].off;
 		bytes = gddr6_pool.slices[i].bytes;
+		zoff = bytes;
 		if (gddr6_pool.ready && gddr6_pool.mig_ready) {
 			u64 min_off = gsp_phys_gddr6_min_off();
-			u64 zoff = (min_off < bytes) ? min_off : 0;
 
+			zoff = (min_off < bytes) ? min_off : 0;
 			while (zoff + done < bytes) {
 				u32 chunk = (u32)min_t(u64,
 						       bytes - (zoff + done),
@@ -69503,6 +69504,20 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 					break;
 				done += chunk;
 			}
+		}
+		if (!gddr6_pool.ready || !gddr6_pool.mig_ready ||
+		    zoff + done < bytes) {
+			/*
+			 * The scrub was skipped or failed: keep the range
+			 * allocated under an owner no guest has, so that no
+			 * later tenant gets the old data.
+			 */
+			gddr6_pool.slices[i].owner = &gddr6_pool;
+			pr_warn("vgsp-gddr6: scrub of slice[%d] [0x%llx..0x%llx) incomplete (%llu MiB done), slice quarantined for vgpu=%p\n",
+				i, gddr6_pool.pma_base + off,
+				gddr6_pool.pma_base + off + bytes, done >> 20,
+				owner);
+			break;
 		}
 		pr_info("vgsp-gddr6: scrubbed %llu MiB and freed slice[%d] [0x%llx..0x%llx) for vgpu=%p\n",
 			done >> 20, i, gddr6_pool.pma_base + off,
