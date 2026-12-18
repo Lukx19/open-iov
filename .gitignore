@@ -30,6 +30,8 @@ modules.order
 /dist/
 *.deb
 *.deb.sha256
+*.rpm
+*.rpm.sha256
 
 # ----------------------------------------------------------------------------
 # Userspace build artifacts

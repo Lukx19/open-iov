@@ -21,7 +21,7 @@ USERSPACE_LIB_LINK := $(USERSPACE_DIR)/lib/libvgpu.so  # compat symlink
 EXAMPLES := example_vgpu
 
 # Default target
-.PHONY: all kernel userspace examples tests test-fast test-live test-nightly dkms-deb clean install firmware-check help
+.PHONY: all kernel userspace examples tests test-fast test-live test-nightly dkms-deb dkms-rpm clean install firmware-check help
 
 all: kernel userspace examples
 
@@ -38,6 +38,7 @@ help:
 	@echo "  test-live     - Acceptance live lane: GSP boot + guest CUDA/GL (staffed)"
 	@echo "  test-nightly  - Acceptance nightly: live + performance + soak"
 	@echo "  dkms-deb      - Build out-of-tree Debian/Ubuntu DKMS package (vgsp-dkms_*.deb)"
+	@echo "  dkms-rpm      - Build out-of-tree EL10 DKMS package (vgsp-dkms-*.el10.noarch.rpm)"
 	@echo "  clean         - Clean all build artifacts"
 	@echo "  install       - Install kernel module and userspace library"
 	@echo "  firmware-check - Verify GSP firmware exists"
@@ -79,6 +80,9 @@ test-nightly:
 VERSION ?= 1.0.5
 dkms-deb:
 	./packaging/dkms/build-deb.sh "$(VERSION)" dist
+
+dkms-rpm:
+	./packaging/dkms/build-rpm.sh "$(VERSION)" dist
 
 # Tests build
 tests: kernel userspace
