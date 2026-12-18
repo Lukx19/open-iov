@@ -25,12 +25,12 @@
 #include <linux/vfio.h>
 #include <linux/vfio_pci_core.h>
 #include <linux/version.h>
+#include "vgsp_compat.h"
 #include "nvidia-vgpu-vfio.h"
 #include "bar_emulation.h"
 #include "gsp_emulation.h"
 
-#if defined(CONFIG_X86) && defined(CONFIG_KVM_EXTERNAL_WRITE_TRACKING) && \
-	LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+#ifdef VGSP_HAVE_KVM_WRITE_TRACK
 
 #include <linux/kvm_host.h>
 #include <asm/kvm_page_track.h>
@@ -56,10 +56,10 @@ struct nv_vgpu_intr_view {
 	bool tracked;
 	u32 resent[INTR_LEAVES];	/* pending bits signalled once more */
 
-	typeof(&kvm_page_track_register_notifier) reg;
-	typeof(&kvm_page_track_unregister_notifier) unreg;
-	typeof(&kvm_write_track_add_gfn) add;
-	typeof(&kvm_write_track_remove_gfn) remove;
+	typeof(kvm_page_track_register_notifier) *reg;
+	typeof(kvm_page_track_unregister_notifier) *unreg;
+	typeof(kvm_write_track_add_gfn) *add;
+	typeof(kvm_write_track_remove_gfn) *remove;
 };
 
 static u64 intr_view_file_off(void)
