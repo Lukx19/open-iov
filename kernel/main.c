@@ -1489,7 +1489,8 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 				struct {
 					struct vfio_region_info info;
 					struct vfio_region_info_cap_sparse_mmap sparse;
-					struct vfio_region_sparse_mmap_area areas[NV_VGPU_BAR0_SPARSE_AREAS];
+					struct vfio_region_sparse_mmap_area
+						areas[NV_VGPU_BAR0_SPARSE_AREAS];
 				} __packed cap_reply;
 
 				info.flags |= VFIO_REGION_INFO_FLAG_MMAP |
@@ -1508,8 +1509,8 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 					/* Layout: see nv_vgpu_bar0_sparse_areas(). */
 					cap_reply.sparse.nr_areas =
 						nv_vgpu_bar0_sparse_areas(vgpu,
-								cap_reply.areas,
-								info.size);
+									  cap_reply.areas,
+									  info.size);
 					return copy_to_user((void __user *)arg,
 							    &cap_reply,
 							    sizeof(cap_reply)) ?
