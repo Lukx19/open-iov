@@ -25,6 +25,7 @@
 #include "gsp_rm_emulation.h"
 #include "vgsp_host_video.h"
 #include "gsp_phys_verbatim.h"
+#include "gsp_phys_gpu.h"
 #include "gsp_rpc_client.h"
 #include "bar_emulation.h"
 #include "irq.h"
@@ -197,6 +198,25 @@ void gsp_emu_clear_boot_state(struct gsp_emu_context *ctx, const char *reason)
 	 * sending cleanup frees on it. Only reset on genuine queue death
 	 * (garbage elements, insane writePtr) or ENGINE reset.
 	 */
+}
+
+/* Do the physical L2 invalidate that a guest NV_UFLUSH_* / VF write asks for. */
+static void gsp_emu_l2_invalidate_for(u32 reg)
+{
+	switch (reg) {
+	case GSP_EMU_REG_UFLUSH_L2_SYSMEM_INV:
+	case GSP_EMU_REG_VF_L2_SYSMEM_INV:
+	case GSP_EMU_REG_VF_L2_SYSMEM_INV_WIN:
+		gsp_phys_gpu_l2_invalidate(GSP_PHYS_L2_INVAL_SYSMEM);
+		break;
+	case GSP_EMU_REG_UFLUSH_L2_PEERMEM_INV:
+	case GSP_EMU_REG_VF_L2_PEERMEM_INV:
+	case GSP_EMU_REG_VF_L2_PEERMEM_INV_WIN:
+		gsp_phys_gpu_l2_invalidate(GSP_PHYS_L2_INVAL_PEERMEM);
+		break;
+	default:
+		break;
+	}
 }
 
 /*
@@ -401,8 +421,10 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 * invalidate, L2 clean, L2 flush-dirty, L2 wait-for-sys-reads). On
 	 * Turing the sysmem/peermem invalidate registers go through the
 	 * GPU_VREG_* window (BAR0 + 0xB80000 + NV_VIRTUAL_FUNCTION_PRIV_L2_*),
-	 * so cover both the plain and windowed aliases. The emulated L2 has
-	 * nothing to do, so clear them as soon as they are observed.
+	 * so cover both the plain and windowed aliases. Guest work runs on the
+	 * physical GPU, so a sysmem or peermem invalidate is done on its L2
+	 * first (a no-op without a claimed GPU); then the registers are
+	 * cleared.
 	 */
 	{
 		static const u32 uflush_regs[] = {
@@ -425,6 +447,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 
 			if (!val)
 				continue;
+			gsp_emu_l2_invalidate_for(uflush_regs[i]);
 			if (uflush_regs[i] == GSP_EMU_REG_UFLUSH_FB_FLUSH &&
 			    vgsp_is_host_client(ctx->vgpu)) {
 				vgsp_host_sync_bar2_to_fb(ctx->vgpu);

@@ -55,6 +55,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/slab.h>
 #include <linux/elf.h>
 #include <linux/crc32.h>
@@ -1742,6 +1743,65 @@ bool gsp_phys_gpu_claimed(void)
 void __iomem *gsp_phys_gpu_bar0(void)
 {
 	return phys.bar0;
+}
+
+/*
+ * L2 invalidates on the physical GPU for a guest.
+ *
+ * A guest under vGPU cannot invalidate the L2 itself: its RM writes
+ * NV_VIRTUAL_FUNCTION_PRIV_L2_{SYSMEM,PEERMEM}_INVALIDATE and expects the
+ * host to do the work, and its user-mode pushes end frames with
+ * subchannel-6 MEM_OP_D invalidates that only the host can service. Guest
+ * work runs on the physical GPU here, so the physical L2 must be
+ * invalidated too, or GPU reads (a semaphore acquire polling system memory)
+ * keep seeing lines cached before the CPU wrote them.
+ *
+ * Turing to Ada: RM's kmemsysWriteL2{Sysmem,Peermem}InvalidateReg_TU102
+ * writes PENDING to BAR0 + NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET (0xb80000)
+ * + 0xf00 / 0xf04 and polls until PENDING and OUTSTANDING read 0. Other
+ * architectures: RM's HAL does nothing there, so neither do we.
+ */
+#define GSP_PHYS_VF_FULL_PHYS_OFFSET		0x00b80000u
+#define GSP_PHYS_VF_L2_SYSMEM_INVALIDATE	0x00000f00u
+#define GSP_PHYS_VF_L2_PEERMEM_INVALIDATE	0x00000f04u
+#define GSP_PHYS_L2_INVAL_PENDING		BIT(0)
+#define GSP_PHYS_L2_INVAL_OUTSTANDING		BIT(1)
+#define GSP_PHYS_L2_INVAL_TIMEOUT_US		10000u
+
+static DEFINE_SPINLOCK(gsp_phys_l2_lock);
+
+int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what)
+{
+	void __iomem *reg;
+	unsigned long flags;
+	u32 off, val;
+	int ret;
+
+	if (!phys.claimed || !phys.bar0)
+		return 0;
+	if (phys.arch != VGSP_ARCH_TU104 && phys.arch != VGSP_ARCH_GA102)
+		return 0;
+
+	if (what == GSP_PHYS_L2_INVAL_PEERMEM)
+		off = GSP_PHYS_VF_L2_PEERMEM_INVALIDATE;
+	else
+		off = GSP_PHYS_VF_L2_SYSMEM_INVALIDATE;
+	reg = phys.bar0 + GSP_PHYS_VF_FULL_PHYS_OFFSET + off;
+
+	spin_lock_irqsave(&gsp_phys_l2_lock, flags);
+	iowrite32(GSP_PHYS_L2_INVAL_PENDING, reg);
+	ret = readl_poll_timeout_atomic(reg, val,
+					!(val & (GSP_PHYS_L2_INVAL_PENDING |
+						 GSP_PHYS_L2_INVAL_OUTSTANDING)),
+					1, GSP_PHYS_L2_INVAL_TIMEOUT_US);
+	spin_unlock_irqrestore(&gsp_phys_l2_lock, flags);
+
+	if (ret)
+		pr_warn_ratelimited("vgsp-phys: L2 %s invalidate timed out (reg=0x%x val=0x%x)\n",
+				    what == GSP_PHYS_L2_INVAL_PEERMEM ?
+				    "peermem" : "sysmem",
+				    GSP_PHYS_VF_FULL_PHYS_OFFSET + off, val);
+	return ret;
 }
 
 /*
