@@ -3461,6 +3461,18 @@ static dma_addr_t gsp_phys_chunk_page_dma(const struct gsp_phys_boot_chunk *c,
 	return c->dma + (dma_addr_t)page * GSP_PHYS_PAGE_SIZE;
 }
 
+/* True if the DMA addresses of all pages follow each other. */
+static bool gsp_phys_chunk_dma_contig(const struct gsp_phys_boot_chunk *c)
+{
+	u32 i;
+
+	for (i = 1; c->page_dma && i < c->pages; i++)
+		if (c->page_dma[i] != c->page_dma[0] +
+				      (dma_addr_t)i * GSP_PHYS_PAGE_SIZE)
+			return false;
+	return true;
+}
+
 static void gsp_phys_chunk_free(struct pci_dev *pdev,
 				struct gsp_phys_boot_chunk *c)
 {
@@ -17468,7 +17480,7 @@ static int gsp_phys_rmcall_tsg_fault_buffers(void __iomem *bar0)
 					return ret;
 				}
 			}
-			if (c->page_dma && gsp_phys_rmcall_is_a4000()) {
+			if (!gsp_phys_chunk_dma_contig(c)) {
 				/* Only the base address is promoted. */
 				gsp_phys_chunk_free(boot_stage.pdev, c);
 				return -ENOMEM;
@@ -67071,7 +67083,7 @@ static void gsp_phys_hw_lane_free_chunks(struct gsp_phys_hw_lane *hw)
  * Error notifiers of the hardware lanes. The RM rounds an allocation in video
  * memory up to 64 KiB, and only about 16 MiB are left for it next to the
  * guests' memory, so one block for each 4 KiB notifier ran out at about 220
- * channels. On the RTX A4000, 16 lanes share a block. The host does not read
+ * channels. On discrete GPUs, 16 lanes share a block. The host does not read
  * these notifiers.
  */
 #define GSP_PHYS_HW_HANDLE_NOTIF_BASE	0xcaf60000u
@@ -67089,7 +67101,7 @@ static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
 	u32 i, n, free = ARRAY_SIZE(gsp_phys_hw_notif_blk);
 	int ret;
 
-	if (!gsp_phys_rmcall_is_a4000()) {
+	if (boot_stage.is_gb10b) {
 		ret = gsp_phys_rmcall_alloc_fb_mem(bar0, h_own,
 						   GSP_PHYS_RMCALL_NOTIFIER_SIZE,
 						   &hw->notif_pa, what);
@@ -67183,14 +67195,13 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 		gsp_phys_rmcall_free_locked(bar0, hw->h_channel, hw->h_obj_2d,
 					    "obj_2d");
 	/*
-	 * RTX A4000: if the RM did not free the channel, the GPU may still
-	 * use every page it can reach. Keep them instead of giving memory
-	 * back that a DMA can hit.
+	 * If the RM did not free the channel, the GPU may still use every
+	 * page it can reach. Keep them instead of giving memory back that a
+	 * DMA can hit.
 	 */
 	if (hw->h_channel &&
 	    gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
-					"channel") &&
-	    gsp_phys_rmcall_is_a4000())
+					"channel"))
 		hw->stuck = true;
 	if (!hw->shared_tsg && hw->h_ctxshare)
 		gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_ctxshare,
@@ -67254,6 +67265,7 @@ int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			   struct gsp_phys_hw_lane *out)
 {
+	bool stuck;
 	struct gsp_phys_rmcall_tsg_params tsg;
 	struct gsp_phys_rmcall_fault_buffers_params fbp;
 	struct gsp_phys_rmcall_ctxshare_params cs;
@@ -67995,8 +68007,11 @@ err_rm:
 	mutex_unlock(&gsp_phys_rm_lock);
 	kvfree(p);
 err_chunks:
+	stuck = out->stuck;
 	gsp_phys_hw_lane_free_chunks(out);
 	memset(out, 0, sizeof(*out));
+	/* The caller must not reuse the slot of a channel RM did not free. */
+	out->stuck = stuck;
 	return ret;
 }
 
@@ -68564,6 +68579,7 @@ u64 gsp_phys_hw_va_ext_end(void)
 int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			      struct gsp_phys_hw_lane *out)
 {
+	bool stuck;
 	struct gsp_phys_rmcall_tsg_params tsg;
 	struct gsp_phys_rmcall_channel_params ch;
 	struct gsp_phys_hw_ce_alloc_params ce_p;
@@ -69006,8 +69022,11 @@ err_rm:
 	gsp_phys_hw_lane_destroy_rm_locked(bar0, out);
 	mutex_unlock(&gsp_phys_rm_lock);
 err_chunks:
+	stuck = out->stuck;
 	gsp_phys_hw_lane_free_chunks(out);
 	memset(out, 0, sizeof(*out));
+	/* The caller must not reuse the slot of a channel RM did not free. */
+	out->stuck = stuck;
 	return ret;
 }
 
