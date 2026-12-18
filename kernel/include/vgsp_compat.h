@@ -20,4 +20,10 @@
 #endif
 #endif
 
+/* KVM write tracking of guest pages: x86 with external users, 6.6+. */
+#if defined(CONFIG_X86) && defined(CONFIG_KVM_EXTERNAL_WRITE_TRACKING) && \
+	LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+#define VGSP_HAVE_KVM_WRITE_TRACK 1
+#endif
+
 #endif /* _VGSP_COMPAT_H_ */

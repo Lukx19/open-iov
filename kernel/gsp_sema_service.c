@@ -185,7 +185,12 @@ struct sema_map_entry {
 /* registered channels (GPFIFO-driven execution)                       */
 /* ------------------------------------------------------------------ */
 
-#define SVC_MAX_CHANNELS	128
+/*
+ * A CUDA process opens 17 channels, so 128 held only seven of them. A rank is
+ * a u8 with 0xff for "none": stay below 255.
+ */
+#define SVC_MAX_CHANNELS	248
+#define SVC_MAX_HW_ONLY		160	/* of these, channels that only run on hardware */
 /*
  * Fixed GR completion-counter pool total for the emulated device profile:
  * the client allocates this many GR channels and zips them in ascending
@@ -394,6 +399,7 @@ struct svc_channel {
 	u32	h_object;
 	u32	h_client;	/* owning RM client handle (0 if unspecified) */
 	bool	verbatim_gl;	/* M0.1: driven verbatim on a host USER GR lane */
+	bool	hw_only;	/* user channel of an exact guest: hardware only */
 	u32	engine_type;
 	u32	cid;		/* RM channel id (doorbell token vector) */
 	u32	h_vaspace;	/* r835: the client VAS this channel was
@@ -1133,6 +1139,7 @@ struct svc_channel {
 	u64	wd_sub;		/* submissions at the window start */
 	unsigned long wd_since;	/* window start (0 = no window) */
 	unsigned long wd_rewind_off_until;	/* pin-batch rewind cooldown */
+	bool	rm_ceutils;	/* GA10x: svc_scrub_pass() owns this channel */
 };
 
 /*
@@ -1529,6 +1536,38 @@ struct svc_scrub {
 	bool	ring_logged;	/* one-shot ring ledger log */
 	bool	ring_release_logged;	/* one-shot ring release log */
 	u32	ring_resets;	/* bounded reset-log budget */
+	/*
+	 * GA10x: the guest has two CeUtils channels (PMA scrubber and memmgr)
+	 * with the same handle, ring VA and VA-space handle under different
+	 * clients. Each gets its own record and walks its own directory.
+	 */
+	u64	vas_pdb;
+	u32	vas_entries;
+	int	vas_ap;
+	u32	exec_next;	/* first ring slot whose copy has not run */
+	u32	exec_fails;	/* consecutive passes stuck at exec_next */
+	unsigned long exec_retry_at;	/* earliest retry of a stuck slot */
+	/*
+	 * WDDM (VGSP_CAP_WINDOWS): the method state of the channel, kept across pushes as
+	 * the hardware keeps it, and where a wait or a failure stopped the
+	 * push at exec_next (exec_dw = header index + 1, 0 = none). With
+	 * exec_skip_copy the launch there has copied, and only its release is
+	 * still to do.
+	 */
+	struct svc_scrub_mstate {
+		u32	src_mode, dst_mode, line_len;
+		u32	const_a, const_b, comps;
+		u64	off_in, off_out;
+		u32	host_sem_a, host_sem_b, host_sem_c;
+		u32	sem_addr_lo, sem_addr_hi, sem_payload_lo;
+		u32	ce_sem_a, ce_sem_b, ce_sem_payload;
+	} ms;
+	u32	exec_dw;
+	u32	exec_k;
+	u64	exec_pb_va;	/* the push exec_dw belongs to */
+	u32	exec_len;
+	bool	exec_skip_copy;
+	u32	exec_waits;	/* bounded wait log */
 };
 /*
  * One scrubber record per guest-channel buffer: every guest's PMA has its
@@ -1550,6 +1589,8 @@ struct svc_scrub {
  */
 #define SVC_SCRUB_RECS		4
 static struct svc_scrub svc_scrubs[SVC_MAX_GUESTS * SVC_SCRUB_RECS];
+/* Registration and release (RPC thread) against the scrub pass (svc thread). */
+static DEFINE_MUTEX(svc_scrub_lock);
 
 /*
  * ALLOC-LOTTERY fix (r1765/r1766/r1767 RCA): the guest FOLDS the finish
@@ -1656,6 +1697,59 @@ static struct svc_scrub *svc_scrub_get(struct nv_vgpu_device *vgpu,
 		}
 	}
 	return NULL;
+}
+
+/* GA10x: the record of exactly this channel, or a fresh one. */
+static struct svc_scrub *svc_scrub_claim(struct nv_vgpu_device *vgpu,
+					 u32 h_client, u32 h_object)
+{
+	struct svc_scrub *s = NULL;
+	int i;
+
+	for (i = 0; i < SVC_MAX_GUESTS * SVC_SCRUB_RECS; i++) {
+		if (!svc_scrubs[i].vgpu) {
+			if (!s)
+				s = &svc_scrubs[i];
+			continue;
+		}
+		if (svc_scrubs[i].vgpu == vgpu && svc_scrubs[i].userd_ok &&
+		    svc_scrubs[i].h_client == h_client &&
+		    svc_scrubs[i].h_object == h_object)
+			return &svc_scrubs[i];
+	}
+	if (s) {
+		memset(s, 0, sizeof(*s));
+		s->vgpu = vgpu;
+	}
+	return s;
+}
+
+/*
+ * GA10x: the guest freed this channel, or its whole client. Call it before
+ * gsp_sema_service_channel_del_client() clears the USERD, and without
+ * verbatim_lock: a scrub pass holds svc_scrub_lock while its FB copies can
+ * take verbatim_lock.
+ */
+void gsp_sema_service_scrub_release(struct nv_vgpu_device *vgpu, u32 h_client,
+				    u32 h_object)
+{
+	int i;
+
+	if (!vgpu || vgpu->arch != VGSP_ARCH_GA102 || !h_client)
+		return;
+	mutex_lock(&svc_scrub_lock);
+	for (i = 0; i < SVC_MAX_GUESTS * SVC_SCRUB_RECS; i++) {
+		struct svc_scrub *s = &svc_scrubs[i];
+
+		if (s->vgpu != vgpu || !s->userd_ok ||
+		    s->h_client != h_client ||
+		    (h_object != h_client && s->h_object != h_object))
+			continue;
+		pr_info("sema-svc: scrub stash release slot=%d client=0x%x h=0x%x submitted=%llu authored=%llu\n",
+			i, h_client, s->h_object, s->submitted, s->authored);
+		memset(s, 0, sizeof(*s));
+	}
+	mutex_unlock(&svc_scrub_lock);
 }
 
 /*
@@ -2618,6 +2712,12 @@ static void *svc_bar0_shadow(struct nv_vgpu_device *vgpu, size_t *size)
 	return bctx->bar0_shadow;
 }
 
+/* [addr, addr + len) lies within [0, size); guest addresses may wrap u64. */
+static bool svc_span_ok(u64 addr, u64 len, u64 size)
+{
+	return len <= size && addr <= size - len;
+}
+
 /*
  * Aperture-aware access: channels describe their USERD/instance blocks with an
  * address-space tag, and "frame buffer" addresses are offsets into the
@@ -2630,7 +2730,7 @@ static int svc_read_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 		u8 *base = vgpu->bars[1].vaddr;
 		size_t size = svc_fb_shadow_size(vgpu);
 
-		if (!base || addr + len > size)
+		if (!base || !svc_span_ok(addr, len, size))
 			return -EINVAL;
 		memcpy(buf, base + addr, len);
 		return 0;
@@ -2640,7 +2740,7 @@ static int svc_read_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 		size_t size = 0;
 		u8 *base = svc_bar0_shadow(vgpu, &size);
 
-		if (!base || addr + len > size)
+		if (!base || !svc_span_ok(addr, len, size))
 			return -EINVAL;
 		memcpy(buf, base + addr, len);
 		return 0;
@@ -2668,7 +2768,7 @@ static int svc_write_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 		u8 *base = vgpu->bars[1].vaddr;
 		size_t size = svc_fb_shadow_size(vgpu);
 
-		if (!base || addr + len > size)
+		if (!base || !svc_span_ok(addr, len, size))
 			return -EINVAL;
 		memcpy(base + addr, buf, len);
 		return 0;
@@ -2678,7 +2778,7 @@ static int svc_write_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 		size_t size = 0;
 		u8 *base = svc_bar0_shadow(vgpu, &size);
 
-		if (!base || addr + len > size)
+		if (!base || !svc_span_ok(addr, len, size))
 			return -EINVAL;
 		memcpy(base + addr, buf, len);
 		return 0;
@@ -2752,8 +2852,9 @@ static int svc_write_ap(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 static u64 *svc_scrub_ring_snap[SVC_MAX_GUESTS * SVC_SCRUB_RECS];
 
 /* Defined with the stash geometry resolver below; reused for the GPFIFO VA. */
-static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u32 pref_hvas,
-				 u64 va, u64 *pa, int *ap, u32 *hvas);
+static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu,
+				 const struct svc_scrub *s, u64 va,
+				 u64 *pa, int *ap, u32 *hvas);
 
 static inline bool svc_scrub_push_lo(u32 lo)
 {
@@ -2804,8 +2905,7 @@ static bool svc_scrub_ring_page(struct nv_vgpu_device *vgpu,
 
 	if (!s->gpfifo_va)
 		return false;
-	if (!svc_scrub_resolve_va(vgpu, s->h_vaspace, s->gpfifo_va, &wpa, &wap,
-				  &hv) || !wpa)
+	if (!svc_scrub_resolve_va(vgpu, s, s->gpfifo_va, &wpa, &wap, &hv) || !wpa)
 		return false;
 	if (svc_ap_of(wap) != SVC_APERTURE_SYS)
 		return false;
@@ -3393,6 +3493,14 @@ static bool svc_chan_is_persistent_bg(const struct svc_channel *ch)
 		return true;
 	if (ch->verbatim_gl)
 		return true;
+	/*
+	 * The guest RM's own CeUtils channel. In persistence mode it outlives
+	 * every client, and the flush after the last client must still run:
+	 * the next UVM start reuses the same VAs for other pages.
+	 */
+	if (ch->h_object == 0x2u && READ_ONCE(ch->rm_ceutils) &&
+	    vgsp_exact_channels(ch->vgpu))
+		return true;
 	if (ch->h_object >= 0x01000000u && ch->h_object <= 0x010000ffu)
 		return true;
 	if (ch->h_object >= 0xbfef0000u && ch->h_object <= 0xbfef00ffu)
@@ -3413,7 +3521,8 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
 				     u32 skip_client, u32 skip_h)
 {
 	u64 base_pa;
-	bool block_shared = false;
+	/* Exact channels: every USERD is exact, and not all channels are in the table. */
+	bool block_shared = vgsp_exact_channels(vgpu);
 	size_t fbsz;
 	int k;
 
@@ -3449,6 +3558,118 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
 		memset((u8 *)vgpu->bars[1].vaddr + base_pa, 0, 0x200);
 }
 
+static bool svc_ce_uvm_pool_channel(const struct svc_channel *ch);
+
+/*
+ * Exact channels: true for a channel of a guest program that the lane gate
+ * tracks (desc->lane_tracked). It runs on hardware only. A channel the gate
+ * declines (GR0 without a TSG in mode 1, video without video lanes,
+ * UVM-owned, PID filter, no free candidate slot) stays with the software
+ * service. The rings of UVM's
+ * copy channels are the exception, see svc_ce_uvm_pool_channel().
+ */
+static bool svc_desc_hw_only(const struct sema_channel_desc *desc)
+{
+	return vgsp_exact_channels(desc->vgpu) &&
+	       READ_ONCE(gsp_phys_verbatim_cuda) &&
+	       READ_ONCE(gsp_phys_verbatim_gl) &&
+	       (desc->engine_type < 9u || READ_ONCE(gsp_phys_verbatim_ce)) &&
+	       (desc->internal_flags & 0x3u) != 2u &&
+	       !(desc->engine_type && desc->gpfifo_va >= 0x121000000ULL &&
+		 desc->gpfifo_va < 0x121800000ULL) &&
+	       desc->lane_tracked;
+}
+
+/*
+ * GA10x: a kernel RM CeUtils channel (PMA scrubber, memmgr CeUtils). Its ring
+ * is in guest RAM, its USERD is declared, and svc_scrub_pass() runs its copies
+ * and authors its progress. Nothing else may service it:
+ *  - the FB ring guesses describe UVM's CE pool, and in a later client session
+ *    they match the rings an earlier client left in FB, so this channel would
+ *    consume UVM's submissions;
+ *  - the pump re-adopts the idle channel from slot 0 again and again, which
+ *    repeats the memmgrTestCeUtils() copy after the guest freed its target.
+ * The kernel privilege level tells it from a user channel with an equal ring,
+ * which runs on hardware and reports its own progress. The ring's address does
+ * not tell it from UVM's CE pool: driver 620 puts the ring of the memmgr
+ * CeUtils channel into the same range. UVM's rings have 1024 entries.
+ */
+static bool svc_ce_rm_ceutils(const struct sema_channel_desc *desc,
+			      const struct svc_channel *ch)
+{
+	/*
+	 * With VGSP_CAP_WINDOWS, the WDDM driver uses the same CeUtils channel (and
+	 * waits on its first copy before it finishes RM init); on other
+	 * GPUs the WDDM channel stays with the generic pump.
+	 */
+	return (!desc->vgpu->is_wddm_guest || vgsp_wddm_ce(desc->vgpu)) &&
+	       (desc->internal_flags & 0x3u) == 2u &&
+	       desc->raw_engine_type >= 9u && desc->raw_engine_type <= 13u &&
+	       desc->gpfifo_entries == 4096 && ch->userd_reg &&
+	       !svc_ce_uvm_pool_channel(ch);
+}
+
+/*
+ * Pin the directory the channel was created with. The VA-space table is keyed
+ * by handle only, so the next CeUtils client replaces the 0xc entry; the guest
+ * publishes the directory right before it allocates the channel. A directory
+ * that no channel has used yet is still parked as a candidate.
+ */
+static int svc_gmmu_walk(struct nv_vgpu_device *vgpu, u64 pdb, u32 entries,
+			 u64 va, int tap, u64 *addr, int *ap, bool trace);
+
+static void svc_scrub_bind_vas(struct svc_scrub *s, u32 h_vaspace, u64 ring_va)
+{
+	unsigned long flags;
+	bool vidmem = false;
+	int i;
+
+	s->vas_pdb = 0;
+	spin_lock_irqsave(&svc.vas_lock, flags);
+	for (i = 0; i < SVC_MAX_VASPACES; i++) {
+		if (!svc.vas[i].valid || svc.vas[i].vgpu != s->vgpu ||
+		    svc.vas[i].h_vaspace != (h_vaspace ? h_vaspace : 0xc))
+			continue;
+		s->vas_pdb = svc.vas[i].pdb;
+		s->vas_entries = svc.vas[i].entries;
+		s->vas_ap = svc.vas[i].ap;
+		break;
+	}
+	spin_unlock_irqrestore(&svc.vas_lock, flags);
+	if (!s->vas_pdb && h_vaspace &&
+	    gsp_sema_service_vaspace_pdb_for_va(s->vgpu, h_vaspace, ring_va,
+						&s->vas_pdb, &s->vas_entries,
+						&vidmem))
+		s->vas_ap = vidmem ? SVC_APERTURE_FB : SVC_APERTURE_SYS;
+	/*
+	 * The WDDM driver (VGSP_CAP_WINDOWS) names the channel's VA space with its
+	 * own handle, which no registered directory carries. Use the
+	 * directory of this vGPU whose page tables map the ring.
+	 */
+	if (!s->vas_pdb && ring_va && vgsp_wddm_ce(s->vgpu)) {
+		for (i = 0; i < SVC_MAX_VASPACES && !s->vas_pdb; i++) {
+			struct svc_vaspace snap;
+			u64 wpa;
+			int wap;
+
+			spin_lock_irqsave(&svc.vas_lock, flags);
+			snap = svc.vas[i];
+			spin_unlock_irqrestore(&svc.vas_lock, flags);
+			if (!snap.valid || snap.vgpu != s->vgpu || !snap.pdb)
+				continue;
+			if (svc_gmmu_walk(s->vgpu, snap.pdb, snap.entries,
+					  ring_va & ~(u64)(SEMA_PAGE_SIZE - 1),
+					  snap.ap, &wpa, &wap, false))
+				continue;
+			s->vas_pdb = snap.pdb;
+			s->vas_entries = snap.entries;
+			s->vas_ap = snap.ap;
+		}
+	}
+	pr_info("sema-svc: scrub stash client=0x%x vas=0x%x pdb=0x%llx entries=%u ap=%d\n",
+		s->h_client, h_vaspace, s->vas_pdb, s->vas_entries, s->vas_ap);
+}
+
 /*
  * Register a guest channel. Called from the GSP-RM emulation when the guest
  * driver allocates a channel (the allocation carries the GPFIFO GPU VA, its
@@ -3457,6 +3678,8 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
  */
 void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 {
+	bool ga10x = desc && desc->vgpu &&
+		     desc->vgpu->arch == VGSP_ARCH_GA102;
 	struct svc_channel *ch = NULL;
 	unsigned long flags;
 	u64 prev_notify2d_va = 0;
@@ -3573,6 +3796,25 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 				prev_ddx_seen = true;
 				break;
 			}
+		}
+	}
+	/*
+	 * The service does nothing for a channel that runs on hardware only.
+	 * Keep room in the table for the channels of the guest's driver: with
+	 * 8 encoders in each of two guests there are about 300 others.
+	 */
+	if ((!ch || !ch->valid) && svc_desc_hw_only(desc)) {
+		int n = 0;
+
+		for (i = 0; i < SVC_MAX_CHANNELS; i++)
+			n += svc.chan[i].valid && svc.chan[i].hw_only;
+		if (!ch || n >= SVC_MAX_HW_ONLY) {
+			svc_zero_fb_userd_locked(desc->vgpu, desc->userd_pa,
+						 desc->userd_as,
+						 desc->h_client,
+						 desc->h_object);
+			spin_unlock_irqrestore(&svc.chan_lock, flags);
+			return;
 		}
 	}
 	if (ch) {
@@ -3845,6 +4087,14 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		ch->userd_reg = (desc->userd_as == SVC_APERTURE_FB &&
 				 desc->userd_pa != 0) ||
 				desc->userd_pa >= 0x10000000ULL;
+		ch->rm_ceutils = ga10x && svc_ce_rm_ceutils(desc, ch);
+		/*
+		 * Exact channels: user channels run on hardware only. Until the lane is
+		 * built, the ring guesses here can match UVM's ring and take
+		 * its submissions, and then no client gets its page tables.
+		 */
+		ch->hw_only = svc_desc_hw_only(desc);
+		ch->verbatim_gl |= ch->hw_only;
 		ch->instance_pa = desc->instance_pa;
 		ch->notifier_pa = desc->notifier_pa;
 	ch->notify_cand_n = desc->notifier_cand_n;
@@ -3936,15 +4186,29 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		 * the wrong channel while the real scrubber's payload stayed
 		 * zero - the vkAllocateMemory -2 gate).
 		 */
-		if (!(desc->vgpu && desc->vgpu->is_wddm_guest) &&
+		if ((!(desc->vgpu && desc->vgpu->is_wddm_guest) ||
+		     (ga10x && ch->rm_ceutils)) &&
 		    desc->gpfifo_entries == 4096 && desc->gpfifo_va &&
-		    desc->userd_pa) {
-			struct svc_scrub *s = svc_scrub_get(desc->vgpu,
-							    desc->h_client,
-							    true);
+		    desc->userd_pa &&
+		    (!ga10x || ch->rm_ceutils)) {
+			struct svc_scrub *s;
 
-			if (!s)
-				goto scrub_done;	/* table full: max guests */
+			mutex_lock(&svc_scrub_lock);
+			s = ga10x ? svc_scrub_claim(desc->vgpu, desc->h_client,
+						    desc->h_object) :
+				    svc_scrub_get(desc->vgpu, desc->h_client,
+						  true);
+			if (!s) {
+				/*
+				 * Table full. A GA10x channel stays idle then:
+				 * the generic pump would replay its copies.
+				 */
+				mutex_unlock(&svc_scrub_lock);
+				if (ga10x)
+					pr_err("sema-svc: no scrub record for client=0x%x h=0x%x\n",
+					       desc->h_client, desc->h_object);
+				goto scrub_done;
+			}
 			pr_info("sema-svc: scrub stash bind vgpu=%p slot=%d hc=0x%x h=0x%x vas=0x%x entries=%u\n",
 				(void *)desc->vgpu, (int)(s - svc_scrubs),
 				desc->h_client, desc->h_object,
@@ -3972,6 +4236,17 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 				 */
 				s->pa_ok = false;
 				s->authored_gen = 0;
+				s->exec_next = 0;
+				s->exec_fails = 0;
+				s->exec_dw = 0;
+				s->exec_skip_copy = false;
+				s->exec_waits = 0;
+				memset(&s->ms, 0, sizeof(s->ms));
+			}
+			if (ga10x) {
+				s->h_client = desc->h_client;
+				svc_scrub_bind_vas(s, desc->h_vaspace,
+						   desc->gpfifo_va);
 			}
 			s->session_gen = svc_sess_gen;
 			s->userd_ok = true;
@@ -3987,6 +4262,7 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 				desc->h_object, desc->gpfifo_va,
 				desc->gpfifo_entries, desc->userd_pa,
 				s->userd_as);
+			mutex_unlock(&svc_scrub_lock);
 		} else if (desc->gpfifo_entries >= 4096 &&
 			   desc->gpfifo_entries != 32768) {
 			/*
@@ -4137,13 +4413,16 @@ void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 {
 	unsigned long flags;
 	bool client_free = (h_client != 0 && h_object == h_client);
-	u32 aborted[SVC_MAX_CHANNELS];
+	/* Off the stack (248 handles), so one deletion at a time. */
+	static DEFINE_MUTEX(del_lock);
+	static u32 aborted[SVC_MAX_CHANNELS];
 	u32 n_aborted = 0;
 	bool del_work = false;
 	int i;
 
 	if (!h_object && !h_client)
 		return;
+	mutex_lock(&del_lock);
 
 	spin_lock_irqsave(&svc.chan_lock, flags);
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
@@ -4233,6 +4512,7 @@ void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 	} else if (h_object) {
 		svc_fwd_hold_abort(vgpu, h_object);
 	}
+	mutex_unlock(&del_lock);
 }
 
 void gsp_sema_service_channel_del(struct nv_vgpu_device *vgpu, u32 h_object)
@@ -4258,7 +4538,7 @@ void gsp_sema_service_channel_mark_verbatim(struct nv_vgpu_device *vgpu,
 		if (h_client && svc.chan[i].h_client &&
 		    svc.chan[i].h_client != h_client)
 			continue;
-		svc.chan[i].verbatim_gl = verbatim;
+		svc.chan[i].verbatim_gl = verbatim || svc.chan[i].hw_only;
 		break;
 	}
 	if (verbatim)
@@ -7540,6 +7820,10 @@ static int svc_vas_lookup_h(struct nv_vgpu_device *vgpu, u32 h_vaspace,
 		if (!svc.vas[i].valid ||
 		    svc.vas[i].h_vaspace != h_vaspace)
 			continue;
+		/* Two guests can use the same handle. */
+		if (vgsp_exact_channels(vgpu) &&
+		    !svc_vgpu_match(svc.vas[i].vgpu, vgpu))
+			continue;
 		if (svc_gmmu_walk(vgpu, svc.vas[i].pdb, svc.vas[i].entries,
 				  va & ~(u64)(SEMA_PAGE_SIZE - 1),
 				  svc.vas[i].ap, &pa, &a, false) &&
@@ -7984,6 +8268,12 @@ static inline bool svc_pool_hold_active(struct nv_vgpu_device *vgpu)
 	unsigned long reg = 0;
 
 	if (!hold_ms || (vgpu && vgsp_is_host_client(vgpu)))
+		return false;
+	/*
+	 * The hold guards against a stale translation. Exact channels resolve in
+	 * the channel's own VAS, and any client's new channel would rearm it.
+	 */
+	if (vgsp_exact_channels(vgpu ? vgpu : READ_ONCE(svc_cur_vgpu)))
 		return false;
 	if (vgpu) {
 		struct svc_guest_sess *gs = svc_guest_get(vgpu, false);
@@ -8506,6 +8796,9 @@ static void svc_pool_boot_store(struct nv_vgpu_device *vgpu, u64 va, u64 pa,
 		return;
 	if (svc_pool_pa_identity(page, pa))
 		return;
+	/* A page cached by VA alone can belong to another client. */
+	if (vgsp_exact_channels(vgpu))
+		return;
 	for (i = 0; i < svc_pool_boot_n; i++) {
 		if (svc_pool_boot[i].va_page == page &&
 		    svc_pool_boot[i].vgpu == vgpu) {
@@ -8687,6 +8980,9 @@ static void svc_pool_write_all_vas(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	 * hit host Xorg/GL mappings that happen to share VA 0x121000000.
 	 */
 	if (vgsp_is_host_client(vgpu) && is_pool)
+		return;
+	/* Exact channels: the owner's word is exact; the others are other clients'. */
+	if (vgsp_exact_channels(vgpu))
 		return;
 	n = svc_walk_vaspaces_collect_ex(vgpu, va & ~(u64)(SEMA_PAGE_SIZE - 1),
 					 pas, aps, SVC_WALK_COLLECT_MAX,
@@ -9117,6 +9413,29 @@ static void svc_pool_firstrel_note(u32 h, u64 va, u64 pa, u32 cur)
 		h, va, pa, cur);
 }
 
+static bool svc_walk_vas_by_handle(struct nv_vgpu_device *vgpu, u32 h_vas,
+				   u64 va, u64 *pa, int *ap);
+
+/* Find a live channel and the VAS it was registered with. */
+static bool svc_chan_live_vas(struct nv_vgpu_device *vgpu, u32 h, u32 *h_vas)
+{
+	unsigned long flags;
+	bool live = false;
+	u32 i;
+
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (i = 0; h && i < SVC_MAX_CHANNELS; i++) {
+		if (svc.chan[i].valid && svc.chan[i].h_object == h &&
+		    svc.chan[i].vgpu == vgpu) {
+			*h_vas = svc.chan[i].h_vaspace;
+			live = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
+	return live;
+}
+
 /*
  * Resolve one pool-semaphore target the way the successful deferred apply did:
  * injected pin (host-verified ground truth), the verified cache, then the
@@ -9138,6 +9457,27 @@ static int svc_pool_pa_resolve(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	u32 probe = 0;
 	u64 wpa = 0;
 	int wap = SVC_APERTURE_SYS;
+
+	/*
+	 * Exact channels: every kernel channel's VAS is registered when the RM publishes
+	 * it, so only that VAS may answer. NVENC and NVDEC clients map their own
+	 * pages at UVM's pool VA: any other source can send this release into
+	 * another client's memory.
+	 */
+	if (vgsp_exact_channels(vgpu)) {
+		u32 h_vas = READ_ONCE(svc_cur_vas);
+
+		if (h && !svc_chan_live_vas(vgpu, h, &h_vas))
+			return -ENOENT;
+		if (!svc_walk_vas_by_handle(vgpu, h_vas, page, &wpa, &wap) ||
+		    !wpa || svc_ap_of(wap) != SVC_APERTURE_SYS)
+			return -ENOENT;
+		if (src)
+			*src = "own-vas";
+		*addr = (wpa & ~(u64)(SEMA_PAGE_SIZE - 1)) | (va - page);
+		*ap = SVC_APERTURE_SYS;
+		return 0;
+	}
 
 	/*
 	 * Host bare-metal client: stock host nvidia/nvidia-uvm always publishes
@@ -9634,6 +9974,14 @@ static void svc_pool_tracker_apply(struct nv_vgpu_device *vgpu, u32 h,
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
 		     vgsp_is_host_client(vgpu)))
 		return;
+	/*
+	 * Exact channels: ce_index counts every live CE channel, also the RM's own and
+	 * other clients', so it is not the UVM slot. The guess would put this
+	 * channel's count into another channel's tracker, and UVM would take
+	 * pending page-table writes for done. The decoded address is exact.
+	 */
+	if (vgsp_exact_channels(vgpu))
+		return;
 	if (va < SVC_UVM_POOL_MAP_BASE ||
 	    va >= SVC_UVM_POOL_MAP_BASE + SEMA_PAGE_SIZE)
 		return;
@@ -9680,8 +10028,44 @@ static void svc_pool_tracker_apply(struct nv_vgpu_device *vgpu, u32 h,
 static u32 svc_ro_live;
 static void svc_ro_host_write(struct nv_vgpu_device *vgpu, u64 va, u32 val);
 
-static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
-			    bool sync_verbatim_vas)
+/*
+ * WDDM: after a release lands, send the non-stall interrupt of the engine
+ * that ran irq_h's channel, so the guest checks that engine's fences.
+ */
+static void svc_wddm_release_irq(struct nv_vgpu_device *vgpu, u32 irq_h)
+{
+	u32 nvec;
+	unsigned int ci;
+	unsigned long cflags;
+
+	if (!vgpu || !vgpu->is_wddm_guest || !vgpu->gsp_comm_ctx)
+		return;
+	nvec = vgpu->nonstall_vec_ce_any;
+	spin_lock_irqsave(&svc.chan_lock, cflags);
+	for (ci = 0; ci < SVC_MAX_CHANNELS; ci++) {
+		if (svc.chan[ci].valid &&
+		    svc.chan[ci].vgpu == vgpu &&
+		    svc.chan[ci].h_object == irq_h) {
+			if (svc.chan[ci].engine_type == 0)
+				nvec = vgpu->nonstall_vec_gr0;
+			else if (svc.chan[ci].engine_type >= 9 &&
+				 svc.chan[ci].engine_type < 9 + ARRAY_SIZE(vgpu->nonstall_vec_ce) &&
+				 vgpu->nonstall_vec_ce[svc.chan[ci].engine_type - 9] != U32_MAX)
+				nvec = vgpu->nonstall_vec_ce[svc.chan[ci].engine_type - 9];
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, cflags);
+	if (nvec != U32_MAX)
+		gsp_emu_raise_nonstall_irq(vgpu->gsp_comm_ctx, nvec);
+}
+
+/*
+ * irq_h names the channel whose non-stall vector a WDDM guest is sent after
+ * the write; it can differ from h when a caller writes with h = 0.
+ */
+static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
+			     u32 val, bool sync_verbatim_vas, u32 irq_h)
 {
 	u64 addr = 0, old_addr;
 	u32 ap = 0;
@@ -9867,29 +10251,7 @@ static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
 			 */
 			svc_pool_write_all_vas(vgpu, h, va, val);
 		}
-		if (vgpu && vgpu->is_wddm_guest && vgpu->gsp_comm_ctx) {
-			u32 nvec = vgpu->nonstall_vec_ce_any;
-			unsigned int ci;
-			unsigned long cflags;
-
-			spin_lock_irqsave(&svc.chan_lock, cflags);
-			for (ci = 0; ci < SVC_MAX_CHANNELS; ci++) {
-				if (svc.chan[ci].valid &&
-				    svc.chan[ci].vgpu == vgpu &&
-				    svc.chan[ci].h_object == h) {
-					if (svc.chan[ci].engine_type == 0)
-						nvec = vgpu->nonstall_vec_gr0;
-					else if (svc.chan[ci].engine_type >= 9 &&
-						 svc.chan[ci].engine_type < 9 + ARRAY_SIZE(vgpu->nonstall_vec_ce) &&
-						 vgpu->nonstall_vec_ce[svc.chan[ci].engine_type - 9] != U32_MAX)
-						nvec = vgpu->nonstall_vec_ce[svc.chan[ci].engine_type - 9];
-					break;
-				}
-			}
-			spin_unlock_irqrestore(&svc.chan_lock, cflags);
-			if (nvec != U32_MAX)
-				gsp_emu_raise_nonstall_irq(vgpu->gsp_comm_ctx, nvec);
-		}
+		svc_wddm_release_irq(vgpu, irq_h);
 		return 0;
 	}
 
@@ -9902,6 +10264,12 @@ static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
 	 * Bounded: exactly one re-resolve; its result is read back but never
 	 * re-resolved again, so a hopeless VA costs one extra attempt.
 	 */
+	/* Exact channels: the owner's own directory cannot be stale. */
+	if (is_pool && vgsp_exact_channels(vgpu)) {
+		if (rc)
+			return rc;
+		return rb_ok && back > val ? 0 : -EIO;
+	}
 	if (is_pool)
 		svc_pool_pa_forget(va);	/* stale: rebuild from the live record */
 	if (!svc_targeted_resolve(vgpu, va, &addr)) {
@@ -9921,6 +10289,9 @@ static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
 			svc.sem_write_reresolve++;
 			pr_info_ratelimited("vgsp-sema: sem-write re-resolve va=0x%llx pa=0x%llx old=0x%llx new=0x%x\n",
 				va, addr, old_addr, val);
+			/* Exact guests: this success needs the interrupt too. */
+			if (vgsp_exact_guest(vgpu))
+				svc_wddm_release_irq(vgpu, irq_h);
 			return 0;
 		}
 	}
@@ -9933,11 +10304,19 @@ static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
 			svc_pool_write_all_vas(vgpu, h, va, val);
 			svc_pool_tracker_apply(vgpu, h, va, val);
 		}
+		if (vgsp_exact_guest(vgpu))
+			svc_wddm_release_irq(vgpu, irq_h);
 		return 0;	/* the original write landed; read-back is advisory */
 	}
 	if (is_pool)
 		svc_pool_wr_note(h, va, old_addr, src, cur, val, "fail");
 	return rc;
+}
+
+static int svc_sem_write_ex(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val,
+			    bool sync_verbatim_vas)
+{
+	return svc_sem_write_irq(vgpu, h, va, val, sync_verbatim_vas, h);
 }
 
 static int svc_sem_write(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val)
@@ -9994,7 +10373,11 @@ static int svc_ce_pool_slot_write(struct nv_vgpu_device *vgpu, u32 h,
 		 * filtered to SVC_APERTURE_SYS: UVM's 0x121000000 tracking
 		 * pool is always host-CPU-polled SYSMEM, whereas Xorg can
 		 * map 0x121000000 to its display framebuffer (SVC_APERTURE_FB).
+		 * Exact channels register the channel's own directory, and another
+		 * client can map other memory at this VA.
 		 */
+		if (vgsp_exact_channels(vgpu))
+			return -ENOENT;
 		ppa = 0;
 		ap = SVC_APERTURE_SYS;
 		if (svc_walk_discovered(vgpu, page, &ppa, &ap) ||
@@ -10496,9 +10879,11 @@ static void svc_rebuild(struct nv_vgpu_device *vgpu)
 	 * GB10B and Windows WDDM provide authoritative PDBs via
 	 * DMA_SET_PAGE_DIRECTORY / COPY_SERVER_PDES. Scanning linear guest RAM
 	 * 0..8 GiB for Linux nv_uvm structs yields nothing and wastes a host core.
+	 * On the RTX A4000 the scan held this thread for seconds at each CUDA start.
 	 */
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
-		     vgsp_is_host_client(vgpu))) {
+		     vgsp_is_host_client(vgpu) ||
+		     vgsp_exact_channels(vgpu))) {
 		unsigned long lflags;
 
 		spin_lock_irqsave(&svc.vas_lock, lflags);
@@ -24555,6 +24940,9 @@ static void svc_gr_init_sem_author(struct nv_vgpu_device *vgpu)
 	unsigned long flags;
 	int n = 0, i, k;
 
+	/* The GPU runs exact guests' CUDA channels and releases these itself. */
+	if (vgsp_exact_channels(vgpu) && READ_ONCE(gsp_phys_verbatim_cuda))
+		return;
 	if (!gsp_sema_dbg && !gsp_sema_counter_derive)
 		return;
 	if (time_before(jiffies, last + HZ))
@@ -34640,6 +35028,10 @@ static void svc_pending_add(u64 va, u32 payload, u32 op)
 	for (i = 0; i < svc_pending_n; i++) {
 		if (svc_pending[i].va != va || svc_pending[i].vgpu != vgpu)
 			continue;
+		/* Clients use the same pool VAs, each in its own VAS. */
+		if (vgsp_exact_channels(vgpu) &&
+		    svc_pending[i].h != svc.cur_ch)
+			continue;
 		/*
 		 * Stall-class fix (R1): only an EXACT duplicate may be
 		 * dropped. The old rule dropped every release behind an
@@ -34740,7 +35132,8 @@ static void svc_session_flush(void)
 	 * end re-arms the flush when its own channels close.
 	 */
 	bool keep_bg = false;
-	u32 keep_vas[SVC_MAX_CHANNELS];
+	/* Off the stack: only the service thread flushes. */
+	static u32 keep_vas[SVC_MAX_CHANNELS];
 	u32 keep_vas_n = 0;
 
 	{
@@ -35028,7 +35421,11 @@ static void svc_session_flush(void)
 			for (k = 0; !preserve && k < keep_vas_n; k++)
 				if (keep_vas[k] == h)
 					preserve = true;
-			if (preserve)
+			/*
+			 * The RM frees each of these explicitly, and the next
+			 * client may have added its own before this flush ran.
+			 */
+			if (preserve || vgsp_exact_channels(svc.vas[i].vgpu))
 				continue;
 		}
 		svc.vas[i].valid = false;
@@ -35222,6 +35619,20 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 			i++;
 			continue;
 		}
+		/*
+		 * The client is gone, or its handle now names a channel in
+		 * another VAS: nobody waits, and its pages are free.
+		 */
+		if (p->h && svc_pool_sem_va(p->va) &&
+		    vgsp_exact_channels(vgpu)) {
+			u32 h_vas;
+
+			if (!svc_chan_live_vas(vgpu, p->h, &h_vas) ||
+			    (p->vas && p->vas != h_vas)) {
+				*p = svc_pending[--svc_pending_n];
+				continue;
+			}
+		}
 
 		/*
 		 * r22: the client's copy fence is a low-aperture semaphore
@@ -35316,8 +35727,18 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 			i++;
 			continue;
 		}
-		if (!svc_sem_write(vgpu, 0, p->va,
-				   p->op ? cur + p->payload : p->payload)) {
+		/*
+		 * WDDM: the write keeps h = 0, but the interrupt must
+		 * carry the releasing channel's engine. Without it the guest
+		 * gets the first copy engine's vector, ignores the fence until
+		 * its next periodic check (~16 s), and CUDA stalls.
+		 */
+		if (!svc_sem_write_irq(vgpu,
+				       vgsp_exact_channels(vgpu) ? p->h : 0,
+				       p->va,
+				       p->op ? cur + p->payload : p->payload,
+				       true,
+				       vgsp_exact_guest(vgpu) ? p->h : 0)) {
 			svc.releases_applied++;
 			svc.post_hint_until = jiffies + msecs_to_jiffies(SVC_POST_HINT_MS);
 			if (gsp_sema_dbg)
@@ -35603,8 +36024,10 @@ static void svc_apply_pushes(struct nv_vgpu_device *vgpu)
 	u64 gpa;
 
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
-		     vgsp_is_host_client(vgpu))) {
-		if (!vgpu->is_wddm_guest && !vgsp_is_host_client(vgpu))
+		     vgsp_is_host_client(vgpu) ||
+		     vgsp_exact_channels(vgpu))) {
+		if (!vgpu->is_wddm_guest && !vgsp_is_host_client(vgpu) &&
+		    !vgsp_exact_channels(vgpu))
 			svc_apply_hot(vgpu);
 		return;
 	}
@@ -35672,10 +36095,12 @@ static void svc_apply_sweep_slice(struct nv_vgpu_device *vgpu)
 	 * channel pumping; linear 256 MiB RAM scans fault every unmapped IOVA
 	 * and stall UVM CE progress for 20+ seconds on 112 GiB VMs. Linux
 	 * guests with live COPY_SERVER_PDES VASes under verbatim mode likewise
-	 * do not need brute-force RAM sweeps.
+	 * do not need brute-force RAM sweeps. Exact channels read every push
+	 * through its channel's own page directory.
 	 */
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
-		     vgsp_is_host_client(vgpu)))
+		     vgsp_is_host_client(vgpu) ||
+		     vgsp_exact_channels(vgpu)))
 		return;
 	if (gs && gs->seen_pool_vas && gsp_phys_verbatim_active())
 		return;
@@ -36725,8 +37150,10 @@ static bool svc_walk_vas_by_handle(struct nv_vgpu_device *vgpu, u32 h_vas,
 
 		if (!svc_gmmu_walk(vgpu, local[i].pdb, local[i].entries, va,
 				   local[i].ap, pa, ap, false) ||
-		    !svc_gmmu_walk(vgpu, local[i].pdb, local[i].entries, va,
-				   alt, pa, ap, false) ||
+		    /* Exact channels: the RM names the aperture; no other. */
+		    (!vgsp_exact_channels(vgpu) &&
+		     !svc_gmmu_walk(vgpu, local[i].pdb, local[i].entries, va,
+				    alt, pa, ap, false)) ||
 		    (local[i].fb_sys_pdb &&
 		     !svc_gmmu_walk(vgpu, local[i].fb_sys_pdb,
 				    local[i].fb_sys_entries, va,
@@ -40681,6 +41108,35 @@ static int svc_chan_userd(struct nv_vgpu_device *vgpu, struct svc_channel *ch,
 	}
 
 	/*
+	 * Exact channels: the RM names the exact USERD of each UVM channel and of the
+	 * RC watchdog channel, the only graphics channel serviced here. The
+	 * layout rule below (ring + 0x10000) only holds while one client
+	 * allocates; with several, that block is another client's and GP_PUT is
+	 * missed. If the exact one is not readable yet, retry instead of
+	 * guessing.
+	 */
+	if (vgsp_exact_channels(vgpu) && ch->userd_wire &&
+	    (!ch->engine_type || (ring_pa && svc_ce_uvm_pool_channel(ch)))) {
+		u32 p = 0, g = 0;
+
+		if (!ring_pa ||
+		    svc_read_ap(vgpu, ch->userd_wire + SVC_USERD_GP_PUT,
+				SVC_APERTURE_FB, &p, sizeof(p)) ||
+		    svc_read_ap(vgpu, ch->userd_wire + SVC_USERD_GP_GET,
+				SVC_APERTURE_FB, &g, sizeof(g)) ||
+		    p > ch->gpfifo_entries)
+			return -EAGAIN;
+		ch->userd_pa = ch->userd_wire;
+		ch->userd_as = SVC_APERTURE_FB;
+		ch->userd_ok = true;
+		ch->userd_wait_fresh = p >= 1;
+		ch->last_get = 0;
+		*put = p;
+		*get = g;
+		return 0;
+	}
+
+	/*
 	 * ISSUE-0002 (r40): prefer the layout-derived CE USERD and accept it
 	 * while it is still idle. In a second session the registered userdMem
 	 * offset (pool-relative, see below) aliases a DIFFERENT rank's real
@@ -42049,7 +42505,9 @@ static bool svc_ce_uvm_pool_channel(const struct svc_channel *ch)
 {
 	if (ch && ch->vgpu && ch->vgpu->is_wddm_guest)
 		return false;
-	return ch && ch->engine_type && ch->ce_index < 32 &&
+	/* With several clients, UVM's channels get higher ranks. */
+	return ch && ch->engine_type &&
+	       (ch->ce_index < 32 || vgsp_exact_channels(ch->vgpu)) &&
 	       ch->gpfifo_va >= 0x121000000ULL &&
 	       ch->gpfifo_va < 0x121800000ULL;
 }
@@ -42333,6 +42791,9 @@ static void svc_ce_init_rel_author(struct nv_vgpu_device *vgpu,
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
 		     vgsp_is_host_client(vgpu)))
 		return;
+	/* ce_index is not the UVM slot: see svc_pool_tracker_apply(). */
+	if (vgsp_exact_channels(vgpu))
+		return;
 	if (!submitted)
 		return;
 	if (ch->ce_initrel_done)
@@ -42383,6 +42844,11 @@ static void svc_ce_firstsub_capture(struct nv_vgpu_device *vgpu,
 	int rrc = -1, wrc = -1;
 
 	if (ch->engine_type == 0 || ch->ce_index >= 32)
+		return;
+	if (READ_ONCE(ch->rm_ceutils))
+		return;
+	/* Ring and USERD are exact here; the scan could take another's block. */
+	if (vgsp_exact_channels(vgpu) && svc_ce_uvm_pool_channel(ch))
 		return;
 	/*
 	 * r33: a content-pinned pool channel's ring/userd are already known;
@@ -46827,6 +47293,15 @@ static void svc_gr_ring_autopin(struct nv_vgpu_device *vgpu,
 			return;
 		}
 	}
+
+	/*
+	 * Exact channels: user channels run on hardware, so every ring that the guesses
+	 * below can find belongs to a program of the guest. The RC watchdog
+	 * channel must not take it over: it would run the program's commands,
+	 * and the USERD of that program would not be cleared for the next one.
+	 */
+	if (vgsp_exact_channels(vgpu))
+		return;
 
 	/*
 	 * Guest truth first: the channel registration carries the USERD
@@ -66926,7 +67401,8 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 	 */
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
 		if (svc.chan[i].valid && svc.chan[i].vgpu == vgpu &&
-		    svc.chan[i].engine_type)
+		    svc.chan[i].engine_type &&
+		    !READ_ONCE(svc.chan[i].rm_ceutils))
 			local[n++] = svc.chan[i];
 	}
 	/*
@@ -73159,6 +73635,7 @@ int gsp_sema_service_scrubbuf_add(u64 fin_pa, u64 hsem_pa)
 		mutex_unlock(&nv_vgpu_driver.lock);
 		if (!vgpu)
 			return 0;
+		mutex_lock(&svc_scrub_lock);
 		for (i = 0; i < SVC_MAX_GUESTS * SVC_SCRUB_RECS; i++) {
 			if (svc_scrubs[i].vgpu != vgpu ||
 			    !svc_scrubs[i].registered)
@@ -73170,6 +73647,7 @@ int gsp_sema_service_scrubbuf_add(u64 fin_pa, u64 hsem_pa)
 			}
 			memset(&svc_scrubs[i], 0, sizeof(svc_scrubs[i]));
 		}
+		mutex_unlock(&svc_scrub_lock);
 		pr_info("sema-svc: scrubber buffer registration cleared\n");
 		return 0;
 	}
@@ -73191,9 +73669,12 @@ int gsp_sema_service_scrubbuf_add(u64 fin_pa, u64 hsem_pa)
 		pr_warn_ratelimited("sema-svc: scrubber buffer registration ignored: no open mdev to bind it to\n");
 		return -ENODEV;
 	}
+	mutex_lock(&svc_scrub_lock);
 	s = svc_scrub_reg(vgpu, hsem_pa);
-	if (!s)
+	if (!s) {
+		mutex_unlock(&svc_scrub_lock);
 		return -ENOSPC;
+	}
 
 	s->registered = true;
 	if (s->hsem_pa != hsem_pa)
@@ -73207,6 +73688,7 @@ int gsp_sema_service_scrubbuf_add(u64 fin_pa, u64 hsem_pa)
 	pr_info("sema-svc: scrubber buffer registered fin_pa=0x%llx hsem_pa=0x%llx (gen %u slot %d userd_ok=%d)\n",
 		fin_pa, hsem_pa, s->pa_gen, (int)(s - svc_scrubs),
 		s->userd_ok);
+	mutex_unlock(&svc_scrub_lock);
 	return 0;
 }
 
@@ -73219,8 +73701,14 @@ int gsp_sema_service_scrubbuf_add(u64 fin_pa, u64 hsem_pa)
  * walk success (newest VAS first) therefore picked a vidmem page and the
  * authored finish word never reached the guest. Returns true on a RAM hit.
  */
-static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u32 pref_hvas,
-				 u64 va, u64 *pa, int *ap, u32 *hvas)
+/*
+ * @allow_fb: also accept a video-memory translation. The WDDM driver (VGSP_CAP_WINDOWS)
+ * keeps the push buffers of its kernel copy channels in video memory; only
+ * reads of the ring and pushes use it, the progress words stay RAM-only.
+ */
+static bool svc_scrub_resolve_va_ap(struct nv_vgpu_device *vgpu,
+				    const struct svc_scrub *s, u64 va,
+				    u64 *pa, int *ap, u32 *hvas, bool allow_fb)
 {
 	struct svc_vaspace local[SVC_LOCAL_VASPACES];
 	unsigned long flags;
@@ -73228,7 +73716,23 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u32 pref_hvas,
 	int best_ap = SVC_APERTURE_SYS;
 	u32 best_h = 0;
 	bool found = false;
+	u32 pref_hvas = s->h_vaspace;
 	int i, n = 0;
+
+	if (s->vas_pdb) {
+		u64 wpa = 0;
+		int wap = SVC_APERTURE_SYS;
+
+		if (svc_gmmu_walk(vgpu, s->vas_pdb, s->vas_entries, va,
+				  s->vas_ap, &wpa, &wap, false) || !wpa ||
+		    (svc_ap_of(wap) != SVC_APERTURE_SYS &&
+		     !(allow_fb && svc_ap_of(wap) == SVC_APERTURE_FB)))
+			return false;
+		*pa = wpa;
+		*ap = wap;
+		*hvas = 0xc;
+		return true;
+	}
 
 	spin_lock_irqsave(&svc.vas_lock, flags);
 	for (i = 0; i < SVC_MAX_VASPACES && n < SVC_LOCAL_VASPACES; i++)
@@ -73249,7 +73753,8 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u32 pref_hvas,
 				    SVC_APERTURE_SYS, &wpa, &wap, false))) ||
 		    !wpa)
 			continue;
-		if (svc_ap_of(wap) != SVC_APERTURE_SYS)
+		if (svc_ap_of(wap) != SVC_APERTURE_SYS &&
+		    !(allow_fb && svc_ap_of(wap) == SVC_APERTURE_FB))
 			continue;
 		if (pref_hvas && local[i].h_vaspace == pref_hvas) {
 			*pa = wpa;
@@ -73279,6 +73784,13 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u32 pref_hvas,
 	return found;
 }
 
+static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu,
+				 const struct svc_scrub *s, u64 va,
+				 u64 *pa, int *ap, u32 *hvas)
+{
+	return svc_scrub_resolve_va_ap(vgpu, s, va, pa, ap, hvas, false);
+}
+
 /*
  * Author the CeUtils scrubber channel's progress once per service pass.
  *
@@ -73301,6 +73813,663 @@ static bool svc_scrub_resolve_va(struct nv_vgpu_device *vgpu, u32 pref_hvas,
  * for; correctness impact is limited to stale data in pages the guest
  * believes scrubbed.
  */
+/*
+ * GA10x: execute the physical linear copies of newly submitted CeUtils
+ * scrubber-channel entries before their progress is authored. A GA10x
+ * guest runs memmgrTestCeUtils() right after creating the channel: it
+ * writes a word to vidmem, copies it to sysmem with the CE and fails
+ * RmInitAdapter (mem_mgr.c "sysmemData == vidmemData") when the authored
+ * completion did not move the data. Physical memsets (REMAP / MEMORY_SCRUB)
+ * keep the authored-only behaviour. Driver 620 runs the same test with the
+ * vidmem word addressed through the channel's VA space, so copies and memsets
+ * with a virtual operand are executed as well.
+ *
+ * Push layout (channelFillCePb): GP entry slot i holds the PB VA of
+ * putIndex (i + 1) with its dword length; all of it sits in the channel
+ * buffer, resolved through the guest's kernel VAS like the ring itself.
+ */
+#define SVC_SCRUB_EXEC_MAX_PUSH	512u
+
+/* Diagnostic: the first other VA space of this guest that maps @va. */
+static u32 svc_scrub_other_vas(struct nv_vgpu_device *vgpu,
+			       const struct svc_scrub *s, u64 va)
+{
+	struct svc_vaspace local[SVC_LOCAL_VASPACES];
+	unsigned long flags;
+	int i, n = 0;
+
+	spin_lock_irqsave(&svc.vas_lock, flags);
+	for (i = 0; i < SVC_MAX_VASPACES && n < SVC_LOCAL_VASPACES; i++)
+		if (svc.vas[i].valid && svc_vgpu_match(svc.vas[i].vgpu, vgpu) &&
+		    svc.vas[i].pdb != s->vas_pdb)
+			local[n++] = svc.vas[i];
+	spin_unlock_irqrestore(&svc.vas_lock, flags);
+	for (i = 0; i < n; i++) {
+		u64 wpa = 0;
+		int wap = 0;
+
+		if (!svc_gmmu_walk(vgpu, local[i].pdb, local[i].entries, va,
+				   local[i].ap, &wpa, &wap, false) && wpa)
+			return local[i].h_vaspace;
+	}
+	return 0;
+}
+
+static int svc_scrub_read_va(struct nv_vgpu_device *vgpu,
+			     const struct svc_scrub *s, u64 va, void *buf,
+			     size_t len)
+{
+	u8 *p = buf;
+	bool fb = vgsp_wddm_ce(vgpu);
+	static u32 miss_log;
+
+	while (len) {
+		size_t n = min_t(size_t, len,
+				 SEMA_PAGE_SIZE - (va & (SEMA_PAGE_SIZE - 1)));
+		u64 pa = 0;
+		int ap = SVC_APERTURE_SYS;
+		u32 hv = 0;
+
+		if (!svc_scrub_resolve_va_ap(vgpu, s,
+					     va & ~(u64)(SEMA_PAGE_SIZE - 1),
+					     &pa, &ap, &hv, fb) || !pa) {
+			if (miss_log < 16) {
+				u32 other = 0;
+
+				miss_log++;
+				if (fb && s->vas_pdb)
+					other = svc_scrub_other_vas(vgpu, s, va);
+				pr_info("sema-svc: scrub read miss client=0x%x va=0x%llx vas_pdb=0x%llx/%u fb=%d mapped_in=0x%x\n",
+					s->h_client, va, s->vas_pdb,
+					s->vas_ap, fb, other);
+			}
+			return -ENOENT;
+		}
+		pa += va & (SEMA_PAGE_SIZE - 1);
+		/* A GDDR6 block would leave the shadow stale: bring it back. */
+		if (svc_ap_of(ap) == SVC_APERTURE_FB)
+			gsp_phys_verbatim_fb_require_sysmem(vgpu, pa, n, false);
+		if (svc_read_ap(vgpu, pa, svc_ap_of(ap), p, n))
+			return -EIO;
+		va += n;
+		p += n;
+		len -= n;
+	}
+	return 0;
+}
+
+/*
+ * The WDDM driver (VGSP_CAP_WINDOWS) also runs its own kernel copy channels through the
+ * CeUtils path. Their pushes order the copies with semaphores and signal the
+ * scheduler's fences with releases and non-stall interrupts.
+ */
+static bool svc_scrub_wddm(const struct nv_vgpu_device *vgpu)
+{
+	return vgsp_wddm_ce(vgpu);
+}
+
+static int svc_scrub_write32_va(struct nv_vgpu_device *vgpu,
+				const struct svc_scrub *s, u64 va, u32 val)
+{
+	u64 pa = 0;
+	int ap = SVC_APERTURE_SYS;
+	u32 hv = 0;
+
+	if ((va & 3u) ||
+	    !svc_scrub_resolve_va_ap(vgpu, s, va & ~(u64)(SEMA_PAGE_SIZE - 1),
+				     &pa, &ap, &hv, true) || !pa)
+		return -ENOENT;
+	return svc_write_ap(vgpu, pa + (va & (SEMA_PAGE_SIZE - 1)),
+			    svc_ap_of(ap), &val, sizeof(val)) ? -EIO : 0;
+}
+
+/*
+ * Acquires use the C56F SEM_EXECUTE opcodes of svc_wait_satisfied(): 0 EQ,
+ * 2 strict GEQ, 3 circular GEQ, 4 AND, 5 NOR. Reductions are not emulated.
+ */
+#define SVC_SCRUB_SEM_RELEASE	0x100u
+#define SVC_SCRUB_SEM_UNSUPP	0x101u
+
+/* Returns -EAGAIN while an acquire is not satisfied. */
+static int svc_scrub_sem(struct nv_vgpu_device *vgpu, struct svc_scrub *s,
+			 u64 va, u32 op, u32 payload)
+{
+	u32 cur = 0;
+	int ret;
+
+	if (op == SVC_SCRUB_SEM_UNSUPP) {
+		if (s->exec_waits < 16) {
+			s->exec_waits++;
+			pr_info("sema-svc: scrub h=0x%x va=0x%llx: semaphore reduction not supported\n",
+				s->h_object, va);
+		}
+		return -EOPNOTSUPP;
+	}
+	if (op == SVC_SCRUB_SEM_RELEASE) {
+		ret = svc_scrub_write32_va(vgpu, s, va, payload);
+		if (ret && s->exec_waits < 16) {
+			s->exec_waits++;
+			pr_info("sema-svc: scrub release h=0x%x va=0x%llx val=0x%x failed (%d)\n",
+				s->h_object, va, payload, ret);
+		}
+		return ret;
+	}
+	ret = svc_scrub_read_va(vgpu, s, va, &cur, sizeof(cur));
+	if (ret)
+		return ret;
+	if (svc_wait_satisfied(cur, (u8)op, payload))
+		return 0;
+	if (s->exec_waits < 16) {
+		s->exec_waits++;
+		pr_info("sema-svc: scrub wait h=0x%x slot %u va=0x%llx op=%u want=0x%x cur=0x%x\n",
+			s->h_object, s->exec_next, va, op, payload, cur);
+	}
+	return -EAGAIN;
+}
+
+/* 0 = not an aperture this emulation can copy (peer memory). */
+static u32 svc_scrub_ce_ap(u32 phys_mode)
+{
+	switch (phys_mode & 0x3u) {
+	case CE_APERTURE_VID:
+		return SVC_APERTURE_FB;
+	case CE_APERTURE_SYS:
+	case CE_APERTURE_SYS_NC:
+		return SVC_APERTURE_SYS;
+	default:
+		return 0;
+	}
+}
+
+static bool svc_scrub_ce_span_ok(struct nv_vgpu_device *vgpu, u64 addr,
+				 u32 ap, u32 len)
+{
+	if (ap == SVC_APERTURE_FB)
+		return svc_span_ok(addr, len, svc_fb_shadow_size(vgpu));
+	return ap == SVC_APERTURE_SYS && svc_span_ok(addr, len, svc_pa_max());
+}
+
+static int svc_scrub_ce_copy(struct nv_vgpu_device *vgpu, u64 dst, u32 dap,
+			     u64 src, u32 sap, u32 len)
+{
+	u8 bounce[256];
+	u32 o;
+
+	if (!svc_scrub_ce_span_ok(vgpu, src, sap, len) ||
+	    !svc_scrub_ce_span_ok(vgpu, dst, dap, len))
+		return -ERANGE;
+	if (sap == SVC_APERTURE_FB)
+		gsp_phys_verbatim_fb_require_sysmem(vgpu, src, len, false);
+	for (o = 0; o < len; o += sizeof(bounce)) {
+		u32 n = min_t(u32, len - o, sizeof(bounce));
+
+		if (svc_read_ap(vgpu, src + o, sap, bounce, n) ||
+		    svc_write_ap(vgpu, dst + o, dap, bounce, n))
+			return -EIO;
+	}
+	return 0;
+}
+
+/* One operand of a CE operation. @phys: @addr is physical in @ap. */
+struct svc_scrub_opnd {
+	u64 addr;
+	u32 ap;
+	bool phys;
+};
+
+/* Resolve byte @o of the operand; *@n is cut at the end of its page. */
+static int svc_scrub_opnd_at(struct nv_vgpu_device *vgpu,
+			     const struct svc_scrub *s,
+			     const struct svc_scrub_opnd *op, u64 o,
+			     u64 *pa, u32 *ap, u32 *n)
+{
+	u64 va = op->addr + o;
+	u32 off = va & (SEMA_PAGE_SIZE - 1);
+	int wap = SVC_APERTURE_SYS;
+
+	*n = min_t(u32, *n, SEMA_PAGE_SIZE - off);
+	if (op->phys) {
+		*pa = va;
+		*ap = op->ap;
+		return 0;
+	}
+	if (!s->vas_pdb ||
+	    svc_gmmu_walk(vgpu, s->vas_pdb, s->vas_entries, va - off,
+			  s->vas_ap, pa, &wap, false) || !*pa)
+		return -ENOENT;
+	*pa += off;
+	*ap = svc_ap_of(wap);
+	return 0;
+}
+
+/* Linear copy with at least one virtual operand. */
+static int svc_scrub_virt_copy(struct nv_vgpu_device *vgpu,
+			       const struct svc_scrub *s,
+			       const struct svc_scrub_opnd *dst,
+			       const struct svc_scrub_opnd *src, u32 len)
+{
+	u32 o, n;
+
+	for (o = 0; o < len; o += n) {
+		u64 dpa, spa;
+		u32 dap, sap;
+		int ret;
+
+		n = len - o;
+		ret = svc_scrub_opnd_at(vgpu, s, src, o, &spa, &sap, &n);
+		if (!ret)
+			ret = svc_scrub_opnd_at(vgpu, s, dst, o, &dpa, &dap, &n);
+		if (!ret)
+			ret = svc_scrub_ce_copy(vgpu, dpa, dap, spa, sap, n);
+		if (ret)
+			return ret;
+		cond_resched();
+	}
+	return 0;
+}
+
+/* Memset of @count elements of 1, 2 or 4 bytes at a virtual address. */
+static int svc_scrub_virt_fill(struct nv_vgpu_device *vgpu,
+			       const struct svc_scrub *s,
+			       const struct svc_scrub_opnd *dst,
+			       u32 comps, u32 const_a, u32 const_b, u32 count)
+{
+	u32 esz = ((comps >> 16) & 3u) + 1u, dst_x = comps & 7u;
+	u32 v = dst_x == 5u ? const_b : const_a, n, i;
+	u64 o, len = (u64)count * esz;
+	u8 pat[256];
+
+	if ((dst_x != 4u && dst_x != 5u) || esz == 3u ||
+	    ((comps >> 24) & 3u) || (dst->addr & (esz - 1u)))
+		return -EOPNOTSUPP;
+	for (i = 0; i < sizeof(pat); i++)
+		pat[i] = v >> (8u * (i % esz));
+	for (o = 0; o < len; o += n) {
+		u64 pa;
+		u32 ap;
+		int ret;
+
+		n = min_t(u64, len - o, sizeof(pat));
+		ret = svc_scrub_opnd_at(vgpu, s, dst, o, &pa, &ap, &n);
+		if (ret)
+			return ret;
+		if (!svc_scrub_ce_span_ok(vgpu, pa, ap, n))
+			return -ERANGE;
+		if (svc_write_ap(vgpu, pa, ap, pat, n))
+			return -EIO;
+		cond_resched();
+	}
+	return 0;
+}
+
+/*
+ * LAUNCH_DMA of a CeUtils or WDDM kernel copy channel: the copy or fill, then
+ * the semaphore release. Returns nonzero if the push must stop here and be
+ * retried at this method; *release_failed then says that only the release
+ * is left.
+ */
+static noinline int svc_scrub_ce_launch(struct nv_vgpu_device *vgpu,
+					struct svc_scrub *s,
+			       const struct svc_scrub_mstate *ms, u32 v,
+			       bool wddm, bool skip_copy, bool *irq,
+			       bool *release_failed)
+{
+	int ret;
+
+	/* Refuse a reduction before any of the launch runs. */
+	if (wddm && DMA_SEMAPHORE_TYPE(v) && DMA_SEM_REDUCTION_EN(v))
+		return svc_scrub_sem(vgpu, s, 0, SVC_SCRUB_SEM_UNSUPP, 0) ?:
+		       -EOPNOTSUPP;
+	/* Its copy ran already; only the release failed. */
+	if (skip_copy) {
+		/* nothing to copy */
+	} else if ((v & 3u) && ms->line_len &&
+	    (!DMA_DST_TYPE_PHYSICAL(v) ||
+	     (!DMA_REMAP_ENABLE(v) &&
+	      !DMA_SRC_TYPE_PHYSICAL(v)))) {
+		struct svc_scrub_opnd src = {
+			ms->off_in, svc_scrub_ce_ap(ms->src_mode),
+			DMA_SRC_TYPE_PHYSICAL(v) };
+		struct svc_scrub_opnd dst = {
+			ms->off_out, svc_scrub_ce_ap(ms->dst_mode),
+			DMA_DST_TYPE_PHYSICAL(v) };
+		int rc;
+
+		/* Scrub engine or several lines. */
+		if (v & (BIT(23) | BIT(9)))
+			rc = -EOPNOTSUPP;
+		else if (DMA_REMAP_ENABLE(v))
+			rc = svc_scrub_virt_fill(vgpu, s,
+						 &dst, ms->comps, ms->const_a,
+				ms->const_b, ms->line_len);
+		else
+			rc = svc_scrub_virt_copy(vgpu, s,
+						 &dst, &src, ms->line_len);
+		if (s->log_budget < 64) {
+			s->log_budget++;
+			pr_info("sema-svc: scrub CE %s launch=0x%x src=0x%llx dst=0x%llx count=%u rc=%d\n",
+				DMA_REMAP_ENABLE(v) ?
+				"virtual memset" :
+				"virtual copy", v,
+				ms->off_in, ms->off_out,
+				ms->line_len, rc);
+		}
+		if (rc)
+			return rc;	/* retry the copy, not earlier work */
+	} else if ((v & 3u) &&
+	    !DMA_REMAP_ENABLE(v) && !(v & BIT(23)) &&
+	    !(v & BIT(9)) &&
+	    DMA_SRC_TYPE_PHYSICAL(v) &&
+	    DMA_DST_TYPE_PHYSICAL(v) && ms->line_len &&
+	    ms->line_len <= SZ_16M) {
+		int rc = svc_scrub_ce_copy(vgpu, ms->off_out,
+			svc_scrub_ce_ap(ms->dst_mode), ms->off_in,
+			svc_scrub_ce_ap(ms->src_mode), ms->line_len);
+
+		if (s->log_budget < 64) {
+			s->log_budget++;
+			pr_info("sema-svc: scrub CE copy src=0x%llx/%u dst=0x%llx/%u len=%u rc=%d\n",
+				ms->off_in, ms->src_mode & 3u, ms->off_out,
+				ms->dst_mode & 3u, ms->line_len, rc);
+		}
+		if (rc)
+			return rc;	/* retry the copy, not earlier work */
+	}
+	if (wddm && (DMA_SEMAPHORE_TYPE(v) == SEM_RELEASE_ONE_WORD ||
+		     DMA_SEMAPHORE_TYPE(v) == SEM_RELEASE_FOUR_WORD)) {
+		u64 sva = ((u64)(ms->ce_sem_a & 0x1ffffffu) << 32) |
+			  (ms->ce_sem_b & ~3u);
+
+		ret = 0;
+		/*
+		 * Four words: payload, 0, then the 64-bit
+		 * timestamp. The payload goes last, so a
+		 * reader of it sees the rest.
+		 */
+		if (DMA_SEMAPHORE_TYPE(v) ==
+		    SEM_RELEASE_FOUR_WORD) {
+			u64 ts = ktime_get_real_ns();
+
+			if ((sva & 0xfu) ||
+			    svc_scrub_write32_va(vgpu, s,
+						 sva + 4, 0) ||
+			    svc_scrub_write32_va(vgpu, s,
+						 sva + 8, (u32)ts) ||
+			    svc_scrub_write32_va(vgpu, s,
+						 sva + 12, (u32)(ts >> 32)))
+				ret = -ENOENT;
+		}
+		if (!ret)
+			ret = svc_scrub_sem(vgpu, s, sva,
+					    SVC_SCRUB_SEM_RELEASE,
+				ms->ce_sem_payload);
+		if (ret) {
+			*release_failed = true;	/* retry the release alone */
+			return ret;
+		}
+	}
+	if (wddm && ((v >> 5) & 3u))
+		*irq = true;
+	return 0;
+}
+
+static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
+			       struct svc_scrub *s, u64 pb_va, u32 len)
+{
+	u32 buf[SVC_SCRUB_EXEC_MAX_PUSH / 4];
+	u32 n = len / 4, i = 0;
+	bool wddm = svc_scrub_wddm(vgpu);
+	struct svc_scrub_mstate local = {};
+	struct svc_scrub_mstate *ms = wddm ? &s->ms : &local;
+	bool resume = false, irq = false, skip_copy = false;
+	u32 k0 = 0;
+	int ret;
+
+	/* A saved position belongs to one push; any other starts afresh. */
+	if (s->exec_dw && (s->exec_pb_va != pb_va || s->exec_len != len)) {
+		s->exec_dw = 0;
+		s->exec_skip_copy = false;
+	}
+	s->exec_pb_va = pb_va;
+	s->exec_len = len;
+	if (!len)
+		return 0;
+	if (len > sizeof(buf))
+		return -E2BIG;
+	ret = svc_scrub_read_va(vgpu, s, pb_va, buf, len);
+	if (ret)
+		return ret;
+	if (wddm && s->exec_dw && s->exec_dw <= n) {
+		/* Continue at the method that waited. */
+		i = s->exec_dw - 1;
+		k0 = s->exec_k;
+		resume = true;
+		skip_copy = s->exec_skip_copy;
+	}
+	s->exec_dw = 0;
+	s->exec_skip_copy = false;
+	while (i < n) {
+		u32 hi = i;
+		u32 hdr = buf[i++];
+		u32 op = hdr >> 29, cnt = (hdr >> 16) & 0x1fffu;
+		u32 m = (hdr & 0xfffu) << 2, k = 0;
+
+		if (op == 4)		/* IMMD: data in the header */
+			continue;
+		if (op != 1 && op != 3 && op != 5)
+			break;
+		if (resume) {
+			resume = false;
+			k = min(k0, cnt);
+			i += k;
+			if (op == 1)
+				m += 4 * k;
+			else if (op == 5 && k)
+				m += 4;
+		}
+		for (; k < cnt && i < n; k++, i++) {
+			u32 v = buf[i];
+			int sem_op = -1;
+			u64 sem_va = 0;
+			u32 sem_pay = 0;
+
+			/* Host methods: the WDDM driver's ordering and fences. */
+			if (wddm && m < 0x100u) {
+				switch (m) {
+				case 0x10:
+					ms->host_sem_a = v;
+					break;
+				case 0x14:
+					ms->host_sem_b = v;
+					break;
+				case 0x18:
+					ms->host_sem_c = v;
+					break;
+				case 0x1c:	/* SEMAPHORED */
+					sem_va = ((u64)(ms->host_sem_a & 0x1ffffffu) << 32) |
+						 (ms->host_sem_b & ~3u);
+					sem_pay = ms->host_sem_c;
+					switch (v & 0x1fu) {
+					case 1:
+						sem_op = 0; /* ACQUIRE: == */
+						break;
+					case 2:
+						sem_op = SVC_SCRUB_SEM_RELEASE;
+						break;
+					case 4:
+						sem_op = 3; /* ACQ_GEQ: circular */
+						break;
+					case 8:
+						sem_op = 4; /* ACQ_AND */
+						break;
+					case 0x10:
+						sem_op = SVC_SCRUB_SEM_UNSUPP;
+						break;
+					}
+					break;
+				case 0x20:	/* NON_STALL_INTERRUPT */
+					irq = true;
+					break;
+				case HOST_M_SEM_ADDR_LO:
+					ms->sem_addr_lo = v;
+					break;
+				case 0x60:
+					ms->sem_addr_hi = v;
+					break;
+				case 0x64:
+					ms->sem_payload_lo = v;
+					break;
+				case 0x6c:	/* SEM_EXECUTE */
+					sem_va = ((u64)(ms->sem_addr_hi & 0x1ffffffu) << 32) |
+						 (ms->sem_addr_lo & ~3u);
+					sem_pay = ms->sem_payload_lo;
+					switch (v & 0x7u) {
+					case 1:
+						sem_op = SVC_SCRUB_SEM_RELEASE;
+						break;
+					case 6:
+						sem_op = SVC_SCRUB_SEM_UNSUPP;
+						break;
+					case 7:
+						break;
+					default:
+						sem_op = v & 0x7u; /* acquires */
+						break;
+					}
+					break;
+				}
+			}
+			if (wddm) {
+				switch (m) {
+				case CE_M_SET_SEMAPHORE_A:
+					ms->ce_sem_a = v;
+					break;
+				case CE_M_SET_SEMAPHORE_B:
+					ms->ce_sem_b = v;
+					break;
+				case CE_M_SET_SEMAPHORE_PAY:
+					ms->ce_sem_payload = v;
+					break;
+				}
+			}
+			if (sem_op >= 0) {
+				ret = svc_scrub_sem(vgpu, s, sem_va, sem_op, sem_pay);
+				if (ret) {
+					/* Retry here, not the slot's earlier work. */
+					s->exec_dw = hi + 1;
+					s->exec_k = k;
+					goto out;
+				}
+			}
+
+			switch (m) {
+			case CE_M_SET_SRC_PHYS_MODE:
+				ms->src_mode = v;
+				break;
+			case CE_M_SET_DST_PHYS_MODE:
+				ms->dst_mode = v;
+				break;
+			case CE_M_OFFSET_IN_UPPER:
+				ms->off_in = (ms->off_in & 0xffffffffULL) | ((u64)v << 32);
+				break;
+			case CE_M_OFFSET_IN_LOWER:
+				ms->off_in = (ms->off_in & ~0xffffffffULL) | v;
+				break;
+			case CE_M_OFFSET_OUT_UPPER:
+				ms->off_out = (ms->off_out & 0xffffffffULL) | ((u64)v << 32);
+				break;
+			case CE_M_OFFSET_OUT_LOWER:
+				ms->off_out = (ms->off_out & ~0xffffffffULL) | v;
+				break;
+			case CE_M_LINE_LENGTH_IN:
+				ms->line_len = v;
+				break;
+			case CE_M_SET_REMAP_CONST_A:
+				ms->const_a = v;
+				break;
+			case CE_M_SET_REMAP_CONST_B:
+				ms->const_b = v;
+				break;
+			case CE_M_SET_REMAP_COMPONENTS:
+				ms->comps = v;
+				break;
+			case CE_M_LAUNCH_DMA: {
+				bool release_failed = false;
+
+				ret = svc_scrub_ce_launch(vgpu, s, ms, v, wddm,
+							  skip_copy, &irq,
+							  &release_failed);
+				skip_copy = false;
+				if (ret) {
+					/* WDDM resumes at this method. */
+					if (wddm) {
+						s->exec_dw = hi + 1;
+						s->exec_k = k;
+						s->exec_skip_copy = release_failed;
+					}
+					goto out;
+				}
+				break;
+			}
+			}
+			/* INC: every word; ONE_INC: only after the first. */
+			if (op == 1 || (op == 5 && k == 0))
+				m += 4;
+		}
+	}
+	ret = 0;
+out:
+	if (irq)
+		svc_wddm_release_irq(vgpu, s->h_object);
+	return ret;
+}
+
+/*
+ * Run the copies submitted up to @put. Returns the put position whose progress
+ * may be authored: the first slot that has not run. That is @put, or earlier
+ * when the pass budget ran out or a slot failed; a failed slot is retried on
+ * later passes, slowly once it looks permanent, and never reported as complete.
+ */
+#define SVC_SCRUB_EXEC_LOG_FAILS	100u
+#define SVC_SCRUB_EXEC_RETRY_MS	100u
+
+static u32 svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
+			      struct svc_scrub *s, u32 put)
+{
+	u32 budget = 64;
+
+	if (vgpu->arch != VGSP_ARCH_GA102 || !s->gpfifo_va || !s->entries)
+		return put;
+	if (s->exec_fails >= SVC_SCRUB_EXEC_LOG_FAILS &&
+	    time_before(jiffies, s->exec_retry_at))
+		return s->exec_next;
+	while (s->exec_next != put && budget--) {
+		u32 e[2];
+		int ret;
+
+		ret = svc_scrub_read_va(vgpu, s, s->gpfifo_va +
+					(u64)s->exec_next * 8u, e, sizeof(e));
+		if (!ret)
+			ret = svc_scrub_exec_push(vgpu, s,
+						  ((u64)(e[1] & 0xffu) << 32) |
+					(e[0] & 0xfffffffcu),
+					((e[1] >> 10) & 0x1fffffu) << 2);
+		if (ret == -EAGAIN)	/* a semaphore wait: same slot next pass */
+			break;
+		if (ret) {
+			s->exec_retry_at = jiffies +
+				msecs_to_jiffies(SVC_SCRUB_EXEC_RETRY_MS);
+			if (++s->exec_fails == SVC_SCRUB_EXEC_LOG_FAILS)
+				pr_err("sema-svc: scrub client=0x%x slot %u cannot run (%d); its channel stays at this entry\n",
+				       s->h_client, s->exec_next, ret);
+			break;
+		}
+		s->exec_fails = 0;
+		s->exec_next = (s->exec_next + 1) % s->entries;
+	}
+	return s->exec_next;
+}
+
 static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 {
 	u32 put = 0;
@@ -73425,8 +74594,7 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		 * froze the status-queue consumer (the pump's event posts then
 		 * blocked for 200 ms each, starving this very pass).
 		 */
-		if (svc_scrub_resolve_va(vgpu, s->h_vaspace, hva, &pa, &ap,
-					 &hv) && pa) {
+		if (svc_scrub_resolve_va(vgpu, s, hva, &pa, &ap, &hv) && pa) {
 			/*
 			 * CONT.409: a scanner-registered PA is the page the
 			 * guest RM actually polls; never replace it with a
@@ -73570,6 +74738,16 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		return;		/* junk translation; retry next pass */
 	}
 
+	/*
+	 * GA10x: run the newly submitted copies before their progress is
+	 * authored below. The cursor is separate from seeded/put_last, which
+	 * a scanner re-registration resets: a copy must never run twice.
+	 */
+	put = svc_scrub_exec_new(vgpu, s, put);
+	/* The first copy has not run: do not author the idle release. */
+	if (s->registered && s->exec_fails && !put && !s->submitted)
+		return;
+
 	if (!s->seeded) {
 		s->seeded = true;
 		s->put_last = put;
@@ -73686,7 +74864,9 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 				svc_read_ap(vgpu, s->fin_pa, SVC_APERTURE_SYS,
 					   &cur, sizeof(cur));
 				fin = svc_scrub_fin_next(s, cur);
-				if (!s->submitted)
+				/* GA10x counts the slots it ran: no guess. */
+				if (!s->submitted &&
+				    vgpu->arch != VGSP_ARCH_GA102)
 					fin = svc_scrub_fin_next_ring(vgpu, s,
 								      fin);
 			} else {
@@ -73715,9 +74895,14 @@ static void svc_scrub_pass(struct nv_vgpu_device *vgpu)
 {
 	int i;
 
-	for (i = 0; i < SVC_MAX_GUESTS * SVC_SCRUB_RECS; i++)
+	for (i = 0; i < SVC_MAX_GUESTS * SVC_SCRUB_RECS; i++) {
+		if (READ_ONCE(svc_scrubs[i].vgpu) != vgpu)
+			continue;
+		mutex_lock(&svc_scrub_lock);
 		if (svc_scrubs[i].vgpu == vgpu)
 			svc_scrub_one(vgpu, &svc_scrubs[i]);
+		mutex_unlock(&svc_scrub_lock);
+	}
 }
 
 /*
@@ -74045,6 +75230,9 @@ static int svc_thread(void *arg)
 					svc_scrub_pass(vgpu);
 			} else {
 				ddx_before = svc_ddx_applied;
+				/* The WDDM CeUtils channel is run here too. */
+				if (vgsp_wddm_ce(vgpu))
+					svc_scrub_pass(vgpu);
 			}
 
 			/*
@@ -74066,12 +75254,14 @@ static int svc_thread(void *arg)
 					sess->seen_pool_vas &&
 					gsp_phys_verbatim_active();
 			hold_rebuild = hold_ddx || hold_verb || skip_periodic;
-			if (vgpu->is_wddm_guest || vgsp_is_host_client(vgpu)) {
+			if (vgpu->is_wddm_guest || vgsp_is_host_client(vgpu) ||
+			    vgsp_exact_channels(vgpu)) {
 				/*
 				 * Windows WDDM and host video client publish
 				 * VASes directly via COPY_SERVER_PDES; never
 				 * stall the service thread scanning guest/host
-				 * RAM for Linux direct_base.
+				 * RAM for Linux direct_base. Exact channels
+				 * registers every VAS as well.
 				 */
 			} else if (svc_sess_flush ||
 				   (!vgpu->is_gb10b && !svc.direct_base) ||
@@ -74208,6 +75398,29 @@ static int svc_thread(void *arg)
 
 		if (gsp_phys_verbatim_active())
 			gsp_phys_status_drain_tick();
+
+		/*
+		 * Exact channels: UVM waits for each page-table push before it sends the
+		 * next, and one CUDA start makes hundreds. Stay on a short
+		 * cadence for 50 ms after the last one; discovery can wait.
+		 */
+		for (g = 0; g < n_vgpus; g++)
+			if (vgsp_exact_channels(vgpus[g]))
+				break;
+		if (g < n_vgpus) {
+			static u64 exact_last_pumped_ns;
+			u64 now_ns = ktime_get_ns();
+
+			if (pumped) {
+				exact_last_pumped_ns = now_ns;
+				cond_resched();
+				goto pass_put;
+			}
+			if (now_ns - exact_last_pumped_ns < 50000000ULL) {
+				usleep_range(50, 100);
+				goto pass_put;
+			}
+		}
 
 		/*
 		 * Verbatim fast-poll path: while a verbatim lane has a batch
@@ -74350,11 +75563,13 @@ static int svc_thread(void *arg)
 			/*
 			 * Push-buffer base discovery: skip once verbatim lanes
 			 * and live COPY_SERVER_PDES VASes are active (and on
-			 * GB10B, Windows WDDM, and host clients) so idle pauses
-			 * never sweep guest RAM or stall sibling tenants.
+			 * GB10B, Windows WDDM, host clients and exact channels) so
+			 * idle pauses never sweep guest RAM or stall sibling
+			 * tenants.
 			 */
 			if (!verb_idle_skip && !vgpu->is_wddm_guest &&
-			    !vgsp_is_host_client(vgpu))
+			    !vgsp_is_host_client(vgpu) &&
+			    !vgsp_exact_channels(vgpu))
 				svc_pb_discover(vgpu);
 
 			/*
@@ -74769,9 +75984,11 @@ void gsp_sema_service_vgpu_cleanup(struct nv_vgpu_device *vgpu)
 		if (svc_guests[i].vgpu == vgpu)
 			memset(&svc_guests[i], 0, sizeof(svc_guests[i]));
 	spin_unlock_irqrestore(&svc_guest_lock, flags);
+	mutex_lock(&svc_scrub_lock);
 	for (i = 0; i < SVC_MAX_GUESTS * SVC_SCRUB_RECS; i++)
 		if (svc_scrubs[i].vgpu == vgpu)
 			memset(&svc_scrubs[i], 0, sizeof(svc_scrubs[i]));
+	mutex_unlock(&svc_scrub_lock);
 
 	if (svc_sess_flush && svc.task)
 		wake_up_process(svc.task);

@@ -525,9 +525,14 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 		u32 foff;
 		u64 fb = nv_vgpu_fb_emul_size(ctx->vgpu);
 
-		*(u32 *)((u8 *)ctx->bar0_shadow + 0x000) = 0xb72000a1;
+		const struct vgsp_ga10x_variant *v = vgpu->ga10x ?
+			vgpu->ga10x :
+			vgsp_ga10x_variant(VGSP_PCI_DEVICE_GA102_RTX3090);
+
+		/* GA102: 0xb72000a1/0x172a1000, GA104: 0xb74000a1/0x174a1000 */
+		*(u32 *)((u8 *)ctx->bar0_shadow + 0x000) = vgsp_ga10x_boot0(v);
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x004) = 0x00000000;
-		*(u32 *)((u8 *)ctx->bar0_shadow + 0xa00) = 0x172a1000;
+		*(u32 *)((u8 *)ctx->bar0_shadow + 0xa00) = vgsp_ga10x_boot42(v);
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x1100f4) = 0x80000400;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x110118) = 0x00000002;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x111668) = 0x00000001;
@@ -542,6 +547,33 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x840118) = 0x00000002;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x841668) = 0x00000001;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0xad00bc) = 0x000000ff;
+		/*
+		 * PTOP (0x22400..0x225ff, DEVICE_INFO_CFG at 0x224fc) and the
+		 * device info table (0x22800..0x229ff). The Linux driver gets
+		 * the engines from GSP; the Windows driver reads these
+		 * registers and waits while DEVICE_INFO_CFG is 0. The guest
+		 * runs on the engines of the physical card, so copy them.
+		 */
+		if (vgsp_has_cap(vgpu, VGSP_CAP_WINDOWS) && vgpu->bars[0].vaddr) {
+			for (foff = 0x22400; foff < 0x22600; foff += 4)
+				*(u32 *)((u8 *)ctx->bar0_shadow + foff) =
+					readl((u8 __iomem *)vgpu->bars[0].vaddr + foff);
+			for (foff = 0x22800; foff < 0x22a00; foff += 4)
+				*(u32 *)((u8 *)ctx->bar0_shadow + foff) =
+					readl((u8 __iomem *)vgpu->bars[0].vaddr + foff);
+			/*
+			 * GA10x fuses (0x820000..0x823fff). The Windows driver
+			 * reads the SKU fuses before it picks its boot path;
+			 * GSP reads them for the Linux driver. Copy the card's
+			 * values, keep holes (0xbadf....) at 0.
+			 */
+			for (foff = 0x820000; foff < 0x824000; foff += 4) {
+				u32 fv = readl((u8 __iomem *)vgpu->bars[0].vaddr + foff);
+
+				if ((fv >> 16) != 0xbadf)
+					*(u32 *)((u8 *)ctx->bar0_shadow + foff) = fv;
+			}
+		}
 	} else {
 		u64 fb = nv_vgpu_fb_emul_size(ctx->vgpu);
 
@@ -772,7 +804,9 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 	{
 		const struct firmware *vbios_fw;
 		const char *vbios_name = (vgpu->arch == VGSP_ARCH_GA102) ?
-					 "ga102_vbios.bin" : NV_VGPU_VBIOS_FW_NAME;
+					 (vgpu->ga10x ? vgpu->ga10x->vbios_fw :
+					  "ga102_vbios.bin") :
+					 NV_VGPU_VBIOS_FW_NAME;
 		int fw_ret = request_firmware(&vbios_fw, vbios_name,
 					      &vgpu->pdev->dev);
 		if (fw_ret == 0) {
@@ -794,7 +828,7 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 			memcpy_fromio((u8 *)ctx->bar0_shadow + NV_VGPU_PROM_WINDOW_OFFSET,
 				      (u8 __iomem *)vgpu->bars[0].vaddr + NV_VGPU_PROM_WINDOW_OFFSET,
 				      NV_VGPU_VBIOS_MAX_SIZE);
-			nv_vgpu_info(vgpu, "GA102 VBIOS copied from physical PROM window");
+			nv_vgpu_info(vgpu, "GA10x VBIOS copied from physical PROM window");
 		} else {
 			nv_vgpu_warn(vgpu, "VBIOS firmware %s not found (%d); "
 				     "guest GSP boot will fail at ROM parse",
@@ -1755,7 +1789,7 @@ retry_fault:
 
 	ret = vmf_insert_pfn(vma, vmf->address, pfn);
 	up_read(&vgpu->pramin_sem);
-	return ret;
+	return nv_vgpu_fault_done(vgpu, vmf, ret);
 }
 
 static const struct vm_operations_struct nv_vgpu_pramin_vm_ops = {

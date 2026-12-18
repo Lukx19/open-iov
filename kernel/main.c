@@ -119,8 +119,9 @@ static u64 nv_vgpu_total_vram_budget_mb(struct pci_dev *pdev)
 	switch (pdev->device) {
 	case 0x2e12:
 		return 114688ULL;	/* GB10 121 GiB unified LPDDR5X */
-	case 0x2204:
-		return 22528ULL;	/* GA102 RTX 3090 24 GiB GDDR6X (~2 GiB GSP/WPR2) */
+	case VGSP_PCI_DEVICE_GA102_RTX3090:
+	case VGSP_PCI_DEVICE_GA104_RTXA4000:
+		return vgsp_ga10x_variant(pdev->device)->vram_budget_mb;
 	case 0x2b85:
 		return 30720ULL;	/* GB202 RTX 5090 32 GiB GDDR7 (~2 GiB GSP/WPR2) */
 	default:
@@ -488,6 +489,9 @@ static struct pci_dev *nv_vgpu_find_parent_gpu(void)
 	pdev = pci_get_device(0x10de, 0x2204, NULL);
 	if (pdev)
 		return pdev;
+	pdev = pci_get_device(0x10de, VGSP_PCI_DEVICE_GA104_RTXA4000, NULL);
+	if (pdev)
+		return pdev;
 	pdev = pci_get_device(0x10de, 0x2e12, NULL);
 	if (pdev)
 		return pdev;
@@ -519,6 +523,22 @@ static void nv_vgpu_create_static_types(struct pci_dev *pdev)
 		{ .name = "nvidia-vgpu-ga102-8g", .description = "NVIDIA RTX 3090 Ampere vGPU (8 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 2, .vram_mb = 8192 },
 		{ .name = "nvidia-vgpu-ga102-12g", .description = "NVIDIA RTX 3090 Ampere vGPU (12 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 1, .vram_mb = 12288 },
 		{ .name = "nvidia-vgpu-ga102-20g", .description = "NVIDIA RTX 3090 Ampere vGPU (20 GiB)", .vdev_id = 0x10de2204, .pdev_id = 0x10de2204, .max_instances = 1, .vram_mb = 20480 },
+		{ .name = "nvidia-vgpu-ga104-2g",
+		  .description = "NVIDIA RTX A4000 Ampere vGPU (2 GiB)",
+		  .vdev_id = 0x10de24b0, .pdev_id = 0x10de24b0,
+		  .max_instances = 6, .vram_mb = 2048 },
+		{ .name = "nvidia-vgpu-ga104-4g",
+		  .description = "NVIDIA RTX A4000 Ampere vGPU (4 GiB)",
+		  .vdev_id = 0x10de24b0, .pdev_id = 0x10de24b0,
+		  .max_instances = 3, .vram_mb = 4096 },
+		{ .name = "nvidia-vgpu-ga104-6g",
+		  .description = "NVIDIA RTX A4000 Ampere vGPU (6 GiB)",
+		  .vdev_id = 0x10de24b0, .pdev_id = 0x10de24b0,
+		  .max_instances = 2, .vram_mb = 6144 },
+		{ .name = "nvidia-vgpu-ga104-12g",
+		  .description = "NVIDIA RTX A4000 Ampere vGPU (12 GiB)",
+		  .vdev_id = 0x10de24b0, .pdev_id = 0x10de24b0,
+		  .max_instances = 1, .vram_mb = 12288 },
 		{ .name = "nvidia-vgpu-gb10-4g", .description = "NVIDIA GB10 Blackwell vGPU (4 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 16, .vram_mb = 4096 },
 		{ .name = "nvidia-vgpu-gb10-8g", .description = "NVIDIA GB10 Blackwell vGPU (8 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 12, .vram_mb = 8192 },
 		{ .name = "nvidia-vgpu-gb10-16g", .description = "NVIDIA GB10 Blackwell vGPU (16 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 6, .vram_mb = 16384 },
@@ -746,6 +766,7 @@ static int nv_vgpu_mdev_create(struct mdev_device *mdev)
 			(unsigned long long)(vgpu->fb_emul_size >> 20));
 	}
 	mutex_init(&vgpu->lock);
+	spin_lock_init(&vgpu->trigger_lock);
 	INIT_WORK(&vgpu->init_work, nv_vgpu_device_init_work);
 	INIT_WORK(&vgpu->cleanup_work, nv_vgpu_device_cleanup_work);
 
@@ -756,6 +777,8 @@ static int nv_vgpu_mdev_create(struct mdev_device *mdev)
 	vgpu->phys_backend_ref = false;
 	vgpu->nonstall_vec_gr0 = U32_MAX;
 	vgpu->nonstall_vec_ce_any = U32_MAX;
+	vgpu->nonstall_vec_nvenc0 = U32_MAX;
+	vgpu->nonstall_vec_nvdec0 = U32_MAX;
 	{
 		unsigned int ci;
 
@@ -938,6 +961,7 @@ static int nv_vgpu_vfio_dev_open(struct vfio_device *vdev)
 	vgpu->stall_vec_gsp = U32_MAX;
 	atomic_set(&vgpu->vfio_closing, 0);
 	atomic_inc(&vgpu->vfio_dev_open_count);
+	nv_vgpu_intr_view_open(vgpu, vdev->kvm);
 	return 0;
 }
 
@@ -947,6 +971,7 @@ static void nv_vgpu_vfio_dev_close(struct vfio_device *vdev)
 	int i;
 
 	pr_info("vgsp: VFIO device close\n");
+	nv_vgpu_intr_view_close(vgpu);
 
 	/*
 	 * Signal polling kthreads (verbatim + sema) immediately so an abrupt
@@ -978,12 +1003,8 @@ static void nv_vgpu_vfio_dev_close(struct vfio_device *vdev)
 	 * Release eventfd trigger references wired via SET_IRQS; the next
 	 * opener re-wires its own. Prevents fd/ctx leaks across VM restarts.
 	 */
-	for (i = 0; i < NV_VGPU_MAX_IRQS; i++) {
-		if (vgpu->irqs[i].trigger) {
-			eventfd_ctx_put(vgpu->irqs[i].trigger);
-			vgpu->irqs[i].trigger = NULL;
-		}
-	}
+	for (i = 0; i < NV_VGPU_MAX_IRQS; i++)
+		nv_vgpu_trigger_set(vgpu, i, NULL);
 
 	wake_up_all(&vgpu->vfio_dev_close_wait);
 }
@@ -1027,6 +1048,24 @@ static ssize_t nv_vgpu_vfio_dev_read(struct vfio_device *vdev, char __user *buf,
 		ret = nv_vgpu_bar_emul_read(vgpu, 0, (u64)pos, tmp, count);
 		if (ret)
 			return ret;
+		if (copy_to_user(buf, tmp, count))
+			return -EFAULT;
+		*ppos += count;
+		return count;
+	}
+
+	/* GA10x BAR3 (guest BAR2): trapped, translated through BAR2 PTEs. */
+	if (nv_vgpu_bar2_trapped(vgpu) &&
+	    pos >= (loff_t)VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX) &&
+	    (u64)pos < VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX) +
+		       vgpu->bars[3].size && count <= 8) {
+		u64 off = (u64)pos -
+			  VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX);
+		u8 tmp[8] = { 0 };
+
+		if (off + count > vgpu->bars[3].size)
+			return -EINVAL;
+		nv_vgpu_bar2_rw(vgpu, off, tmp, count, false);
 		if (copy_to_user(buf, tmp, count))
 			return -EFAULT;
 		*ppos += count;
@@ -1156,6 +1195,32 @@ static ssize_t nv_vgpu_vfio_dev_write(struct vfio_device *vdev, const char __use
 		ret = nv_vgpu_bar_emul_write(vgpu, 0, (u64)pos, tmp, count);
 		if (ret)
 			return ret;
+		if (((u64)pos & ~0xfffULL) == NV_VGPU_INTR_VIEW_OFFSET) {
+			struct nv_vgpu_bar_emul_ctx *ctx = vgpu->bar_emul_ctx;
+			unsigned long flags;
+
+			spin_lock_irqsave(&ctx->shadow_lock, flags);
+			nv_vgpu_intr_view_sync_locked(ctx);
+			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
+		}
+		*ppos += count;
+		return count;
+	}
+
+	/* GA10x BAR3 (guest BAR2): trapped, translated through BAR2 PTEs. */
+	if (nv_vgpu_bar2_trapped(vgpu) &&
+	    pos >= (loff_t)VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX) &&
+	    (u64)pos < VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX) +
+		       vgpu->bars[3].size && count <= 8) {
+		u64 off = (u64)pos -
+			  VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX);
+		u8 tmp[8];
+
+		if (off + count > vgpu->bars[3].size)
+			return -EINVAL;
+		if (copy_from_user(tmp, buf, count))
+			return -EFAULT;
+		nv_vgpu_bar2_rw(vgpu, off, tmp, count, true);
 		*ppos += count;
 		return count;
 	}
@@ -1215,6 +1280,51 @@ static ssize_t nv_vgpu_vfio_dev_write(struct vfio_device *vdev, const char __use
 	return 0;
 }
 
+/*
+ * Debug: trap every BAR0 access (no mmap), so each guest register read and
+ * write reaches nv_vgpu_bar_emul_read/write and can be traced. Slow. Read
+ * when the VMM opens the device; a running guest keeps its mapping.
+ */
+static bool vgsp_bar0_trap_all;
+vgsp_dbg_param_named(vgsp_bar0_trap_all, vgsp_bar0_trap_all, bool, 0644);
+vgsp_dbg_param_desc(vgsp_bar0_trap_all,
+		    "Debug: do not mmap BAR0, trap every guest register access (default 0)");
+
+/*
+ * Turing/Ampere BAR0 sparse mmap. Excluded (trapped) pages:
+ *  - [0x1000..0x2000): NV_PBUS_BAR0_WINDOW (0x1700)
+ *  - [0x70000..0x71000): NV_UFLUSH_FB_FLUSH (0x70000 self-clearing)
+ *  - [0xb81000..0xb82000): CPU_INTR_LEAF/TOP (W1C/W1S). With an active
+ *    intr_view the page is its own area: reads do not trap, KVM write tracking
+ *    reports the writes.
+ * [0x700000..0x800000) (PRAMIN) is its own 1 MiB demand-paged VMA backed
+ * by vidmem and zapped on every BAR0_WINDOW switch.
+ */
+#define NV_VGPU_BAR0_SPARSE_AREAS	7u
+
+static u32 nv_vgpu_bar0_sparse_areas(const struct nv_vgpu_device *vgpu,
+				     struct vfio_region_sparse_mmap_area *a,
+				     u64 bar0_size)
+{
+	a[0].offset = 0x0;
+	a[0].size = 0x1000;
+	a[1].offset = 0x2000;
+	a[1].size = 0x70000 - 0x2000;
+	a[2].offset = 0x71000;
+	a[2].size = 0x700000 - 0x71000;
+	a[3].offset = 0x700000;
+	a[3].size = 0x100000;
+	a[4].offset = 0x800000;
+	a[4].size = 0xb81000 - 0x800000;
+	a[5].offset = 0xb82000;
+	a[5].size = bar0_size - 0xb82000;
+	if (!nv_vgpu_intr_view_active(vgpu))
+		return 6;
+	a[6].offset = NV_VGPU_INTR_VIEW_OFFSET;
+	a[6].size = 0x1000;
+	return 7;
+}
+
 static int nv_vgpu_fill_region_info(struct nv_vgpu_device *vgpu,
 				    struct vfio_region_info *info)
 {
@@ -1232,7 +1342,8 @@ static int nv_vgpu_fill_region_info(struct nv_vgpu_device *vgpu,
 					       NV_VGPU_BAR0_SIZE_GB10B :
 					       (256 * 1024 * 1024));
 		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
-		if (!vgsp_arch_is_blackwell(vgpu->arch))
+		if (!vgsp_arch_is_blackwell(vgpu->arch) &&
+		    !READ_ONCE(vgsp_bar0_trap_all))
 			info->flags |= VFIO_REGION_INFO_FLAG_MMAP;
 		return 0;
 	case VFIO_PCI_BAR1_REGION_INDEX:
@@ -1245,6 +1356,9 @@ static int nv_vgpu_fill_region_info(struct nv_vgpu_device *vgpu,
 		info->flags = info->size ?
 			(VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE |
 			 VFIO_REGION_INFO_FLAG_MMAP) : 0;
+		if (info->index == VFIO_PCI_BAR3_REGION_INDEX &&
+		    nv_vgpu_bar2_trapped(vgpu))
+			info->flags &= ~VFIO_REGION_INFO_FLAG_MMAP;
 		return 0;
 	case VFIO_PCI_ROM_REGION_INDEX:
 	case VFIO_PCI_VGA_REGION_INDEX:
@@ -1262,8 +1376,35 @@ static int nv_vgpu_vfio_get_region_info_caps(struct vfio_device *vdev,
 					     struct vfio_info_cap *caps)
 {
 	struct nv_vgpu_device *vgpu = container_of(vdev, struct nv_vgpu_device, vfio_dev);
+	struct {
+		struct vfio_region_info_cap_sparse_mmap sparse;
+		struct vfio_region_sparse_mmap_area areas[NV_VGPU_BAR0_SPARSE_AREAS];
+	} __packed cap;
+	int ret;
 
-	return nv_vgpu_fill_region_info(vgpu, info);
+	ret = nv_vgpu_fill_region_info(vgpu, info);
+	if (ret)
+		return ret;
+
+	/*
+	 * Advertise the same BAR0 sparse mmap as the legacy
+	 * VFIO_DEVICE_GET_REGION_INFO path below. Without it the VMM mmaps
+	 * all of BAR0, so NV_PBUS_BAR0_WINDOW (0x1700) never traps and the
+	 * PRAMIN window is never backed by vidmem.
+	 */
+	if (info->index != VFIO_PCI_BAR0_REGION_INDEX ||
+	    vgsp_arch_is_blackwell(vgpu->arch) || info->size <= 0xb82000ULL ||
+	    !(info->flags & VFIO_REGION_INFO_FLAG_MMAP))
+		return 0;
+
+	memset(&cap, 0, sizeof(cap));
+	cap.sparse.header.id = VFIO_REGION_INFO_CAP_SPARSE_MMAP;
+	cap.sparse.header.version = 1;
+	cap.sparse.nr_areas = nv_vgpu_bar0_sparse_areas(vgpu, cap.areas,
+							info->size);
+	return vfio_info_add_capability(caps, &cap.sparse.header,
+					struct_size(&cap.sparse, areas,
+						    cap.sparse.nr_areas));
 }
 #endif
 
@@ -1348,7 +1489,8 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 				struct {
 					struct vfio_region_info info;
 					struct vfio_region_info_cap_sparse_mmap sparse;
-					struct vfio_region_sparse_mmap_area areas[6];
+					struct vfio_region_sparse_mmap_area
+						areas[NV_VGPU_BAR0_SPARSE_AREAS];
 				} __packed cap_reply;
 
 				info.flags |= VFIO_REGION_INFO_FLAG_MMAP |
@@ -1364,28 +1506,11 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 						VFIO_REGION_INFO_CAP_SPARSE_MMAP;
 					cap_reply.sparse.header.version = 1;
 					cap_reply.sparse.header.next = 0;
-					cap_reply.sparse.nr_areas = 6;
-					/*
-					 * Exclude:
-					 *  - [0x1000..0x2000): BAR0_WINDOW (0x1700)
-					 *  - [0x70000..0x71000): NV_UFLUSH_FB_FLUSH (0x70000 self-clearing)
-					 *  - [0xb81000..0xb82000): CPU_INTR_LEAF/TOP (W1C/W1S)
-					 * Map [0x700000..0x800000) (PRAMIN) as its own dedicated
-					 * 1 MiB demand-paged VMA backed directly by VIDMEM pages
-					 * and zapped on every BAR0_WINDOW switch.
-					 */
-					cap_reply.areas[0].offset = 0x0;
-					cap_reply.areas[0].size = 0x1000;
-					cap_reply.areas[1].offset = 0x2000;
-					cap_reply.areas[1].size = 0x70000 - 0x2000;
-					cap_reply.areas[2].offset = 0x71000;
-					cap_reply.areas[2].size = 0x700000 - 0x71000;
-					cap_reply.areas[3].offset = 0x700000;
-					cap_reply.areas[3].size = 0x100000;
-					cap_reply.areas[4].offset = 0x800000;
-					cap_reply.areas[4].size = 0xb81000 - 0x800000;
-					cap_reply.areas[5].offset = 0xb82000;
-					cap_reply.areas[5].size = info.size - 0xb82000;
+					/* Layout: see nv_vgpu_bar0_sparse_areas(). */
+					cap_reply.sparse.nr_areas =
+						nv_vgpu_bar0_sparse_areas(vgpu,
+									  cap_reply.areas,
+									  info.size);
 					return copy_to_user((void __user *)arg,
 							    &cap_reply,
 							    sizeof(cap_reply)) ?
@@ -1427,6 +1552,8 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 			info.size = vgpu->bars[3].size ? vgpu->bars[3].size : 0;
 			if (info.size) {
 				info.flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE | VFIO_REGION_INFO_FLAG_MMAP;
+				if (nv_vgpu_bar2_trapped(vgpu))
+					info.flags &= ~VFIO_REGION_INFO_FLAG_MMAP;
 			} else {
 				info.flags = 0;
 			}
@@ -1616,16 +1743,11 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 						       fds[i], idx);
 						continue;
 					}
-					if (vgpu->irqs[idx].trigger)
-						eventfd_ctx_put(vgpu->irqs[idx].trigger);
-					vgpu->irqs[idx].trigger = trigger;
+					nv_vgpu_trigger_set(vgpu, idx, trigger);
 					vgpu->irqs[idx].type = irq_set_ptr->index;
 					wired++;
 				} else if (fds[i] == -1) {
-					if (vgpu->irqs[idx].trigger) {
-						eventfd_ctx_put(vgpu->irqs[idx].trigger);
-						vgpu->irqs[idx].trigger = NULL;
-					}
+					nv_vgpu_trigger_set(vgpu, idx, NULL);
 				}
 			}
 
@@ -1724,6 +1846,9 @@ static int nv_vgpu_vfio_dev_mmap(struct vfio_device *vdev, struct vm_area_struct
 		if (!vgpu->is_gb10b && shadow_off == 0x700000UL &&
 		    size == 0x100000UL)
 			return nv_vgpu_pramin_mmap(vgpu, vma);
+		if (shadow_off == NV_VGPU_INTR_VIEW_OFFSET && size == PAGE_SIZE &&
+		    nv_vgpu_intr_view_active(vgpu))
+			return nv_vgpu_intr_view_mmap(vgpu, vma);
 		/*
 		 * bar0_shadow is vzalloc'd: physically non-contiguous pages, so
 		 * map one page at a time via vmalloc_to_pfn().
@@ -1793,6 +1918,8 @@ static int nv_vgpu_vfio_dev_mmap(struct vfio_device *vdev, struct vm_area_struct
 
 		if (!vgpu->bars[3].vaddr || region_size == 0)
 			return -ENODEV;
+		if (nv_vgpu_bar2_trapped(vgpu))
+			return -EINVAL;	/* trapped: see nv_vgpu_bar2_rw() */
 		if (offset + size > region_base + region_size)
 			return -EINVAL;
 		/*
@@ -2316,6 +2443,8 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 			     device_id, subsys_vendor, subsys_device);
 
 	vgpu->arch = vgsp_arch_from_pci_dev(device_id);
+	vgpu->ga10x = (vgpu->arch == VGSP_ARCH_GA102) ?
+		      vgsp_ga10x_variant(device_id) : NULL;
 	vgpu->is_gb10b = (vgpu->arch == VGSP_ARCH_GB10B);
 	if (vgpu->is_gb10b) {
 		/*
@@ -4699,7 +4828,7 @@ static int nv_vgpu_inject_irq_set(const char *val, const struct kernel_param *kp
 
 	mutex_lock(&nv_vgpu_driver.lock);
 	list_for_each_entry(vgpu, &nv_vgpu_driver.devices, list) {
-		struct eventfd_ctx *trigger;
+		bool trigger;
 
 		if (atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 			continue;
@@ -4713,9 +4842,7 @@ static int nv_vgpu_inject_irq_set(const char *val, const struct kernel_param *kp
 					       &bit, sizeof(bit));
 		}
 
-		trigger = vgpu->irqs[idx].trigger;
-		if (trigger)
-			eventfd_signal(trigger);
+		trigger = nv_vgpu_trigger_signal(vgpu, idx);
 		pr_info("vgsp: inject_irq %lu (trigger %s)\n",
 			idx, trigger ? "fired" : "missing");
 		ret = 0;

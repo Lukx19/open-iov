@@ -33,13 +33,17 @@ struct sema_channel_desc {
 	u32 h_client;		/* owning RM client handle (0 if unspecified) */
 	u32 h_tsg;		/* parent TSG handle (0 if device-parented) */
 	u32 h_ctxshare;		/* 0x9067 context-share handle */
+	u32 subctx_id;		/* its context number; 0 = graphics or unknown */
 	u32 engine_type;
 	u32 raw_engine_type;	/* pre-normalization engineType (1=GR0) */
+	u32 flags;		/* NV_CHANNEL_ALLOC_PARAMS.flags (+20) */
 	u32 internal_flags;	/* NV_CHANNEL_ALLOC_PARAMS.internalFlags (+244) */
 	u32 process_id;		/* NV_CHANNEL_ALLOC_PARAMS.ProcessID (+296) */
 	u32 ch_class;		/* allocated channel class (0xc46f / 0xc36f) */
 	u32 cid;		/* RM channel id (the doorbell token vector) */
 	u32 h_vaspace;		/* r835: VAS handle the channel was allocated in */
+	bool device_vas;	/* GA10x: h_vaspace is the device default VAS key */
+	bool lane_tracked;	/* the lane gate tracks it (a lane or a candidate) */
 	u64 gpfifo_va;
 	u32 gpfifo_entries;
 	u64 userd_pa;		/* NvA06FControl: GPGet @0x88, GPPut @0x8c */
@@ -62,6 +66,8 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc);
 void gsp_sema_service_channel_del(struct nv_vgpu_device *vgpu, u32 h_object);
 void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 					 u32 h_client, u32 h_object);
+void gsp_sema_service_scrub_release(struct nv_vgpu_device *vgpu, u32 h_client,
+				    u32 h_object);
 void gsp_sema_service_channel_mark_verbatim(struct nv_vgpu_device *vgpu,
 					    u32 h_client, u32 h_object,
 					    bool verbatim);

@@ -142,6 +142,48 @@ grep -q 'gsp_phys_fwsec_ga102_run' "$REPO/kernel/gsp_phys_fwsec.c" && \
     t_ok "GA102 FWSEC V3 RSA3K BROM and nvfw booter physical bring-up/teardown present" || \
     t_not_ok "GA102 FWSEC V3 RSA3K BROM and nvfw booter physical bring-up/teardown present" "missing"
 
+# GA104 (RTX A4000, 10de:24b0) rides the GA10x family path with its own
+# guest-visible identity (BOOT_0 impl 4, 6x4x2 SM topology, name, budget).
+H="$REPO/kernel/include/nvidia-vgpu-vfio.h"
+grep -q 'VGSP_PCI_DEVICE_GA104_RTXA4000[[:space:]]*0x24b0u' "$H" && \
+    grep -q 'case VGSP_PCI_DEVICE_GA104_RTXA4000:' "$H" && \
+    grep -q '\.impl = 0x4,' "$H" && \
+    grep -q '\.n_gpc = 6, \.tpc_per_gpc = 4, \.sm_per_tpc = 2' "$H" && \
+    grep -q 'PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GA104)' "$REPO/kernel/gsp_phys_gpu.c" && \
+    grep -q 'refusing claim' "$REPO/kernel/gsp_phys_gpu.c" && \
+    grep -q 'nvidia-vgpu-ga104-4g' "$REPO/kernel/main.c" && \
+    grep -q 'vgsp_ga10x_boot0(v)' "$REPO/kernel/bar_emulation.c" && \
+    grep -q 'ctx->vgpu->ga10x->n_gpc' "$REPO/kernel/gsp_rm_emulation.c" && \
+    ! grep -q '= 0xb72000a1;' "$REPO/kernel/bar_emulation.c" && \
+    t_ok "GA104 (RTX A4000) PCI ID, variant identity/topology, BOOT0 claim guard and mdev profiles registered" || \
+    t_not_ok "GA104 (RTX A4000) PCI ID, variant identity/topology, BOOT0 claim guard and mdev profiles registered" "missing"
+
+# BOOT_0/BOOT_42 derivation must reproduce the historical GA102 constants
+# and the GA104 values (computed exactly as vgsp_ga10x_boot0/boot42 do).
+b0() { printf '0x%08x' $(( 0xb70000a1 | ($1 << 20) )); }
+b42() { printf '0x%08x' $(( 0x170a1000 | ($1 << 20) )); }
+[ "$(b0 2)" = 0xb72000a1 ] && [ "$(b42 2)" = 0x172a1000 ] && \
+    [ "$(b0 4)" = 0xb74000a1 ] && [ "$(b42 4)" = 0x174a1000 ] && \
+    t_ok "GA10x BOOT_0/BOOT_42 derivation matches GA102 and GA104 silicon" || \
+    t_not_ok "GA10x BOOT_0/BOOT_42 derivation matches GA102 and GA104 silicon" "mismatch"
+
+# Every GA104 profile must fit the 13312 MiB A4000 budget at max_instances.
+bad=$(grep -o 'nvidia-vgpu-ga104-[^}]*' "$REPO/kernel/main.c" | \
+      sed -n 's/.*max_instances = \([0-9]*\), .vram_mb = \([0-9]*\).*/\1 \2/p' | \
+      awk '$1 * $2 > 13312 { n++ } END { print n + 0 }')
+[ "$bad" = 0 ] && t_ok "GA104 mdev profiles fit the RTX A4000 VRAM budget" || \
+    t_not_ok "GA104 mdev profiles fit the RTX A4000 VRAM budget" "$bad profile(s) overcommit"
+
+# GA10x FRTS placement must follow kgspCalculateFbLayout_TU102: usable FB from
+# NV_USABLE_FB_SIZE_IN_MB, VGA workspace from PDISP, WPR end below MMU_LOCK.
+B="$REPO/kernel/gsp_phys_boot.c"
+grep -q 'GSP_PHYS_GA10X_USABLE_FB_SIZE_IN_MB[[:space:]]*0x001183a4' "$B" && \
+    grep -q 'GSP_PHYS_GA10X_PDISP_VGA_WS_BASE[[:space:]]*0x00625f04' "$B" && \
+    grep -q 'GSP_PHYS_GA10X_MMU_LOCK_ADDR_LO[[:space:]]*0x001fa82c' "$B" && \
+    grep -q 'gsp_phys_align_down(vbios_rsvd,' "$B" && \
+    t_ok "GA10x WPR end honours USABLE_FB_SIZE, PDISP VGA workspace and VBIOS MMU_LOCK" || \
+    t_not_ok "GA10x WPR end honours USABLE_FB_SIZE, PDISP VGA workspace and VBIOS MMU_LOCK" "missing"
+
 grep -q 'gsp_phys_gb202_boot_run' "$REPO/kernel/gsp_phys_booter.c" && \
     grep -q 'gsp_phys_gb202_quiesce' "$REPO/kernel/gsp_phys_booter.c" && \
     grep -q '0x8f2c00' "$REPO/kernel/bar_emulation.c" && \

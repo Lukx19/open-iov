@@ -63,7 +63,10 @@ void gsp_phys_verbatim_vas_unset(struct nv_vgpu_device *vgpu, u32 h_client,
 void gsp_phys_verbatim_vas_alias(struct nv_vgpu_device *vgpu,
 				 u32 h_dst_client, u32 h_dst_obj,
 				 u32 h_src_client, u32 h_src_obj);
-void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc);
+/* Returns true when the channel has a lane or is tracked as a candidate. */
+bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc);
+void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
+				 u32 userd_as);
 bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 				      u32 h_client, u32 h_parent,
 				      u32 h_object, u32 class_id,
@@ -77,6 +80,8 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 					 bool all_pdb);
 /* Mark guest page tables potentially modified (UFLUSH / UVM CE vidmem write). */
 void gsp_phys_verbatim_note_pte_dirty(void);
+/* All earlier guest page table writes are complete; none follow this event. */
+void gsp_phys_verbatim_note_pte_flushed(void);
 /* Sync all active host VASes for @vgpu if guest page tables changed (WDDM paging fence). */
 void gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu);
 
@@ -89,6 +94,7 @@ void gsp_phys_verbatim_doorbell_note(struct nv_vgpu_device *vgpu, u32 token);
 /* Teardown hooks (mdev close/remove before BAR cleanup, and physical release). */
 void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 				 u64 length);
+void gsp_phys_verbatim_vgpu_stop(struct nv_vgpu_device *vgpu);
 void gsp_phys_verbatim_vgpu_cleanup(struct nv_vgpu_device *vgpu);
 void gsp_phys_verbatim_quiesce_all(void);
 

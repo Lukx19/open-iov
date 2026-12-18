@@ -99,6 +99,7 @@ static const char *const golden_mme_tu104_names[GOLDEN_MME_TU104_SLOTS] = { NULL
 #endif
 #include "gsp_rm_tu104.h"
 #include "gsp_phys_registry_img_srvctx.h"
+#include "vgsp_host_video.h"
 
 static bool gsp_phys_boot_param;
 module_param_named(gsp_phys_boot, gsp_phys_boot_param, bool, 0644);
@@ -137,11 +138,14 @@ module_param_named(gsp_phys_gddr6_vram, gsp_phys_gddr6_vram_param, bool, 0644);
 MODULE_PARM_DESC(gsp_phys_gddr6_vram,
 		 "Back eligible guest VIDMEM blocks (>= gsp_phys_gddr6_min_off) in real physical host GDDR6 FBMEM with L2-cacheable VIDMEM PTEs and coherent CE migration (default 1; 0 = legacy host DRAM SYSMEM)");
 
-static unsigned long long gsp_phys_gddr6_min_off_param = 0x2000000ULL;
+#define GSP_PHYS_GDDR6_MIN_OFF		0x2000000ULL
+#define GSP_PHYS_GDDR6_MIN_OFF_TUNED	0x200000ULL
+
+static unsigned long long gsp_phys_gddr6_min_off_param;
 vgsp_dbg_param_named(gsp_phys_gddr6_min_off, gsp_phys_gddr6_min_off_param,
-		   ullong, 0644);
+		   ullong, 0444);
 vgsp_dbg_param_desc(gsp_phys_gddr6_min_off,
-		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0x2000000 = 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM)");
+		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM)");
 
 /*
  * phys_gr_dump_push: development-only raw-push capture. Hexdump the captured
@@ -1080,7 +1084,19 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_RMCALL_VA_GOLDEN9_BUNDLE_CB		(GSP_PHYS_RMCALL_VA_GR_CTX + 0x260000ULL)
 #define GSP_PHYS_RMCALL_VA_GOLDEN9_PAGEPOOL		(GSP_PHYS_RMCALL_VA_GR_CTX + 0x270000ULL)
 #define GSP_PHYS_RMCALL_VA_GOLDEN9_ATTRIBUTE_CB		(GSP_PHYS_RMCALL_VA_GR_CTX + 0x2b0000ULL)
-#define GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL	(GSP_PHYS_RMCALL_VA_GR_CTX + 0xab0000ULL)
+#define GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_TU	(GSP_PHYS_RMCALL_VA_GR_CTX + 0xab0000ULL)
+/*
+ * ATTRIBUTE_CB scales with the TPC count: TU104 0x7d7400 fits the 8 MiB
+ * window above, GA104 (RTX A4000) reports 0x851200. GA10x gets a 10 MiB
+ * window with RTV at +0xcb0000; every other arch keeps the original
+ * layout. Both must end inside the verbatim per-lane 16 MiB VA slice (see
+ * the GSP_PHYS_HW_VA_SLOT_STRIDE static_assert).
+ */
+#define GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_GA10X	(GSP_PHYS_RMCALL_VA_GR_CTX + 0xcb0000ULL)
+#define GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL				\
+	(boot_stage.arch == VGSP_ARCH_GA102 ?				\
+	 GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_GA10X :		\
+	 GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_TU)
 /*
  * Mode 35 / R1: the PM ctxsw buffer has no VA in any earlier promote (the
  * ladder's lane promote is PA-only), but the construct's per-VAS ctx-buffer
@@ -1105,7 +1121,12 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_RMCALL_GR_PRIV_ACCESS_MAP_MAX		0x80000u
 #define GSP_PHYS_RMCALL_GR_BUNDLE_CB_MAX		0x10000u
 #define GSP_PHYS_RMCALL_GR_PAGEPOOL_GLOBAL_MAX		0x40000u
-#define GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX		0x800000u
+#define GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_TU		0x800000u
+#define GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_GA10X	0xa00000u
+#define GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX				\
+	(boot_stage.arch == VGSP_ARCH_GA102 ?				\
+	 GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_GA10X :			\
+	 GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_TU)
 #define GSP_PHYS_RMCALL_GR_RTV_CB_GLOBAL_MAX		0x80000u
 #define GSP_PHYS_RMCALL_GR_FECS_EVENT_ENGINE_ID		0x17u
 #define GSP_PHYS_RMCALL_GR_PRIV_ACCESS_MAP_ENGINE_ID	0x18u
@@ -2058,6 +2079,7 @@ bool gsp_phys_boot_requested(void)
 	GSP_PHYS_RMCALL_GPFIFO_ENTRIES
 #define GSP_PHYS_RMCALL_CHANNEL_INTERNALFLAGS_USER_LANE	0x1du
 #define GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE		0x2000u
+#define GSP_PHYS_GB10B_FAULT_SIZE	0x3000u
 #define GSP_PHYS_RMCALL_USER_LANE_PM_RAW_SIZE		0xd100u
 
 /*
@@ -2330,6 +2352,8 @@ static inline void gsp_phys_rmcall_wait_quantum(void)
  * 118-121), so the host writes it unchanged.
  */
 #define GSP_PHYS_RMCALL_DOORBELL_OFF	0xbb0090u
+#define GSP_PHYS_CPU_INTR_LEAF0		0x00b81000u	/* write 1 to clear */
+#define GSP_PHYS_INTR_GR0_NONSTALL	0x1u
 
 /*
  * MFREE subchannel method headers: OPCODE_IMM=1 31:29, COUNT 28:16,
@@ -2889,6 +2913,9 @@ struct gsp_phys_radix3 {
 	u32 l2_pages;
 };
 
+#define GSP_PHYS_LANE_ENGINES	7	/* COPY0..COPY4, NVENC0, NVDEC0 */
+#define GSP_PHYS_VIDEO_ENGINES	2	/* NVENC0, NVDEC0 */
+
 static struct gsp_phys_boot_stage {
 	bool primed;
 	bool kicked;		/* a Booter Load STARTCPU was issued (may have run) */
@@ -3080,6 +3107,9 @@ static struct gsp_phys_boot_stage {
 	 */
 	u32 rmcall_ce_tsg;		/* KEPLER_CHANNEL_GROUP_A handle */
 	u32 rmcall_ce_channel;		/* TURING_CHANNEL_GPFIFO_A handle */
+	u8 lane_runlist[GSP_PHYS_LANE_ENGINES];
+	bool lane_runlist_valid;
+	u32 video_ctx_size[GSP_PHYS_VIDEO_ENGINES]; /* falcon context, 0 = not asked yet */
 	u32 rmcall_ce_token;		/* its GET_WORK_SUBMIT_TOKEN result */
 	bool rmcall_ce_lane_valid;	/* alloc + BIND/schedules + token done */
 	bool rmcall_perf_boosted;	/* P0 boost active on physical subdevice */
@@ -3371,6 +3401,9 @@ static_assert(GSP_PHYS_RMCALL_GR_DATA_BOUNCE_VA0 >=
 	void *ga102_booter_va;
 	dma_addr_t ga102_booter_dma;
 	u32 ga102_booter_size;
+	/* GA10x NV_PFB_NISO_FLUSH_SYSMEM_ADDR target page */
+	void *ga102_flush_va;
+	dma_addr_t ga102_flush_dma;
 	u32 ga102_pmc_boot0;
 	u32 ga102_app_ver;
 	struct gsp_phys_ga10x_brom_params ga102_brom;
@@ -3431,6 +3464,18 @@ static dma_addr_t gsp_phys_chunk_page_dma(const struct gsp_phys_boot_chunk *c,
 	if (c->page_dma)
 		return c->page_dma[page];
 	return c->dma + (dma_addr_t)page * GSP_PHYS_PAGE_SIZE;
+}
+
+/* True if the DMA addresses of all pages follow each other. */
+static bool gsp_phys_chunk_dma_contig(const struct gsp_phys_boot_chunk *c)
+{
+	u32 i;
+
+	for (i = 1; c->page_dma && i < c->pages; i++)
+		if (c->page_dma[i] != c->page_dma[0] +
+				      (dma_addr_t)i * GSP_PHYS_PAGE_SIZE)
+			return false;
+	return true;
 }
 
 static void gsp_phys_chunk_free(struct pci_dev *pdev,
@@ -3975,6 +4020,9 @@ static void gsp_phys_rmcall_reset(void)
 	boot_stage.rmcall_token = 0;
 	boot_stage.rmcall_ce_tsg = 0;
 	boot_stage.rmcall_ce_channel = 0;
+	boot_stage.lane_runlist_valid = false;
+	memset(boot_stage.video_ctx_size, 0,
+	       sizeof(boot_stage.video_ctx_size));
 	boot_stage.rmcall_ce_token = 0;
 	boot_stage.rmcall_ce_lane_valid = false;
 	boot_stage.rmcall_perf_boosted = false;
@@ -4642,9 +4690,12 @@ static int gsp_phys_seq_core_resume(struct gsp_phys_boot *boot,
 }
 
 /*
- * Validate the fixed sequencer request header: a single-element message whose
- * bufferSizeDWord/cmdIndex are in range and whose command stream fits in the
- * bytes available. Parse-only, so a failed layout probe never executes.
+ * Validate the fixed sequencer request header: bufferSizeDWord/cmdIndex in
+ * range and a command stream that fits in the bytes available. Multi-element
+ * records arrive coalesced (gsp_phys_status_queue_next copies the elements
+ * back to back and only the first carries the transport header), so
+ * payload_len may span several 4 KiB elements. Parse-only, so a failed
+ * layout probe never executes.
  */
 static int gsp_phys_seq_parse_req(const u8 *payload, u32 payload_len,
 				  u32 elem_count, u32 *buffer_size,
@@ -4652,11 +4703,8 @@ static int gsp_phys_seq_parse_req(const u8 *payload, u32 payload_len,
 {
 	u32 bs, ci;
 
-	if (elem_count != 1) {
-		pr_err("vgsp-boot: sequencer message spans %u elements; only single-element buffers are supported\n",
-		       elem_count);
-		return -EOPNOTSUPP;
-	}
+	if (elem_count == 0 || elem_count > GSP_PHYS_MSG_ELEMENTS_MAX)
+		return -EINVAL;
 	if (payload_len < GSP_PHYS_SEQ_REQUEST_SIZE) {
 		pr_err("vgsp-boot: sequencer payload too small (%u bytes, need %u)\n",
 		       payload_len, GSP_PHYS_SEQ_REQUEST_SIZE);
@@ -4778,9 +4826,28 @@ static int gsp_phys_seq_execute_req(struct gsp_phys_boot *boot,
 			break;
 
 		case GSP_PHYS_SEQ_OP_CORE_RESET:
-			ret = gsp_phys_falcon_reset(bar0, GSP_PHYS_GSP_BASE);
-			if (ret)
+			/*
+			 * GA10x reports IMEM/DMEM scrubbing in HWCFG2[12] and
+			 * PRI-errors DMACTL while scrubbing, so the TU10x
+			 * DMACTL poll "completes" on the 0xbadf.... error value
+			 * and every following access hits a falcon still in
+			 * reset.  Use the GA10x reset (RESET_READY pre-wait,
+			 * falcon core select, HWCFG2 scrub wait, FALCON_RM),
+			 * as kflcnReset_TU102 does with the _GA102 HALs.
+			 */
+			if (boot_stage.arch == VGSP_ARCH_GA102)
+				ret = gsp_phys_ga10x_reset_falcon(bar0,
+								  GSP_PHYS_GSP_BASE,
+						GSP_PHYS_GA102_GSP_RISCV_BASE,
+						readl(bar0 + 0x0u /* NV_PMC_BOOT_0 */));
+			else
+				ret = gsp_phys_falcon_reset(bar0,
+							    GSP_PHYS_GSP_BASE);
+			if (ret) {
+				pr_err("vgsp-boot: sequencer CORE_RESET failed (%d)\n",
+				       ret);
 				return ret;
+			}
 			gsp_phys_falcon_disable_ctx_req(bar0,
 					GSP_PHYS_GSP_BASE,
 					GSP_PHYS_GSP_FBIF_BASE);
@@ -4845,7 +4912,7 @@ static int gsp_phys_seq_run_buffer(struct gsp_phys_boot *boot,
 	/* Reference semantics: rpc.length includes the 32-byte rpc header. */
 	payload = (u8 *)elem + offset;
 	payload_len = min_t(u32, rpc_len - GSP_PHYS_MSG_RPC_HEADER_SIZE,
-			    GSP_PHYS_MSG_SIZE - offset);
+			    elem_count * GSP_PHYS_MSG_SIZE - offset);
 	if (payload_len >= 4u)
 		ref_buffer_size = gsp_phys_seq_dw(payload, 0);
 	ret = gsp_phys_seq_parse_req(payload, payload_len, elem_count,
@@ -4857,8 +4924,8 @@ static int gsp_phys_seq_run_buffer(struct gsp_phys_boot *boot,
 		 * implausible enough to try the legacy layout, and the legacy
 		 * candidate must parse in range on its own.
 		 */
-		if (elem_count != 1 || ref_buffer_size == 0 ||
-		    ref_buffer_size > GSP_PHYS_SEQ_MAX_BUFFER_DWORDS) {
+		if (elem_count == 1 && (ref_buffer_size == 0 ||
+					ref_buffer_size > GSP_PHYS_SEQ_MAX_BUFFER_DWORDS)) {
 			/*
 			 * Legacy fallback: payload at element+68, length
 			 * payload-only.
@@ -4891,15 +4958,16 @@ static int gsp_phys_seq_run_buffer(struct gsp_phys_boot *boot,
 		}
 	}
 
-	ret = gsp_phys_seq_execute_req(boot, bar0, bar0_len, payload,
-				       cmd_index, &cmds);
-	if (ret)
-		return ret;
-
+	/* Log the decoded stream before running it, so a failing command is visible. */
 	if (!boot_stage.seq_dump_logged) {
 		boot_stage.seq_dump_logged = true;
 		gsp_phys_seq_log_buffer(payload, offset, buffer_size, cmd_index);
 	}
+
+	ret = gsp_phys_seq_execute_req(boot, bar0, bar0_len, payload,
+				       cmd_index, &cmds);
+	if (ret)
+		return ret;
 
 	pr_info("vgsp-boot: stage 3e sequencer: layout=%s element+%u (bufferSizeDWord=%u cmdIndex=%u)\n",
 		legacy_layout ? "legacy" : "reference", offset, buffer_size,
@@ -5790,7 +5858,7 @@ static u32 gsp_phys_engine_type_from_name(const char *name)
 		return 0x13;	/* NV2080_ENGINE_TYPE_NVDEC0 / BSP */
 	} else if (!strncasecmp(p, "NVENC", 5) ||
 		   !strncasecmp(p, "MSENC", 5)) {
-		return 0x1b;	/* NV2080_ENGINE_TYPE_NVENC0 / MSENC */
+		return GSP_PHYS_ENGINE_NVENC0;
 	} else if (!strncasecmp(p, "PMU", 3)) {
 		return 0x29;	/* NV2080_ENGINE_TYPE_PMU */
 	} else if (!strncasecmp(p, "FBFLCN", 6)) {
@@ -7137,7 +7205,7 @@ static void gsp_phys_gr_pb_dec_dump_line(void __iomem *bar0, u32 chid);
  * decoder's data words and the channel's host-side bound class object and
  * engine. Bounded per boot so a fault storm cannot flood dmesg.
  */
-#define GSP_PHYS_HW_LANE_REG_MAX	64u
+#define GSP_PHYS_HW_LANE_REG_MAX	320u	/* all GR and CE lane slots */
 #define GSP_PHYS_CE_METHOD_DUMP_MAX	24u
 #define GSP_PHYS_PBDMA_WIN_MAX		12u
 #define GSP_PHYS_PBDMA_WIN_STRIDE	0x2000u
@@ -7891,13 +7959,14 @@ void gsp_phys_boot_rmwait(struct gsp_phys_boot *boot, void __iomem *bar0,
 						gsp_phys_rx_record_free(&rec);
 						goto out;
 					}
-					if (rec.rpc_length >
-					    GSP_PHYS_MSG_SIZE -
-					    GSP_PHYS_MSG_RPC_HEADER_OFF) {
-						pr_err("vgsp-boot: stage 3e incomplete: sequencer 0x%x rpc.length=%u exceeds the %u-byte element (slot %u); stage 3d done, WPR2 teardown remains valid\n",
+					if ((u64)rec.rpc_length +
+					    GSP_PHYS_MSG_RPC_HEADER_OFF >
+					    rec.buf_len) {
+						pr_err("vgsp-boot: stage 3e incomplete: sequencer 0x%x rpc.length=%u exceeds the %u-byte record (%u element(s), slot %u); stage 3d done, WPR2 teardown remains valid\n",
 						       rec.function,
 						       rec.rpc_length,
-						       GSP_PHYS_MSG_SIZE,
+						       rec.buf_len,
+						       rec.elem_count,
 						       rec.first_slot);
 						gsp_phys_rx_record_free(&rec);
 						goto out;
@@ -11847,17 +11916,98 @@ static inline u32 gsp_phys_rmcall_class_compute(void)
 	}
 }
 
+/*
+ * Object classes for the rm-call ladder / golden replay sites, which were
+ * written against Turing and allocate the raw Turing classes. GA10x GSP-RM
+ * rejects those (rpc_result 0x22), so GA10x takes its own class; every
+ * other arch keeps the class it was validated with.
+ */
+#define GSP_PHYS_RMCALL_LADDER_CLASS(name, turing)				\
+static inline u32 gsp_phys_rmcall_ladder_class_##name(void)		\
+{									\
+	return boot_stage.arch == VGSP_ARCH_GA102 ?			\
+	       gsp_phys_rmcall_class_##name() : (turing);		\
+}
+
+GSP_PHYS_RMCALL_LADDER_CLASS(channel, GSP_PHYS_RMCALL_CLASS_CHANNEL)
+GSP_PHYS_RMCALL_LADDER_CLASS(ce, GSP_PHYS_RMCALL_CLASS_CE)
+GSP_PHYS_RMCALL_LADDER_CLASS(gr_3d, GSP_PHYS_RMCALL_CLASS_GR_3D)
+GSP_PHYS_RMCALL_LADDER_CLASS(compute, GSP_PHYS_RMCALL_CLASS_COMPUTE)
+
 static inline u32 gsp_phys_rmcall_pdb_num_entries(void)
 {
 	return vgsp_arch_is_blackwell(boot_stage.arch) ? 1u :
 	       GSP_PHYS_RMCALL_PDB_NUM_ENTRIES;
 }
 
+/* The GA10x table entry of the claimed board, NULL on other families. */
+static const struct vgsp_ga10x_variant *gsp_phys_ga10x(void)
+{
+	if (boot_stage.arch != VGSP_ARCH_GA102 || !boot_stage.pdev)
+		return NULL;
+	return vgsp_ga10x_variant(boot_stage.pdev->device);
+}
+
+/* VGSP_CAP_* of the claimed board, see nvidia-vgpu-vfio.h. */
+static bool gsp_phys_has_cap(u32 cap)
+{
+	return gsp_phys_ga10x() &&
+	       (vgsp_ga10x_caps(boot_stage.pdev->device) & cap);
+}
+
+/*
+ * The copy engine saves its state here when it is switched out. The size
+ * is what the guest's own RM declares (0x5000 bytes on GA104 with 570.144);
+ * with less, the engine writes into the next allocation, which can be the
+ * buffer of another client.
+ */
+static u32 gsp_phys_ce_fault_buf_size(void)
+{
+	const struct vgsp_ga10x_variant *v = gsp_phys_ga10x();
+
+	if (!v || v->pci_device != boot_stage.pdev->device)
+		return 0;
+	return ALIGN(v->ce_fault_buf_size, GSP_PHYS_PAGE_SIZE);
+}
+
+static u32 gsp_phys_tsg_fault_buf_size(void)
+{
+	return gsp_phys_ce_fault_buf_size() ?:
+	       GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE;
+}
+
+/* Size of the method buffer that a hardware lane gives to its channel. */
+static u32 gsp_phys_hw_mthdbuf_size(bool is_ce)
+{
+	if (gsp_phys_ce_fault_buf_size())
+		return gsp_phys_ce_fault_buf_size();
+	return !is_ce && vgsp_arch_is_blackwell(boot_stage.arch) ?
+	       GSP_PHYS_GB10B_FAULT_SIZE : GSP_PHYS_PAGE_SIZE;
+}
+
+/*
+ * VGSP_CAP_COHERENT_LADDER: the host ladder shares dma_alloc_coherent pages
+ * with the CPU.
+ * With direct DMA, use SYS_COH throughout the walk, including the probe
+ * pushbuffer and the CPU-polled semaphore. Keep VOL set for those pages,
+ * as in the verbatim host mirror.
+ */
 static inline u32 gsp_phys_rmcall_pdb_aperture_flag(void)
 {
-	/* GB20B is 0FB coherent unified sysmem (NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_FLAGS_APERTURE_SYSMEM_COH = BIT(0)). */
-	return boot_stage.is_gb10b ? BIT(0) :
-		GSP_PHYS_RMCALL_PDB_FLAG_APERTURE_SYSMEM_NONCOH;
+	if (boot_stage.is_gb10b || gsp_phys_has_cap(VGSP_CAP_COHERENT_LADDER))
+		return BIT(0); /* NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_FLAGS_APERTURE_SYSMEM_COH */
+	return GSP_PHYS_RMCALL_PDB_FLAG_APERTURE_SYSMEM_NONCOH;
+}
+
+/* Method buffers need the full declared size; the rest is one page. */
+static u32 gsp_phys_rmcall_buf_pages(u32 index)
+{
+	if (gsp_phys_ce_fault_buf_size() &&
+	    (index == GSP_PHYS_RMCALL_BUF_MTHDBUF ||
+	     index == GSP_PHYS_RMCALL_BUF_CE_MTHDBUF))
+		return DIV_ROUND_UP(gsp_phys_ce_fault_buf_size(),
+				    GSP_PHYS_PAGE_SIZE);
+	return 1u;
 }
 
 static int gsp_phys_rmcall_alloc_chunks(void)
@@ -11874,9 +12024,15 @@ static int gsp_phys_rmcall_alloc_chunks(void)
 			       i);
 			return -EINVAL;
 		}
-		if (gsp_phys_chunk_alloc(boot_stage.pdev, c, 1u)) {
+		if (gsp_phys_chunk_alloc(boot_stage.pdev, c,
+					 gsp_phys_rmcall_buf_pages(i))) {
 			pr_err("vgsp-boot: rm-call: buffer %u allocation failed\n",
 			       i);
+			return -ENOMEM;
+		}
+		if (c->page_dma && c->pages > 1u) {
+			/* The channel takes one base address. */
+			gsp_phys_chunk_free(boot_stage.pdev, c);
 			return -ENOMEM;
 		}
 	}
@@ -11912,7 +12068,9 @@ static int gsp_phys_rmcall_stage2(void __iomem *bar0)
 	memset(gsp_phys_chunk_page_va(src, 0), 0xa5, GSP_PHYS_RMCALL_COPY_SIZE);
 
 	for (i = 0; i < GSP_PHYS_RMCALL_BUF_COUNT; i++) {
-		if (boot_stage.rmcall_mem_registered[i])
+		/* Only the channel uses the larger ones, by address. */
+		if (boot_stage.rmcall_mem_registered[i] ||
+		    gsp_phys_rmcall_buf_pages(i) > 1u)
 			continue;
 		ret = gsp_phys_rmcall_register_mem(bar0, i);
 		if (ret) {
@@ -11934,7 +12092,8 @@ gsp_phys_rmcall_mem_desc(u32 index)
 
 	d.base = cpu_to_le64((u64)gsp_phys_chunk_page_dma(
 			&boot_stage.rmcall_chunks[index], 0));
-	d.size = cpu_to_le64(GSP_PHYS_RMCALL_COPY_SIZE);
+	d.size = cpu_to_le64((u64)gsp_phys_rmcall_buf_pages(index) *
+			     GSP_PHYS_RMCALL_COPY_SIZE);
 	d.address_space = cpu_to_le32(GSP_PHYS_RMCALL_ADDR_SYSMEM);
 	d.cache_attrib = cpu_to_le32(boot_stage.is_gb10b ? 0u :
 				     GSP_PHYS_RMCALL_CACHE_UNCACHED);
@@ -12575,7 +12734,7 @@ static void gsp_phys_rmcall_golden_3d_on_ladder(void __iomem *bar0)
 		return;
 	}
 	ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-			GSP_PHYS_RMCALL_CLASS_GR_3D,
+			gsp_phys_rmcall_ladder_class_gr_3d(),
 			GSP_PHYS_RMCALL_HANDLE_GOLDEN_GR3D_LADDER,
 			boot_stage.rmcall_channel,
 			"GOLDEN TURING_A on ladder channel", &rpc, &status);
@@ -13122,18 +13281,18 @@ static int gsp_phys_rmcall_golden_replay(void __iomem *bar0)
 	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 				    ch_parent,
 				    GSP_PHYS_RMCALL_HANDLE_GOLDEN_CHANNEL,
-				    GSP_PHYS_RMCALL_CLASS_CHANNEL,
+				    gsp_phys_rmcall_ladder_class_channel(),
 				    &ch, sizeof(ch), false, NULL,
 				    "GOLDEN TURING_CHANNEL_GPFIFO_A", true,
 				    &rpc, &status);
 	gsp_phys_rmcall_golden_log("TURING_CHANNEL_GPFIFO_A",
 				   GSP_PHYS_RMCALL_HANDLE_GOLDEN_CHANNEL,
-				   GSP_PHYS_RMCALL_CLASS_CHANNEL, status,
+				   gsp_phys_rmcall_ladder_class_channel(), status,
 				   rpc, ret);
 	if (ret) {
 		gsp_phys_rmcall_golden_fail("TURING_CHANNEL_GPFIFO_A",
 					    GSP_PHYS_RMCALL_HANDLE_GOLDEN_CHANNEL,
-					    GSP_PHYS_RMCALL_CLASS_CHANNEL,
+					    gsp_phys_rmcall_ladder_class_channel(),
 					    status, rpc, ret);
 		return ret;
 	}
@@ -13155,7 +13314,7 @@ static int gsp_phys_rmcall_golden_replay(void __iomem *bar0)
 	    (gsp_phys_rmcall_golden_exec_shape_value() &
 	     GSP_PHYS_RMCALL_GOLDEN_EXEC_SHAPE_PRE_PROMOTE_COMPUTE_OBJ)) {
 		ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-				GSP_PHYS_RMCALL_CLASS_COMPUTE,
+				gsp_phys_rmcall_ladder_class_compute(),
 				GSP_PHYS_RMCALL_HANDLE_GOLDEN_GR_OBJ,
 				GSP_PHYS_RMCALL_HANDLE_GOLDEN_CHANNEL,
 				"GOLDEN pre-promote TURING_COMPUTE_A", &rpc,
@@ -13229,18 +13388,18 @@ static int gsp_phys_rmcall_golden_replay(void __iomem *bar0)
 		return 0;
 	}
 	ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-			GSP_PHYS_RMCALL_CLASS_GR_3D,
+			gsp_phys_rmcall_ladder_class_gr_3d(),
 			GSP_PHYS_RMCALL_HANDLE_GOLDEN_GR_OBJ,
 			GSP_PHYS_RMCALL_HANDLE_GOLDEN_CHANNEL,
 			"GOLDEN TURING_A", &rpc, &status);
 	gsp_phys_rmcall_golden_log("TURING_A",
 				   GSP_PHYS_RMCALL_HANDLE_GOLDEN_GR_OBJ,
-				   GSP_PHYS_RMCALL_CLASS_GR_3D, status,
+				   gsp_phys_rmcall_ladder_class_gr_3d(), status,
 				   rpc, ret);
 	if (ret) {
 		gsp_phys_rmcall_golden_fail("TURING_A",
 					    GSP_PHYS_RMCALL_HANDLE_GOLDEN_GR_OBJ,
-					    GSP_PHYS_RMCALL_CLASS_GR_3D,
+					    gsp_phys_rmcall_ladder_class_gr_3d(),
 					    status, rpc, ret);
 		return ret;
 	}
@@ -13258,19 +13417,19 @@ static int gsp_phys_rmcall_golden_replay(void __iomem *bar0)
 	if (boot_stage.rmcall_gr_promote ==
 			GSP_PHYS_RMCALL_GR_PROMOTE_GOLDEN_CTXSHARE) {
 		ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-				GSP_PHYS_RMCALL_CLASS_COMPUTE,
+				gsp_phys_rmcall_ladder_class_compute(),
 				GSP_PHYS_RMCALL_HANDLE_GOLDEN_CTXSHARE_GR_OBJ,
 				GSP_PHYS_RMCALL_HANDLE_GOLDEN_CHANNEL,
 				"mode 34 TURING_COMPUTE_A on golden channel A",
 				&rpc, &status);
 		gsp_phys_rmcall_golden_log("TURING_COMPUTE_A on A",
 					   GSP_PHYS_RMCALL_HANDLE_GOLDEN_CTXSHARE_GR_OBJ,
-					   GSP_PHYS_RMCALL_CLASS_COMPUTE,
+					   gsp_phys_rmcall_ladder_class_compute(),
 					   status, rpc, ret);
 		if (ret) {
 			gsp_phys_rmcall_golden_fail("TURING_COMPUTE_A on A",
 						    GSP_PHYS_RMCALL_HANDLE_GOLDEN_CTXSHARE_GR_OBJ,
-						    GSP_PHYS_RMCALL_CLASS_COMPUTE,
+						    gsp_phys_rmcall_ladder_class_compute(),
 						    status, rpc, ret);
 			return ret;
 		}
@@ -13327,7 +13486,7 @@ static int gsp_phys_rmcall_pte_coh_param;
 vgsp_dbg_param_named(gsp_phys_rmcall_pte_coh, gsp_phys_rmcall_pte_coh_param,
 		   int, 0444);
 vgsp_dbg_param_desc(gsp_phys_rmcall_pte_coh,
-		 "r436: sysmem leaf-PTE aperture/VOL mode: 0=0xf (aperture3+VOL, historical), 1=0xd (aperture2+VOL, r431), 2=0x5 (aperture2, non-volatile), 3=0x7 (aperture3, non-volatile)");
+		 "r436: sysmem leaf-PTE aperture/VOL mode: 0=auto (0xd with VGSP_CAP_COHERENT_LADDER, 0xf otherwise), 1=0xd (aperture2+VOL, r431), 2=0x5 (aperture2, non-volatile), 3=0x7 (aperture3, non-volatile)");
 
 static u64 gsp_phys_rmcall_sysmem_base_low(void)
 {
@@ -13339,7 +13498,7 @@ static u64 gsp_phys_rmcall_sysmem_base_low(void)
 	case 3:
 		return 0x7ull;	/* aperture 3, VOL 0 */
 	default:
-		return 0xfull;	/* aperture 3, VOL 1 (historical) */
+		return gsp_phys_has_cap(VGSP_CAP_COHERENT_LADDER) ? 0xdull : 0xfull;
 	}
 }
 
@@ -15238,7 +15397,7 @@ static int gsp_phys_rmcall_golden_sibling_alloc(void __iomem *bar0)
 	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 			ch_parent,
 			GSP_PHYS_RMCALL_HANDLE_GOLDEN_SIBLING,
-			GSP_PHYS_RMCALL_CLASS_CHANNEL, &ch, sizeof(ch),
+			gsp_phys_rmcall_ladder_class_channel(), &ch, sizeof(ch),
 			false, NULL,
 			(boot_stage.rmcall_gr_promote ==
 				GSP_PHYS_RMCALL_GR_PROMOTE_GOLDEN_SIBLING_EXEC) ?
@@ -15275,7 +15434,7 @@ static int gsp_phys_rmcall_golden_sibling_alloc(void __iomem *bar0)
 			GSP_PHYS_RMCALL_GR_PROMOTE_GOLDEN_SIBLING_EXEC) {
 		pr_info("vgsp-boot: rm-call: mode 33: TURING_COMPUTE_A on sibling A (pre-promote)\n");
 		ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-				GSP_PHYS_RMCALL_CLASS_COMPUTE,
+				gsp_phys_rmcall_ladder_class_compute(),
 				GSP_PHYS_RMCALL_HANDLE_GOLDEN_SIBLING_GR_OBJ,
 				GSP_PHYS_RMCALL_HANDLE_GOLDEN_SIBLING,
 				"TURING_COMPUTE_A on sibling A (mode 33)",
@@ -16621,7 +16780,7 @@ static int gsp_phys_rmcall_gr_ctx_promote(void __iomem *bar0)
 		 * a refused one is logged and skipped (bisection style).
 		 */
 		if (mask & GSP_PHYS_RMCALL_FWCLIENT_MASK_GOLDEN9_GLOBALS) {
-			static const struct {
+			const struct {
 				u16 id;
 				u64 va;
 				const char *name;
@@ -17324,14 +17483,14 @@ static int gsp_phys_rmcall_tsg_fault_buffers(void __iomem *bar0)
 
 		ret = gsp_phys_rmcall_faultbuf_sys_value() ? -EOPNOTSUPP :
 			gsp_phys_rmcall_alloc_fb_mem(bar0, fb_handles[i],
-				GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE, &fb,
+				gsp_phys_tsg_fault_buf_size(), &fb,
 				"TSG fault buffer");
 		if (!ret) {
 			p.memdesc[i].base = cpu_to_le64(fb);
 			p.memdesc[i].address_space =
 				cpu_to_le32(GSP_PHYS_RMCALL_ADDR_FBMEM);
 			pr_info("vgsp-boot: rm-call: mode 35 TSG fault buffer %u: server FBMEM base=0x%llx size=0x%x\n",
-				i, fb, GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE);
+				i, fb, gsp_phys_tsg_fault_buf_size());
 		} else {
 			struct gsp_phys_boot_chunk *c =
 				&boot_stage.rmcall_user_lane_fault[i];
@@ -17340,13 +17499,18 @@ static int gsp_phys_rmcall_tsg_fault_buffers(void __iomem *bar0)
 				return -EINVAL;
 			if (!c->pages) {
 				ret = gsp_phys_chunk_alloc(boot_stage.pdev, c,
-						GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE /
+						gsp_phys_tsg_fault_buf_size() /
 						GSP_PHYS_PAGE_SIZE);
 				if (ret) {
 					pr_err("vgsp-boot: rm-call: mode 35 TSG fault buffer %u sysmem fallback allocation failed (%d); no fault-buffer promote is sent and the ladder aborts with no retry\n",
 					       i, ret);
 					return ret;
 				}
+			}
+			if (!gsp_phys_chunk_dma_contig(c)) {
+				/* Only the base address is promoted. */
+				gsp_phys_chunk_free(boot_stage.pdev, c);
+				return -ENOMEM;
 			}
 			gsp_phys_chunk_zero(c);
 			ret = gsp_phys_rmcall_register_chunk(bar0, c,
@@ -17360,10 +17524,10 @@ static int gsp_phys_rmcall_tsg_fault_buffers(void __iomem *bar0)
 				cpu_to_le32(GSP_PHYS_RMCALL_ADDR_SYSMEM);
 			pr_info("vgsp-boot: rm-call: mode 35 TSG fault buffer %u: sysmem fallback pa=0x%llx size=0x%x (capture used as=1; FBMEM was tried first)\n",
 				i, (u64)gsp_phys_chunk_page_dma(c, 0),
-				GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE);
+				gsp_phys_tsg_fault_buf_size());
 		}
 		p.memdesc[i].size =
-			cpu_to_le64(GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE);
+			cpu_to_le64(gsp_phys_tsg_fault_buf_size());
 		p.memdesc[i].alignment = cpu_to_le64(1);
 		p.memdesc[i].cpu_cache_attrib = cpu_to_le32(0);
 		p.bar2_addr[i] = cpu_to_le64(0);
@@ -17619,7 +17783,7 @@ static int gsp_phys_rmcall_alloc_user_lane_channel(void __iomem *bar0)
 	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 			boot_stage.rmcall_tsg,
 			GSP_PHYS_RMCALL_HANDLE_USER_LANE,
-			GSP_PHYS_RMCALL_CLASS_CHANNEL, &ch, sizeof(ch),
+			gsp_phys_rmcall_ladder_class_channel(), &ch, sizeof(ch),
 			false, NULL,
 			"mode 35 V7 real-client user lane channel", true,
 			&rpc, &status);
@@ -17835,7 +17999,7 @@ static int gsp_phys_rmcall_user_lane_main_promote(void __iomem *bar0)
  */
 static int gsp_phys_rmcall_user_lane_va_promote(void __iomem *bar0)
 {
-	static const struct {
+	const struct {
 		u16 buffer_id;
 		u64 va;
 	} entries[] = {
@@ -18588,7 +18752,7 @@ static int gsp_phys_rmcall_stage3(void __iomem *bar0)
 				u32 f3_rpc = 0, f3_status = 0;
 				int f3_ret =
 					gsp_phys_rmcall_alloc_gr_object_class(bar0,
-						GSP_PHYS_RMCALL_CLASS_GR_3D,
+						gsp_phys_rmcall_ladder_class_gr_3d(),
 						GSP_PHYS_RMCALL_HANDLE_USER_LANE_GR3D,
 						GSP_PHYS_RMCALL_HANDLE_USER_LANE,
 						"mode 35 TURING_A on V7 (lane_class 3D-first)",
@@ -18609,7 +18773,7 @@ static int gsp_phys_rmcall_stage3(void __iomem *bar0)
 			}
 			if (lane_compute_obj) {
 			ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-					GSP_PHYS_RMCALL_CLASS_COMPUTE,
+					gsp_phys_rmcall_ladder_class_compute(),
 					GSP_PHYS_RMCALL_HANDLE_USER_LANE_GR_OBJ,
 					GSP_PHYS_RMCALL_HANDLE_USER_LANE,
 					"mode 35 TURING_COMPUTE_A on V7 (after promote)",
@@ -18637,7 +18801,7 @@ static int gsp_phys_rmcall_stage3(void __iomem *bar0)
 			{
 				u32 g3_rpc = 0, g3_status = 0;
 				int g3_ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-						GSP_PHYS_RMCALL_CLASS_GR_3D,
+						gsp_phys_rmcall_ladder_class_gr_3d(),
 						GSP_PHYS_RMCALL_HANDLE_USER_LANE_GR3D,
 						GSP_PHYS_RMCALL_HANDLE_USER_LANE,
 						"mode 35 TURING_A on V7 (plan-F first 3D-lane experiment, after promote)",
@@ -20337,7 +20501,9 @@ static int gsp_phys_rmcall_publish_locked(void __iomem *bar0, u64 pb_gpu_va,
 	const struct gsp_phys_rmcall_lane lane = {
 		.ring = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_GPFIFO],
 		.userd = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_USERD],
-		.pb = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_PB],
+		.pb = pb_gpu_va == GSP_PHYS_RMCALL_VA_GR_PROBE ?
+			&boot_stage.rmcall_gr_probe :
+			&boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_PB],
 		.sem = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_SEM],
 		.src = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_SRC],
 		.dst = &boot_stage.rmcall_chunks[GSP_PHYS_RMCALL_BUF_DST],
@@ -20463,7 +20629,7 @@ static int gsp_phys_rmcall_ce_submit_off_locked(void __iomem *bar0,
 
 		p = gsp_phys_rmcall_push_gr_sub(p, 0u,
 				GSP_PHYS_RMCALL_GR_SET_OBJECT,
-				GSP_PHYS_RMCALL_CLASS_GR_3D);
+				gsp_phys_rmcall_ladder_class_gr_3d());
 		for (i = 0; i < gsp_phys_gr_raw_words; i++)
 			*p++ = gsp_phys_gr_raw_blob[i];
 		p = gsp_phys_rmcall_push_gr_sub(p, 0u,
@@ -21023,8 +21189,8 @@ static int gsp_phys_rmcall_gr_sem_push_locked(void __iomem *bar0)
 	userd = gsp_phys_chunk_page_va(userd_c, 0);
 
 	pr_info("vgsp-boot: rm-call: GR submitted: pb=0x%llx pbVa=0x%llx gpFifoVa=0x%llx vaSem=0x%llx vaSrc=0x%llx vaDst=0x%llx userd=sysmem (host-writable) words=%u slot=%u (was GPGet=%u GPPut=%u) e0=0x%08x e1=0x%08x token=0x%08x (runlistId=%u chId=0x%x) doorbell=0x%08x @0x%x; polling sem=0x%llx for 0x%08x (<=%u ms)\n",
-		sub.pb_dma, GSP_PHYS_RMCALL_VA_PB, GSP_PHYS_RMCALL_VA_GPFIFO,
-		GSP_PHYS_RMCALL_VA_SEM, GSP_PHYS_RMCALL_VA_SRC,
+		sub.pb_dma, ((u64)(sub.e1 & 0xffu) << 32) | (sub.e0 & ~3u),
+		GSP_PHYS_RMCALL_VA_GPFIFO, GSP_PHYS_RMCALL_VA_SEM, GSP_PHYS_RMCALL_VA_SRC,
 		GSP_PHYS_RMCALL_VA_DST, sub.words, sub.slot, sub.gpget,
 		sub.gpput, sub.e0, sub.e1, boot_stage.rmcall_token,
 		sub.runlist_id, sub.ch_id, sub.doorbell,
@@ -21045,7 +21211,7 @@ static int gsp_phys_rmcall_gr_sem_push_locked(void __iomem *bar0)
 						   GSP_PHYS_RMCALL_USERD_GPGET_OFF);
 			gpput = get_unaligned_le32((u8 *)userd + off +
 						   GSP_PHYS_RMCALL_USERD_GPPUT_OFF);
-			pr_err("vgsp-boot: rm-call: REAL GR SEM FAILED: no release within %u ms (sem=0x%08x want=0x%08x GPGet=%u GPPut=%u engine=%s); the channel did not execute the GR block (ctl=0x%x GPGet=%u GPPut=%u | alt ctl=0x%x GPGet=%u GPPut=%u)\n",
+			pr_err("vgsp-boot: rm-call: REAL GR SEM FAILED: no release within %u ms (sem=0x%08x want=0x%08x GPGet=%u GPPut=%u engine=%s); release not observed by CPU (ctl=0x%x GPGet=%u GPPut=%u | alt ctl=0x%x GPGet=%u GPPut=%u)\n",
 			       GSP_PHYS_RMCALL_TIMEOUT_MS, poll,
 			       GSP_PHYS_RMCALL_SEM_PAYLOAD, gpget, gpput,
 			       gsp_phys_rmcall_engine_name(),
@@ -22399,7 +22565,7 @@ static u32 *gsp_phys_rmcall_build_gr_init(u32 *p)
 	u32 i;
 
 	p = gsp_phys_rmcall_push_gr(p, GSP_PHYS_RMCALL_GR_SET_OBJECT,
-				    GSP_PHYS_RMCALL_CLASS_COMPUTE);
+				    gsp_phys_rmcall_ladder_class_compute());
 	p = gsp_phys_rmcall_push_gr(p, GSP_PHYS_RMCALL_GR_INIT_NO_OPERATION,
 				    0u);
 	p = gsp_phys_rmcall_push_gr(p, GSP_PHYS_RMCALL_GR_INIT_SMEM_WINDOW_A,
@@ -32500,7 +32666,7 @@ if (gsp_phys_gr_slot_kept(j, sa_mask,
 	*p++ = ((u32)GSP_PHYS_RMCALL_METHOD_IMM << 29) | (1u << 16) |
 	       (0u << 13) |
 	       (GSP_PHYS_RMCALL_GR_SET_OBJECT >> 2);
-	*p++ = GSP_PHYS_RMCALL_CLASS_GR_3D;
+	*p++ = gsp_phys_rmcall_ladder_class_gr_3d();
 		/*
 		 * SESSION 153-CONTINUED-90: SET_SHADER_EXCEPTIONS (0x1528)
 		 * <- 0, the first write of NVIDIA's own Turing 3D channel
@@ -56665,7 +56831,7 @@ static int gsp_phys_rmcall_ce_lane_bringup(void __iomem *bar0)
 	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 			boot_stage.rmcall_ce_tsg,
 			GSP_PHYS_RMCALL_HANDLE_CE_CHANNEL,
-			GSP_PHYS_RMCALL_CLASS_CHANNEL, &ch, sizeof(ch),
+			gsp_phys_rmcall_ladder_class_channel(), &ch, sizeof(ch),
 			false, NULL, "CE lane channel", true, NULL,
 			&status);
 	if (ret) {
@@ -56727,7 +56893,7 @@ static int gsp_phys_rmcall_ce_lane_bringup(void __iomem *bar0)
 			GSP_PHYS_RMCALL_CTRL_GET_WORK_SUBMIT_TOKEN,
 			&token, sizeof(token), 28, &token, sizeof(token),
 			&rpc_result, &status, "CE lane GET_WORK_SUBMIT_TOKEN");
-	if (ret && token != 0) {
+	if (ret && token != 0 && !gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN)) {
 		pr_warn("vgsp-boot: rm-call: CE lane: GET_WORK_SUBMIT_TOKEN failed (rpc_result=0x%x status=0x%x) but the echoed params carry token=0x%x; proceeding\n",
 			rpc_result, status, token);
 		ret = 0;
@@ -56911,7 +57077,7 @@ static int gsp_phys_rmcall_stage4(void __iomem *bar0)
 				      &token, sizeof(token), 28, &token,
 				      sizeof(token), &rpc_result, &status,
 				      "GET_WORK_SUBMIT_TOKEN");
-	if (ret && token != 0) {
+	if (ret && token != 0 && !gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN)) {
 		pr_warn("vgsp-boot: rm-call: GET_WORK_SUBMIT_TOKEN failed (rpc_result=0x%x status=0x%x) but the echoed params carry token=0x%x; the server wrote it before the notifier update, proceeding to submission\n",
 			rpc_result, status, token);
 		ret = 0;
@@ -58377,7 +58543,7 @@ static int gsp_phys_s0_lane_build_locked(void __iomem *bar0)
 	status = 0;
 	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 				    GSP_PHYS_S0_H_TSG, GSP_PHYS_S0_H_CHANNEL,
-				    GSP_PHYS_RMCALL_CLASS_CHANNEL, &ch,
+				    gsp_phys_rmcall_ladder_class_channel(), &ch,
 				    sizeof(ch), false, NULL, "S0 lane channel",
 				    true, &rpc, &status);
 	pr_info("vgsp-s0: lane channel: hObject=0x%x hParent=hTsg=0x%x flags=0x%x internalFlags=0x%x hContextShare=0x%x gpFifoOffset=0x%llx entries=%u userd=0x%llx (hUserdMemory[0]=0x%x) instance=0x%llx ramfc=0x%llx (%s) notifier=0x%llx (%s)\n",
@@ -58427,7 +58593,7 @@ static int gsp_phys_s0_lane_build_locked(void __iomem *bar0)
 
 		memset(p, 0, sizeof(*p));
 		if (do_r1) {
-			static const struct {
+			const struct {
 				u16 id;
 				u64 va;
 			} e[] = {
@@ -58481,7 +58647,7 @@ static int gsp_phys_s0_lane_build_locked(void __iomem *bar0)
 		rpc = 0;
 		status = 0;
 		ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-				GSP_PHYS_RMCALL_CLASS_COMPUTE,
+				gsp_phys_rmcall_ladder_class_compute(),
 				GSP_PHYS_S0_H_GR_COMPUTE, GSP_PHYS_S0_H_CHANNEL,
 				"S0 TURING_COMPUTE_A on the lane channel", &rpc,
 				&status);
@@ -58495,7 +58661,7 @@ static int gsp_phys_s0_lane_build_locked(void __iomem *bar0)
 		rpc = 0;
 		status = 0;
 		ret = gsp_phys_rmcall_alloc_gr_object_class(bar0,
-				GSP_PHYS_RMCALL_CLASS_GR_3D,
+				gsp_phys_rmcall_ladder_class_gr_3d(),
 				GSP_PHYS_S0_H_GR_3D, GSP_PHYS_S0_H_CHANNEL,
 				"S0 TURING_A on the lane channel", &rpc, &status);
 		gsp_phys_s0_note("S0 TURING_A (0xc597) construct", status, rpc,
@@ -58588,7 +58754,7 @@ static int gsp_phys_s0_lane_build_locked(void __iomem *bar0)
 				      sizeof(token), &rpc, &status,
 				      "S0 GET_WORK_SUBMIT_TOKEN");
 	gsp_phys_s0_note("S0 GET_WORK_SUBMIT_TOKEN", status, rpc, ret);
-	if (ret && token) {
+	if (ret && token && !gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN)) {
 		pr_warn("vgsp-s0: GET_WORK_SUBMIT_TOKEN failed but the echoed params carry token=0x%x; proceeding (ladder rule)\n",
 			token);
 		ret = 0;
@@ -58757,8 +58923,8 @@ static int gsp_phys_s0_submit_ex_locked(void __iomem *bar0, bool compute,
 	u8 *userd = gsp_phys_chunk_page_va(&l->c[GSP_PHYS_S0_C_USERD], 0);
 	u8 *ring = gsp_phys_chunk_page_va(&l->c[GSP_PHYS_S0_C_RING], 0);
 	u32 subch = compute ? GSP_PHYS_RMCALL_GR_SUBCHANNEL : 0u;
-	u32 cls = compute ? GSP_PHYS_RMCALL_CLASS_COMPUTE :
-			    GSP_PHYS_RMCALL_CLASS_GR_3D;
+	u32 cls = compute ? gsp_phys_rmcall_ladder_class_compute() :
+			    gsp_phys_rmcall_ladder_class_gr_3d();
 	u32 sem_d = sem_d_override ? sem_d_override :
 		    (compute ? GSP_PHYS_RMCALL_GR_SEM_RELEASE_D :
 			       gsp_phys_rmcall_gr_3d_release_d());
@@ -59860,7 +60026,6 @@ static const struct file_operations gsp_phys_s0_lane_fops = {
  *                   +0x150000 BUNDLE, +0x160000 PAGEPOOL, +0x180000 RTV
  *   wins 1..7 (ctxpt[0..6]): +0x200000 MAIN (0x158000), +0x360000 ATTR (0xc30000)
  */
-#define GSP_PHYS_GB10B_FAULT_SIZE	0x3000u
 #define GSP_PHYS_GB10B_MAIN_SIZE	0x158000u
 #define GSP_PHYS_GB10B_PM_SIZE		0xb000u
 #define GSP_PHYS_GB10B_PATCH_SIZE	0x4000u
@@ -64743,6 +64908,47 @@ err_fw:
 	return ret;
 }
 
+/* GA100 dev_fb.h: eight implicit low bits and seven implemented high bits. */
+#define GA10X_FLUSH_SYSMEM_ADDR    0x00100c10u
+#define GA10X_FLUSH_SYSMEM_ADDR_HI 0x00100c40u
+
+static int ga10x_program_sysmem_flush(struct pci_dev *pdev, void __iomem *bar0)
+{
+	u64 addr;
+	u32 hi, lo;
+
+	/*
+	 * CPU-RM owns this address. An IOVA left by the previous driver may
+	 * no longer be mapped, especially after an IOMMU domain change.
+	 * Keep the page through falcon shutdown, even on a failed boot.
+	 */
+	if (!boot_stage.ga102_flush_va) {
+		boot_stage.ga102_flush_va =
+			dma_alloc_coherent(&pdev->dev, GSP_PHYS_PAGE_SIZE,
+					   &boot_stage.ga102_flush_dma,
+					   GFP_KERNEL);
+		if (!boot_stage.ga102_flush_va)
+			return -ENOMEM;
+	}
+	addr = boot_stage.ga102_flush_dma;
+	if (!IS_ALIGNED(addr, 256) || addr >> 47) {
+		pr_err("vgsp-ga102: unrepresentable sysmem flush DMA address\n");
+		return -ERANGE;
+	}
+
+	hi = addr >> 40;
+	lo = lower_32_bits(addr >> 8);
+	writel(hi, bar0 + GA10X_FLUSH_SYSMEM_ADDR_HI);
+	writel(lo, bar0 + GA10X_FLUSH_SYSMEM_ADDR);
+	if ((readl(bar0 + GA10X_FLUSH_SYSMEM_ADDR_HI) & 0x00ffffffu) != hi ||
+	    readl(bar0 + GA10X_FLUSH_SYSMEM_ADDR) != lo) {
+		pr_err("vgsp-ga102: sysmem flush address readback failed\n");
+		return -EIO;
+	}
+	pr_info("vgsp-ga102: sysmem flush buffer verified\n");
+	return 0;
+}
+
 int gsp_phys_ga102_boot_run(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 			    void __iomem *bar0)
 {
@@ -64757,6 +64963,10 @@ int gsp_phys_ga102_boot_run(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 		pr_err("vgsp-ga102: WPR2 not up; refusing Booter Load\n");
 		return -EBUSY;
 	}
+
+	ret = ga10x_program_sysmem_flush(pdev, bar0);
+	if (ret)
+		return ret;
 
 	if (!boot_stage.preinit_submitted) {
 		ret = gsp_phys_preinit_rpcs(bar0, pdev);
@@ -65353,6 +65563,10 @@ void gsp_phys_boot_staging_free(struct pci_dev *pdev)
 		dma_free_coherent(&pdev->dev, boot_stage.ga102_booter_size,
 				  boot_stage.ga102_booter_va,
 				  boot_stage.ga102_booter_dma);
+	if (boot_stage.ga102_flush_va)
+		dma_free_coherent(&pdev->dev, GSP_PHYS_PAGE_SIZE,
+				  boot_stage.ga102_flush_va,
+				  boot_stage.ga102_flush_dma);
 	gsp_phys_gb10b_sysheap_free(pdev);
 	{
 		u32 k;
@@ -65928,8 +66142,12 @@ static_assert(offsetof(struct gsp_phys_packed_registry_table, num_entries) == 4,
 #define GSP_PHYS_HW_GR_VA_SLOT_MAX		128u
 #define GSP_PHYS_HW_VA_GR_EXT_BASE		0x000000fc00000000ULL	/* 1008 GiB */
 #define GSP_PHYS_HW_VA_GR_EXT_END		0x000000fc64000000ULL	/* +100 x 16 MiB */
-#define GSP_PHYS_HW_CE_SLOT_MAX			64u
-#define GSP_PHYS_HW_CE_VA_SLOT_MAX		32u
+#define GSP_PHYS_HW_CE_SLOT_MAX			192u
+#define GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX		32u
+/* VGSP_CAP_LANE_VA_EXT; other boards: the low slots only */
+#define GSP_PHYS_HW_CE_VA_SLOT_MAX		192u
+#define GSP_PHYS_HW_VA_CE_EXT_BASE		GSP_PHYS_HW_VA_GR_EXT_END
+#define GSP_PHYS_HW_VA_CE_EXT_END		0x000000fc78000000ULL	/* +160 x 2 MiB */
 #define GSP_PHYS_HW_VA_CE_BASE			0x11c000000ULL
 #define GSP_PHYS_HW_VA_CE_SLOT_STRIDE		0x00200000ULL	/* 2 MiB */
 #define GSP_PHYS_HW_VAS_SLOT_MAX		64u
@@ -65988,11 +66206,23 @@ static_assert(GSP_PHYS_HW_HANDLE_VAS_BASE +
 	      GSP_PHYS_HW_VAS_SLOT_MAX * GSP_PHYS_HW_HANDLE_VAS_STRIDE <
 	      0xcaf80000u,
 	      "verbatim host RM handles must stay below 0xcaf80000");
-static_assert((GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL -
+static_assert((GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_TU -
 	       GSP_PHYS_HW_VA_CTX_SHIFT) +
 	      GSP_PHYS_RMCALL_GR_RTV_CB_GLOBAL_MAX <=
 	      GSP_PHYS_HW_VA_SLOT_STRIDE,
 	      "verbatim host GR0 ctx layout must fit inside one lane VA slice");
+static_assert((GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_GA10X -
+	       GSP_PHYS_HW_VA_CTX_SHIFT) +
+	      GSP_PHYS_RMCALL_GR_RTV_CB_GLOBAL_MAX <=
+	      GSP_PHYS_HW_VA_SLOT_STRIDE,
+	      "verbatim host GR0 ctx layout must fit inside one lane VA slice");
+static_assert(GSP_PHYS_RMCALL_VA_GOLDEN9_ATTRIBUTE_CB +
+		      GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_TU <=
+		      GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_TU &&
+	      GSP_PHYS_RMCALL_VA_GOLDEN9_ATTRIBUTE_CB +
+		      GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_GA10X <=
+		      GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_GA10X,
+	      "the golden9 ATTRIBUTE_CB window must not overlap RTV_CB_GLOBAL");
 static_assert(GSP_PHYS_HW_VA_RESERVED_BASE +
 	      GSP_PHYS_HW_GR_VA_SLOT_LOW_MAX * GSP_PHYS_HW_VA_SLOT_STRIDE <=
 	      GSP_PHYS_HW_VA_CE_BASE,
@@ -66002,13 +66232,18 @@ static_assert(GSP_PHYS_HW_VA_GR_EXT_BASE +
 	      GSP_PHYS_HW_VA_SLOT_STRIDE <= GSP_PHYS_HW_VA_GR_EXT_END,
 	      "verbatim host GR0 extended VA slices must fit in [1008 GiB, 1009.5625 GiB)");
 static_assert(GSP_PHYS_HW_VA_CE_BASE +
-	      GSP_PHYS_HW_CE_VA_SLOT_MAX * GSP_PHYS_HW_VA_CE_SLOT_STRIDE <=
+	      GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX * GSP_PHYS_HW_VA_CE_SLOT_STRIDE <=
 	      GSP_PHYS_HW_VA_RESERVED_END,
 	      "verbatim host CE VA slices must fit inside [4 GiB, 4.5 GiB)");
+static_assert(GSP_PHYS_HW_VA_CE_EXT_BASE +
+	      (GSP_PHYS_HW_CE_VA_SLOT_MAX - GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX) *
+	      GSP_PHYS_HW_VA_CE_SLOT_STRIDE <= GSP_PHYS_HW_VA_CE_EXT_END,
+	      "verbatim host CE extended VA slices must fit behind the GR0 ones");
 static_assert(GSP_PHYS_HW_HANDLE_LANE_BASE +
 	      GSP_PHYS_HW_LANE_SLOT_MAX * GSP_PHYS_HW_HANDLE_LANE_STRIDE <=
 	      GSP_PHYS_HW_HANDLE_CE_BASE,
 	      "verbatim host GR0 and CE handles must be disjoint");
+static_assert(GSP_PHYS_GDDR6_MIG_CE_SLOT < GSP_PHYS_HW_CE_SLOT_MAX);
 static_assert(GSP_PHYS_HW_HANDLE_CE_BASE +
 	      GSP_PHYS_HW_CE_SLOT_MAX * GSP_PHYS_HW_HANDLE_LANE_STRIDE <=
 	      0xcaf80000u,
@@ -66586,6 +66821,17 @@ err_unlock:
 	return ret;
 }
 
+/* Forget a VAS that a stuck channel may still use. Its root stays allocated. */
+void gsp_phys_hw_vas_abandon(struct gsp_phys_hw_vas *vas)
+{
+	mutex_lock(&gsp_phys_rm_lock);
+	if (vas->vas_slot < GSP_PHYS_HW_VAS_SLOT_MAX &&
+	    hw_vas_slots[vas->vas_slot] == vas)
+		hw_vas_slots[vas->vas_slot] = NULL;
+	mutex_unlock(&gsp_phys_rm_lock);
+	memset(vas, 0, sizeof(*vas));
+}
+
 void gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas)
 {
 	void __iomem *bar0;
@@ -66718,6 +66964,12 @@ static void gsp_phys_hw_lane_fill_ptes(struct gsp_phys_hw_lane *hw)
 			   ctl + ((hw->va_pb_tail >> 12) & 0x1ffu) * 8);
 	put_unaligned_le64(gsp_phys_rmcall_pte((u64)hw->c[GSP_PHYS_HW_C_SEM].dma),
 			   ctl + ((hw->va_sem >> 12) & 0x1ffu) * 8);
+	for (k = 0; k < hw->flcn_ctx_pages; k++) {
+		u64 pa = (u64)hw->flcn_ctx.dma + (u64)k * GSP_PHYS_PAGE_SIZE;
+		u32 pte_idx = ((hw->va_flcn_ctx >> 12) & 0x1ffu) + k;
+
+		put_unaligned_le64(gsp_phys_rmcall_pte(pa), ctl + pte_idx * 8);
+	}
 
 	if (vgsp_arch_is_blackwell(boot_stage.arch) && hw->ctxpt_pages) {
 		gsp_phys_hw_gb10b_map_chunk(hw, hw->va_base + GSP_PHYS_GB10B_OFF_UNR,
@@ -66828,16 +67080,21 @@ static void gsp_phys_hw_lane_free_chunks(struct gsp_phys_hw_lane *hw)
 {
 	u32 i;
 
+	if (hw->stuck) {
+		pr_err("vgsp-verbatim: hChan=0x%x was not freed, its memory is kept\n",
+		       hw->h_channel);
+		return;
+	}
 	for (i = 0; i < GSP_PHYS_HW_LANE_C_COUNT; i++) {
 		u32 pages = (i == GSP_PHYS_HW_C_RING && hw->ring_pages) ?
 			    hw->ring_pages :
-			    (i == GSP_PHYS_HW_C_MTHDBUF && !hw->is_ce &&
-			     vgsp_arch_is_blackwell(boot_stage.arch)) ?
-			    DIV_ROUND_UP(GSP_PHYS_GB10B_FAULT_SIZE,
+			    i == GSP_PHYS_HW_C_MTHDBUF ?
+			    DIV_ROUND_UP(gsp_phys_hw_mthdbuf_size(hw->is_ce),
 					 GSP_PHYS_PAGE_SIZE) : 1u;
 
 		gsp_phys_hw_pages_free(&hw->c[i], pages);
 	}
+	gsp_phys_hw_pages_free(&hw->flcn_ctx, hw->flcn_ctx_pages);
 	for (i = 0; i < GSP_PHYS_HW_LANE_CTX_PT_MAX; i++)
 		gsp_phys_hw_pt_free(&hw->ctxpt[i]);
 	gsp_phys_hw_pages_free(&hw->gb10b_fault[0],
@@ -66850,6 +67107,85 @@ static void gsp_phys_hw_lane_free_chunks(struct gsp_phys_hw_lane *hw)
 			       DIV_ROUND_UP(GSP_PHYS_GB10B_PM_SIZE, GSP_PHYS_PAGE_SIZE));
 	gsp_phys_hw_pages_free(&hw->gb10b_patch,
 			       DIV_ROUND_UP(GSP_PHYS_GB10B_PATCH_SIZE, GSP_PHYS_PAGE_SIZE));
+}
+
+/*
+ * Error notifiers of the hardware lanes. The RM rounds an allocation in video
+ * memory up to 64 KiB, and only about 16 MiB are left for it next to the
+ * guests' memory, so one block for each 4 KiB notifier ran out at about 220
+ * channels. On discrete GPUs, 16 lanes share a block. The host does not read
+ * these notifiers.
+ */
+#define GSP_PHYS_HW_HANDLE_NOTIF_BASE	0xcaf60000u
+#define GSP_PHYS_HW_NOTIF_PER_BLK	16u
+
+static struct {
+	u64 pa;
+	u16 used;
+} gsp_phys_hw_notif_blk[24];	/* under the RM call mutex */
+
+static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
+					struct gsp_phys_hw_lane *hw,
+					const char *what)
+{
+	u32 i, n, free = ARRAY_SIZE(gsp_phys_hw_notif_blk);
+	int ret;
+
+	if (boot_stage.is_gb10b) {
+		ret = gsp_phys_rmcall_alloc_fb_mem(bar0, h_own,
+						   GSP_PHYS_RMCALL_NOTIFIER_SIZE,
+						   &hw->notif_pa, what);
+		if (!ret)
+			hw->h_fb_notif = h_own;
+		return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(gsp_phys_hw_notif_blk); i++) {
+		if (!gsp_phys_hw_notif_blk[i].used)
+			free = min(free, i);
+		else if (gsp_phys_hw_notif_blk[i].used != U16_MAX)
+			break;
+	}
+	if (i == ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
+		i = free;
+		if (i == ARRAY_SIZE(gsp_phys_hw_notif_blk))
+			return -ENOSPC;
+		ret = gsp_phys_rmcall_alloc_fb_mem(bar0,
+						   GSP_PHYS_HW_HANDLE_NOTIF_BASE + i,
+				GSP_PHYS_HW_NOTIF_PER_BLK *
+				GSP_PHYS_RMCALL_NOTIFIER_SIZE,
+				&gsp_phys_hw_notif_blk[i].pa, what);
+		if (ret)
+			return ret;
+	}
+	n = ffz(gsp_phys_hw_notif_blk[i].used);
+	gsp_phys_hw_notif_blk[i].used |= BIT(n);
+	hw->h_fb_notif = GSP_PHYS_HW_HANDLE_NOTIF_BASE + i;
+	hw->notif_pa = gsp_phys_hw_notif_blk[i].pa +
+		       (u64)n * GSP_PHYS_RMCALL_NOTIFIER_SIZE;
+	return 0;
+}
+
+static void gsp_phys_hw_notif_put_locked(void __iomem *bar0,
+					 struct gsp_phys_hw_lane *hw)
+{
+	u32 i = hw->h_fb_notif - GSP_PHYS_HW_HANDLE_NOTIF_BASE;
+
+	if (!hw->h_fb_notif)
+		return;
+	if (i < ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
+		/* A channel that is still live keeps its notifier. */
+		if (hw->stuck)
+			return;
+		gsp_phys_hw_notif_blk[i].used &=
+			~BIT((hw->notif_pa - gsp_phys_hw_notif_blk[i].pa) /
+			     GSP_PHYS_RMCALL_NOTIFIER_SIZE);
+		if (gsp_phys_hw_notif_blk[i].used)
+			return;
+	}
+	if (gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
+					hw->h_fb_notif, "fb_notif") &&
+	    i < ARRAY_SIZE(gsp_phys_hw_notif_blk))
+		gsp_phys_hw_notif_blk[i].used = U16_MAX; /* do not use it again */
 }
 
 static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
@@ -66888,18 +67224,22 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 	if (hw->h_obj_2d)
 		gsp_phys_rmcall_free_locked(bar0, hw->h_channel, hw->h_obj_2d,
 					    "obj_2d");
-	if (hw->h_channel)
-		gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
-					    "channel");
-	if (!hw->shared_tsg && hw->h_ctxshare)
+	/*
+	 * If the RM did not free the channel, the GPU may still use every
+	 * page it can reach. Keep them instead of giving memory back that a
+	 * DMA can hit.
+	 */
+	if (hw->h_channel &&
+	    gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
+					"channel"))
+		hw->stuck = true;
+	if ((!hw->shared_tsg || hw->own_ctxshare) && hw->h_ctxshare)
 		gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_ctxshare,
 					    "ctxshare");
 	if (!hw->shared_tsg && hw->h_tsg)
 		gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
 					    hw->h_tsg, "tsg");
-	if (hw->h_fb_notif)
-		gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
-					    hw->h_fb_notif, "fb_notif");
+	gsp_phys_hw_notif_put_locked(bar0, hw);
 	if (hw->h_fb_fault[1])
 		gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
 					    hw->h_fb_fault[1], "fb_fault1");
@@ -66928,15 +67268,17 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 	gsp_phys_status_drain_quiet_locked();
 }
 
-void gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
+/* Returns -EIO if the GPU may still run the channel. */
+int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
 {
 	void __iomem *bar0;
+	bool stuck;
 
 	if (!hw)
-		return;
+		return 0;
 	if (!hw->ready && !hw->h_tsg && !hw->h_channel &&
 	    !hw->c[GSP_PHYS_HW_C_CTLPT].va)
-		return;
+		return 0;
 
 	mutex_lock(&gsp_phys_rm_lock);
 	bar0 = gsp_phys_gpu_bar0();
@@ -66944,13 +67286,16 @@ void gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
 	gsp_phys_hw_lane_destroy_rm_locked(bar0, hw);
 	mutex_unlock(&gsp_phys_rm_lock);
 
+	stuck = hw->stuck;
 	gsp_phys_hw_lane_free_chunks(hw);
 	memset(hw, 0, sizeof(*hw));
+	return stuck ? -EIO : 0;
 }
 
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			   struct gsp_phys_hw_lane *out)
 {
+	bool stuck;
 	struct gsp_phys_rmcall_tsg_params tsg;
 	struct gsp_phys_rmcall_fault_buffers_params fbp;
 	struct gsp_phys_rmcall_ctxshare_params cs;
@@ -66967,7 +67312,8 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	u64 first_va, last_va;
 	bool notif_sys = vgsp_arch_is_blackwell(boot_stage.arch) ||
 			 (gsp_phys_rmcall_gr_notifier_sys_value() != 0);
-	bool shared_tsg = !!(cfg && cfg->shared_h_tsg && cfg->shared_h_ctxshare);
+	bool shared_tsg = !!(cfg && cfg->shared_h_tsg &&
+			     (cfg->shared_h_ctxshare || cfg->join_subctx));
 	int ret;
 
 	if (!cfg || !out || cfg->lane_slot >= GSP_PHYS_HW_LANE_SLOT_MAX ||
@@ -67046,9 +67392,9 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				ret = gsp_phys_hw_pages_alloc(&out->c[i], 1u);
 			}
 		} else if (i == GSP_PHYS_HW_C_MTHDBUF &&
-			   vgsp_arch_is_blackwell(boot_stage.arch)) {
+			   gsp_phys_hw_mthdbuf_size(false) > GSP_PHYS_PAGE_SIZE) {
 			ret = gsp_phys_hw_pages_alloc(&out->c[i],
-				DIV_ROUND_UP(GSP_PHYS_GB10B_FAULT_SIZE,
+				DIV_ROUND_UP(gsp_phys_hw_mthdbuf_size(false),
 					     GSP_PHYS_PAGE_SIZE));
 		} else {
 			ret = gsp_phys_hw_pt_alloc(&out->c[i]);
@@ -67110,7 +67456,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		if (i == GSP_PHYS_HW_C_CTLPT ||
 		    i == GSP_PHYS_HW_C_RING ||
 		    (i == GSP_PHYS_HW_C_MTHDBUF &&
-		     vgsp_arch_is_blackwell(boot_stage.arch)) ||
+		     gsp_phys_hw_mthdbuf_size(false) > GSP_PHYS_PAGE_SIZE) ||
 		    (i == GSP_PHYS_HW_C_NOTIF && !notif_sys))
 			continue;
 		scnprintf(what, sizeof(what), "verbatim slot%u %s",
@@ -67127,6 +67473,24 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	if (shared_tsg) {
 		out->h_tsg = cfg->shared_h_tsg;
 		out->h_ctxshare = cfg->shared_h_ctxshare;
+		if (!out->h_ctxshare) {
+			/* Context 0 is the only one for graphics. */
+			memset(&cs, 0, sizeof(cs));
+			cs.h_va_space = cpu_to_le32(cfg->h_vas);
+			cs.flags = cpu_to_le32(2u); /* SUBCONTEXT_SPECIFIED */
+			cs.subctx_id = cpu_to_le32(cfg->join_subctx);
+			ret = gsp_phys_rmcall_alloc(bar0,
+						    boot_stage.rmcall_client,
+						    out->h_tsg, hb + 0x08u,
+						    GSP_PHYS_RMCALL_CLASS_CTXSHARE,
+						    &cs, sizeof(cs), false, NULL,
+						    "verbatim async FERMI_CONTEXT_SHARE_A",
+						    true, &rpc, &status);
+			if (ret)
+				goto err_rm;
+			out->h_ctxshare = hb + 0x08u;
+			out->own_ctxshare = true;
+		}
 	} else {
 		/* (2) TSG (GR0) bound to cfg->h_vas */
 		memset(&tsg, 0, sizeof(tsg));
@@ -67156,14 +67520,14 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				u64 fb = 0;
 
 				ret = gsp_phys_rmcall_alloc_fb_mem(bar0, fh,
-						GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE, &fb,
+						gsp_phys_tsg_fault_buf_size(), &fb,
 						"verbatim TSG fault buffer");
 				if (ret)
 					goto err_rm;
 				out->h_fb_fault[i] = fh;
 				fbp.memdesc[i].base = cpu_to_le64(fb);
 				fbp.memdesc[i].size =
-					cpu_to_le64(GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE);
+					cpu_to_le64(gsp_phys_tsg_fault_buf_size());
 				fbp.memdesc[i].alignment = cpu_to_le64(1);
 				fbp.memdesc[i].address_space =
 					cpu_to_le32(GSP_PHYS_RMCALL_ADDR_FBMEM);
@@ -67272,12 +67636,10 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		out->notif_pa = (u64)out->c[GSP_PHYS_HW_C_NOTIF].dma;
 		aspace = GSP_PHYS_RMCALL_ADDR_SYSMEM;
 	} else {
-		ret = gsp_phys_rmcall_alloc_fb_mem(bar0, hb + 0x24u,
-				GSP_PHYS_RMCALL_NOTIFIER_SIZE, &out->notif_pa,
-				"verbatim error notifier");
+		ret = gsp_phys_hw_notif_get_locked(bar0, hb + 0x24u, out,
+						   "verbatim error notifier");
 		if (ret)
 			goto err_rm;
-		out->h_fb_notif = hb + 0x24u;
 		aspace = GSP_PHYS_RMCALL_ADDR_FBMEM;
 	}
 
@@ -67303,6 +67665,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		ch_flags = GSP_PHYS_RMCALL_CHANNEL_FLAG_PRIVILEGED;
 		int_flags = GSP_PHYS_RMCALL_CHANNEL_INTERNALFLAGS_USER_LANE;
 	}
+	ch_flags |= cfg->join_ch_flags;
 	memset(&ch, 0, sizeof(ch));
 	ch.h_object_error = cpu_to_le32(notif_sys ?
 					out->h_mem[GSP_PHYS_HW_C_NOTIF] :
@@ -67329,9 +67692,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	ch.h_userd_memory[0] = cpu_to_le32(vgsp_arch_is_blackwell(boot_stage.arch) ? 0u :
 					   out->h_mem[GSP_PHYS_HW_C_USERD]);
 	ch.mthdbuf_mem = gsp_phys_hw_sys_mem_desc(&out->c[GSP_PHYS_HW_C_MTHDBUF],
-						  vgsp_arch_is_blackwell(boot_stage.arch) ?
-							GSP_PHYS_GB10B_FAULT_SIZE :
-							GSP_PHYS_PAGE_SIZE);
+						  gsp_phys_hw_mthdbuf_size(false));
 	ch.error_notifier_mem.base = cpu_to_le64(out->notif_pa);
 	ch.error_notifier_mem.size = cpu_to_le64(GSP_PHYS_RMCALL_NOTIFIER_SIZE);
 	ch.error_notifier_mem.address_space = cpu_to_le32(aspace);
@@ -67418,7 +67779,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 
 				memset(p, 0, sizeof(*p));
 				if (do_r1) {
-					static const struct {
+					const struct {
 						u16 id;
 						u64 va;
 					} e[] = {
@@ -67650,7 +68011,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				      &token, sizeof(token), 28, &token,
 				      sizeof(token), &rpc, &status,
 				      "verbatim GET_WORK_SUBMIT_TOKEN");
-	if (ret && token)
+	if (ret && token && !gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN))
 		ret = 0;
 	if (!ret && !token)
 		ret = -EIO;
@@ -67695,9 +68056,19 @@ err_rm:
 	gsp_phys_hw_lane_destroy_rm_locked(bar0, out);
 	mutex_unlock(&gsp_phys_rm_lock);
 	kvfree(p);
+	if (out->stuck) {
+		/* The channel may still be live: never reuse its pages. */
+		pr_err("vgsp-verbatim: slot %u keeps the pages of a channel that could not be freed\n",
+		       cfg->lane_slot);
+		memset(out, 0, sizeof(*out));
+		return -EUCLEAN;
+	}
 err_chunks:
+	stuck = out->stuck;
 	gsp_phys_hw_lane_free_chunks(out);
 	memset(out, 0, sizeof(*out));
+	/* The caller must not reuse the slot of a channel RM did not free. */
+	out->stuck = stuck;
 	return ret;
 }
 
@@ -67950,6 +68321,26 @@ int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 	return 0;
 }
 
+/*
+ * Take (read and clear) the latched non-stall interrupt of GR0. The host does
+ * not enable CPU interrupts of the card, so nothing else consumes the bit.
+ * The vector is 0 on TU10x and GA10x; other chips return false.
+ */
+bool gsp_phys_hw_take_gr_nonstall(void)
+{
+	void __iomem *leaf, *bar0 = gsp_phys_gpu_bar0();
+
+	if (!bar0 || !gsp_phys_boot_rm_ready() ||
+	    boot_stage.rm_unload_submitted ||
+	    vgsp_arch_is_blackwell(boot_stage.arch))
+		return false;
+	leaf = bar0 + GSP_PHYS_CPU_INTR_LEAF0;
+	if (!(readl(leaf) & GSP_PHYS_INTR_GR0_NONSTALL))
+		return false;
+	writel(GSP_PHYS_INTR_GR0_NONSTALL, leaf);
+	return true;
+}
+
 void gsp_phys_status_drain_tick(void)
 {
 	if (!gsp_phys_boot_rm_ready() || boot_stage.rm_unload_submitted)
@@ -68042,6 +68433,219 @@ void gsp_phys_hw_fe_sem_read(u32 *addr_hi, u32 *addr_lo, u32 *payload,
 }
 
 /*
+ * GA10x GSP-RM can return just the internal ChID. The host doorbell
+ * also needs the physical runlist in bits 22:16 (GA100 FIFO HAL).
+ * Look it up on the physical subdevice, never in the guest FIFO table.
+ * Called with gsp_phys_rm_lock held. The GA104 table fits in one R570 page.
+ */
+static int gsp_phys_runlist_token(void __iomem *bar0, u32 engine, u32 *token)
+{
+	static const struct {
+		u32 nv2080, rm;	/* channel and FIFO-table engine numbers */
+	} eng[GSP_PHYS_LANE_ENGINES] = {
+		{ 9, TU104_RM_ENGINE_CE0 }, { 10, TU104_RM_ENGINE_CE1 },
+		{ 11, TU104_RM_ENGINE_CE2 }, { 12, TU104_RM_ENGINE_CE3 },
+		{ 13, TU104_RM_ENGINE_CE4 },
+		{ GSP_PHYS_ENGINE_NVENC0, TU104_RM_ENGINE_NVENC0 },
+		{ GSP_PHYS_ENGINE_NVDEC0, TU104_RM_ENGINE_NVDEC0 },
+	};
+	struct tu104_fifo_get_device_info_params *table;
+	u32 rpc, status, i, idx, e;
+	u32 runlist, raw = *token;
+	int ret;
+
+	for (idx = 0; idx < ARRAY_SIZE(eng); idx++)
+		if (eng[idx].nv2080 == engine)
+			break;
+	if (idx == ARRAY_SIZE(eng))
+		return -EINVAL;
+	if (!boot_stage.lane_runlist_valid) {
+		table = kzalloc(sizeof(*table), GFP_KERNEL);
+		if (!table)
+			return -ENOMEM;
+		ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+					      TU104_CTRL_FIFO_GET_DEVICE_INFO_TABLE,
+				table, sizeof(*table), 24u + sizeof(*table),
+				table, sizeof(*table), &rpc, &status,
+				"physical FIFO table");
+		if (ret)
+			goto free_table;
+		if (table->baseIndex || table->bMore ||
+		    table->numEntries > ARRAY_SIZE(table->entries)) {
+			ret = -EPROTO;
+			goto free_table;
+		}
+		memset(boot_stage.lane_runlist, 0xff,
+		       sizeof(boot_stage.lane_runlist));
+		for (i = 0; i < table->numEntries; i++) {
+			const u32 *data = table->entries[i].engineData;
+
+			for (e = 0; e < ARRAY_SIZE(eng); e++)
+				if (eng[e].rm == data[EI_RM_ENGINE_TYPE])
+					break;
+			if (e == ARRAY_SIZE(eng))
+				continue;
+			runlist = data[EI_RUNLIST];
+			if (runlist > 0x7f || boot_stage.lane_runlist[e] != 0xff) {
+				ret = -EPROTO;
+				goto free_table;
+			}
+			boot_stage.lane_runlist[e] = runlist;
+			pr_info("vgsp: lane engine %u physical runlist=%u\n",
+				eng[e].nv2080, runlist);
+		}
+		boot_stage.lane_runlist_valid = true;
+free_table:
+		kfree(table);
+		if (ret)
+			return ret;
+	}
+
+	runlist = boot_stage.lane_runlist[idx];
+	if (runlist > 0x7f || (raw & ~0x007f0fffu) ||
+	    ((raw >> 16) && (raw >> 16) != runlist)) {
+		pr_err("vgsp: lane engine %u invalid token 0x%x for runlist %u\n",
+		       engine, raw, runlist);
+		return -EINVAL;
+	}
+	*token = raw | (runlist << 16);
+	pr_info("vgsp: lane engine %u GSP token=0x%x doorbell=0x%x\n",
+		engine, raw, *token);
+	return 0;
+}
+
+/* The falcon context follows the semaphore page in the lane's 2 MiB slice. */
+#define GSP_PHYS_HW_FLCN_CTX_OFF	0x20000ULL
+#define GSP_PHYS_HW_FLCN_CTX_MAX	\
+	((u32)(GSP_PHYS_HW_VA_CE_SLOT_STRIDE - GSP_PHYS_HW_FLCN_CTX_OFF))
+
+/*
+ * The video engines run on falcons that save their state in a per-channel
+ * context buffer. GSP-RM reports the size, and leaves the allocation to its
+ * client.
+ */
+static const struct gsp_phys_hw_video {
+	u32 engine, desc, class_id;
+	const char *name;
+} gsp_phys_hw_videos[] = {
+	{ GSP_PHYS_ENGINE_NVENC0, TU104_ENG_NVENC0, GSP_PHYS_CLASS_NVENC_AMP,
+	  "NVENC0" },
+	{ GSP_PHYS_ENGINE_NVDEC0, TU104_ENG_NVDEC0, GSP_PHYS_CLASS_NVDEC_AMP,
+	  "NVDEC0" },
+};
+
+static_assert(ARRAY_SIZE(gsp_phys_hw_videos) == GSP_PHYS_VIDEO_ENGINES);
+
+static const struct gsp_phys_hw_video *gsp_phys_hw_video_find(u32 engine)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(gsp_phys_hw_videos); i++)
+		if (gsp_phys_hw_videos[i].engine == engine)
+			return &gsp_phys_hw_videos[i];
+	return NULL;
+}
+
+static int gsp_phys_hw_video_ctx_size(const struct gsp_phys_hw_video *v,
+				      u32 *size)
+{
+	u32 *known = &boot_stage.video_ctx_size[v - gsp_phys_hw_videos];
+	u32 found = READ_ONCE(*known);
+	struct tu104_get_constructed_falcon_info_params *info;
+	void __iomem *bar0;
+	u32 rpc = 0, status = 0, i, n;
+	int ret = 0;
+
+	if (found) {
+		*size = found;
+		return 0;
+	}
+	info = kzalloc(sizeof(*info), GFP_KERNEL);
+	if (!info)
+		return -ENOMEM;
+	mutex_lock(&gsp_phys_rm_lock);
+	bar0 = gsp_phys_gpu_bar0();
+	if (!bar0 || !gsp_phys_hw_verbatim_ready()) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				      TU104_CTRL_GPU_GET_CONSTRUCTED_FALCON_INFO,
+				      info, sizeof(*info), 24 + sizeof(*info),
+				      info, sizeof(*info), &rpc, &status,
+				      "GET_CONSTRUCTED_FALCON_INFO");
+	if (ret)
+		goto out;
+	n = min_t(u32, info->numConstructedFalcons,
+		  TU104_MAX_CONSTRUCTED_FALCONS);
+	for (i = 0; i < n; i++) {
+		const struct tu104_constructed_falcon_info *f =
+			&info->constructedFalconsTable[i];
+
+		if (f->engDesc != v->desc)
+			continue;
+		pr_info("vgsp-verbatim: %s falcon context size=0x%x attr=0x%x aspaces=0x%x base=0x%x\n",
+			v->name, f->ctxBufferSize, f->ctxAttr, f->addrSpaceList,
+			f->registerBase);
+		if (f->ctxBufferSize &&
+		    f->ctxBufferSize <= GSP_PHYS_HW_FLCN_CTX_MAX)
+			found = f->ctxBufferSize;
+		break;
+	}
+	if (!found) {
+		pr_err("vgsp-verbatim: no usable %s context size in %u falcon entries\n",
+		       v->name, n);
+		ret = -ENODEV;
+	}
+	WRITE_ONCE(*known, found);
+	*size = found;
+out:
+	mutex_unlock(&gsp_phys_rm_lock);
+	kfree(info);
+	return ret;
+}
+
+/* Give GSP-RM the context address, as stock _kflcnPromoteContext() does. */
+static int gsp_phys_hw_video_promote_locked(void __iomem *bar0,
+					    struct gsp_phys_hw_lane *hw,
+					    u32 size)
+{
+	struct gsp_phys_rmcall_promote_params *p;
+	u32 rpc = 0, status = 0;
+	int ret;
+
+	p = kzalloc(sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	p->engine_type = cpu_to_le32(hw->engine_type);
+	p->h_client = cpu_to_le32(boot_stage.rmcall_client);
+	p->h_chan_client = cpu_to_le32(boot_stage.rmcall_client);
+	p->h_object = cpu_to_le32(hw->h_channel);
+	p->virt_address = cpu_to_le64(hw->va_flcn_ctx);
+	p->size = cpu_to_le64(size);
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				      GSP_PHYS_RMCALL_CTRL_GPU_PROMOTE_CTX,
+				      p, sizeof(*p), 24, NULL, 0, &rpc,
+				      &status, "verbatim video PROMOTE_CTX");
+	kfree(p);
+	return ret;
+}
+
+/* Copy and video lanes that one address space can hold. */
+u32 gsp_phys_hw_ce_va_slots(void)
+{
+	return gsp_phys_has_cap(VGSP_CAP_LANE_VA_EXT) ? GSP_PHYS_HW_CE_VA_SLOT_MAX :
+					    GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX;
+}
+
+/* End of the VA range at 1008 GiB that is reserved for host lanes. */
+u64 gsp_phys_hw_va_ext_end(void)
+{
+	return gsp_phys_has_cap(VGSP_CAP_LANE_VA_EXT) ? GSP_PHYS_HW_VA_CE_EXT_END :
+					    GSP_PHYS_HW_VA_GR_EXT_END;
+}
+
+/*
  * M1b USER-privilege async-CE host lane builder: reuses an existing host
  * FERMI_VASPACE_A handle (sharing the 128 TiB mirrored VAS 1:1 with GR0) and
  * allocates only the minimal CE control window (1 ctlpt PDE_2 for ring/tail/sem)
@@ -68053,6 +68657,7 @@ void gsp_phys_hw_fe_sem_read(u32 *addr_hi, u32 *addr_lo, u32 *payload,
 int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			      struct gsp_phys_hw_lane *out)
 {
+	bool stuck;
 	struct gsp_phys_rmcall_tsg_params tsg;
 	struct gsp_phys_rmcall_channel_params ch;
 	struct gsp_phys_hw_ce_alloc_params ce_p;
@@ -68066,13 +68671,22 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	u32 entries, ch_flags, int_flags;
 	bool notif_sys = vgsp_arch_is_blackwell(boot_stage.arch) ||
 			 (gsp_phys_rmcall_gr_notifier_sys_value() != 0);
+	u32 flcn_size = 0;
+	const struct gsp_phys_hw_video *video;
 	int ret;
 
 	if (!cfg || !out || cfg->lane_slot >= GSP_PHYS_HW_CE_SLOT_MAX ||
-	    cfg->va_slot >= GSP_PHYS_HW_CE_VA_SLOT_MAX ||
-	    !cfg->h_vas || cfg->ce_engine_type < GSP_PHYS_RMCALL_ENGINE_COPY0 ||
-	    cfg->ce_engine_type > (vgsp_arch_is_blackwell(boot_stage.arch) ? 18u : 13u))
+	    cfg->va_slot >= gsp_phys_hw_ce_va_slots() || !cfg->h_vas)
 		return -EINVAL;
+	video = gsp_phys_hw_video_find(cfg->ce_engine_type);
+	if (video) {
+		if (!gsp_phys_has_cap(VGSP_CAP_HW_VIDEO) || !cfg->user_auth ||
+		    cfg->child_mask != gsp_phys_hw_video_child(video->engine))
+			return -EINVAL;
+	} else if (cfg->ce_engine_type < GSP_PHYS_RMCALL_ENGINE_COPY0 ||
+		   cfg->ce_engine_type > (vgsp_arch_is_blackwell(boot_stage.arch) ? 18u : 13u)) {
+		return -EINVAL;
+	}
 	if (!gsp_phys_hw_verbatim_ready())
 		return -EAGAIN;
 
@@ -68087,8 +68701,13 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	out->gp_fifo_entries = entries;
 	out->ring_pages = DIV_ROUND_UP(entries * 8u, GSP_PHYS_PAGE_SIZE);
 
-	out->va_base = GSP_PHYS_HW_VA_CE_BASE +
-		       (u64)cfg->va_slot * GSP_PHYS_HW_VA_CE_SLOT_STRIDE;
+	if (cfg->va_slot < GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX)
+		out->va_base = GSP_PHYS_HW_VA_CE_BASE +
+			       (u64)cfg->va_slot * GSP_PHYS_HW_VA_CE_SLOT_STRIDE;
+	else
+		out->va_base = GSP_PHYS_HW_VA_CE_EXT_BASE +
+			       (u64)(cfg->va_slot - GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX) *
+			       GSP_PHYS_HW_VA_CE_SLOT_STRIDE;
 	out->va_ring = out->va_base + 0x0ULL;
 	out->va_pb_tail = out->va_base + 0x8000ULL;
 	out->va_sem = out->va_base + 0x10000ULL;
@@ -68106,11 +68725,29 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				out->gp_fifo_entries = 512u;
 				ret = gsp_phys_hw_pages_alloc(&out->c[i], 1u);
 			}
+		} else if (i == GSP_PHYS_HW_C_MTHDBUF &&
+			   gsp_phys_hw_mthdbuf_size(true) > GSP_PHYS_PAGE_SIZE) {
+			u32 pages = DIV_ROUND_UP(gsp_phys_hw_mthdbuf_size(true),
+						 GSP_PHYS_PAGE_SIZE);
+
+			ret = gsp_phys_hw_pages_alloc(&out->c[i], pages);
 		} else {
 			ret = gsp_phys_hw_pt_alloc(&out->c[i]);
 		}
 		if (ret)
 			goto err_chunks;
+	}
+	if (video) {
+		ret = gsp_phys_hw_video_ctx_size(video, &flcn_size);
+		if (ret)
+			goto err_chunks;
+		ret = gsp_phys_hw_pages_alloc(&out->flcn_ctx,
+					      DIV_ROUND_UP(flcn_size, GSP_PHYS_PAGE_SIZE));
+		if (ret)
+			goto err_chunks;
+		out->flcn_ctx_pages = DIV_ROUND_UP(flcn_size,
+						   GSP_PHYS_PAGE_SIZE);
+		out->va_flcn_ctx = out->va_base + GSP_PHYS_HW_FLCN_CTX_OFF;
 	}
 
 	hb = GSP_PHYS_HW_HANDLE_CE_BASE +
@@ -68134,6 +68771,8 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 
 		if (i == GSP_PHYS_HW_C_CTLPT ||
 		    i == GSP_PHYS_HW_C_RING ||
+		    (i == GSP_PHYS_HW_C_MTHDBUF &&
+		     gsp_phys_hw_mthdbuf_size(true) > GSP_PHYS_PAGE_SIZE) ||
 		    (i == GSP_PHYS_HW_C_NOTIF && !notif_sys))
 			continue;
 		scnprintf(what, sizeof(what), "verbatim CE slot%u %s",
@@ -68173,12 +68812,10 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		out->notif_pa = (u64)out->c[GSP_PHYS_HW_C_NOTIF].dma;
 		aspace = GSP_PHYS_RMCALL_ADDR_SYSMEM;
 	} else {
-		ret = gsp_phys_rmcall_alloc_fb_mem(bar0, hb + 0x24u,
-				GSP_PHYS_RMCALL_NOTIFIER_SIZE, &out->notif_pa,
-				"verbatim CE error notifier");
+		ret = gsp_phys_hw_notif_get_locked(bar0, hb + 0x24u, out,
+						   "verbatim CE error notifier");
 		if (ret)
 			goto err_rm;
-		out->h_fb_notif = hb + 0x24u;
 		aspace = GSP_PHYS_RMCALL_ADDR_FBMEM;
 	}
 
@@ -68226,7 +68863,7 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	ch.h_userd_memory[0] = cpu_to_le32(vgsp_arch_is_blackwell(boot_stage.arch) ? 0u :
 					   out->h_mem[GSP_PHYS_HW_C_USERD]);
 	ch.mthdbuf_mem = gsp_phys_hw_sys_mem_desc(&out->c[GSP_PHYS_HW_C_MTHDBUF],
-						  GSP_PHYS_PAGE_SIZE);
+						  gsp_phys_hw_mthdbuf_size(true));
 	ch.error_notifier_mem.base = cpu_to_le64(out->notif_pa);
 	ch.error_notifier_mem.size = cpu_to_le64(GSP_PHYS_RMCALL_NOTIFIER_SIZE);
 	ch.error_notifier_mem.address_space = cpu_to_le32(aspace);
@@ -68246,19 +68883,39 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		goto err_rm;
 	out->h_channel = hb + 0x0cu;
 
-	/* (6) Child CE class (0xc5b5 / 0xc7b5 / 0xcab5) matching guest engineType. */
-	ce_p.version = cpu_to_le32(1u);
-	ce_p.engine_type = cpu_to_le32(cfg->ce_engine_type);
+	/* (6) The guest never supplies a host handle or a raw allocation. */
 	rpc = 0;
 	status = 0;
-	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
-				    out->h_channel, hb + 0x1cu,
-				    gsp_phys_rmcall_class_ce(), &ce_p,
-				    sizeof(ce_p), false, NULL,
-				    vgsp_arch_is_blackwell(boot_stage.arch) ?
-					"verbatim CE BLACKWELL_DMA_COPY_B" :
-					"verbatim CE DMA_COPY",
-				    true, &rpc, &status);
+	if (video) {
+		/*
+		 * NV_MSENC_ALLOCATION_PARAMETERS and NV_BSP_ALLOCATION_PARAMETERS
+		 * have the same layout: size, exclusive flag, engine instance.
+		 */
+		__le32 vp[3] = { cpu_to_le32(sizeof(vp)), 0, 0 };
+
+		ret = gsp_phys_hw_video_promote_locked(bar0, out, flcn_size);
+		if (ret)
+			goto err_rm;
+		rpc = 0;
+		status = 0;
+		ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
+					    out->h_channel, hb + 0x1cu,
+					    video->class_id, vp,
+					    sizeof(vp), false, NULL,
+					    "verbatim video engine object", true,
+					    &rpc, &status);
+	} else {
+		ce_p.version = cpu_to_le32(1u);
+		ce_p.engine_type = cpu_to_le32(cfg->ce_engine_type);
+		ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
+					    out->h_channel, hb + 0x1cu,
+					    gsp_phys_rmcall_class_ce(), &ce_p,
+					    sizeof(ce_p), false, NULL,
+					    vgsp_arch_is_blackwell(boot_stage.arch) ?
+						"verbatim CE BLACKWELL_DMA_COPY_B" :
+						"verbatim CE DMA_COPY",
+					    true, &rpc, &status);
+	}
 	if (ret)
 		goto err_rm;
 	out->h_obj_ce = hb + 0x1cu;
@@ -68399,8 +69056,10 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				      &token, sizeof(token), 28, &token,
 				      sizeof(token), &rpc, &status,
 				      "verbatim CE GET_WORK_SUBMIT_TOKEN");
-	if (ret && token)
+	if (ret && token && !gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN))
 		ret = 0;
+	if (!ret && gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN))
+		ret = gsp_phys_runlist_token(bar0, cfg->ce_engine_type, &token);
 	if (!ret && !token)
 		ret = -EIO;
 	if (ret)
@@ -68442,14 +69101,17 @@ err_rm:
 	gsp_phys_hw_lane_destroy_rm_locked(bar0, out);
 	mutex_unlock(&gsp_phys_rm_lock);
 err_chunks:
+	stuck = out->stuck;
 	gsp_phys_hw_lane_free_chunks(out);
 	memset(out, 0, sizeof(*out));
+	/* The caller must not reuse the slot of a channel RM did not free. */
+	out->stuck = stuck;
 	return ret;
 }
 
-void gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw)
+int gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw)
 {
-	gsp_phys_hw_lane_destroy(hw);
+	return gsp_phys_hw_lane_destroy(hw);
 }
 
 /*
@@ -68482,6 +69144,7 @@ struct gsp_phys_gddr6_slice {
 	u64 off;		/* offset from gddr6_pool.pma_base (2 MiB aligned) */
 	u64 bytes;		/* slice length (2 MiB aligned) */
 	bool used;
+	bool quarantined;	/* not wiped: kept from every guest */
 };
 
 static DEFINE_MUTEX(gsp_phys_gddr6_lock);
@@ -68490,6 +69153,7 @@ static struct {
 	bool ready;
 	bool failed;		/* one-shot fail-closed latch (never retry) */
 	bool mig_ready;
+	bool mig_broken;	/* a copy did not finish: no further use */
 	bool bounce_zeroed;
 	u64 pma_base;		/* physical host GDDR6 PMA arena base */
 	u64 total_bytes;	/* total PMA arena bytes available to all vGPUs */
@@ -68521,16 +69185,32 @@ bool gsp_phys_gddr6_enabled(void)
 	       gsp_phys_hw_verbatim_ready();
 }
 
-u64 gsp_phys_gddr6_min_off(void)
+/*
+ * Small programs get their memory from the first 32 MiB, so their buffers and
+ * render targets stay behind PCIe while that range is excluded. On the RTX
+ * A4000 the page tables, USERD and BAR1 pages in it are pinned one by one.
+ */
+u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 {
 	u64 v = READ_ONCE(gsp_phys_gddr6_min_off_param);
 
+	if (!v)
+		/* Host display clients keep the wider range. */
+		v = vgsp_perf_defaults(vgpu) &&
+		    !vgsp_is_host_client(vgpu) ?
+		    GSP_PHYS_GDDR6_MIN_OFF_TUNED : GSP_PHYS_GDDR6_MIN_OFF;
 	/* Keep at least low 2 MiB aligned to 64 KiB boundary. */
 	return ALIGN(max_t(u64, v, 0x200000ULL), 0x10000ULL);
 }
 
 static void gsp_phys_gddr6_state_show(struct seq_file *m)
 {
+	u64 quarantined = 0;
+	int i;
+
+	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++)
+		if (READ_ONCE(gddr6_pool.slices[i].quarantined))
+			quarantined += READ_ONCE(gddr6_pool.slices[i].bytes);
 	seq_printf(m,
 		   "gddr6_vram: param=%u ready=%u failed=%u mig=%u pma_base=0x%llx total_mb=%llu min_off=0x%llx to_fb=%llu/%lluB from_fb=%llu/%lluB zero=%llu/%lluB tlb_inval=%llu\n",
 		   READ_ONCE(gsp_phys_gddr6_vram_param) ? 1u : 0u,
@@ -68539,7 +69219,7 @@ static void gsp_phys_gddr6_state_show(struct seq_file *m)
 		   READ_ONCE(gddr6_pool.mig_ready) ? 1u : 0u,
 		   READ_ONCE(gddr6_pool.pma_base),
 		   READ_ONCE(gddr6_pool.total_bytes) >> 20,
-		   gsp_phys_gddr6_min_off(),
+		   gsp_phys_gddr6_min_off(NULL),
 		   READ_ONCE(gddr6_pool.stat_to_fb_ops),
 		   READ_ONCE(gddr6_pool.stat_to_fb_bytes),
 		   READ_ONCE(gddr6_pool.stat_from_fb_ops),
@@ -68547,6 +69227,9 @@ static void gsp_phys_gddr6_state_show(struct seq_file *m)
 		   READ_ONCE(gddr6_pool.stat_zero_ops),
 		   READ_ONCE(gddr6_pool.stat_zero_bytes),
 		   READ_ONCE(gddr6_pool.stat_tlb_invals));
+	seq_printf(m, "gddr6_vram: mig_broken=%u quarantined_mb=%llu\n",
+		   READ_ONCE(gddr6_pool.mig_broken) ? 1u : 0u,
+		   quarantined >> 20);
 }
 
 int gsp_phys_gddr6_fb_pa(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
@@ -68576,6 +69259,9 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 
 	if (gddr6_pool.mig_ready)
 		return 0;
+	/* An earlier migration channel was never freed. */
+	if (gddr6_pool.mig_ce.stuck)
+		return -EIO;
 
 	ret = gsp_phys_hw_vas_create(GSP_PHYS_GDDR6_MIG_VAS_SLOT,
 				     &gddr6_pool.mig_vas);
@@ -68646,9 +69332,14 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 	cfg.user_auth = true;
 
 	ret = gsp_phys_hw_ce_lane_build(&cfg, &gddr6_pool.mig_ce);
-	if (ret) {
+	if (ret && !gddr6_pool.mig_ce.stuck) {
 		cfg.ce_engine_type = GSP_PHYS_RMCALL_ENGINE_COPY0;
 		ret = gsp_phys_hw_ce_lane_build(&cfg, &gddr6_pool.mig_ce);
+	}
+	if (ret && gddr6_pool.mig_ce.stuck) {
+		/* RM may still run the channel: keep what it can reach. */
+		pr_err("vgsp-gddr6: migration channel was not freed, its VAS and buffers are kept\n");
+		return ret;
 	}
 	if (ret)
 		goto err_fbpt;
@@ -68688,7 +69379,7 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 	u32 i;
 	int ret = 0;
 
-	if (gddr6_pool.failed)
+	if (gddr6_pool.failed || gddr6_pool.mig_broken)
 		return -EIO;
 	if (gddr6_pool.ready)
 		return 0;
@@ -68731,7 +69422,7 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 	if (!pat || !rb) {
 		ret = -ENOMEM;
 	} else {
-		u64 test_off = gsp_phys_gddr6_min_off();
+		u64 test_off = gsp_phys_gddr6_min_off(NULL);
 
 		for (i = 0; i < GSP_PHYS_PAGE_SIZE / 4u; i++)
 			pat[i] = 0x5a3c9600u ^ (i * 0x01010101u);
@@ -68749,7 +69440,7 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 			ret = -EIO;
 		}
 		if (!ret)
-			(void)gsp_phys_gddr6_xfer_locked(test_off, NULL,
+			ret = gsp_phys_gddr6_xfer_locked(test_off, NULL,
 							 GSP_PHYS_PAGE_SIZE,
 							 true, true);
 	}
@@ -68872,20 +69563,31 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 			continue;
 		off = gddr6_pool.slices[i].off;
 		bytes = gddr6_pool.slices[i].bytes;
-		if (gddr6_pool.ready && gddr6_pool.mig_ready) {
-			u64 min_off = gsp_phys_gddr6_min_off();
-			u64 zoff = (min_off < bytes) ? min_off : 0;
+		/*
+		 * Wipe the whole slice: the floor below which guest memory
+		 * stays in host DRAM can change while the slice is in use.
+		 */
+		while (done < bytes) {
+			u32 chunk = (u32)min_t(u64, bytes - done, 16ULL << 20);
 
-			while (zoff + done < bytes) {
-				u32 chunk = (u32)min_t(u64,
-						       bytes - (zoff + done),
-						       16ULL << 20);
-				if (gsp_phys_gddr6_xfer_locked(off + zoff + done,
-							       NULL, chunk,
-							       true, true))
-					break;
-				done += chunk;
-			}
+			if (gsp_phys_gddr6_xfer_locked(off + done, NULL, chunk,
+						       true, true))
+				break;
+			done += chunk;
+		}
+		if (done < bytes) {
+			/*
+			 * The scrub was skipped or failed: keep the range
+			 * allocated for no guest, so that no later tenant
+			 * gets the old data.
+			 */
+			gddr6_pool.slices[i].owner = NULL;
+			gddr6_pool.slices[i].quarantined = true;
+			pr_warn("vgsp-gddr6: scrub of slice[%d] [0x%llx..0x%llx) incomplete (%llu MiB done), slice quarantined for vgpu=%p\n",
+				i, gddr6_pool.pma_base + off,
+				gddr6_pool.pma_base + off + bytes, done >> 20,
+				owner);
+			break;
 		}
 		pr_info("vgsp-gddr6: scrubbed %llu MiB and freed slice[%d] [0x%llx..0x%llx) for vgpu=%p\n",
 			done >> 20, i, gddr6_pool.pma_base + off,
@@ -68901,7 +69603,8 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 {
 	u32 done = 0;
 
-	if (!gddr6_pool.ready || !gddr6_pool.mig_ready || !bytes)
+	if (!gddr6_pool.ready || !gddr6_pool.mig_ready ||
+	    gddr6_pool.mig_broken || !bytes)
 		return -EINVAL;
 	if (guest_fb_off + bytes < guest_fb_off ||
 	    guest_fb_off + bytes > gddr6_pool.total_bytes)
@@ -68935,8 +69638,11 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 			dma_wmb();
 			ret = gsp_phys_hw_tlb_invalidate(
 				gddr6_pool.mig_vas.h_vas);
-			if (ret)
+			if (ret) {
+				/* The table changed, the TLB maybe not. */
+				gddr6_pool.mig_fb_win_base = ~0ULL;
 				return ret;
+			}
 			gddr6_pool.mig_fb_win_base = win_base;
 			gddr6_pool.stat_tlb_invals++;
 		}
@@ -68976,8 +69682,10 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 		ret = gsp_phys_hw_ring_submit(&gddr6_pool.mig_ce, &ent, 1u,
 					      &gddr6_pool.mig_host_put,
 					      seq, true);
-		if (ret)
+		if (ret) {
+			gddr6_pool.mig_broken = true;
 			return ret;
+		}
 
 		/* Spin briefly (typical ~30-60 us) then yield if longer. */
 		deadline = ktime_add_ms(ktime_get(), 2000);
@@ -68986,8 +69694,13 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 			if (got == seq)
 				break;
 			if (ktime_after(ktime_get(), deadline)) {
-				pr_err("vgsp-gddr6: mig CE timeout off=0x%llx len=%u to_fb=%u seq=%u got=%u\n",
+				pr_err("vgsp-gddr6: mig CE timeout off=0x%llx len=%u to_fb=%u seq=%u got=%u, migration channel stopped\n",
 				       cur, slice, to_fb, seq, got);
+				/*
+				 * The copy may still run on the bounce buffer
+				 * and the window: use neither again.
+				 */
+				gddr6_pool.mig_broken = true;
 				return -ETIMEDOUT;
 			}
 			cpu_relax();
@@ -69062,13 +69775,33 @@ int gsp_phys_gddr6_zero_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 
 void gsp_phys_gddr6_pool_teardown(void)
 {
+	int i;
+
 	mutex_lock(&gsp_phys_gddr6_lock);
 	WRITE_ONCE(gddr6_pool.ready, false);
 	WRITE_ONCE(gddr6_pool.failed, false);
-	memset(gddr6_pool.slices, 0, sizeof(gddr6_pool.slices));
+	/*
+	 * A range that was never wiped, including one a guest still holds,
+	 * stays out of the next pool too.
+	 */
+	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
+		if (gddr6_pool.slices[i].used) {
+			gddr6_pool.slices[i].owner = NULL;
+			gddr6_pool.slices[i].quarantined = true;
+		}
+	}
 
-	if (gddr6_pool.mig_ready) {
-		gsp_phys_hw_ce_lane_destroy(&gddr6_pool.mig_ce);
+	if (gddr6_pool.mig_ready &&
+	    (gsp_phys_hw_ce_lane_destroy(&gddr6_pool.mig_ce) ||
+	     gddr6_pool.mig_broken)) {
+		/*
+		 * RM may still run the channel, or a copy never finished:
+		 * keep what it can reach.
+		 */
+		pr_err("vgsp-gddr6: migration channel not freed or not idle, its VAS and buffers are kept\n");
+		gddr6_pool.mig_ready = false;
+		gddr6_pool.mig_ce.stuck = true;
+	} else if (gddr6_pool.mig_ready) {
 		gsp_phys_hw_vas_destroy(&gddr6_pool.mig_vas);
 		gsp_phys_hw_pt_free(&gddr6_pool.mig_fb_pt);
 		gsp_phys_hw_pt_free(&gddr6_pool.mig_sys_pt);

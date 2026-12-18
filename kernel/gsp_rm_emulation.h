@@ -173,6 +173,28 @@ struct gsp_rm_emu {
 
 	bool		parsed;		/* queue chain parsed + status queue linked */
 	bool		active;
+	bool		stopped;	/* guest shut the GSP down; its queues are gone */
+
+	/*
+	 * GA10x: page directory of each client device's default VA space. The
+	 * guest RM publishes it once, through a temporary VA-space handle it
+	 * frees right away; channels then name it only as hVASpace == 0.
+	 */
+	struct gsp_rm_dev_vas {
+		u32	h_client;
+		u32	h_device;
+		u32	h_temp;
+		u32	entries;
+		u64	pdb;		/* 0 = not published yet */
+		bool	vidmem;
+	} dev_vas[64];
+	/* Kernel CeUtils clients and the VAS handle each registered (0xb/0xc). */
+	struct gsp_rm_kern_vas {
+		u32	h_client;
+		u32	h_vas;
+		u32	seq;		/* newest registration wins a lookup */
+	} kern_vas[32];
+	u32	kern_vas_seq;
 
 	unsigned long	last_parse_retry;	/* jiffies of last on_booter_done retry */
 
@@ -354,6 +376,7 @@ int  gsp_rm_scan_guest_ram_pt(struct nv_vgpu_device *vgpu, u64 pa,
 int  gsp_rm_scan_guest_ram_masked(struct nv_vgpu_device *vgpu, u64 value,
 				  u64 mask, u64 start, u64 end, u32 max_hits);
 void gsp_rm_emu_reset(struct gsp_emu_context *ctx);
+void gsp_rm_emu_stop(struct gsp_emu_context *ctx);
 void gsp_rm_emu_on_booter_done(struct gsp_emu_context *ctx);
 void gsp_rm_emu_on_gb10b_cot_done(struct gsp_emu_context *ctx,
 				  u64 libos_args_gpa);

@@ -244,6 +244,15 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			gsp_emu_shadow_write32(ctx,
 				GSP_EMU_REG_CPU_INTR_TOP_BASE + top_idx * 4u,
 				top_val | (1U << top_bit));
+			if (ctx->vgpu && ctx->vgpu->bar_emul_ctx) {
+				struct nv_vgpu_bar_emul_ctx *bctx =
+					ctx->vgpu->bar_emul_ctx;
+				unsigned long flags;
+
+				spin_lock_irqsave(&bctx->shadow_lock, flags);
+				nv_vgpu_intr_view_sync_locked(bctx);
+				spin_unlock_irqrestore(&bctx->shadow_lock, flags);
+			}
 
 			nv_vgpu_info(ctx->vgpu, "GSP-BOOT: SW interrupt vector %u -> LEAF[%u]|=0x%x TOP[%u]|=0x%x, MSI-X",
 				     sw_vector, leaf_idx, 1U << leaf_bit, top_idx,
@@ -303,6 +312,39 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			if (bctx)
 				spin_unlock_irqrestore(&bctx->shadow_lock,
 						       flags);
+		}
+	}
+
+	/*
+	 * GA10x falcon DMA auto-complete: the stock guest RM loads the
+	 * FWSEC/Booter images with falcon DMA (s_dmaTransfer_GA102), writing
+	 * DMATRFCMD (GSP 0x110118, SEC2 0x840118) per 256-byte block and
+	 * then polling IDLE (bit 1). The falcon is emulated, so report every
+	 * transfer as done (IDLE, queue not FULL); otherwise the poll times
+	 * out and RmInitAdapter fails with 0x62:0x65.
+	 */
+	if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
+		static const u32 dmatrfcmd_regs[] = { 0x110118, 0x840118 };
+		static const u32 bcr_ctrl_regs[] = { 0x111668, 0x841668 };
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(dmatrfcmd_regs); i++)
+			if ((gsp_emu_shadow_read32(ctx, dmatrfcmd_regs[i]) &
+			     0x3u) != 0x2u)
+				gsp_emu_shadow_write32(ctx, dmatrfcmd_regs[i],
+						       0x00000002);
+		/*
+		 * RISCV_BCR_CTRL (GSP 0x111668, SEC2 0x841668): a core
+		 * select write (kflcnSwitchToFalcon_GA102 at driver unload)
+		 * waits for VALID (bit 0); keep it set so the switch
+		 * completes instead of timing out the teardown.
+		 */
+		for (i = 0; i < ARRAY_SIZE(bcr_ctrl_regs); i++) {
+			u32 v = gsp_emu_shadow_read32(ctx, bcr_ctrl_regs[i]);
+
+			if (!(v & 0x1u))
+				gsp_emu_shadow_write32(ctx, bcr_ctrl_regs[i],
+						       v | 0x1u);
 		}
 	}
 
@@ -397,8 +439,12 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 				vgsp_host_sync_bar2_to_fb(ctx->vgpu);
 				vgsp_host_sync_disp_inst_mem(ctx->vgpu);
 			}
+			/* Before the guest sees that the flush is complete. */
+			if (vgsp_perf_defaults(ctx->vgpu))
+				gsp_phys_verbatim_note_pte_flushed();
 			gsp_emu_shadow_write32(ctx, uflush_regs[i], 0);
-			gsp_phys_verbatim_note_pte_dirty();
+			if (!vgsp_perf_defaults(ctx->vgpu))
+				gsp_phys_verbatim_note_pte_dirty();
 			pr_info_ratelimited("vgsp-boot: UFLUSH[0x%x] 0x%x auto-cleared\n",
 					    uflush_regs[i], val);
 		}
@@ -621,6 +667,31 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		}
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_WPR2_ADDR_LO,
 				       ctx->wpr2_addr_lo);
+		/*
+		 * FWSEC leaves its status in MAILBOX0, 0 = success. The
+		 * Windows driver presets 0xfe and checks it; the Linux driver
+		 * leaves 0 there and ignores it.
+		 */
+		if (vgsp_has_cap(ctx->vgpu, VGSP_CAP_WINDOWS) &&
+		    gsp_emu_shadow_read32(ctx, GSP_EMU_REG_GSP_MAILBOX0)) {
+			nv_vgpu_info(ctx->vgpu, "GSP-BOOT: FWSEC status 0x%x in MAILBOX0 -> 0",
+				     gsp_emu_shadow_read32(ctx, GSP_EMU_REG_GSP_MAILBOX0));
+			gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_MAILBOX0, 0);
+		}
+		/*
+		 * The Windows driver waits after FWSEC until VBIOS scratch 5
+		 * holds what a real FWSEC leaves there (0x8000 on the card of
+		 * the test). Take the word of the physical card.
+		 */
+		if (vgsp_has_cap(ctx->vgpu, VGSP_CAP_WINDOWS) &&
+		    ctx->vgpu->bars[0].vaddr) {
+			u32 v = readl((u8 __iomem *)ctx->vgpu->bars[0].vaddr +
+				      GSP_EMU_REG_VBIOS_SCRATCH_05);
+
+			if (v != 0xffffffffu)
+				gsp_emu_shadow_write32(ctx,
+						       GSP_EMU_REG_VBIOS_SCRATCH_05, v);
+		}
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_CPUCTL,
 				       GSP_EMU_CPUCTL_HALTED);
 		ctx->boot_stage = GSP_BOOT_STAGE_FWSEC_DONE;
@@ -678,11 +749,24 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_CPUCTL,
 				       GSP_EMU_CPUCTL_HALTED);
 	if (sec2_cpuctl & GSP_EMU_CPUCTL_STARTCPU) {
+		bool unload = ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102 &&
+			      ctx->boot_stage == GSP_BOOT_STAGE_BOOTER_DONE;
+
 		if (ctx->boot_stage >= GSP_BOOT_STAGE_FWSEC_DONE)
 			gsp_emu_clear_boot_state(ctx, "Booter unload/reload kick");
+		/*
+		 * GA10x: the guest frees its queues and channel buffers once
+		 * it sees HALTED, so stop using them before that. The slow part
+		 * of the reset (framebuffer scrub) runs after the guest is
+		 * released; the guest allows the kick only a few seconds.
+		 */
+		if (unload)
+			gsp_rm_emu_stop(ctx);
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_SEC2_MAILBOX0, 0);
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_SEC2_CPUCTL,
 				       GSP_EMU_CPUCTL_HALTED);
+		if (unload)
+			gsp_rm_emu_reset(ctx);
 	}
 }
 
@@ -868,8 +952,6 @@ static int gsp_emu_dispatch_rpc(struct gsp_emu_context *ctx,
 
 void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id)
 {
-	struct eventfd_ctx *trigger = NULL;
-
 	/* Write to MSI-X PBA (BAR0+0x3000 on TU104, BAR0+0xba0000 on GB10B) */
 	if (ctx->bar0_vaddr) {
 		u32 pba_off = (ctx->vgpu && ctx->vgpu->is_gb10b) ? 0x00ba0000u :
@@ -890,11 +972,7 @@ void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id
 	 * would be stale (NULL).
 	 */
 	if (ctx->vgpu)
-		trigger = ctx->vgpu->irqs[0].trigger;
-
-	/* Signal eventfd for VFIO interrupt delivery */
-	if (trigger)
-		eventfd_signal(trigger);
+		nv_vgpu_trigger_signal(ctx->vgpu, 0);
 }
 
 /*
@@ -972,6 +1050,7 @@ void gsp_emu_raise_gsp_event_irq(struct gsp_emu_context *ctx)
 	reg = GSP_EMU_REG_CPU_INTR_TOP_BASE + top_idx * 4;
 	val = gsp_emu_shadow_read32(ctx, reg);
 	gsp_emu_shadow_write32(ctx, reg, val | (1U << top_bit));
+	nv_vgpu_intr_view_sync_locked(bctx);
 
 	if (bctx)
 		spin_unlock_irqrestore(&bctx->shadow_lock, flags);
@@ -1035,6 +1114,7 @@ void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector)
 		}
 	}
 
+	nv_vgpu_intr_view_sync_locked(bctx);
 	if (bctx)
 		spin_unlock_irqrestore(&bctx->shadow_lock, flags);
 
@@ -1089,7 +1169,17 @@ static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 	val = ctx->ptimer_base + (now - ctx->ptimer_t0);
 	gsp_emu_shadow_write32(ctx, 0x9400, (u32)val & ~0x1fu);
 	gsp_emu_shadow_write32(ctx, 0x9410, (u32)(val >> 32));
-	if (ctx->vgpu && ctx->vgpu->is_gb10b) {
+	/*
+	 * NV_USERMODE_TIME_0/1 (0xbb0080/0xbb0084) show the same clock. The
+	 * Windows driver waits on it; it stayed 0, so its waits never ended.
+	 * TIME_0 bits 4:0 read as 0, as on the hardware. One aligned 64-bit
+	 * store, so a reader never sees a new high word with an old low word
+	 * when the low word wraps.
+	 */
+	if (vgsp_has_cap(ctx->vgpu, VGSP_CAP_WINDOWS) &&
+	    ctx->bar0_size >= 0xbb0088) {
+		writeq(val & ~0x1fULL, ctx->bar0_vaddr + 0xbb0080);
+	} else if (ctx->vgpu && ctx->vgpu->is_gb10b) {
 		gsp_emu_shadow_write32(ctx, 0xbb0080, (u32)val & ~0x1fu);
 		gsp_emu_shadow_write32(ctx, 0xbb0084, (u32)(val >> 32));
 	}
@@ -1168,7 +1258,9 @@ static int gsp_emu_thread_fn(void *data)
 			} else if (ctx->poll_count < GSP_EMU_POLL_BUSY_US) {
 				udelay(1);
 				ctx->poll_count++;
-			} else if (ctx->vgpu && vgsp_arch_is_blackwell(ctx->vgpu->arch)) {
+			} else if (ctx->vgpu &&
+				   (vgsp_arch_is_blackwell(ctx->vgpu->arch) ||
+				    vgsp_exact_channels(ctx->vgpu))) {
 				if (ktime_get_ns() - ctx->gb10b_last_rm_ns < 50000000ULL)
 					usleep_range(50, 150);
 				else
