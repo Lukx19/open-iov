@@ -8287,6 +8287,29 @@ static void gsp_rm_send_ctrl_error(struct gsp_emu_context *ctx, u32 sequence,
 #define GSPRM_CTRL_SET_ZBC_REFERENCED		0x20800a69u
 #define GSPRM_CTRL_SET_ZBC_REFERENCED_R620	0x0080200au
 
+/* Remember the interrupt vectors of one INTR_GET_KERNEL_TABLE entry. */
+static void gsp_rm_intr_vec(struct nv_vgpu_device *vgpu,
+			    const struct tu104_intr_table_entry *ent)
+{
+	if (ent->engineIdx == 50u && /* MC_ENGINE_IDX_GSP */
+	    ent->vectorStall != 0xffffffffu && ent->vectorStall < 512u)
+		vgpu->stall_vec_gsp = ent->vectorStall;
+	if (ent->vectorNonStall == 0xffffffffu || ent->vectorNonStall >= 512u)
+		return;
+	if (ent->engineIdx == 84u) { /* MC_ENGINE_IDX_GR0 */
+		vgpu->nonstall_vec_gr0 = ent->vectorNonStall;
+	} else if (ent->engineIdx == TU104_MC_ENGINE_NVENC0) {
+		vgpu->nonstall_vec_nvenc0 = ent->vectorNonStall;
+	} else if (ent->engineIdx == TU104_MC_ENGINE_NVDEC0) {
+		vgpu->nonstall_vec_nvdec0 = ent->vectorNonStall;
+	} else if (ent->engineIdx >= 15u && ent->engineIdx <= 34u) {
+		/* MC_ENGINE_IDX_CE0..CE19 */
+		vgpu->nonstall_vec_ce[ent->engineIdx - 15u] = ent->vectorNonStall;
+		if (vgpu->nonstall_vec_ce_any == U32_MAX)
+			vgpu->nonstall_vec_ce_any = ent->vectorNonStall;
+	}
+}
+
 static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 					   const u8 *elem, size_t elem_bytes,
 					   u32 sequence)
@@ -8669,27 +8692,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 								struct tu104_intr_table_entry ent;
 
 								memcpy(&ent, tp + 4u + ti * sizeof(ent), sizeof(ent));
-								if (ent.engineIdx == 50u && /* MC_ENGINE_IDX_GSP */
-								    ent.vectorStall != 0xffffffffu &&
-								    ent.vectorStall < 512u)
-									ctx->vgpu->stall_vec_gsp = ent.vectorStall;
-								if (ent.vectorNonStall == 0xffffffffu ||
-								    ent.vectorNonStall >= 512u)
-									continue;
-								if (ent.engineIdx == 84u) { /* MC_ENGINE_IDX_GR0 */
-									ctx->vgpu->nonstall_vec_gr0 = ent.vectorNonStall;
-								} else if (ent.engineIdx == TU104_MC_ENGINE_NVENC0) {
-									ctx->vgpu->nonstall_vec_nvenc0 = ent.vectorNonStall;
-								} else if (ent.engineIdx == TU104_MC_ENGINE_NVDEC0) {
-									ctx->vgpu->nonstall_vec_nvdec0 = ent.vectorNonStall;
-								} else if (ent.engineIdx >= 15u && ent.engineIdx <= 34u) {
-									/* MC_ENGINE_IDX_CE0..CE19 */
-									u32 ci = ent.engineIdx - 15u;
-
-									ctx->vgpu->nonstall_vec_ce[ci] = ent.vectorNonStall;
-									if (ctx->vgpu->nonstall_vec_ce_any == U32_MAX)
-										ctx->vgpu->nonstall_vec_ce_any = ent.vectorNonStall;
-								}
+								gsp_rm_intr_vec(ctx->vgpu, &ent);
 							}
 							nv_vgpu_info(ctx->vgpu,
 								     "vgsp-gb10b-rm: INTR_GET_KERNEL_TABLE len=%u stall GSP=%u nonstall GR0=%u CE0=%u CE1=%u CE2=%u CE3=%u anyCE=%u",

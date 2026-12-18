@@ -66136,7 +66136,8 @@ static_assert(offsetof(struct gsp_phys_packed_registry_table, num_entries) == 4,
 #define GSP_PHYS_HW_VA_GR_EXT_END		0x000000fc64000000ULL	/* +100 x 16 MiB */
 #define GSP_PHYS_HW_CE_SLOT_MAX			192u
 #define GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX		32u
-#define GSP_PHYS_HW_CE_VA_SLOT_MAX		192u	/* VGSP_CAP_LANE_VA_EXT; others: low slots */
+/* VGSP_CAP_LANE_VA_EXT; other boards: the low slots only */
+#define GSP_PHYS_HW_CE_VA_SLOT_MAX		192u
 #define GSP_PHYS_HW_VA_CE_EXT_BASE		GSP_PHYS_HW_VA_GR_EXT_END
 #define GSP_PHYS_HW_VA_CE_EXT_END		0x000000fc78000000ULL	/* +160 x 2 MiB */
 #define GSP_PHYS_HW_VA_CE_BASE			0x11c000000ULL
