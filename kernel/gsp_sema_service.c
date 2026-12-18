@@ -1280,8 +1280,28 @@ struct svc_vas_alias {
 	bool	valid;
 	u32	h_dst;
 	u32	h_src;
+	u32	h_dst_client;	/* owners of the two handles; 0 = unknown */
+	u32	h_src_client;
 };
+
+/*
+ * RM handles are unique per client only: the guest's UVM driver and a desktop
+ * client can both own a handle 0xcaf00005, one a VA space and the other some
+ * unrelated object. h_client != 0 limits the drop to a directory that client
+ * registered (or whose owner is unknown); h_client == 0 keeps the old
+ * handle-only match.
+ */
+static bool svc_vas_owner_ok(u32 owner, u32 h_client)
+{
+	return !h_client || !owner || owner == h_client;
+}
 static struct svc_vas_alias svc_vas_alias_tab[SVC_VAS_ALIAS_MAX];
+/*
+ * RM client that registered each svc.vas[] slot (0 = unknown), under
+ * vas_lock. Kept beside the table so the on-stack svc_vaspace snapshots
+ * do not grow.
+ */
+static u32 svc_vas_owner[SVC_MAX_VASPACES];
 static u32 svc_vas_alias_next;
 
 struct svc_lat {
@@ -3271,6 +3291,13 @@ bool gsp_sema_service_vaspace_known_vgpu(struct nv_vgpu_device *vgpu,
 bool gsp_sema_service_vaspace_alias(struct nv_vgpu_device *vgpu, u32 h_dst,
 				    u32 h_src)
 {
+	return gsp_sema_service_vaspace_alias_client(vgpu, 0, h_dst, 0, h_src);
+}
+
+bool gsp_sema_service_vaspace_alias_client(struct nv_vgpu_device *vgpu,
+					   u32 h_dst_client, u32 h_dst,
+					   u32 h_src_client, u32 h_src)
+{
 	struct sema_vaspace_desc d;
 	struct svc_vaspace snap;
 	unsigned long flags;
@@ -3282,7 +3309,8 @@ bool gsp_sema_service_vaspace_alias(struct nv_vgpu_device *vgpu, u32 h_dst,
 	spin_lock_irqsave(&svc.vas_lock, flags);
 	for (i = 0; i < SVC_MAX_VASPACES; i++)
 		if (svc.vas[i].valid && svc.vas[i].h_vaspace == h_src &&
-		    svc_vgpu_match(svc.vas[i].vgpu, vgpu)) {
+		    svc_vgpu_match(svc.vas[i].vgpu, vgpu) &&
+		    svc_vas_owner_ok(svc_vas_owner[i], h_src_client)) {
 			svc.vas[i].stamp = jiffies;
 			snap = svc.vas[i];
 			found = true;
@@ -3309,6 +3337,8 @@ bool gsp_sema_service_vaspace_alias(struct nv_vgpu_device *vgpu, u32 h_dst,
 			svc_vas_alias_tab[i].h_dst = h_dst;
 			svc_vas_alias_tab[i].h_src = h_src;
 		}
+		svc_vas_alias_tab[i].h_dst_client = h_dst_client;
+		svc_vas_alias_tab[i].h_src_client = h_src_client;
 	}
 	spin_unlock_irqrestore(&svc.vas_lock, flags);
 	if (!found)
@@ -3320,6 +3350,7 @@ bool gsp_sema_service_vaspace_alias(struct nv_vgpu_device *vgpu, u32 h_dst,
 	d.num_entries = snap.entries;
 	d.b_vidmem = snap.ap == SVC_APERTURE_FB;
 	d.verified = snap.verified;
+	d.h_client = h_dst_client;
 	gsp_sema_service_vaspace_add(&d);
 	pr_info("sema-svc: VAS alias 0x%x -> 0x%x (pdb=0x%llx entries=%u verified=%d)\n",
 		h_dst, h_src, snap.pdb, snap.entries, snap.verified ? 1 : 0);
@@ -5418,6 +5449,10 @@ void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 			vs->fb_sys_entries = cand_sys_entries;
 			vs->fb_sys_ap = SVC_APERTURE_SYS;
 		}
+		/* A re-registration that does not name its client keeps the owner. */
+		if (desc->h_client || !vs->valid ||
+		    vs->h_vaspace != desc->h_vaspace)
+			svc_vas_owner[vs - svc.vas] = desc->h_client;
 		vs->vgpu = vgpu;
 		vs->valid = true;
 		vs->verified = desc->verified;
@@ -5466,28 +5501,38 @@ void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 	 * VAS (0x5c000007, named by its context share) is never published -
 	 * without this the GR counter page 0x20400f000 cannot be walked
 	 * through the channel's own VAS. Mark the pair applied before
-	 * recursing so a self-referential pair cannot loop.
+	 * recursing so a self-referential pair cannot loop. Batches of 16
+	 * keep this frame small because the add recurses; each pass clears
+	 * the pairs it takes, so the loop ends.
 	 */
-	{
-		u32 pending[SVC_VAS_ALIAS_MAX];
+	for (;;) {
+		struct {
+			u32 h;
+			u32 h_client;
+		} pending[16];
 		u32 np = 0;
 
 		spin_lock_irqsave(&svc.vas_lock, flags);
-		for (i = 0; i < SVC_VAS_ALIAS_MAX; i++) {
-			u32 other;
+		for (i = 0; i < SVC_VAS_ALIAS_MAX &&
+			    np < ARRAY_SIZE(pending); i++) {
+			struct svc_vas_alias *a = &svc_vas_alias_tab[i];
 
-			if (!svc_vas_alias_tab[i].valid ||
-			    !svc_vgpu_match(svc_vas_alias_tab[i].vgpu, vgpu))
+			if (!a->valid || !svc_vgpu_match(a->vgpu, vgpu))
 				continue;
-			if (svc_vas_alias_tab[i].h_src == desc->h_vaspace)
-				other = svc_vas_alias_tab[i].h_dst;
-			else if (svc_vas_alias_tab[i].h_dst == desc->h_vaspace)
-				other = svc_vas_alias_tab[i].h_src;
-			else
+			if (a->h_src == desc->h_vaspace &&
+			    svc_vas_owner_ok(a->h_src_client, desc->h_client)) {
+				pending[np].h = a->h_dst;
+				pending[np].h_client = a->h_dst_client;
+			} else if (a->h_dst == desc->h_vaspace &&
+				   svc_vas_owner_ok(a->h_dst_client,
+						    desc->h_client)) {
+				pending[np].h = a->h_src;
+				pending[np].h_client = a->h_src_client;
+			} else {
 				continue;
-			svc_vas_alias_tab[i].valid = false;
-			if (np < SVC_VAS_ALIAS_MAX)
-				pending[np++] = other;
+			}
+			a->valid = false;
+			np++;
 		}
 		spin_unlock_irqrestore(&svc.vas_lock, flags);
 		for (i = 0; i < (int)np; i++) {
@@ -5495,19 +5540,28 @@ void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 
 			memset(&ad, 0, sizeof(ad));
 			ad.vgpu = vgpu;
-			ad.h_vaspace = pending[i];
+			ad.h_vaspace = pending[i].h;
 			ad.pdb = desc->pdb;
 			ad.num_entries = desc->num_entries;
 			ad.b_vidmem = desc->b_vidmem;
 			ad.verified = desc->verified;
+			ad.h_client = pending[i].h_client;
 			gsp_sema_service_vaspace_add(&ad);
 			pr_info("sema-svc: VAS alias 0x%x <-> 0x%x applied on registration (pdb=0x%llx)\n",
-				pending[i], desc->h_vaspace, desc->pdb);
+				pending[i].h, desc->h_vaspace, desc->pdb);
 		}
+		if (np < ARRAY_SIZE(pending))
+			break;
 	}
 }
 
 void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace)
+{
+	gsp_sema_service_vaspace_del_client(vgpu, 0, h_vaspace);
+}
+
+void gsp_sema_service_vaspace_del_client(struct nv_vgpu_device *vgpu,
+					 u32 h_client, u32 h_vaspace)
 {
 	unsigned long flags;
 	u64 dropped_pdb = 0;
@@ -5518,6 +5572,12 @@ void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace)
 	for (i = 0; i < SVC_MAX_VASPACES; i++) {
 		if (svc.vas[i].valid && svc.vas[i].h_vaspace == h_vaspace &&
 		    svc_vgpu_match(svc.vas[i].vgpu, vgpu)) {
+			if (!svc_vas_owner_ok(svc_vas_owner[i], h_client)) {
+				pr_info_ratelimited("sema-svc: VA space 0x%x of client 0x%x kept; client 0x%x freed its own handle 0x%x\n",
+						    h_vaspace, svc_vas_owner[i],
+						    h_client, h_vaspace);
+				break;
+			}
 			dropped_pdb = svc.vas[i].pdb;
 			dropped_vid = (svc.vas[i].ap == SVC_APERTURE_FB);
 			svc.vas[i].valid = false;
@@ -5537,6 +5597,7 @@ void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace)
 			if (svc_vas_cand[i].valid &&
 			    svc_vgpu_match(svc_vas_cand[i].vgpu, vgpu) &&
 			    svc_vas_cand[i].h_vaspace == h_vaspace &&
+			    svc_vas_owner_ok(svc_vas_cand[i].h_client, h_client) &&
 			    svc_vas_cand[i].pdb == dropped_pdb &&
 			    svc_vas_cand[i].vidmem == dropped_vid)
 				svc_vas_cand[i].valid = false;
