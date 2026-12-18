@@ -7887,13 +7887,17 @@ static bool gsp_rm_floorsweep_decode(u32 sz, u32 *max_gpc, u32 *max_tpc,
 static bool gsp_rm_copy_ctrl_request(u32 cmd, const u8 *src, u32 src_len,
 				     u32 src_sz, u8 *dst, u32 dst_sz)
 {
-	/* GPU_GET_INFO_V2: {u32 listSize, {u32 index, u32 data}[]} */
-	if (cmd == 0x20800102u && dst_sz < src_sz) {
+	/*
+	 * GPU_GET_INFO_V2: {u32 listSize, {u32 index, u32 data}[]}. The list
+	 * must fit in the guest's buffer and in the size tried on the host.
+	 */
+	if (cmd == 0x20800102u) {
 		u32 n = 0;
 
 		if (src_len >= 4u)
 			memcpy(&n, src, 4);
-		if (dst_sz < 4u || n > (dst_sz - 4u) / 8u)
+		if (dst_sz < 4u || n > (dst_sz - 4u) / 8u ||
+		    (src_len >= 4u && n > (src_len - 4u) / 8u))
 			return false;
 	}
 
@@ -8349,7 +8353,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	 * SET_ZBC_REFERENCED(false) means that this guest has no ZBC surfaces
 	 * left. All guests share one state in the firmware, so it stays set.
 	 */
-	if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
+	if (!ctx->vgpu->is_wddm_guest &&
 	    (req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED ||
 	     req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED_R620) &&
 	    copy_in && !req_data[hdr_sz])
@@ -8419,8 +8423,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			};
 
 			/* The size of the 570.144 firmware on GA104. */
-			if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
-			    req.paramsSize != 2368u)
+			if (req.paramsSize != 2368u)
 				try_sizes[n_tries++] = 2368u;
 			for (ti = 0; ti < ARRAY_SIZE(fs_alts) &&
 				     n_tries < ARRAY_SIZE(try_sizes); ti++)
@@ -8440,8 +8443,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 				556u, 564u, 572u, 580u, 548u, 540u, 588u, 596u
 			};
 
-			if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
-			    req.paramsSize != 524u)
+			if (req.paramsSize != 524u)
 				try_sizes[n_tries++] = 524u;
 			for (ti = 0; ti < ARRAY_SIZE(ginfo_alts) &&
 				     n_tries < ARRAY_SIZE(try_sizes); ti++)
@@ -8463,16 +8465,13 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 				     n_tries < ARRAY_SIZE(try_sizes); ti++)
 				if (sky_alts[ti] != req.paramsSize)
 					try_sizes[n_tries++] = sky_alts[ti];
-		} else if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
-			   req.cmd == 0x00801b02u) {
+		} else if (req.cmd == 0x00801b02u) {
 			/* MSENC_GET_CAPS_V2: 570 and R620 */
 			try_sizes[n_tries++] = (req.paramsSize == 12u) ? 8u : 12u;
-		} else if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
-			   req.cmd == 0x20800ab8u) {
+		} else if (req.cmd == 0x20800ab8u) {
 			/* INTERNAL_GET_PCIE_P2P_CAPS: R620 adds two flags at the end */
 			try_sizes[n_tries++] = (req.paramsSize == 5u) ? 3u : 5u;
-		} else if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
-			   req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED_R620) {
+		} else if (req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED_R620) {
 			/* Once more with the number of older firmware. */
 			try_sizes[n_tries++] = req.paramsSize;
 		}
@@ -8490,19 +8489,13 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			memcpy(fwd_req + 8, &host_cmd, 4);
 			memcpy(fwd_req + 16, &fwd_ps, 4);
 			memcpy(fwd_req + 20, &req.flags, 4);
-			if (nv_vgpu_is_a4000_linux(ctx->vgpu)) {
-				if (!gsp_rm_copy_ctrl_request(req.cmd,
-							      req_data + hdr_sz,
-							      copy_in,
-							      req.paramsSize,
-							      fwd_req + host_hdr,
-							      fwd_ps)) {
-					kvfree(fwd_req);
-					continue;
-				}
-			} else if (copy_in) {
-				memcpy(fwd_req + host_hdr, req_data + hdr_sz,
-				       min(copy_in, fwd_ps));
+			if (!gsp_rm_copy_ctrl_request(req.cmd,
+						      req_data + hdr_sz,
+						      copy_in, req.paramsSize,
+						      fwd_req + host_hdr,
+						      fwd_ps)) {
+				kvfree(fwd_req);
+				continue;
 			}
 			kfree(rsp);
 			rsp = NULL;
@@ -8521,8 +8514,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			 * fails, so does the guest's first allocation with a
 			 * ZBC kind.
 			 */
-			if (nv_vgpu_is_a4000_linux(ctx->vgpu) &&
-			    st_try == 0x56u &&
+			if (st_try == 0x56u &&
 			    host_cmd == GSPRM_CTRL_SET_ZBC_REFERENCED_R620) {
 				host_cmd = GSPRM_CTRL_SET_ZBC_REFERENCED;
 				host_obj = snap->h_internal_subdevice;
@@ -11606,8 +11598,7 @@ static u32 gsp_rm_encode_sci_nvkv(struct gsp_emu_context *ctx,
 		 * R620+ puts page directories at the start of the FB. Address 0
 		 * means "not known" in many places here, so keep it free.
 		 */
-		if (!base && nv_vgpu_is_a4000_linux(ctx->vgpu) &&
-		    limit > SZ_2M)
+		if (!base && !ctx->vgpu->is_wddm_guest && limit > SZ_2M)
 			base = SZ_2M;
 		if (r[28])
 			rflags |= BIT(0); /* supportCompressed */

@@ -5477,8 +5477,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 		if (ret && vas->hw_vas.active)
 			irc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
-		/* Any A4000 guest: never unpin pages the GPU may still cache. */
-		if (irc && nv_vgpu_is_a4000(vas->vgpu))
+		/* Never unpin pages the GPU may still cache. */
+		if (irc)
 			pr_err("vgsp-verbatim: TLB invalidate failed (%d), %u unmapped pages are kept\n",
 			       irc, unpins.n);
 		else
