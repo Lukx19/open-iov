@@ -4523,9 +4523,11 @@ static void gsp_rm_kern_vas_retire(struct gsp_rm_emu *rm,
 		if (rm->kern_vas[i].h_client == h_client)
 			memset(&rm->kern_vas[i], 0, sizeof(rm->kern_vas[i]));
 	if (!gsp_rm_kern_vas_foreign(rm, h_client, h_client ^ 0xbu))
-		gsp_sema_service_vaspace_del(vgpu, h_client ^ 0xbu);
+		gsp_sema_service_vaspace_del_client(vgpu, h_client,
+						    h_client ^ 0xbu);
 	if (!gsp_rm_kern_vas_foreign(rm, h_client, h_client ^ 0xcu))
-		gsp_sema_service_vaspace_del(vgpu, h_client ^ 0xcu);
+		gsp_sema_service_vaspace_del_client(vgpu, h_client,
+						    h_client ^ 0xcu);
 }
 
 #define GSPRM_VASPACE_INDEX_GPU_DEVICE	3u
@@ -4617,7 +4619,8 @@ static void gsp_rm_dev_vas_retire(struct gsp_emu_context *ctx, u32 h_client,
 			continue;
 		if (d->pdb) {
 			gsp_phys_verbatim_on_free(ctx->vgpu, h_client, key);
-			gsp_sema_service_vaspace_del(ctx->vgpu, key);
+			gsp_sema_service_vaspace_del_client(ctx->vgpu, h_client,
+							    key);
 		}
 		memset(d, 0, sizeof(*d));
 	}
@@ -4727,6 +4730,7 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 				memset(&vdesc, 0, sizeof(vdesc));
 				vdesc.vgpu = ctx->vgpu;
 				vdesc.h_vaspace = h_object;
+				vdesc.h_client = h_client;
 				vdesc.pdb = rm->pt.levels[0].phys;
 				vdesc.num_entries = (u32)(rm->pt.levels[0].size / 8);
 				vdesc.b_vidmem = vidmem;
@@ -4770,6 +4774,7 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 			vdesc.vgpu = ctx->vgpu;
 			vdesc.h_vaspace = gsp_rm_vas_key(ctx->vgpu, h_client,
 							 h_object);
+			vdesc.h_client = h_client;
 			vdesc.pdb = rm->pt.levels[0].phys;
 			vdesc.num_entries = (u32)(rm->pt.levels[0].size / 8);
 			vdesc.b_vidmem = vidmem;
@@ -6218,10 +6223,14 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 			u32 dst_k = hc ^ 0xff000850u;
 			u32 src_k = h_client_share ^ 0xff000850u;
 
-			if (!gsp_sema_service_vaspace_alias(ctx->vgpu, dst_k,
-							    src_k))
-				gsp_sema_service_vaspace_alias(ctx->vgpu, dst_k,
-							       0xff000870u);
+			if (!gsp_sema_service_vaspace_alias_client(ctx->vgpu,
+								   hc, dst_k,
+								   h_client_share,
+								   src_k))
+				gsp_sema_service_vaspace_alias_client(ctx->vgpu,
+								      hc, dst_k,
+								      0,
+								      0xff000870u);
 			/*
 			 * Always pass the real (h_client_share, src_k) to
 			 * verbatim VAS aliasing; gsp_phys_verbatim_vas_alias()
@@ -8772,6 +8781,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 				memset(&vdesc, 0, sizeof(vdesc));
 				vdesc.vgpu = ctx->vgpu;
 				vdesc.h_vaspace = hvas;
+				vdesc.h_client = req.hClient;
 				vdesc.pdb = phys;
 				vdesc.num_entries = nent;
 				vdesc.b_vidmem = (fl & 0x3u) == 0;
@@ -9678,6 +9688,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 				memset(&vdesc, 0, sizeof(vdesc));
 				vdesc.vgpu = ctx->vgpu;
 				vdesc.h_vaspace = vas_key;
+				vdesc.h_client = req.hClient;
 				vdesc.pdb = phys;
 				vdesc.num_entries = nent;
 				vdesc.b_vidmem = vidmem;
@@ -9709,7 +9720,9 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			if (vas_key && hvas != 0xcu && hvas != 0xbu &&
 			    vas_key != 0xff000870u &&
 			    !(ctx->vgpu && ctx->vgpu->is_wddm_guest)) {
-				gsp_sema_service_vaspace_del(ctx->vgpu, vas_key);
+				gsp_sema_service_vaspace_del_client(ctx->vgpu,
+								    req.hClient,
+								    vas_key);
 				gsp_phys_verbatim_vas_unset(ctx->vgpu,
 							    req.hClient,
 							    vas_key);
@@ -10750,8 +10763,11 @@ static void gsp_rm_handle_dup_object(struct gsp_emu_context *ctx,
 		u32 src_vas_key = gsp_rm_vas_key(ctx->vgpu, hSrcClient,
 						 hSrcObject);
 
-		if (gsp_sema_service_vaspace_alias(ctx->vgpu, dst_vas_key,
-						   src_vas_key))
+		if (gsp_sema_service_vaspace_alias_client(ctx->vgpu,
+							  hDstClient,
+							  dst_vas_key,
+							  hSrcClient,
+							  src_vas_key))
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm: DUP_OBJECT VAS alias h=0x%x -> src h=0x%x (gpfifo VA now resolves through the source directory)\n",
 				     dst_vas_key, src_vas_key);
@@ -10826,17 +10842,17 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 	 */
 	if (hObjOld == hRoot && ctx->vgpu && hRoot) {
 		if (ctx->vgpu->is_wddm_guest)
-			gsp_sema_service_vaspace_del(ctx->vgpu,
-						     hRoot ^ 0xff000850u);
+			gsp_sema_service_vaspace_del_client(ctx->vgpu, hRoot,
+							    hRoot ^ 0xff000850u);
 		/* Never a key that a live client registered, see above. */
 		gsp_rm_kern_vas_retire(rm, ctx->vgpu, hRoot);
 	}
 	if (hObjOld != hRoot &&
 	    !(hObjOld == 0xcu || hObjOld == 0xbu || hObjOld == 0xff000870u ||
 	      (ctx->vgpu && ctx->vgpu->is_gb10b && hObjOld == 0xcaf00000u)))
-		gsp_sema_service_vaspace_del(ctx->vgpu,
-					     (hObjOld == 0xff000850u) ?
-					     (hRoot ^ hObjOld) : hObjOld);
+		gsp_sema_service_vaspace_del_client(ctx->vgpu, hRoot,
+						    (hObjOld == 0xff000850u) ?
+						    (hRoot ^ hObjOld) : hObjOld);
 	gsp_rm_dev_vas_retire(ctx, hRoot, hObjOld);
 	gsp_rm_tsg_vas_retire(ctx->vgpu, hRoot, hObjOld);
 	gsp_rm_ctxshare_vas_retire(ctx->vgpu, hRoot, hObjOld);
@@ -11002,6 +11018,7 @@ static void gsp_rm_handle_set_page_directory(struct gsp_emu_context *ctx,
 		memset(&desc, 0, sizeof(desc));
 		desc.vgpu = ctx->vgpu;
 		desc.h_vaspace = vas_key;
+		desc.h_client = h_client;
 		desc.pdb = phys;
 		desc.num_entries = num_entries;
 		desc.b_vidmem = (flags & 0x3) == 0;
@@ -11076,7 +11093,8 @@ static void gsp_rm_handle_unset_page_directory(struct gsp_emu_context *ctx,
 		     h_client, h_vas, vas_key, length);
 	if (vas_key && h_vas != 0xcu && h_vas != 0xbu &&
 	    vas_key != 0xff000870u) {
-		gsp_sema_service_vaspace_del(ctx->vgpu, vas_key);
+		gsp_sema_service_vaspace_del_client(ctx->vgpu, h_client,
+						    vas_key);
 		gsp_phys_verbatim_vas_unset(ctx->vgpu, h_client, vas_key);
 	}
 
