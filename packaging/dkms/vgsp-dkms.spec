@@ -12,7 +12,7 @@
 %{!?_modprobedir:%global _modprobedir %{_prefix}/lib/modprobe.d}
 
 Name:           vgsp-dkms
-Version:        1.0.4
+Version:        1.0.5
 Release:        1%{?dist}
 Summary:        Open-IOV vGSP VFIO mediated virtual GPU kernel module (DKMS)
 
@@ -83,7 +83,7 @@ install -d "${dest}/include" "${dest}/architecture" "${dest}/version"
 
 # Clean kernel module sources only (no build artifacts or unit test modules).
 install -pm 0644 kernel/Makefile kernel/Kconfig kernel/*.c kernel/*.h "${dest}/"
-rm -f "${dest}"/*.mod.c
+rm -f "${dest}"/*.mod.c "${dest}/golden-mme-"*.h
 install -pm 0644 kernel/include/*.h "${dest}/include/"
 install -pm 0644 kernel/architecture/*.c kernel/architecture/*.h "${dest}/architecture/"
 install -pm 0644 kernel/version/*.c kernel/version/*.h "${dest}/version/"
@@ -138,5 +138,8 @@ dkms remove -m %{dkms_name} -v %{version} -q --all --rpm_safe_upgrade || :
 %{_modprobedir}/vgsp-dkms.conf
 
 %changelog
+* Thu Dec 17 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.5-1
+- Bump default version to 1.0.5 and exclude local golden-mme-*.h headers
+
 * Mon Dec 14 2026 Jonáš Svatoš <jonas.svatos@nfa.cz> - 1.0.4-1
 - Initial DKMS RPM for Enterprise Linux 10, mirroring vgsp-dkms .deb 1.0.4

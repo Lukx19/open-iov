@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-VERSION="${1:-${VERSION:-1.0.4}}"
+VERSION="${1:-${VERSION:-1.0.5}}"
 OUT_DIR="${2:-${REPO_ROOT}/dist}"
 
 SPEC="${SCRIPT_DIR}/vgsp-dkms.spec"
@@ -32,7 +32,7 @@ cp -p "${REPO_ROOT}/LICENSE" "${STAGE}/"
 cp -p "${REPO_ROOT}/kernel/Makefile" "${REPO_ROOT}/kernel/Kconfig" \
     "${REPO_ROOT}/kernel/dkms.conf" "${STAGE}/kernel/"
 cp -p "${REPO_ROOT}/kernel/"*.c "${REPO_ROOT}/kernel/"*.h "${STAGE}/kernel/"
-rm -f "${STAGE}/kernel/"*.mod.c
+rm -f "${STAGE}/kernel/"*.mod.c "${STAGE}/kernel/golden-mme-"*.h
 cp -p "${REPO_ROOT}/kernel/include/"*.h "${STAGE}/kernel/include/"
 cp -p "${REPO_ROOT}/kernel/architecture/"*.c "${REPO_ROOT}/kernel/architecture/"*.h \
     "${STAGE}/kernel/architecture/"
