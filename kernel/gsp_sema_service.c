@@ -3561,9 +3561,11 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
 static bool svc_ce_uvm_pool_channel(const struct svc_channel *ch);
 
 /*
- * Exact channels: true for a channel of a guest program. It runs on hardware only.
- * The rings of UVM's copy channels are the exception, see
- * svc_ce_uvm_pool_channel().
+ * Exact channels: true for a channel of a guest program that the lane gate
+ * admits (gsp_phys_verbatim_admits()). It runs on hardware only. A channel
+ * the gate declines (GR0 without a TSG in mode 1, video without video lanes,
+ * UVM-owned, PID filter) stays with the software service. The rings of UVM's
+ * copy channels are the exception, see svc_ce_uvm_pool_channel().
  */
 static bool svc_desc_hw_only(const struct sema_channel_desc *desc)
 {
@@ -3573,7 +3575,8 @@ static bool svc_desc_hw_only(const struct sema_channel_desc *desc)
 	       (desc->engine_type < 9u || READ_ONCE(gsp_phys_verbatim_ce)) &&
 	       (desc->internal_flags & 0x3u) != 2u &&
 	       !(desc->engine_type && desc->gpfifo_va >= 0x121000000ULL &&
-		 desc->gpfifo_va < 0x121800000ULL);
+		 desc->gpfifo_va < 0x121800000ULL) &&
+	       gsp_phys_verbatim_admits(desc);
 }
 
 /*
@@ -75342,7 +75345,10 @@ static int svc_thread(void *arg)
 		 * next, and one CUDA start makes hundreds. Stay on a short
 		 * cadence for 50 ms after the last one; discovery can wait.
 		 */
-		if (n_vgpus && vgsp_exact_channels(vgpus[0])) {
+		for (g = 0; g < n_vgpus; g++)
+			if (vgsp_exact_channels(vgpus[g]))
+				break;
+		if (g < n_vgpus) {
 			static u64 exact_last_pumped_ns;
 			u64 now_ns = ktime_get_ns();
 

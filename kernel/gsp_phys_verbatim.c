@@ -6691,23 +6691,26 @@ static bool verbatim_promote_gr_cand_locked(struct gsp_verbatim_cand *cand,
 	return true;
 }
 
-void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
+/*
+ * The lane admission gate: true when the channel becomes a GR0 or async
+ * (copy / video) candidate. gsp_sema_service uses the same answer, so a
+ * channel that software stops servicing always has a lane.
+ */
+static bool verbatim_cand_kind(const struct sema_channel_desc *desc,
+			       uint mode, uint ce_mode, bool *is_gr, bool *is_ce)
 {
-	uint mode = READ_ONCE(gsp_phys_verbatim_gl);
-	uint ce_mode = READ_ONCE(gsp_phys_verbatim_ce);
 	uint pid_filter = READ_ONCE(gsp_phys_verbatim_pid);
-	struct gsp_verbatim_cand *c = NULL;
-	bool is_gr_cand, is_ce_cand, direct_promoted = false;
-	u32 i;
 
+	*is_gr = false;
+	*is_ce = false;
 	if (!mode || !desc || !desc->vgpu || !desc->h_object)
-		return;
+		return false;
 
 	/* Deterministic M0/M1 GR0 & user async-CE candidate gate. */
 	if (!verbatim_is_ch_class(desc->ch_class))
-		return;
+		return false;
 	if (!desc->gpfifo_va || desc->gpfifo_entries < 4u)
-		return;
+		return false;
 	/*
 	 * On Linux, exclude kernel-privileged RM channels (internal_flags==2).
 	 * On Windows WDDM, nvlddmkm.sys allocates all DWM/D3D11/DXGI/OpenGL/
@@ -6715,11 +6718,11 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	 * lazy_on_kick=true so idle WDDM channels consume zero HW slots).
 	 */
 	if (!desc->vgpu->is_wddm_guest && (desc->internal_flags & 0x3u) == 2u)
-		return;
+		return false;
 	if (desc->internal_flags & 0x80u) /* exclude UVM_OWNED */
-		return;
+		return false;
 	if (pid_filter && desc->process_id != pid_filter)
-		return;
+		return false;
 	/*
 	 * CUDA user compute channel pool lives in [0x200000000, 0x300000000)
 	 * with UVM_OWNED=0. When gsp_phys_verbatim_cuda == 0, leave both GR0
@@ -6730,9 +6733,9 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	if (!READ_ONCE(gsp_phys_verbatim_cuda) &&
 	    desc->gpfifo_va >= GSP_VERBATIM_CUDA_POOL_VA_LO &&
 	    desc->gpfifo_va < GSP_VERBATIM_CUDA_POOL_VA_HI)
-		return;
+		return false;
 
-	is_gr_cand = (desc->raw_engine_type == 1u) &&
+	*is_gr = (desc->raw_engine_type == 1u) &&
 		     (mode != 1u || (desc->h_tsg && desc->h_ctxshare));
 	/*
 	 * Windows WDDM VidMm paging CE channels (KMD VAS 0xff000870) emit
@@ -6745,7 +6748,7 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	 * eng=10 COPY1 initial-data block-linear/3D texture upload queue and
 	 * eng=12 COPY3 async-CE queue) onto real physical CE lanes.
 	 */
-	is_ce_cand = (ce_mode != 0u) &&
+	*is_ce = (ce_mode != 0u) &&
 		     desc->h_vaspace != 0u &&
 		     ((!desc->vgpu->is_wddm_guest &&
 		       desc->raw_engine_type >= 9u &&
@@ -6763,8 +6766,28 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	if (ce_mode && desc->h_vaspace && verbatim_video_allowed(desc->vgpu) &&
 	    desc->ch_class == GSP_VERBATIM_CLASS_CH_AMPERE &&
 	    gsp_phys_hw_video_child(desc->raw_engine_type))
-		is_ce_cand = true;
-	if (!is_gr_cand && !is_ce_cand)
+		*is_ce = true;
+	return *is_gr || *is_ce;
+}
+
+bool gsp_phys_verbatim_admits(const struct sema_channel_desc *desc)
+{
+	bool is_gr, is_ce;
+
+	return verbatim_cand_kind(desc, READ_ONCE(gsp_phys_verbatim_gl),
+				  READ_ONCE(gsp_phys_verbatim_ce),
+				  &is_gr, &is_ce);
+}
+
+void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
+{
+	uint mode = READ_ONCE(gsp_phys_verbatim_gl);
+	uint ce_mode = READ_ONCE(gsp_phys_verbatim_ce);
+	struct gsp_verbatim_cand *c = NULL;
+	bool is_gr_cand, is_ce_cand, direct_promoted = false;
+	u32 i;
+
+	if (!verbatim_cand_kind(desc, mode, ce_mode, &is_gr_cand, &is_ce_cand))
 		return;
 
 	mutex_lock(&verbatim_lock);

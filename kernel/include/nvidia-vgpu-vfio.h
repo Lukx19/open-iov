@@ -146,6 +146,23 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 	return &variants[0];
 }
 
+/*
+ * VGSP_CAP_* of a physical board: only an exact table entry has any. Video
+ * lanes are scheduled through the runlist token, so HW_VIDEO needs it.
+ */
+static inline u32 vgsp_ga10x_caps(u16 dev_id)
+{
+	const struct vgsp_ga10x_variant *v = vgsp_ga10x_variant(dev_id);
+	u32 caps;
+
+	if (v->pci_device != dev_id)
+		return 0;
+	caps = v->caps;
+	if (!(caps & VGSP_CAP_RUNLIST_TOKEN))
+		caps &= ~VGSP_CAP_HW_VIDEO;
+	return caps;
+}
+
 /* NV_PMC_BOOT_0 / NV_PMC_BOOT_42 for revision A1 of a GA10x die. */
 static inline u32 vgsp_ga10x_boot0(const struct vgsp_ga10x_variant *v)
 {
@@ -592,7 +609,7 @@ static inline void nv_vgpu_trigger_set(struct nv_vgpu_device *vgpu, u32 idx,
 static inline bool vgsp_has_cap(const struct nv_vgpu_device *vgpu, u32 cap)
 {
 	return vgpu && vgpu->arch == VGSP_ARCH_GA102 && vgpu->pdev &&
-	       (vgsp_ga10x_variant(vgpu->pdev->device)->caps & cap);
+	       (vgsp_ga10x_caps(vgpu->pdev->device) & cap);
 }
 
 /*

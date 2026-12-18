@@ -11944,9 +11944,8 @@ static const struct vgsp_ga10x_variant *gsp_phys_ga10x(void)
 /* VGSP_CAP_* of the claimed board, see nvidia-vgpu-vfio.h. */
 static bool gsp_phys_has_cap(u32 cap)
 {
-	const struct vgsp_ga10x_variant *v = gsp_phys_ga10x();
-
-	return v && (v->caps & cap);
+	return gsp_phys_ga10x() &&
+	       (vgsp_ga10x_caps(boot_stage.pdev->device) & cap);
 }
 
 /*
@@ -11959,7 +11958,9 @@ static u32 gsp_phys_ce_fault_buf_size(void)
 {
 	const struct vgsp_ga10x_variant *v = gsp_phys_ga10x();
 
-	return v ? v->ce_fault_buf_size : 0;
+	if (!v || v->pci_device != boot_stage.pdev->device)
+		return 0;
+	return ALIGN(v->ce_fault_buf_size, GSP_PHYS_PAGE_SIZE);
 }
 
 static u32 gsp_phys_tsg_fault_buf_size(void)
