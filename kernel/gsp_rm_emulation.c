@@ -30,8 +30,9 @@
 
 /* Debug: log every RM alloc and forwarded control, not just the first ones. */
 static bool vgsp_rm_log_all;
-module_param(vgsp_rm_log_all, bool, 0644);
-MODULE_PARM_DESC(vgsp_rm_log_all, "Log every RM alloc and GA10x RM control with its status (debug, default off)");
+vgsp_dbg_param_named(vgsp_rm_log_all, vgsp_rm_log_all, bool, 0644);
+vgsp_dbg_param_desc(vgsp_rm_log_all,
+		    "Log every RM alloc and GA10x RM control with its status (debug, default off)");
 
 /*
  * ============================================================
