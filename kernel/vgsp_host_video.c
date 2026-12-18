@@ -2941,16 +2941,32 @@ static struct pci_ops vgsp_host_pci_ops = {
  */
 
 #ifdef CONFIG_X86
-static void vgsp_host_flush_tlb_cpu(void *unused)
+struct vgsp_host_tlb_range {
+	unsigned long start;
+	unsigned long end;
+};
+
+/*
+ * Drop this CPU's translations of the patched pages. __flush_tlb_all() is
+ * exported only to KVM on current kernels and flush_tlb_kernel_range() not
+ * at all, so modpost refuses both. INVLPG also drops global entries, and the
+ * IPI runs on the kernel's own address space, so it covers every CPU's copy
+ * of these vmalloc PTEs on any kernel version.
+ */
+static void vgsp_host_flush_tlb_cpu(void *arg)
 {
-	(void)unused;
-	__flush_tlb_all();
+	const struct vgsp_host_tlb_range *r = arg;
+	unsigned long va;
+
+	for (va = r->start; va < r->end; va += PAGE_SIZE)
+		asm volatile("invlpg (%0)" : : "r" (va) : "memory");
 }
 
 static bool vgsp_host_patch_pdisp_ptes(struct vgsp_host_video_dev *hdev,
 				       bool to_phys)
 {
 	struct nv_vgpu_bar_emul_ctx *bctx = hdev->vgpu ? hdev->vgpu->bar_emul_ctx : NULL;
+	struct vgsp_host_tlb_range range;
 	unsigned long p, p_start, p_end;
 
 	if (!hdev->hybrid_bar0 || !bctx || !bctx->bar0_shadow)
@@ -2984,7 +3000,9 @@ static bool vgsp_host_patch_pdisp_ptes(struct vgsp_host_video_dev *hdev,
 		set_pte(ptep, new_pte);
 	}
 
-	on_each_cpu(vgsp_host_flush_tlb_cpu, NULL, 1);
+	range.start = (unsigned long)hdev->hybrid_bar0 + (p_start << PAGE_SHIFT);
+	range.end = (unsigned long)hdev->hybrid_bar0 + (p_end << PAGE_SHIFT);
+	on_each_cpu(vgsp_host_flush_tlb_cpu, &range, 1);
 	return true;
 }
 #endif
