@@ -7820,7 +7820,8 @@ static int verbatim_read_batch_tail(struct gsp_verbatim_lane *lane,
  * Only the exact pure shape is matched: LEVEL=MAIN, SYNC=0, four dwords,
  * both headers identical and both payloads a cache-maintenance operation.
  * Anything else (larger pushes, subroutine segments, sync entries) is left
- * untouched.
+ * untouched. *ops collects BIT(operation) of every write, so the caller can
+ * do the L2 invalidates the dropped entry asked for on the physical GPU.
  */
 #define GSP_VERBATIM_MEMOP_D_HDR	0x2001c00du /* INC(1) subch6 m=0x34 */
 
@@ -7840,7 +7841,7 @@ static bool verbatim_memop_d_inval_word(u32 v)
 
 static bool verbatim_entry_is_memop_d_inval(struct gsp_verbatim_lane *lane,
 					    const struct gsp_phys_gp_entry *e,
-					    u32 *out0, u32 *out1)
+					    u32 *out0, u32 *out1, u32 *ops)
 {
 	u32 len_dw = (e->e1 >> 10) & 0x1fffffu;
 	u64 pb_va;
@@ -7869,7 +7870,27 @@ static bool verbatim_entry_is_memop_d_inval(struct gsp_verbatim_lane *lane,
 		*out0 = w[0];
 	if (out1)
 		*out1 = w[1];
+	if (ops) {
+		for (i = 0; i < len_dw; i += 2u)
+			*ops |= BIT(w[i + 1u] >> 27);
+	}
 	return true;
+}
+
+/*
+ * The guest's vGPU host would service a dropped MEM_OP_D entry's L2
+ * invalidates; do them on the physical GPU before the batch is kicked.
+ * Every CPU write the guest made before it published GP_PUT is visible after
+ * this, which is what the in-stream invalidate guaranteed. L2_FLUSH_DIRTY
+ * and the other operations stay dropped as before: a flush must follow the
+ * GPU work ahead of it in the stream, which a host-side flush here cannot.
+ */
+static void verbatim_memop_d_do_invalidates(u32 ops)
+{
+	if (ops & BIT(0x0eu))	/* NVC46F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE */
+		gsp_phys_gpu_l2_invalidate(GSP_PHYS_L2_INVAL_SYSMEM);
+	if (ops & BIT(0x0du))	/* NVC46F_MEM_OP_D_OPERATION_L2_PEERMEM_INVALIDATE */
+		gsp_phys_gpu_l2_invalidate(GSP_PHYS_L2_INVAL_PEERMEM);
 }
 
 /*
@@ -11397,13 +11418,14 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		if (n && (READ_ONCE(gsp_phys_verbatim_grwd) &
 			  GSP_VERBATIM_GRWD_DROP_MEMOP_D) && !lane->is_ce) {
 			u32 src, dst = 0;
+			u32 dropped_ops = 0;
 
 			for (src = 0; src < n; src++) {
 				u32 m0 = 0, m1 = 0;
 
 				if (verbatim_entry_is_memop_d_inval(lane,
 						&lane->batch_buf[src],
-						&m0, &m1)) {
+						&m0, &m1, &dropped_ops)) {
 					if (lane->grwd_drop_log <
 					    GSP_VERBATIM_DBG1_CAP) {
 						lane->grwd_drop_log++;
@@ -11426,6 +11448,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			}
 			if (dst) {
 				n = dst;
+				verbatim_memop_d_do_invalidates(dropped_ops);
 			} else {
 				pr_warn_ratelimited("vgsp-verbatim: GRWD-MEMOP-DROP slot=%u all %u entries matched; keeping batch\n",
 						    lane->slot, n_orig);
