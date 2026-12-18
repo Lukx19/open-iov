@@ -4372,6 +4372,7 @@ bool gsp_sema_service_fb_userd_foreign(struct nv_vgpu_device *vgpu,
 static struct {
 	struct nv_vgpu_device *vgpu;
 	bool valid;
+	u32 h_client;		/* parking RM client; 0 = unknown */
 	u32 h_vaspace;
 	u64 pdb;
 	u32 entries;
@@ -4392,8 +4393,8 @@ static int svc_gmmu_walk(struct nv_vgpu_device *vgpu, u64 pdb, u32 entries,
 			 u64 va, int tap, u64 *addr, int *ap, bool trace);
 
 void gsp_sema_service_vaspace_candidate_add(struct nv_vgpu_device *vgpu,
-					    u32 h_vaspace, u64 pdb,
-					    u32 entries, bool vidmem)
+					    u32 h_client, u32 h_vaspace,
+					    u64 pdb, u32 entries, bool vidmem)
 {
 	unsigned long flags;
 	int i, free_i = -1;
@@ -4420,6 +4421,8 @@ void gsp_sema_service_vaspace_candidate_add(struct nv_vgpu_device *vgpu,
 		    svc_vas_cand[i].pdb == pdb &&
 		    svc_vas_cand[i].vidmem == vidmem) {
 			if (svc_vas_cand[i].h_vaspace == h_vaspace) {
+				/* A recycled page may now belong to another client. */
+				svc_vas_cand[i].h_client = h_client;
 				svc_vas_cand[i].entries = entries;
 				svc_vas_cand[i].aged_out = false;
 				svc_vas_cand[i].stamp = jiffies;
@@ -4438,6 +4441,7 @@ void gsp_sema_service_vaspace_candidate_add(struct nv_vgpu_device *vgpu,
 	if (free_i >= 0) {
 		svc_vas_cand[free_i].vgpu = vgpu;
 		svc_vas_cand[free_i].valid = true;
+		svc_vas_cand[free_i].h_client = h_client;
 		svc_vas_cand[free_i].h_vaspace = h_vaspace;
 		svc_vas_cand[free_i].pdb = pdb;
 		svc_vas_cand[free_i].entries = entries;
@@ -4476,6 +4480,7 @@ void gsp_sema_service_vaspace_candidate_add(struct nv_vgpu_device *vgpu,
 		if (victim >= 0) {
 			svc_vas_cand[victim].vgpu = vgpu;
 			svc_vas_cand[victim].valid = true;
+			svc_vas_cand[victim].h_client = h_client;
 			svc_vas_cand[victim].h_vaspace = h_vaspace;
 			svc_vas_cand[victim].pdb = pdb;
 			svc_vas_cand[victim].entries = entries;
@@ -4492,9 +4497,21 @@ void gsp_sema_service_vaspace_candidate_add(struct nv_vgpu_device *vgpu,
  * The verbatim mirror uses this to re-base its PDB when the guest rebuilds
  * its page directory without publishing a fresh VAS note; otherwise the
  * mirror walks a stale root and never sees newly mapped CE operands.
+ *
+ * A VAS handle is client-local: every GL/Vulkan process of a Linux guest
+ * names its VAS 0xbeef0300 and usually places its GPFIFO at the same VA,
+ * so (h_vaspace, va) alone also matches the directory of a process that
+ * started later. Pass the owning h_client to skip candidates parked by
+ * another client; 0 keeps the unscoped lookup for callers without one.
  */
+static bool svc_vas_cand_client_ok(int i, u32 h_client)
+{
+	return !h_client || !svc_vas_cand[i].h_client ||
+	       svc_vas_cand[i].h_client == h_client;
+}
+
 bool gsp_sema_service_vaspace_pdb_for_va(struct nv_vgpu_device *vgpu,
-					 u32 h_vaspace, u64 va,
+					 u32 h_client, u32 h_vaspace, u64 va,
 					 u64 *pdb_out, u32 *entries_out,
 					 bool *vidmem_out)
 {
@@ -4510,7 +4527,8 @@ bool gsp_sema_service_vaspace_pdb_for_va(struct nv_vgpu_device *vgpu,
 	for (i = 0; i < SVC_VAS_CAND_MAX; i++) {
 		if (!svc_vas_cand[i].valid ||
 		    !svc_vgpu_match(svc_vas_cand[i].vgpu, vgpu) ||
-		    svc_vas_cand[i].h_vaspace != h_vaspace)
+		    svc_vas_cand[i].h_vaspace != h_vaspace ||
+		    !svc_vas_cand_client_ok(i, h_client))
 			continue;
 		if (newest < 0 || time_after(svc_vas_cand[i].stamp, best)) {
 			best = svc_vas_cand[i].stamp;
@@ -4533,7 +4551,8 @@ bool gsp_sema_service_vaspace_pdb_for_va(struct nv_vgpu_device *vgpu,
 	for (i = 0; i < SVC_VAS_CAND_MAX; i++) {
 		if (i == newest || !svc_vas_cand[i].valid ||
 		    !svc_vgpu_match(svc_vas_cand[i].vgpu, vgpu) ||
-		    svc_vas_cand[i].h_vaspace != h_vaspace)
+		    svc_vas_cand[i].h_vaspace != h_vaspace ||
+		    !svc_vas_cand_client_ok(i, h_client))
 			continue;
 		if (svc_gmmu_walk(vgpu, svc_vas_cand[i].pdb,
 				  svc_vas_cand[i].entries, va & ~0xfffULL,
