@@ -69091,6 +69091,7 @@ struct gsp_phys_gddr6_slice {
 	u64 off;		/* offset from gddr6_pool.pma_base (2 MiB aligned) */
 	u64 bytes;		/* slice length (2 MiB aligned) */
 	bool used;
+	bool quarantined;	/* not wiped: kept from every guest */
 };
 
 static DEFINE_MUTEX(gsp_phys_gddr6_lock);
@@ -69099,6 +69100,7 @@ static struct {
 	bool ready;
 	bool failed;		/* one-shot fail-closed latch (never retry) */
 	bool mig_ready;
+	bool mig_broken;	/* a copy did not finish: no further use */
 	bool bounce_zeroed;
 	u64 pma_base;		/* physical host GDDR6 PMA arena base */
 	u64 total_bytes;	/* total PMA arena bytes available to all vGPUs */
@@ -69140,6 +69142,12 @@ u64 gsp_phys_gddr6_min_off(void)
 
 static void gsp_phys_gddr6_state_show(struct seq_file *m)
 {
+	u64 quarantined = 0;
+	int i;
+
+	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++)
+		if (READ_ONCE(gddr6_pool.slices[i].quarantined))
+			quarantined += READ_ONCE(gddr6_pool.slices[i].bytes);
 	seq_printf(m,
 		   "gddr6_vram: param=%u ready=%u failed=%u mig=%u pma_base=0x%llx total_mb=%llu min_off=0x%llx to_fb=%llu/%lluB from_fb=%llu/%lluB zero=%llu/%lluB tlb_inval=%llu\n",
 		   READ_ONCE(gsp_phys_gddr6_vram_param) ? 1u : 0u,
@@ -69156,6 +69164,9 @@ static void gsp_phys_gddr6_state_show(struct seq_file *m)
 		   READ_ONCE(gddr6_pool.stat_zero_ops),
 		   READ_ONCE(gddr6_pool.stat_zero_bytes),
 		   READ_ONCE(gddr6_pool.stat_tlb_invals));
+	seq_printf(m, "gddr6_vram: mig_broken=%u quarantined_mb=%llu\n",
+		   READ_ONCE(gddr6_pool.mig_broken) ? 1u : 0u,
+		   quarantined >> 20);
 }
 
 int gsp_phys_gddr6_fb_pa(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
@@ -69305,7 +69316,7 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 	u32 i;
 	int ret = 0;
 
-	if (gddr6_pool.failed)
+	if (gddr6_pool.failed || gddr6_pool.mig_broken)
 		return -EIO;
 	if (gddr6_pool.ready)
 		return 0;
@@ -69366,7 +69377,7 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 			ret = -EIO;
 		}
 		if (!ret)
-			(void)gsp_phys_gddr6_xfer_locked(test_off, NULL,
+			ret = gsp_phys_gddr6_xfer_locked(test_off, NULL,
 							 GSP_PHYS_PAGE_SIZE,
 							 true, true);
 	}
@@ -69489,20 +69500,31 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 			continue;
 		off = gddr6_pool.slices[i].off;
 		bytes = gddr6_pool.slices[i].bytes;
-		if (gddr6_pool.ready && gddr6_pool.mig_ready) {
-			u64 min_off = gsp_phys_gddr6_min_off();
-			u64 zoff = (min_off < bytes) ? min_off : 0;
+		/*
+		 * Wipe the whole slice: the floor below which guest memory
+		 * stays in host DRAM can change while the slice is in use.
+		 */
+		while (done < bytes) {
+			u32 chunk = (u32)min_t(u64, bytes - done, 16ULL << 20);
 
-			while (zoff + done < bytes) {
-				u32 chunk = (u32)min_t(u64,
-						       bytes - (zoff + done),
-						       16ULL << 20);
-				if (gsp_phys_gddr6_xfer_locked(off + zoff + done,
-							       NULL, chunk,
-							       true, true))
-					break;
-				done += chunk;
-			}
+			if (gsp_phys_gddr6_xfer_locked(off + done, NULL, chunk,
+						       true, true))
+				break;
+			done += chunk;
+		}
+		if (done < bytes) {
+			/*
+			 * The scrub was skipped or failed: keep the range
+			 * allocated for no guest, so that no later tenant
+			 * gets the old data.
+			 */
+			gddr6_pool.slices[i].owner = NULL;
+			gddr6_pool.slices[i].quarantined = true;
+			pr_warn("vgsp-gddr6: scrub of slice[%d] [0x%llx..0x%llx) incomplete (%llu MiB done), slice quarantined for vgpu=%p\n",
+				i, gddr6_pool.pma_base + off,
+				gddr6_pool.pma_base + off + bytes, done >> 20,
+				owner);
+			break;
 		}
 		pr_info("vgsp-gddr6: scrubbed %llu MiB and freed slice[%d] [0x%llx..0x%llx) for vgpu=%p\n",
 			done >> 20, i, gddr6_pool.pma_base + off,
@@ -69518,7 +69540,8 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 {
 	u32 done = 0;
 
-	if (!gddr6_pool.ready || !gddr6_pool.mig_ready || !bytes)
+	if (!gddr6_pool.ready || !gddr6_pool.mig_ready ||
+	    gddr6_pool.mig_broken || !bytes)
 		return -EINVAL;
 	if (guest_fb_off + bytes < guest_fb_off ||
 	    guest_fb_off + bytes > gddr6_pool.total_bytes)
@@ -69552,8 +69575,11 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 			dma_wmb();
 			ret = gsp_phys_hw_tlb_invalidate(
 				gddr6_pool.mig_vas.h_vas);
-			if (ret)
+			if (ret) {
+				/* The table changed, the TLB maybe not. */
+				gddr6_pool.mig_fb_win_base = ~0ULL;
 				return ret;
+			}
 			gddr6_pool.mig_fb_win_base = win_base;
 			gddr6_pool.stat_tlb_invals++;
 		}
@@ -69593,8 +69619,10 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 		ret = gsp_phys_hw_ring_submit(&gddr6_pool.mig_ce, &ent, 1u,
 					      &gddr6_pool.mig_host_put,
 					      seq, true);
-		if (ret)
+		if (ret) {
+			gddr6_pool.mig_broken = true;
 			return ret;
+		}
 
 		/* Spin briefly (typical ~30-60 us) then yield if longer. */
 		deadline = ktime_add_ms(ktime_get(), 2000);
@@ -69603,8 +69631,13 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 			if (got == seq)
 				break;
 			if (ktime_after(ktime_get(), deadline)) {
-				pr_err("vgsp-gddr6: mig CE timeout off=0x%llx len=%u to_fb=%u seq=%u got=%u\n",
+				pr_err("vgsp-gddr6: mig CE timeout off=0x%llx len=%u to_fb=%u seq=%u got=%u, migration channel stopped\n",
 				       cur, slice, to_fb, seq, got);
+				/*
+				 * The copy may still run on the bounce buffer
+				 * and the window: use neither again.
+				 */
+				gddr6_pool.mig_broken = true;
 				return -ETIMEDOUT;
 			}
 			cpu_relax();
@@ -69679,15 +69712,30 @@ int gsp_phys_gddr6_zero_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 
 void gsp_phys_gddr6_pool_teardown(void)
 {
+	int i;
+
 	mutex_lock(&gsp_phys_gddr6_lock);
 	WRITE_ONCE(gddr6_pool.ready, false);
 	WRITE_ONCE(gddr6_pool.failed, false);
-	memset(gddr6_pool.slices, 0, sizeof(gddr6_pool.slices));
+	/*
+	 * A range that was never wiped, including one a guest still holds,
+	 * stays out of the next pool too.
+	 */
+	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
+		if (gddr6_pool.slices[i].used) {
+			gddr6_pool.slices[i].owner = NULL;
+			gddr6_pool.slices[i].quarantined = true;
+		}
+	}
 
 	if (gddr6_pool.mig_ready &&
-	    gsp_phys_hw_ce_lane_destroy(&gddr6_pool.mig_ce)) {
-		/* RM may still run the channel: keep what it can reach. */
-		pr_err("vgsp-gddr6: migration channel was not freed, its VAS and buffers are kept\n");
+	    (gsp_phys_hw_ce_lane_destroy(&gddr6_pool.mig_ce) ||
+	     gddr6_pool.mig_broken)) {
+		/*
+		 * RM may still run the channel, or a copy never finished:
+		 * keep what it can reach.
+		 */
+		pr_err("vgsp-gddr6: migration channel not freed or not idle, its VAS and buffers are kept\n");
 		gddr6_pool.mig_ready = false;
 		gddr6_pool.mig_ce.stuck = true;
 	} else if (gddr6_pool.mig_ready) {
