@@ -126,6 +126,12 @@ module_param_named(gsp_phys_nocat, gsp_phys_nocat_param, bool, 0644);
 MODULE_PARM_DESC(gsp_phys_nocat,
 		 "Log every GSP-RM NOCAT journal record (status-queue function 0x1020) individually during the stage-3e RM-init poll (default 0; the unique-record summary is always accumulated and dumped when the poll ends)");
 
+static bool gsp_phys_fecs_trace_off_param = true;
+module_param_named(gsp_phys_fecs_trace_off, gsp_phys_fecs_trace_off_param,
+		   bool, 0644);
+MODULE_PARM_DESC(gsp_phys_fecs_trace_off,
+		 "Turn the physical FECS context-switch trace off when GSP-RM reports its buffer full (default 1; vgsp never reads the trace)");
+
 static bool gsp_phys_perf_boost_param = true;
 module_param_named(gsp_phys_perf_boost, gsp_phys_perf_boost_param, bool, 0644);
 MODULE_PARM_DESC(gsp_phys_perf_boost,
@@ -795,6 +801,7 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_MSG_FUNC_RUN_CPU_SEQUENCER	0x1002
 #define GSP_PHYS_MSG_FUNC_OS_ERROR_LOG		0x1006
 #define GSP_PHYS_MSG_FUNC_GSP_POST_NOCAT_RECORD	0x1020
+#define GSP_PHYS_MSG_FUNC_FECS_ERROR		0x1021
 
 /*
  * Status-queue element layout. The 48-byte element header
@@ -5139,6 +5146,54 @@ static void gsp_phys_fault_log(const char *where,
 	pr_warn("vgsp-verbatim: %s fault 0x1006 except=0x%x runlist=%u chid=%u err=\"%s\"\n",
 		where, fi->except_type, fi->runlist_id, fi->chid, fi->err);
 }
+
+/*
+ * FECS context-switch trace buffer full. GSP-RM then sends
+ * NV_VGPU_MSG_EVENT_FECS_ERROR (rpc_fecs_error_v26_02: u32 grIdx, u8
+ * error_type) and an OS_ERROR_LOG "Graphics FECS Exception: Logging error
+ * 0x2" (FECS_ERROR_EVENT_TYPE_BUFFER_FULL). Kernel RM answers by draining
+ * the buffer (nvEventBufferFecsCallback), and it keeps the trace off while
+ * nothing reads it (fecsBufferDisableHw). vgsp never reads the trace and
+ * tells the guest it is off, so either report only marks the trace to be
+ * turned off; gsp_phys_status_drain_tick() does that under
+ * gsp_phys_rm_lock. Without it a busy GPU reports the error about 1,600
+ * times a second.
+ */
+#define GSP_PHYS_FECS_ERROR_OFF_TYPE		4u
+#define GSP_PHYS_FECS_ERROR_RESET_REQUIRED	1u
+#define GSP_PHYS_FECS_ERROR_BUFFER_FULL		2u
+#define GSP_PHYS_FECS_LOGGING_ERROR_STR	"Graphics FECS Exception: Logging error"
+
+static atomic_t gsp_phys_fecs_trace_off_pending = ATOMIC_INIT(0);
+
+static void gsp_phys_fecs_trace_mark(void)
+{
+	if (gsp_phys_fecs_trace_off_param)
+		atomic_set(&gsp_phys_fecs_trace_off_pending, 1);
+}
+
+static void gsp_phys_fecs_error_note(const struct gsp_phys_rx_record *rec)
+{
+	const u8 *p = rec->buf + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
+	u32 len = rec->payload_len;
+	u8 type;
+
+	if (len > rec->buf_len - GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF)
+		len = rec->buf_len - GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
+	if (len <= GSP_PHYS_FECS_ERROR_OFF_TYPE)
+		return;
+	type = p[GSP_PHYS_FECS_ERROR_OFF_TYPE];
+	if (type == GSP_PHYS_FECS_ERROR_RESET_REQUIRED ||
+	    type == GSP_PHYS_FECS_ERROR_BUFFER_FULL)
+		gsp_phys_fecs_trace_mark();
+}
+
+static void gsp_phys_fecs_fault_note(const struct gsp_phys_fault_info *fi)
+{
+	if (!strncmp(fi->err, GSP_PHYS_FECS_LOGGING_ERROR_STR,
+		     strlen(GSP_PHYS_FECS_LOGGING_ERROR_STR)))
+		gsp_phys_fecs_trace_mark();
+}
 static void gsp_phys_nocat_note(const struct gsp_phys_rx_record *rec);
 static void gsp_phys_fault_corroborate(struct gsp_phys_fault_info *out);
 
@@ -5681,7 +5736,10 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 
 			gsp_phys_fault_observe(&one, &fi);
 			gsp_phys_fault_wait_unmatched++;
+			gsp_phys_fecs_fault_note(&fi);
 			gsp_phys_fault_log("wait_unmatched", &fi);
+		} else if (one.function == GSP_PHYS_MSG_FUNC_FECS_ERROR) {
+			gsp_phys_fecs_error_note(&one);
 		} else {
 			pr_debug("vgsp-boot: status wait: dropping unmatched record slot %u (seqNum=%u rpc.len=%u checksum=0x%08x): function=0x%x rpc_result=%u\n",
 				 one.first_slot, one.seq_num, one.rpc_length,
@@ -66715,7 +66773,10 @@ static int gsp_phys_status_drain_quiet_locked(void)
 			struct gsp_phys_fault_info fi;
 
 			gsp_phys_fault_observe(&rec, &fi);
+			gsp_phys_fecs_fault_note(&fi);
 			gsp_phys_fault_log("async", &fi);
+		} else if (rec.function == GSP_PHYS_MSG_FUNC_FECS_ERROR) {
+			gsp_phys_fecs_error_note(&rec);
 		}
 		gsp_phys_rx_record_free(&rec);
 		drained++;
@@ -68440,14 +68501,78 @@ int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 	return 0;
 }
 
+/*
+ * NV2080_CTRL_INTERNAL_GR_{GET,SET}_FECS_TRACE_HW_ENABLE params: an 8-byte
+ * aligned NV2080_CTRL_GR_ROUTE_INFO { u32 flags; u64 route; } and an NvBool.
+ * A zero route selects GR 0 without MIG, as _fecsLoadInternalRoutingInfo()
+ * does.
+ */
+#define GSP_PHYS_RMCALL_CTRL_GR_SET_FECS_TRACE_HW_ENABLE	0x20800a37u
+#define GSP_PHYS_RMCALL_CTRL_GR_GET_FECS_TRACE_HW_ENABLE	0x20800a38u
+
+struct gsp_phys_fecs_trace_hw_enable {
+	__le32 route_flags;
+	__le32 pad0;
+	__le64 route;
+	u8 enable;
+	u8 pad1[7];
+} __packed;
+
+static_assert(sizeof(struct gsp_phys_fecs_trace_hw_enable) == 24);
+
+/* Same steps as RM's fecsBufferDisableHw(); called with gsp_phys_rm_lock. */
+static void gsp_phys_fecs_trace_off_locked(void)
+{
+	struct gsp_phys_fecs_trace_hw_enable p;
+	void __iomem *bar0 = gsp_phys_gpu_bar0();
+	u32 reply_min = sizeof(struct gsp_phys_rmcall_rm_control_req) +
+			sizeof(p);
+	u32 rpc_result = 0;
+	u32 status = 0;
+	int ret;
+
+	if (!bar0 || !boot_stage.rmcall_subdevice)
+		return;
+
+	memset(&p, 0, sizeof(p));
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				      GSP_PHYS_RMCALL_CTRL_GR_GET_FECS_TRACE_HW_ENABLE,
+				      &p, sizeof(p), reply_min, &p, sizeof(p),
+				      &rpc_result, &status,
+				      "GR_GET_FECS_TRACE_HW_ENABLE");
+	if (ret) {
+		pr_warn("vgsp-boot: FECS trace state unknown (%d status=0x%x); left as is\n",
+			ret, status);
+		return;
+	}
+	if (!p.enable)
+		return;
+
+	memset(&p, 0, sizeof(p));
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				      GSP_PHYS_RMCALL_CTRL_GR_SET_FECS_TRACE_HW_ENABLE,
+				      &p, sizeof(p), 16, NULL, 0,
+				      &rpc_result, &status,
+				      "GR_SET_FECS_TRACE_HW_ENABLE");
+	if (ret) {
+		pr_warn("vgsp-boot: FECS trace could not be turned off (%d status=0x%x)\n",
+			ret, status);
+		return;
+	}
+	pr_info("vgsp-boot: FECS trace buffer full; trace turned off (vgsp has no reader)\n");
+}
+
 void gsp_phys_status_drain_tick(void)
 {
 	if (!gsp_phys_boot_rm_ready() || boot_stage.rm_unload_submitted)
 		return;
 	if (!mutex_trylock(&gsp_phys_rm_lock))
 		return;
-	if (gsp_phys_boot_rm_ready() && !boot_stage.rm_unload_submitted)
+	if (gsp_phys_boot_rm_ready() && !boot_stage.rm_unload_submitted) {
 		gsp_phys_status_drain_quiet_locked();
+		if (atomic_xchg(&gsp_phys_fecs_trace_off_pending, 0))
+			gsp_phys_fecs_trace_off_locked();
+	}
 	mutex_unlock(&gsp_phys_rm_lock);
 }
 
