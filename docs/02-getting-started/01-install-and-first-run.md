@@ -69,12 +69,12 @@ Oracle Linux 10). DKMS comes from
 AlmaLinux, Rocky Linux and CentOS Stream, `sudo dnf install epel-release`
 enables it; on RHEL and Oracle Linux, follow the EPEL guide. Build
 `vgsp-dkms-<version>-1.el10.noarch.rpm` locally with
-`make dkms-rpm VERSION=1.0.4` (needs `rpm-build` on EL/Fedora, or `rpm` on
+`make dkms-rpm VERSION=1.0.5` (needs `rpm-build` on EL/Fedora, or `rpm` on
 Debian/Ubuntu), then install:
 
 ```bash
 sudo dnf install epel-release
-sudo dnf install ./vgsp-dkms-1.0.4-1.el10.noarch.rpm
+sudo dnf install ./vgsp-dkms-1.0.5-1.el10.noarch.rpm
 dkms status vgsp
 ```
 
