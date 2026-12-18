@@ -6694,9 +6694,8 @@ static bool verbatim_promote_gr_cand_locked(struct gsp_verbatim_cand *cand,
 }
 
 /*
- * The lane admission gate: true when the channel becomes a GR0 or async
- * (copy / video) candidate. gsp_sema_service uses the same answer, so a
- * channel that software stops servicing always has a lane.
+ * The lane admission gate: true when the channel may become a GR0 or async
+ * (copy / video) candidate.
  */
 static bool verbatim_cand_kind(const struct sema_channel_desc *desc,
 			       uint mode, uint ce_mode, bool *is_gr, bool *is_ce)
@@ -6772,16 +6771,7 @@ static bool verbatim_cand_kind(const struct sema_channel_desc *desc,
 	return *is_gr || *is_ce;
 }
 
-bool gsp_phys_verbatim_admits(const struct sema_channel_desc *desc)
-{
-	bool is_gr, is_ce;
-
-	return verbatim_cand_kind(desc, READ_ONCE(gsp_phys_verbatim_gl),
-				  READ_ONCE(gsp_phys_verbatim_ce),
-				  &is_gr, &is_ce);
-}
-
-void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
+bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 {
 	uint mode = READ_ONCE(gsp_phys_verbatim_gl);
 	uint ce_mode = READ_ONCE(gsp_phys_verbatim_ce);
@@ -6790,13 +6780,13 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	u32 i;
 
 	if (!verbatim_cand_kind(desc, mode, ce_mode, &is_gr_cand, &is_ce_cand))
-		return;
+		return false;
 
 	mutex_lock(&verbatim_lock);
 	if (verbatim_lane_find_locked(desc->vgpu, desc->h_client,
 				      desc->h_object)) {
 		mutex_unlock(&verbatim_lock);
-		return;
+		return true;
 	}
 	c = verbatim_cand_find_locked(desc->vgpu, desc->h_client,
 				      desc->h_object);
@@ -6898,6 +6888,10 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 			desc->process_id, desc->internal_flags,
 			desc->gpfifo_va, desc->gpfifo_entries,
 			desc->userd_pa, desc->userd_as);
+	if (!c)
+		pr_warn_ratelimited("vgsp-verbatim: no free candidate slot for hChan=0x%x; the software service keeps it\n",
+				    desc->h_object);
+	return c != NULL;
 }
 
 static u32 verbatim_child_bit(u32 class_id)

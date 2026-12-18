@@ -3562,9 +3562,10 @@ static bool svc_ce_uvm_pool_channel(const struct svc_channel *ch);
 
 /*
  * Exact channels: true for a channel of a guest program that the lane gate
- * admits (gsp_phys_verbatim_admits()). It runs on hardware only. A channel
- * the gate declines (GR0 without a TSG in mode 1, video without video lanes,
- * UVM-owned, PID filter) stays with the software service. The rings of UVM's
+ * tracks (desc->lane_tracked). It runs on hardware only. A channel the gate
+ * declines (GR0 without a TSG in mode 1, video without video lanes,
+ * UVM-owned, PID filter, no free candidate slot) stays with the software
+ * service. The rings of UVM's
  * copy channels are the exception, see svc_ce_uvm_pool_channel().
  */
 static bool svc_desc_hw_only(const struct sema_channel_desc *desc)
@@ -3576,7 +3577,7 @@ static bool svc_desc_hw_only(const struct sema_channel_desc *desc)
 	       (desc->internal_flags & 0x3u) != 2u &&
 	       !(desc->engine_type && desc->gpfifo_va >= 0x121000000ULL &&
 		 desc->gpfifo_va < 0x121800000ULL) &&
-	       gsp_phys_verbatim_admits(desc);
+	       desc->lane_tracked;
 }
 
 /*
