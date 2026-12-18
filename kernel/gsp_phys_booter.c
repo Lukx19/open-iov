@@ -31,6 +31,7 @@
 #include <linux/pci.h>
 #include <linux/io.h>
 #include <linux/delay.h>
+#include <linux/ratelimit.h>
 #include <linux/dma-mapping.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -5121,6 +5122,23 @@ static u64 gsp_phys_fault_wait_unmatched;
 
 static void gsp_phys_fault_observe(const struct gsp_phys_rx_record *rec,
 				   struct gsp_phys_fault_info *out);
+
+/*
+ * Unmatched 0x1006 records drained from the status queue are logged at most
+ * 10 times per 5 s. A busy GPU can report thousands per second ("Graphics
+ * FECS Exception: Logging error"), which filled the journal; the counters
+ * (seen, wait_unmatched) and the last-4 ring keep every record.
+ */
+static DEFINE_RATELIMIT_STATE(gsp_phys_fault_log_rs, 5 * HZ, 10);
+
+static void gsp_phys_fault_log(const char *where,
+			       const struct gsp_phys_fault_info *fi)
+{
+	if (!__ratelimit(&gsp_phys_fault_log_rs))
+		return;
+	pr_warn("vgsp-verbatim: %s fault 0x1006 except=0x%x runlist=%u chid=%u err=\"%s\"\n",
+		where, fi->except_type, fi->runlist_id, fi->chid, fi->err);
+}
 static void gsp_phys_nocat_note(const struct gsp_phys_rx_record *rec);
 static void gsp_phys_fault_corroborate(struct gsp_phys_fault_info *out);
 
@@ -5663,8 +5681,7 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 
 			gsp_phys_fault_observe(&one, &fi);
 			gsp_phys_fault_wait_unmatched++;
-			pr_warn("vgsp-verbatim: wait_unmatched fault 0x1006 except=0x%x runlist=%u chid=%u err=\"%s\"\n",
-				fi.except_type, fi.runlist_id, fi.chid, fi.err);
+			gsp_phys_fault_log("wait_unmatched", &fi);
 		} else {
 			pr_debug("vgsp-boot: status wait: dropping unmatched record slot %u (seqNum=%u rpc.len=%u checksum=0x%08x): function=0x%x rpc_result=%u\n",
 				 one.first_slot, one.seq_num, one.rpc_length,
@@ -66698,8 +66715,7 @@ static int gsp_phys_status_drain_quiet_locked(void)
 			struct gsp_phys_fault_info fi;
 
 			gsp_phys_fault_observe(&rec, &fi);
-			pr_warn("vgsp-verbatim: async fault 0x1006 except=0x%x runlist=%u chid=%u err=\"%s\"\n",
-				fi.except_type, fi.runlist_id, fi.chid, fi.err);
+			gsp_phys_fault_log("async", &fi);
 		}
 		gsp_phys_rx_record_free(&rec);
 		drained++;
