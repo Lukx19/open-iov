@@ -554,7 +554,7 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 		 * registers and waits while DEVICE_INFO_CFG is 0. The guest
 		 * runs on the engines of the physical card, so copy them.
 		 */
-		if (nv_vgpu_is_a4000(vgpu) && vgpu->bars[0].vaddr) {
+		if (vgsp_has_cap(vgpu, VGSP_CAP_WINDOWS) && vgpu->bars[0].vaddr) {
 			for (foff = 0x22400; foff < 0x22600; foff += 4)
 				*(u32 *)((u8 *)ctx->bar0_shadow + foff) =
 					readl((u8 __iomem *)vgpu->bars[0].vaddr + foff);

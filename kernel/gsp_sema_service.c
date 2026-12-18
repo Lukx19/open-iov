@@ -399,7 +399,7 @@ struct svc_channel {
 	u32	h_object;
 	u32	h_client;	/* owning RM client handle (0 if unspecified) */
 	bool	verbatim_gl;	/* M0.1: driven verbatim on a host USER GR lane */
-	bool	hw_only;	/* A4000 user channel: never serviced here */
+	bool	hw_only;	/* user channel of an exact guest: hardware only */
 	u32	engine_type;
 	u32	cid;		/* RM channel id (doorbell token vector) */
 	u32	h_vaspace;	/* r835: the client VAS this channel was
@@ -1548,7 +1548,7 @@ struct svc_scrub {
 	u32	exec_fails;	/* consecutive passes stuck at exec_next */
 	unsigned long exec_retry_at;	/* earliest retry of a stuck slot */
 	/*
-	 * A4000 WDDM: the method state of the channel, kept across pushes as
+	 * WDDM (VGSP_CAP_WINDOWS): the method state of the channel, kept across pushes as
 	 * the hardware keeps it, and where a wait or a failure stopped the
 	 * push at exec_next (exec_dw = header index + 1, 0 = none). With
 	 * exec_skip_copy the launch there has copied, and only its release is
@@ -3499,7 +3499,7 @@ static bool svc_chan_is_persistent_bg(const struct svc_channel *ch)
 	 * the next UVM start reuses the same VAs for other pages.
 	 */
 	if (ch->h_object == 0x2u && READ_ONCE(ch->rm_ceutils) &&
-	    nv_vgpu_is_a4000_linux(ch->vgpu))
+	    vgsp_exact_channels(ch->vgpu))
 		return true;
 	if (ch->h_object >= 0x01000000u && ch->h_object <= 0x010000ffu)
 		return true;
@@ -3521,8 +3521,8 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
 				     u32 skip_client, u32 skip_h)
 {
 	u64 base_pa;
-	/* A4000: every USERD is exact, and not all channels are in the table. */
-	bool block_shared = nv_vgpu_is_a4000_linux(vgpu);
+	/* Exact channels: every USERD is exact, and not all channels are in the table. */
+	bool block_shared = vgsp_exact_channels(vgpu);
 	size_t fbsz;
 	int k;
 
@@ -3561,13 +3561,13 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
 static bool svc_ce_uvm_pool_channel(const struct svc_channel *ch);
 
 /*
- * RTX A4000: true for a channel of a guest program. It runs on hardware only.
+ * Exact channels: true for a channel of a guest program. It runs on hardware only.
  * The rings of UVM's copy channels are the exception, see
  * svc_ce_uvm_pool_channel().
  */
 static bool svc_desc_hw_only(const struct sema_channel_desc *desc)
 {
-	return nv_vgpu_is_a4000_linux(desc->vgpu) &&
+	return vgsp_exact_channels(desc->vgpu) &&
 	       READ_ONCE(gsp_phys_verbatim_cuda) &&
 	       READ_ONCE(gsp_phys_verbatim_gl) &&
 	       (desc->engine_type < 9u || READ_ONCE(gsp_phys_verbatim_ce)) &&
@@ -3594,11 +3594,11 @@ static bool svc_ce_rm_ceutils(const struct sema_channel_desc *desc,
 			      const struct svc_channel *ch)
 {
 	/*
-	 * The WDDM driver on the A4000 uses the same CeUtils channel (and
+	 * With VGSP_CAP_WINDOWS, the WDDM driver uses the same CeUtils channel (and
 	 * waits on its first copy before it finishes RM init); on other
 	 * GPUs the WDDM channel stays with the generic pump.
 	 */
-	return (!desc->vgpu->is_wddm_guest || nv_vgpu_is_a4000(desc->vgpu)) &&
+	return (!desc->vgpu->is_wddm_guest || vgsp_wddm_ce(desc->vgpu)) &&
 	       (desc->internal_flags & 0x3u) == 2u &&
 	       desc->raw_engine_type >= 9u && desc->raw_engine_type <= 13u &&
 	       desc->gpfifo_entries == 4096 && ch->userd_reg &&
@@ -3638,12 +3638,11 @@ static void svc_scrub_bind_vas(struct svc_scrub *s, u32 h_vaspace, u64 ring_va)
 						&vidmem))
 		s->vas_ap = vidmem ? SVC_APERTURE_FB : SVC_APERTURE_SYS;
 	/*
-	 * The WDDM driver on the A4000 names the channel's VA space with its
+	 * The WDDM driver (VGSP_CAP_WINDOWS) names the channel's VA space with its
 	 * own handle, which no registered directory carries. Use the
 	 * directory of this vGPU whose page tables map the ring.
 	 */
-	if (!s->vas_pdb && ring_va && nv_vgpu_is_a4000(s->vgpu) &&
-	    s->vgpu->is_wddm_guest) {
+	if (!s->vas_pdb && ring_va && vgsp_wddm_ce(s->vgpu)) {
 		for (i = 0; i < SVC_MAX_VASPACES && !s->vas_pdb; i++) {
 			struct svc_vaspace snap;
 			u64 wpa;
@@ -4086,7 +4085,7 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 				desc->userd_pa >= 0x10000000ULL;
 		ch->rm_ceutils = ga10x && svc_ce_rm_ceutils(desc, ch);
 		/*
-		 * A4000: user channels run on hardware only. Until the lane is
+		 * Exact channels: user channels run on hardware only. Until the lane is
 		 * built, the ring guesses here can match UVM's ring and take
 		 * its submissions, and then no client gets its page tables.
 		 */
@@ -7818,7 +7817,7 @@ static int svc_vas_lookup_h(struct nv_vgpu_device *vgpu, u32 h_vaspace,
 		    svc.vas[i].h_vaspace != h_vaspace)
 			continue;
 		/* Two guests can use the same handle. */
-		if (nv_vgpu_is_a4000_linux(vgpu) &&
+		if (vgsp_exact_channels(vgpu) &&
 		    !svc_vgpu_match(svc.vas[i].vgpu, vgpu))
 			continue;
 		if (svc_gmmu_walk(vgpu, svc.vas[i].pdb, svc.vas[i].entries,
@@ -8267,10 +8266,10 @@ static inline bool svc_pool_hold_active(struct nv_vgpu_device *vgpu)
 	if (!hold_ms || (vgpu && vgsp_is_host_client(vgpu)))
 		return false;
 	/*
-	 * The hold guards against a stale translation. The A4000 resolves in
+	 * The hold guards against a stale translation. Exact channels resolve in
 	 * the channel's own VAS, and any client's new channel would rearm it.
 	 */
-	if (nv_vgpu_is_a4000_linux(vgpu ? vgpu : READ_ONCE(svc_cur_vgpu)))
+	if (vgsp_exact_channels(vgpu ? vgpu : READ_ONCE(svc_cur_vgpu)))
 		return false;
 	if (vgpu) {
 		struct svc_guest_sess *gs = svc_guest_get(vgpu, false);
@@ -8794,7 +8793,7 @@ static void svc_pool_boot_store(struct nv_vgpu_device *vgpu, u64 va, u64 pa,
 	if (svc_pool_pa_identity(page, pa))
 		return;
 	/* A page cached by VA alone can belong to another client. */
-	if (nv_vgpu_is_a4000_linux(vgpu))
+	if (vgsp_exact_channels(vgpu))
 		return;
 	for (i = 0; i < svc_pool_boot_n; i++) {
 		if (svc_pool_boot[i].va_page == page &&
@@ -8978,8 +8977,8 @@ static void svc_pool_write_all_vas(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	 */
 	if (vgsp_is_host_client(vgpu) && is_pool)
 		return;
-	/* A4000: the owner's word is exact; the others are other clients'. */
-	if (nv_vgpu_is_a4000_linux(vgpu))
+	/* Exact channels: the owner's word is exact; the others are other clients'. */
+	if (vgsp_exact_channels(vgpu))
 		return;
 	n = svc_walk_vaspaces_collect_ex(vgpu, va & ~(u64)(SEMA_PAGE_SIZE - 1),
 					 pas, aps, SVC_WALK_COLLECT_MAX,
@@ -9456,12 +9455,12 @@ static int svc_pool_pa_resolve(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	int wap = SVC_APERTURE_SYS;
 
 	/*
-	 * A4000: every kernel channel's VAS is registered when the RM publishes
+	 * Exact channels: every kernel channel's VAS is registered when the RM publishes
 	 * it, so only that VAS may answer. NVENC and NVDEC clients map their own
 	 * pages at UVM's pool VA: any other source can send this release into
 	 * another client's memory.
 	 */
-	if (nv_vgpu_is_a4000_linux(vgpu)) {
+	if (vgsp_exact_channels(vgpu)) {
 		u32 h_vas = READ_ONCE(svc_cur_vas);
 
 		if (h && !svc_chan_live_vas(vgpu, h, &h_vas))
@@ -9972,12 +9971,12 @@ static void svc_pool_tracker_apply(struct nv_vgpu_device *vgpu, u32 h,
 		     vgsp_is_host_client(vgpu)))
 		return;
 	/*
-	 * A4000: ce_index counts every live CE channel, also the RM's own and
+	 * Exact channels: ce_index counts every live CE channel, also the RM's own and
 	 * other clients', so it is not the UVM slot. The guess would put this
 	 * channel's count into another channel's tracker, and UVM would take
 	 * pending page-table writes for done. The decoded address is exact.
 	 */
-	if (nv_vgpu_is_a4000_linux(vgpu))
+	if (vgsp_exact_channels(vgpu))
 		return;
 	if (va < SVC_UVM_POOL_MAP_BASE ||
 	    va >= SVC_UVM_POOL_MAP_BASE + SEMA_PAGE_SIZE)
@@ -10261,8 +10260,8 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	 * Bounded: exactly one re-resolve; its result is read back but never
 	 * re-resolved again, so a hopeless VA costs one extra attempt.
 	 */
-	/* A4000: the owner's own directory cannot be stale. */
-	if (is_pool && nv_vgpu_is_a4000_linux(vgpu)) {
+	/* Exact channels: the owner's own directory cannot be stale. */
+	if (is_pool && vgsp_exact_channels(vgpu)) {
 		if (rc)
 			return rc;
 		return rb_ok && back > val ? 0 : -EIO;
@@ -10286,8 +10285,8 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 			svc.sem_write_reresolve++;
 			pr_info_ratelimited("vgsp-sema: sem-write re-resolve va=0x%llx pa=0x%llx old=0x%llx new=0x%x\n",
 				va, addr, old_addr, val);
-			/* A4000: this success needs the interrupt as well. */
-			if (nv_vgpu_is_a4000(vgpu))
+			/* Exact guests: this success needs the interrupt too. */
+			if (vgsp_exact_guest(vgpu))
 				svc_wddm_release_irq(vgpu, irq_h);
 			return 0;
 		}
@@ -10301,7 +10300,7 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 			svc_pool_write_all_vas(vgpu, h, va, val);
 			svc_pool_tracker_apply(vgpu, h, va, val);
 		}
-		if (nv_vgpu_is_a4000(vgpu))
+		if (vgsp_exact_guest(vgpu))
 			svc_wddm_release_irq(vgpu, irq_h);
 		return 0;	/* the original write landed; read-back is advisory */
 	}
@@ -10370,10 +10369,10 @@ static int svc_ce_pool_slot_write(struct nv_vgpu_device *vgpu, u32 h,
 		 * filtered to SVC_APERTURE_SYS: UVM's 0x121000000 tracking
 		 * pool is always host-CPU-polled SYSMEM, whereas Xorg can
 		 * map 0x121000000 to its display framebuffer (SVC_APERTURE_FB).
-		 * The A4000 registers the channel's own directory, and another
+		 * Exact channels register the channel's own directory, and another
 		 * client can map other memory at this VA.
 		 */
-		if (nv_vgpu_is_a4000_linux(vgpu))
+		if (vgsp_exact_channels(vgpu))
 			return -ENOENT;
 		ppa = 0;
 		ap = SVC_APERTURE_SYS;
@@ -10876,11 +10875,11 @@ static void svc_rebuild(struct nv_vgpu_device *vgpu)
 	 * GB10B and Windows WDDM provide authoritative PDBs via
 	 * DMA_SET_PAGE_DIRECTORY / COPY_SERVER_PDES. Scanning linear guest RAM
 	 * 0..8 GiB for Linux nv_uvm structs yields nothing and wastes a host core.
-	 * On the A4000 the scan held this thread for seconds at each CUDA start.
+	 * On the RTX A4000 the scan held this thread for seconds at each CUDA start.
 	 */
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
 		     vgsp_is_host_client(vgpu) ||
-		     nv_vgpu_is_a4000_linux(vgpu))) {
+		     vgsp_exact_channels(vgpu))) {
 		unsigned long lflags;
 
 		spin_lock_irqsave(&svc.vas_lock, lflags);
@@ -24937,8 +24936,8 @@ static void svc_gr_init_sem_author(struct nv_vgpu_device *vgpu)
 	unsigned long flags;
 	int n = 0, i, k;
 
-	/* The GPU runs the A4000's CUDA channels and releases these itself. */
-	if (nv_vgpu_is_a4000_linux(vgpu) && READ_ONCE(gsp_phys_verbatim_cuda))
+	/* The GPU runs exact guests' CUDA channels and releases these itself. */
+	if (vgsp_exact_channels(vgpu) && READ_ONCE(gsp_phys_verbatim_cuda))
 		return;
 	if (!gsp_sema_dbg && !gsp_sema_counter_derive)
 		return;
@@ -35026,7 +35025,7 @@ static void svc_pending_add(u64 va, u32 payload, u32 op)
 		if (svc_pending[i].va != va || svc_pending[i].vgpu != vgpu)
 			continue;
 		/* Clients use the same pool VAs, each in its own VAS. */
-		if (nv_vgpu_is_a4000_linux(vgpu) &&
+		if (vgsp_exact_channels(vgpu) &&
 		    svc_pending[i].h != svc.cur_ch)
 			continue;
 		/*
@@ -35422,7 +35421,7 @@ static void svc_session_flush(void)
 			 * The RM frees each of these explicitly, and the next
 			 * client may have added its own before this flush ran.
 			 */
-			if (preserve || nv_vgpu_is_a4000_linux(svc.vas[i].vgpu))
+			if (preserve || vgsp_exact_channels(svc.vas[i].vgpu))
 				continue;
 		}
 		svc.vas[i].valid = false;
@@ -35621,7 +35620,7 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 		 * another VAS: nobody waits, and its pages are free.
 		 */
 		if (p->h && svc_pool_sem_va(p->va) &&
-		    nv_vgpu_is_a4000_linux(vgpu)) {
+		    vgsp_exact_channels(vgpu)) {
 			u32 h_vas;
 
 			if (!svc_chan_live_vas(vgpu, p->h, &h_vas) ||
@@ -35725,17 +35724,17 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 			continue;
 		}
 		/*
-		 * A4000 WDDM: the write keeps h = 0, but the interrupt must
+		 * WDDM: the write keeps h = 0, but the interrupt must
 		 * carry the releasing channel's engine. Without it the guest
 		 * gets the first copy engine's vector, ignores the fence until
 		 * its next periodic check (~16 s), and CUDA stalls.
 		 */
 		if (!svc_sem_write_irq(vgpu,
-				       nv_vgpu_is_a4000_linux(vgpu) ? p->h : 0,
+				       vgsp_exact_channels(vgpu) ? p->h : 0,
 				       p->va,
 				       p->op ? cur + p->payload : p->payload,
 				       true,
-				       nv_vgpu_is_a4000(vgpu) ? p->h : 0)) {
+				       vgsp_exact_guest(vgpu) ? p->h : 0)) {
 			svc.releases_applied++;
 			svc.post_hint_until = jiffies + msecs_to_jiffies(SVC_POST_HINT_MS);
 			if (gsp_sema_dbg)
@@ -36022,9 +36021,9 @@ static void svc_apply_pushes(struct nv_vgpu_device *vgpu)
 
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
 		     vgsp_is_host_client(vgpu) ||
-		     nv_vgpu_is_a4000_linux(vgpu))) {
+		     vgsp_exact_channels(vgpu))) {
 		if (!vgpu->is_wddm_guest && !vgsp_is_host_client(vgpu) &&
-		    !nv_vgpu_is_a4000_linux(vgpu))
+		    !vgsp_exact_channels(vgpu))
 			svc_apply_hot(vgpu);
 		return;
 	}
@@ -36092,12 +36091,12 @@ static void svc_apply_sweep_slice(struct nv_vgpu_device *vgpu)
 	 * channel pumping; linear 256 MiB RAM scans fault every unmapped IOVA
 	 * and stall UVM CE progress for 20+ seconds on 112 GiB VMs. Linux
 	 * guests with live COPY_SERVER_PDES VASes under verbatim mode likewise
-	 * do not need brute-force RAM sweeps. The A4000 reads every push
+	 * do not need brute-force RAM sweeps. Exact channels read every push
 	 * through its channel's own page directory.
 	 */
 	if (vgpu && (vgpu->is_gb10b || vgpu->is_wddm_guest ||
 		     vgsp_is_host_client(vgpu) ||
-		     nv_vgpu_is_a4000_linux(vgpu)))
+		     vgsp_exact_channels(vgpu)))
 		return;
 	if (gs && gs->seen_pool_vas && gsp_phys_verbatim_active())
 		return;
@@ -37147,8 +37146,8 @@ static bool svc_walk_vas_by_handle(struct nv_vgpu_device *vgpu, u32 h_vas,
 
 		if (!svc_gmmu_walk(vgpu, local[i].pdb, local[i].entries, va,
 				   local[i].ap, pa, ap, false) ||
-		    /* A4000: the RM names the aperture; do not try the other. */
-		    (!nv_vgpu_is_a4000_linux(vgpu) &&
+		    /* Exact channels: the RM names the aperture; no other. */
+		    (!vgsp_exact_channels(vgpu) &&
 		     !svc_gmmu_walk(vgpu, local[i].pdb, local[i].entries, va,
 				    alt, pa, ap, false)) ||
 		    (local[i].fb_sys_pdb &&
@@ -41105,14 +41104,14 @@ static int svc_chan_userd(struct nv_vgpu_device *vgpu, struct svc_channel *ch,
 	}
 
 	/*
-	 * A4000: the RM names the exact USERD of each UVM channel and of the
+	 * Exact channels: the RM names the exact USERD of each UVM channel and of the
 	 * RC watchdog channel, the only graphics channel serviced here. The
 	 * layout rule below (ring + 0x10000) only holds while one client
 	 * allocates; with several, that block is another client's and GP_PUT is
 	 * missed. If the exact one is not readable yet, retry instead of
 	 * guessing.
 	 */
-	if (nv_vgpu_is_a4000_linux(vgpu) && ch->userd_wire &&
+	if (vgsp_exact_channels(vgpu) && ch->userd_wire &&
 	    (!ch->engine_type || (ring_pa && svc_ce_uvm_pool_channel(ch)))) {
 		u32 p = 0, g = 0;
 
@@ -42502,9 +42501,9 @@ static bool svc_ce_uvm_pool_channel(const struct svc_channel *ch)
 {
 	if (ch && ch->vgpu && ch->vgpu->is_wddm_guest)
 		return false;
-	/* With several clients on the A4000, UVM's channels get higher ranks. */
+	/* With several clients, UVM's channels get higher ranks. */
 	return ch && ch->engine_type &&
-	       (ch->ce_index < 32 || nv_vgpu_is_a4000_linux(ch->vgpu)) &&
+	       (ch->ce_index < 32 || vgsp_exact_channels(ch->vgpu)) &&
 	       ch->gpfifo_va >= 0x121000000ULL &&
 	       ch->gpfifo_va < 0x121800000ULL;
 }
@@ -42789,7 +42788,7 @@ static void svc_ce_init_rel_author(struct nv_vgpu_device *vgpu,
 		     vgsp_is_host_client(vgpu)))
 		return;
 	/* ce_index is not the UVM slot: see svc_pool_tracker_apply(). */
-	if (nv_vgpu_is_a4000_linux(vgpu))
+	if (vgsp_exact_channels(vgpu))
 		return;
 	if (!submitted)
 		return;
@@ -42845,7 +42844,7 @@ static void svc_ce_firstsub_capture(struct nv_vgpu_device *vgpu,
 	if (READ_ONCE(ch->rm_ceutils))
 		return;
 	/* Ring and USERD are exact here; the scan could take another's block. */
-	if (nv_vgpu_is_a4000_linux(vgpu) && svc_ce_uvm_pool_channel(ch))
+	if (vgsp_exact_channels(vgpu) && svc_ce_uvm_pool_channel(ch))
 		return;
 	/*
 	 * r33: a content-pinned pool channel's ring/userd are already known;
@@ -47292,12 +47291,12 @@ static void svc_gr_ring_autopin(struct nv_vgpu_device *vgpu,
 	}
 
 	/*
-	 * A4000: user channels run on hardware, so every ring that the guesses
+	 * Exact channels: user channels run on hardware, so every ring that the guesses
 	 * below can find belongs to a program of the guest. The RC watchdog
 	 * channel must not take it over: it would run the program's commands,
 	 * and the USERD of that program would not be cleared for the next one.
 	 */
-	if (nv_vgpu_is_a4000_linux(vgpu))
+	if (vgsp_exact_channels(vgpu))
 		return;
 
 	/*
@@ -73699,7 +73698,7 @@ int gsp_sema_service_scrubbuf_add(u64 fin_pa, u64 hsem_pa)
  * authored finish word never reached the guest. Returns true on a RAM hit.
  */
 /*
- * @allow_fb: also accept a video-memory translation. The A4000 WDDM driver
+ * @allow_fb: also accept a video-memory translation. The WDDM driver (VGSP_CAP_WINDOWS)
  * keeps the push buffers of its kernel copy channels in video memory; only
  * reads of the ring and pushes use it, the progress words stay RAM-only.
  */
@@ -73857,7 +73856,7 @@ static int svc_scrub_read_va(struct nv_vgpu_device *vgpu,
 			     size_t len)
 {
 	u8 *p = buf;
-	bool fb = vgpu->is_wddm_guest && nv_vgpu_is_a4000(vgpu);
+	bool fb = vgsp_wddm_ce(vgpu);
 	static u32 miss_log;
 
 	while (len) {
@@ -73896,13 +73895,13 @@ static int svc_scrub_read_va(struct nv_vgpu_device *vgpu,
 }
 
 /*
- * The A4000's WDDM driver also runs its own kernel copy channels through the
+ * The WDDM driver (VGSP_CAP_WINDOWS) also runs its own kernel copy channels through the
  * CeUtils path. Their pushes order the copies with semaphores and signal the
  * scheduler's fences with releases and non-stall interrupts.
  */
 static bool svc_scrub_wddm(const struct nv_vgpu_device *vgpu)
 {
-	return vgpu->is_wddm_guest && nv_vgpu_is_a4000(vgpu);
+	return vgsp_wddm_ce(vgpu);
 }
 
 static int svc_scrub_write32_va(struct nv_vgpu_device *vgpu,
@@ -75169,8 +75168,8 @@ static int svc_thread(void *arg)
 					svc_scrub_pass(vgpu);
 			} else {
 				ddx_before = svc_ddx_applied;
-				/* A4000: the WDDM CeUtils channel is run here too. */
-				if (nv_vgpu_is_a4000(vgpu))
+				/* The WDDM CeUtils channel is run here too. */
+				if (vgsp_wddm_ce(vgpu))
 					svc_scrub_pass(vgpu);
 			}
 
@@ -75194,12 +75193,12 @@ static int svc_thread(void *arg)
 					gsp_phys_verbatim_active();
 			hold_rebuild = hold_ddx || hold_verb || skip_periodic;
 			if (vgpu->is_wddm_guest || vgsp_is_host_client(vgpu) ||
-			    nv_vgpu_is_a4000_linux(vgpu)) {
+			    vgsp_exact_channels(vgpu)) {
 				/*
 				 * Windows WDDM and host video client publish
 				 * VASes directly via COPY_SERVER_PDES; never
 				 * stall the service thread scanning guest/host
-				 * RAM for Linux direct_base. The A4000
+				 * RAM for Linux direct_base. Exact channels
 				 * registers every VAS as well.
 				 */
 			} else if (svc_sess_flush ||
@@ -75339,20 +75338,20 @@ static int svc_thread(void *arg)
 			gsp_phys_status_drain_tick();
 
 		/*
-		 * A4000: UVM waits for each page-table push before it sends the
+		 * Exact channels: UVM waits for each page-table push before it sends the
 		 * next, and one CUDA start makes hundreds. Stay on a short
 		 * cadence for 50 ms after the last one; discovery can wait.
 		 */
-		if (n_vgpus && nv_vgpu_is_a4000_linux(vgpus[0])) {
-			static u64 a4000_last_pumped_ns;
+		if (n_vgpus && vgsp_exact_channels(vgpus[0])) {
+			static u64 exact_last_pumped_ns;
 			u64 now_ns = ktime_get_ns();
 
 			if (pumped) {
-				a4000_last_pumped_ns = now_ns;
+				exact_last_pumped_ns = now_ns;
 				cond_resched();
 				goto pass_put;
 			}
-			if (now_ns - a4000_last_pumped_ns < 50000000ULL) {
+			if (now_ns - exact_last_pumped_ns < 50000000ULL) {
 				usleep_range(50, 100);
 				goto pass_put;
 			}
@@ -75499,13 +75498,13 @@ static int svc_thread(void *arg)
 			/*
 			 * Push-buffer base discovery: skip once verbatim lanes
 			 * and live COPY_SERVER_PDES VASes are active (and on
-			 * GB10B, Windows WDDM, host clients and the A4000) so
+			 * GB10B, Windows WDDM, host clients and exact channels) so
 			 * idle pauses never sweep guest RAM or stall sibling
 			 * tenants.
 			 */
 			if (!verb_idle_skip && !vgpu->is_wddm_guest &&
 			    !vgsp_is_host_client(vgpu) &&
-			    !nv_vgpu_is_a4000_linux(vgpu))
+			    !vgsp_exact_channels(vgpu))
 				svc_pb_discover(vgpu);
 
 			/*

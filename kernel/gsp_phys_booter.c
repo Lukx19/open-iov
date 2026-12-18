@@ -2075,7 +2075,6 @@ bool gsp_phys_boot_requested(void)
 	GSP_PHYS_RMCALL_GPFIFO_ENTRIES
 #define GSP_PHYS_RMCALL_CHANNEL_INTERNALFLAGS_USER_LANE	0x1du
 #define GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE		0x2000u
-#define GSP_PHYS_A4000_FAULT_BUF_SIZE			0x5000u
 #define GSP_PHYS_GB10B_FAULT_SIZE	0x3000u
 #define GSP_PHYS_RMCALL_USER_LANE_PM_RAW_SIZE		0xd100u
 
@@ -2908,8 +2907,8 @@ struct gsp_phys_radix3 {
 	u32 l2_pages;
 };
 
-#define A4000_LANE_ENGINES	7	/* COPY0..COPY4, NVENC0, NVDEC0 */
-#define A4000_VIDEO_ENGINES	2	/* NVENC0, NVDEC0 */
+#define GSP_PHYS_LANE_ENGINES	7	/* COPY0..COPY4, NVENC0, NVDEC0 */
+#define GSP_PHYS_VIDEO_ENGINES	2	/* NVENC0, NVDEC0 */
 
 static struct gsp_phys_boot_stage {
 	bool primed;
@@ -3102,9 +3101,9 @@ static struct gsp_phys_boot_stage {
 	 */
 	u32 rmcall_ce_tsg;		/* KEPLER_CHANNEL_GROUP_A handle */
 	u32 rmcall_ce_channel;		/* TURING_CHANNEL_GPFIFO_A handle */
-	u8 a4000_runlist[A4000_LANE_ENGINES];
-	bool a4000_runlist_valid;
-	u32 video_ctx_size[A4000_VIDEO_ENGINES]; /* falcon context, 0 = not asked yet */
+	u8 lane_runlist[GSP_PHYS_LANE_ENGINES];
+	bool lane_runlist_valid;
+	u32 video_ctx_size[GSP_PHYS_VIDEO_ENGINES]; /* falcon context, 0 = not asked yet */
 	u32 rmcall_ce_token;		/* its GET_WORK_SUBMIT_TOKEN result */
 	bool rmcall_ce_lane_valid;	/* alloc + BIND/schedules + token done */
 	bool rmcall_perf_boosted;	/* P0 boost active on physical subdevice */
@@ -4015,7 +4014,7 @@ static void gsp_phys_rmcall_reset(void)
 	boot_stage.rmcall_token = 0;
 	boot_stage.rmcall_ce_tsg = 0;
 	boot_stage.rmcall_ce_channel = 0;
-	boot_stage.a4000_runlist_valid = false;
+	boot_stage.lane_runlist_valid = false;
 	memset(boot_stage.video_ctx_size, 0,
 	       sizeof(boot_stage.video_ctx_size));
 	boot_stage.rmcall_ce_token = 0;
@@ -11934,52 +11933,72 @@ static inline u32 gsp_phys_rmcall_pdb_num_entries(void)
 	       GSP_PHYS_RMCALL_PDB_NUM_ENTRIES;
 }
 
-static bool gsp_phys_rmcall_is_a4000(void)
+/* The GA10x table entry of the claimed board, NULL on other families. */
+static const struct vgsp_ga10x_variant *gsp_phys_ga10x(void)
 {
-	return boot_stage.arch == VGSP_ARCH_GA102 && boot_stage.pdev &&
-	       boot_stage.pdev->device == VGSP_PCI_DEVICE_GA104_RTXA4000;
+	if (boot_stage.arch != VGSP_ARCH_GA102 || !boot_stage.pdev)
+		return NULL;
+	return vgsp_ga10x_variant(boot_stage.pdev->device);
+}
+
+/* VGSP_CAP_* of the claimed board, see nvidia-vgpu-vfio.h. */
+static bool gsp_phys_has_cap(u32 cap)
+{
+	const struct vgsp_ga10x_variant *v = gsp_phys_ga10x();
+
+	return v && (v->caps & cap);
 }
 
 /*
- * The copy engine saves its state here when it is switched out. The guest's
- * own RM declares 0x5000 bytes on the RTX A4000; with less, the engine writes
- * into the next allocation, which can be the buffer of another client.
+ * The copy engine saves its state here when it is switched out. The size
+ * is what the guest's own RM declares (0x5000 bytes on GA104 with 570.144);
+ * with less, the engine writes into the next allocation, which can be the
+ * buffer of another client.
  */
+static u32 gsp_phys_ce_fault_buf_size(void)
+{
+	const struct vgsp_ga10x_variant *v = gsp_phys_ga10x();
+
+	return v ? v->ce_fault_buf_size : 0;
+}
+
 static u32 gsp_phys_tsg_fault_buf_size(void)
 {
-	return gsp_phys_rmcall_is_a4000() ? GSP_PHYS_A4000_FAULT_BUF_SIZE :
+	return gsp_phys_ce_fault_buf_size() ?:
 	       GSP_PHYS_RMCALL_TSG_FAULT_BUF_SIZE;
 }
 
 /* Size of the method buffer that a hardware lane gives to its channel. */
 static u32 gsp_phys_hw_mthdbuf_size(bool is_ce)
 {
-	if (gsp_phys_rmcall_is_a4000())
-		return GSP_PHYS_A4000_FAULT_BUF_SIZE;
+	if (gsp_phys_ce_fault_buf_size())
+		return gsp_phys_ce_fault_buf_size();
 	return !is_ce && vgsp_arch_is_blackwell(boot_stage.arch) ?
 	       GSP_PHYS_GB10B_FAULT_SIZE : GSP_PHYS_PAGE_SIZE;
 }
 
 /*
- * The A4000's host ladder shares dma_alloc_coherent pages with the CPU.
+ * VGSP_CAP_COHERENT_LADDER: the host ladder shares dma_alloc_coherent pages
+ * with the CPU.
  * With direct DMA, use SYS_COH throughout the walk, including the probe
  * pushbuffer and the CPU-polled semaphore. Keep VOL set for those pages,
  * as in the verbatim host mirror.
  */
 static inline u32 gsp_phys_rmcall_pdb_aperture_flag(void)
 {
-	if (boot_stage.is_gb10b || gsp_phys_rmcall_is_a4000())
+	if (boot_stage.is_gb10b || gsp_phys_has_cap(VGSP_CAP_COHERENT_LADDER))
 		return BIT(0); /* NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_FLAGS_APERTURE_SYSMEM_COH */
 	return GSP_PHYS_RMCALL_PDB_FLAG_APERTURE_SYSMEM_NONCOH;
 }
 
-/* Method buffers need the full size on the A4000; the rest is one page. */
+/* Method buffers need the full declared size; the rest is one page. */
 static u32 gsp_phys_rmcall_buf_pages(u32 index)
 {
-	if (gsp_phys_rmcall_is_a4000() &&
+	if (gsp_phys_ce_fault_buf_size() &&
 	    (index == GSP_PHYS_RMCALL_BUF_MTHDBUF ||
 	     index == GSP_PHYS_RMCALL_BUF_CE_MTHDBUF))
-		return GSP_PHYS_A4000_FAULT_BUF_SIZE / GSP_PHYS_PAGE_SIZE;
+		return DIV_ROUND_UP(gsp_phys_ce_fault_buf_size(),
+				    GSP_PHYS_PAGE_SIZE);
 	return 1u;
 }
 
@@ -13459,7 +13478,7 @@ static int gsp_phys_rmcall_pte_coh_param;
 vgsp_dbg_param_named(gsp_phys_rmcall_pte_coh, gsp_phys_rmcall_pte_coh_param,
 		   int, 0444);
 vgsp_dbg_param_desc(gsp_phys_rmcall_pte_coh,
-		 "r436: sysmem leaf-PTE aperture/VOL mode: 0=auto (0xd on RTX A4000, 0xf otherwise), 1=0xd (aperture2+VOL, r431), 2=0x5 (aperture2, non-volatile), 3=0x7 (aperture3, non-volatile)");
+		 "r436: sysmem leaf-PTE aperture/VOL mode: 0=auto (0xd with VGSP_CAP_COHERENT_LADDER, 0xf otherwise), 1=0xd (aperture2+VOL, r431), 2=0x5 (aperture2, non-volatile), 3=0x7 (aperture3, non-volatile)");
 
 static u64 gsp_phys_rmcall_sysmem_base_low(void)
 {
@@ -13471,7 +13490,7 @@ static u64 gsp_phys_rmcall_sysmem_base_low(void)
 	case 3:
 		return 0x7ull;	/* aperture 3, VOL 0 */
 	default:
-		return gsp_phys_rmcall_is_a4000() ? 0xdull : 0xfull;
+		return gsp_phys_has_cap(VGSP_CAP_COHERENT_LADDER) ? 0xdull : 0xfull;
 	}
 }
 
@@ -56866,7 +56885,7 @@ static int gsp_phys_rmcall_ce_lane_bringup(void __iomem *bar0)
 			GSP_PHYS_RMCALL_CTRL_GET_WORK_SUBMIT_TOKEN,
 			&token, sizeof(token), 28, &token, sizeof(token),
 			&rpc_result, &status, "CE lane GET_WORK_SUBMIT_TOKEN");
-	if (ret && token != 0 && !gsp_phys_rmcall_is_a4000()) {
+	if (ret && token != 0 && !gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN)) {
 		pr_warn("vgsp-boot: rm-call: CE lane: GET_WORK_SUBMIT_TOKEN failed (rpc_result=0x%x status=0x%x) but the echoed params carry token=0x%x; proceeding\n",
 			rpc_result, status, token);
 		ret = 0;
@@ -57050,7 +57069,7 @@ static int gsp_phys_rmcall_stage4(void __iomem *bar0)
 				      &token, sizeof(token), 28, &token,
 				      sizeof(token), &rpc_result, &status,
 				      "GET_WORK_SUBMIT_TOKEN");
-	if (ret && token != 0 && !gsp_phys_rmcall_is_a4000()) {
+	if (ret && token != 0 && !gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN)) {
 		pr_warn("vgsp-boot: rm-call: GET_WORK_SUBMIT_TOKEN failed (rpc_result=0x%x status=0x%x) but the echoed params carry token=0x%x; the server wrote it before the notifier update, proceeding to submission\n",
 			rpc_result, status, token);
 		ret = 0;
@@ -58727,7 +58746,7 @@ static int gsp_phys_s0_lane_build_locked(void __iomem *bar0)
 				      sizeof(token), &rpc, &status,
 				      "S0 GET_WORK_SUBMIT_TOKEN");
 	gsp_phys_s0_note("S0 GET_WORK_SUBMIT_TOKEN", status, rpc, ret);
-	if (ret && token && !gsp_phys_rmcall_is_a4000()) {
+	if (ret && token && !gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN)) {
 		pr_warn("vgsp-s0: GET_WORK_SUBMIT_TOKEN failed but the echoed params carry token=0x%x; proceeding (ladder rule)\n",
 			token);
 		ret = 0;
@@ -66116,7 +66135,7 @@ static_assert(offsetof(struct gsp_phys_packed_registry_table, num_entries) == 4,
 #define GSP_PHYS_HW_VA_GR_EXT_END		0x000000fc64000000ULL	/* +100 x 16 MiB */
 #define GSP_PHYS_HW_CE_SLOT_MAX			192u
 #define GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX		32u
-#define GSP_PHYS_HW_CE_VA_SLOT_MAX		192u	/* RTX A4000; others: low slots only */
+#define GSP_PHYS_HW_CE_VA_SLOT_MAX		192u	/* VGSP_CAP_LANE_VA_EXT; others: low slots */
 #define GSP_PHYS_HW_VA_CE_EXT_BASE		GSP_PHYS_HW_VA_GR_EXT_END
 #define GSP_PHYS_HW_VA_CE_EXT_END		0x000000fc78000000ULL	/* +160 x 2 MiB */
 #define GSP_PHYS_HW_VA_CE_BASE			0x11c000000ULL
@@ -67960,7 +67979,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				      &token, sizeof(token), 28, &token,
 				      sizeof(token), &rpc, &status,
 				      "verbatim GET_WORK_SUBMIT_TOKEN");
-	if (ret && token && !gsp_phys_rmcall_is_a4000())
+	if (ret && token && !gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN))
 		ret = 0;
 	if (!ret && !token)
 		ret = -EIO;
@@ -68355,13 +68374,13 @@ void gsp_phys_hw_fe_sem_read(u32 *addr_hi, u32 *addr_lo, u32 *payload,
  * GA10x GSP-RM can return just the internal ChID. The host doorbell
  * also needs the physical runlist in bits 22:16 (GA100 FIFO HAL).
  * Look it up on the physical subdevice, never in the guest FIFO table.
- * Called with gsp_phys_rm_lock held. The A4000 fits in one R570 page.
+ * Called with gsp_phys_rm_lock held. The GA104 table fits in one R570 page.
  */
-static int gsp_phys_a4000_token(void __iomem *bar0, u32 engine, u32 *token)
+static int gsp_phys_runlist_token(void __iomem *bar0, u32 engine, u32 *token)
 {
 	static const struct {
 		u32 nv2080, rm;	/* channel and FIFO-table engine numbers */
-	} eng[A4000_LANE_ENGINES] = {
+	} eng[GSP_PHYS_LANE_ENGINES] = {
 		{ 9, TU104_RM_ENGINE_CE0 }, { 10, TU104_RM_ENGINE_CE1 },
 		{ 11, TU104_RM_ENGINE_CE2 }, { 12, TU104_RM_ENGINE_CE3 },
 		{ 13, TU104_RM_ENGINE_CE4 },
@@ -68378,7 +68397,7 @@ static int gsp_phys_a4000_token(void __iomem *bar0, u32 engine, u32 *token)
 			break;
 	if (idx == ARRAY_SIZE(eng))
 		return -EINVAL;
-	if (!boot_stage.a4000_runlist_valid) {
+	if (!boot_stage.lane_runlist_valid) {
 		table = kzalloc(sizeof(*table), GFP_KERNEL);
 		if (!table)
 			return -ENOMEM;
@@ -68386,7 +68405,7 @@ static int gsp_phys_a4000_token(void __iomem *bar0, u32 engine, u32 *token)
 				TU104_CTRL_FIFO_GET_DEVICE_INFO_TABLE,
 				table, sizeof(*table), 24u + sizeof(*table),
 				table, sizeof(*table), &rpc, &status,
-				"A4000 physical FIFO table");
+				"physical FIFO table");
 		if (ret)
 			goto free_table;
 		if (table->baseIndex || table->bMore ||
@@ -68394,8 +68413,8 @@ static int gsp_phys_a4000_token(void __iomem *bar0, u32 engine, u32 *token)
 			ret = -EPROTO;
 			goto free_table;
 		}
-		memset(boot_stage.a4000_runlist, 0xff,
-		       sizeof(boot_stage.a4000_runlist));
+		memset(boot_stage.lane_runlist, 0xff,
+		       sizeof(boot_stage.lane_runlist));
 		for (i = 0; i < table->numEntries; i++) {
 			const u32 *data = table->entries[i].engineData;
 
@@ -68405,30 +68424,30 @@ static int gsp_phys_a4000_token(void __iomem *bar0, u32 engine, u32 *token)
 			if (e == ARRAY_SIZE(eng))
 				continue;
 			runlist = data[EI_RUNLIST];
-			if (runlist > 0x7f || boot_stage.a4000_runlist[e] != 0xff) {
+			if (runlist > 0x7f || boot_stage.lane_runlist[e] != 0xff) {
 				ret = -EPROTO;
 				goto free_table;
 			}
-			boot_stage.a4000_runlist[e] = runlist;
-			pr_info("vgsp: A4000 engine %u physical runlist=%u\n",
+			boot_stage.lane_runlist[e] = runlist;
+			pr_info("vgsp: lane engine %u physical runlist=%u\n",
 				eng[e].nv2080, runlist);
 		}
-		boot_stage.a4000_runlist_valid = true;
+		boot_stage.lane_runlist_valid = true;
 free_table:
 		kfree(table);
 		if (ret)
 			return ret;
 	}
 
-	runlist = boot_stage.a4000_runlist[idx];
+	runlist = boot_stage.lane_runlist[idx];
 	if (runlist > 0x7f || (raw & ~0x007f0fffu) ||
 	    ((raw >> 16) && (raw >> 16) != runlist)) {
-		pr_err("vgsp: A4000 engine %u invalid token 0x%x for runlist %u\n",
+		pr_err("vgsp: lane engine %u invalid token 0x%x for runlist %u\n",
 		       engine, raw, runlist);
 		return -EINVAL;
 	}
 	*token = raw | (runlist << 16);
-	pr_info("vgsp: A4000 engine %u GSP token=0x%x doorbell=0x%x\n",
+	pr_info("vgsp: lane engine %u GSP token=0x%x doorbell=0x%x\n",
 		engine, raw, *token);
 	return 0;
 }
@@ -68452,7 +68471,7 @@ static const struct gsp_phys_hw_video {
 	{ GSP_PHYS_ENGINE_NVDEC0, TU104_ENG_NVDEC0, GSP_PHYS_CLASS_NVDEC_AMP,
 	  "NVDEC0" },
 };
-static_assert(ARRAY_SIZE(gsp_phys_hw_videos) == A4000_VIDEO_ENGINES);
+static_assert(ARRAY_SIZE(gsp_phys_hw_videos) == GSP_PHYS_VIDEO_ENGINES);
 
 static const struct gsp_phys_hw_video *gsp_phys_hw_video_find(u32 engine)
 {
@@ -68552,14 +68571,14 @@ static int gsp_phys_hw_video_promote_locked(void __iomem *bar0,
 /* Copy and video lanes that one address space can hold. */
 u32 gsp_phys_hw_ce_va_slots(void)
 {
-	return gsp_phys_rmcall_is_a4000() ? GSP_PHYS_HW_CE_VA_SLOT_MAX :
+	return gsp_phys_has_cap(VGSP_CAP_LANE_VA_EXT) ? GSP_PHYS_HW_CE_VA_SLOT_MAX :
 					    GSP_PHYS_HW_CE_VA_SLOT_LOW_MAX;
 }
 
 /* End of the VA range at 1008 GiB that is reserved for host lanes. */
 u64 gsp_phys_hw_va_ext_end(void)
 {
-	return gsp_phys_rmcall_is_a4000() ? GSP_PHYS_HW_VA_CE_EXT_END :
+	return gsp_phys_has_cap(VGSP_CAP_LANE_VA_EXT) ? GSP_PHYS_HW_VA_CE_EXT_END :
 					    GSP_PHYS_HW_VA_GR_EXT_END;
 }
 
@@ -68597,7 +68616,7 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		return -EINVAL;
 	video = gsp_phys_hw_video_find(cfg->ce_engine_type);
 	if (video) {
-		if (!gsp_phys_rmcall_is_a4000() || !cfg->user_auth ||
+		if (!gsp_phys_has_cap(VGSP_CAP_HW_VIDEO) || !cfg->user_auth ||
 		    cfg->child_mask != gsp_phys_hw_video_child(video->engine))
 			return -EINVAL;
 	} else if (cfg->ce_engine_type < GSP_PHYS_RMCALL_ENGINE_COPY0 ||
@@ -68972,10 +68991,10 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				      &token, sizeof(token), 28, &token,
 				      sizeof(token), &rpc, &status,
 				      "verbatim CE GET_WORK_SUBMIT_TOKEN");
-	if (ret && token && !gsp_phys_rmcall_is_a4000())
+	if (ret && token && !gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN))
 		ret = 0;
-	if (!ret && gsp_phys_rmcall_is_a4000())
-		ret = gsp_phys_a4000_token(bar0, cfg->ce_engine_type, &token);
+	if (!ret && gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN))
+		ret = gsp_phys_runlist_token(bar0, cfg->ce_engine_type, &token);
 	if (!ret && !token)
 		ret = -EIO;
 	if (ret)

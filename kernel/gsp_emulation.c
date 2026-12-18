@@ -659,7 +659,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		 * Windows driver presets 0xfe and checks it; the Linux driver
 		 * leaves 0 there and ignores it.
 		 */
-		if (nv_vgpu_is_a4000(ctx->vgpu) &&
+		if (vgsp_has_cap(ctx->vgpu, VGSP_CAP_WINDOWS) &&
 		    gsp_emu_shadow_read32(ctx, GSP_EMU_REG_GSP_MAILBOX0)) {
 			nv_vgpu_info(ctx->vgpu, "GSP-BOOT: FWSEC status 0x%x in MAILBOX0 -> 0",
 				     gsp_emu_shadow_read32(ctx, GSP_EMU_REG_GSP_MAILBOX0));
@@ -670,7 +670,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		 * holds what a real FWSEC leaves there (0x8000 on the card of
 		 * the test). Take the word of the physical card.
 		 */
-		if (nv_vgpu_is_a4000(ctx->vgpu) && ctx->vgpu->bars[0].vaddr) {
+		if (vgsp_has_cap(ctx->vgpu, VGSP_CAP_WINDOWS) &&
+		    ctx->vgpu->bars[0].vaddr) {
 			u32 v = readl((u8 __iomem *)ctx->vgpu->bars[0].vaddr +
 				      GSP_EMU_REG_VBIOS_SCRATCH_05);
 
@@ -1160,7 +1161,8 @@ static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 	 * store, so a reader never sees a new high word with an old low word
 	 * when the low word wraps.
 	 */
-	if (nv_vgpu_is_a4000(ctx->vgpu) && ctx->bar0_size >= 0xbb0088) {
+	if (vgsp_has_cap(ctx->vgpu, VGSP_CAP_WINDOWS) &&
+	    ctx->bar0_size >= 0xbb0088) {
 		writeq(val & ~0x1fULL, ctx->bar0_vaddr + 0xbb0080);
 	} else if (ctx->vgpu && ctx->vgpu->is_gb10b) {
 		gsp_emu_shadow_write32(ctx, 0xbb0080, (u32)val & ~0x1fu);
@@ -1243,7 +1245,7 @@ static int gsp_emu_thread_fn(void *data)
 				ctx->poll_count++;
 			} else if (ctx->vgpu &&
 				   (vgsp_arch_is_blackwell(ctx->vgpu->arch) ||
-				    nv_vgpu_is_a4000_linux(ctx->vgpu))) {
+				    vgsp_exact_channels(ctx->vgpu))) {
 				if (ktime_get_ns() - ctx->gb10b_last_rm_ns < 50000000ULL)
 					usleep_range(50, 150);
 				else
