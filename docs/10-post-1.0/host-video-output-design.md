@@ -1,10 +1,12 @@
-# Experimental Host Video Output on `vgsp.ko` (`exp/host-video-output`)
+# Experimental Host Video Output on `vgsp.ko` (`v1.0.5`)
 
-> **Status:** Experimental, unmerged branch (`exp/host-video-output`).
+> **Status:** Experimental, merged to `master` in **`v1.0.5`** (2026-12-17).
 > **Dual-gated:** Disabled at compile time (`CONFIG_VFIO_VGSP_EXP_HOST_VIDEO=n` /
 > `VGSP_EXP_HOST_VIDEO=0`) AND disabled at module load time
-> (`vgsp_exp_host_video=0`). Default release builds (`VGSP_EXP_HOST_VIDEO=0`)
-> are byte-identical to baseline `1.0.4`.
+> (`vgsp_exp_host_video=0`). Default release builds (`VGSP_EXP_HOST_VIDEO=0`,
+> including `vgsp-dkms_1.0.5_all.deb`) compile out every experimental symbol,
+> hook, and parameter (`elf-audit` PASS: `61` operational params, `0` leaked
+> host-video symbols).
 
 ---
 
@@ -293,3 +295,64 @@ design resolves all ten findings using standard mainline kernel mechanics:
         simultaneously alongside the Windows 10 vGPU VM (`572.83`, `92 MiB /
         4096 MiB`, `d3d_test.exe` PASS, host `nvidia-smi` `Disp.A = On`
         `67 MiB / 2048 MiB`, **`faults: seen=0`**).
+
+---
+
+## 7. User Guide: Enabling Experimental Host Video Output (`v1.0.5`)
+
+1. **Build `vgsp.ko` with `VGSP_EXP_HOST_VIDEO=1`:**
+   ```bash
+   git clone --branch 1.0.5 https://github.com/arthurrasmusson/open-iov.git
+   cd open-iov
+   make test-fast                                       # verifies baseline (restores EXP=0)
+   make -C kernel VGSP_EXP_HOST_VIDEO=1 VGSP_DEBUG=0 -j$(nproc)
+   modinfo -p kernel/vgsp.ko | grep vgsp_exp_host_video # confirms opt-in build
+   ```
+   *(For `vgsp-dkms_1.0.5_all.deb`, add `VGSP_EXP_HOST_VIDEO=1` to `MAKE[0]` in
+   `/usr/src/vgsp-1.0.5/dkms.conf` and run `sudo dkms install --force vgsp/1.0.5`.)*
+2. **Load `vgsp.ko` with `vgsp_exp_host_video=1`:**
+   Append `vgsp_exp_host_video=1 vgsp_exp_host_vram_mb=1280 vgsp_exp_host_disp_passthrough=1`
+   to the physical backend options, arm the Turing RM ladder (`5 -> 3 -> 4`), and
+   confirm `8000:00:00.0` in `lspci -Dnn` and `active=1` in `/sys/kernel/debug/vgsp-host/state`.
+3. **Load the stock unmodified host NVIDIA stack in staged order:**
+   Create `/etc/modprobe.d/99-vgsp-host-nvidia.conf` with
+   `options nvidia NVreg_DynamicPowerManagement=0x00`, then:
+   ```bash
+   sudo modprobe nvidia NVreg_DynamicPowerManagement=0x00
+   sudo systemctl start nvidia-persistenced
+   nvidia-smi   # confirms 00008000:00:00.0
+   sudo modprobe nvidia-modeset
+   sudo modprobe nvidia-drm modeset=1 fbdev=0
+   bash tests/acceptance/t/08-host-video.sh
+   ```
+4. **Native 2-monitor GNOME Reverse PRIME (`/etc/X11/xorg.conf.d/10-intel-only.conf`):**
+   Keep primary `Device "Intel"` (`Driver "modesetting"`, `Option "AutoAddGPU" "false"`)
+   and add explicit `GPUDevice "Nvidia"` (`Driver "nvidia"`, `BusID "PCI:0@32768:0:0"`).
+   Restart `gdm3` and arrange the external HDMI/DP monitor in GNOME Displays.
+
+---
+
+## 8. Final `v1.0.5` Release Soak Record (2026-12-17, `b079af0d`)
+
+- **Localhost Turing `TU104` `EXP=0` Default-Off Regression Gate:**
+  - `test_multi_tenant.py --arch turing --mode all --vm-counts 1,2`: sysfs 6/6 PASS,
+    `baseline_1vm 3971.8 GFLOP/s` (D2D `296.07 GB/s`), `zero_scrub leaked_words=0`,
+    `scaling_1vm 4383.8 GFLOP/s` (`110.4%`, Jain `1.000`), `scaling_2vm 3176.7 GFLOP/s`
+    (`80.0%`, agg D2D `152.40 GB/s`, Jain `0.996`), 32-stream noisy-neighbor PASS,
+    `faults: seen=0 wait_unmatched=0`, clean `0000:01:00.0` `nvidia-smi` rebind without reboot.
+- **Localhost Turing `TU104` `EXP=1` 3-Hour Uninterrupted Simultaneous 3-OS Soak:**
+  - **297/297 consecutive cycles PASS (`10,802 s`)** running Host `620.73.04-open`
+    (BenQ `2560x1440@60.5Hz` Reverse PRIME `+343,541` hardware flips, CUDA med `4.80 s`,
+    VK med `3.23 s`, GL med `1.06 s`, `08-host-video.sh` 61/61 × 8/8, `ioremap_live=28` flat)
+    + Windows 10 `621.47` (D3D11 `17/17`×297, D3D12/VK/GL/CUDA×297, Unigine Heaven 38 D3D11 +
+    37 GL) + Linux `620.85.02` (CUDA/VK×297, `glxgears`×223, Heaven GL×74) simultaneously while
+    both Looking Glass clients stream live; `2,707,297` GSP RPCs, `60.27 GB to_fb`,
+    `45.61 GB from_fb`, `72.23 GB zero`, `133,834 tlb_inval`, flat VRAM (`H=71M W=137M L=9M`),
+    **`faults: seen=0`**, **0** critical/unexpected kernel warnings (`journalctl -k -p warning`),
+    **0** Linux guest `BUG`/`Oops`/`Bad page state`/`Xid`.
+- **2× DGX Spark Blackwell `GB10` (`aarch64`, Linux `7.0.0-1019-nvidia`, Secure Boot ON):**
+  - Phase 1 `EXP=0` 90-min `DeepSeek-V4.1-Flash-1017` `TP=2` (49/49 PASS, `pp32k=2948.2` tok/s)
+    + Phase 1b `EXP=0` 2-VM MT (`39,375.7 GFLOP/s`, agg D2D `444.16 GB/s`, Jain `0.941`,
+    `leaked_words=0`) + Phase 2a `EXP=1` host+VM coexistence (`25,757.1 GFLOP/s`,
+    `leaked_words=0`) + Phase 2b `EXP=1` 90-min `TP=2` (49/49 PASS, `pp32k=2967.1` max `2999.7`
+    tok/s), **`faults=0/0`**, `0` `iommufd` warnings, clean rebind on both nodes.

@@ -9,8 +9,12 @@
 > and [`../docs/06-portability/hardware-software-matrix.md`](../docs/06-portability/hardware-software-matrix.md).
 
 The table below preserves the **11 December 2026** measurements on `572.83`.
-Windows 10 `621.47` was also exercised on TU104. See the
-[driver comparison](Guest-Drivers-and-Operating-Systems.md) for that run.
+Windows 10 WHQL **`621.47`** (`CUDA 13.5`) is also verified in `v1.0.5` across
+Direct3D 11 (`17/17` glitch probe), Direct3D 12, Vulkan 1.4, OpenGL 4.6, CUDA,
+Unigine Heaven 4.0, and Crysis Remastered (`1920x1080`), including a **3-hour
+297/297-cycle simultaneous 3-OS soak** (`0` GPU faults). See the
+[driver comparison](Guest-Drivers-and-Operating-Systems.md) and
+[experimental host acceleration](Host-Video-Output.md) for details.
 
 ---
 

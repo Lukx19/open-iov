@@ -2,9 +2,10 @@
 
 **Choose a guest driver independently of the firmware running on the physical
 board.** The tables preserve the December 12 and 13 measurements on 1.0.2.
-See [Project Status](Project-Status.md) for the 1.0.4 release. The normal
-path uses stock NVIDIA drivers over a VFIO mediated device. The Rust driver
-experiments below have separate coverage and prerequisites.
+See [Project Status](Project-Status.md) for the 1.0.5 release and 3-hour R620
+soak verification. The normal path uses stock NVIDIA drivers over a VFIO
+mediated device. The Rust driver experiments below have separate coverage and
+prerequisites.
 
 See also: [Hardware and Software Matrix](Hardware-Software-Matrix.md), [Install and First Run](Install-and-First-Run.md), [Performance](Performance.md), and [DirectX](DirectX.md).
 

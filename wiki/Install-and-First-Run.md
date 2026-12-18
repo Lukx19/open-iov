@@ -1,11 +1,11 @@
 # Install and First Run
 
 Start with **one powered-off Linux VM, one mediated device and one checked
-CUDA result**. This guide uses [release 1.0.4](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.4).
+CUDA result**. This guide uses [release 1.0.5](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.5).
 Commands are for the Linux host unless labeled **guest**. The example device
 is a 2 GiB profile on x86-64 TU104. Check the [matrix](Hardware-Software-Matrix.md)
 for Arm64 GB10 and Windows guest differences. [Host acceleration](Host-Video-Output.md)
-is a separate experiment.
+is an opt-in experimental feature disabled by default.
 
 ## 1. Identify the host and guest
 
@@ -42,13 +42,13 @@ or newer; the tested kernels are listed in the matrix.
 
 ### Debian or Ubuntu package
 
-Download `vgsp-dkms_1.0.4_all.deb` and `vgsp-dkms_1.0.4_all.deb.sha256`
-from the [release](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.4)
+Download `vgsp-dkms_1.0.5_all.deb` and `vgsp-dkms_1.0.5_all.deb.sha256`
+from the [release](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.5)
 into the same directory. Verify the checksum before installing.
 
 ```bash
-sha256sum -c vgsp-dkms_1.0.4_all.deb.sha256
-sudo apt install ./vgsp-dkms_1.0.4_all.deb
+sha256sum -c vgsp-dkms_1.0.5_all.deb.sha256
+sudo apt install ./vgsp-dkms_1.0.5_all.deb
 dkms status vgsp
 modinfo -F filename vgsp
 ```
@@ -60,7 +60,7 @@ works on every CPU architecture.
 ### Source build
 
 ```bash
-git clone --branch 1.0.4 https://github.com/arthurrasmusson/open-iov.git
+git clone --branch 1.0.5 https://github.com/arthurrasmusson/open-iov.git
 cd open-iov
 make kernel
 make test-fast
@@ -68,8 +68,8 @@ modinfo -F vermagic kernel/vgsp.ko
 modinfo -p kernel/vgsp.ko
 ```
 
-Check for zero failed assertions and a module built for `uname -r`. For a
-package built locally, use `make dkms-deb VERSION=1.0.4`. Secure Boot requires
+Check for zero failed assertions (`47/47`) and a module built for `uname -r`. For a
+package built locally, use `make dkms-deb VERSION=1.0.5`. Secure Boot requires
 the final module to be [signed with an enrolled key](https://docs.kernel.org/admin-guide/module-signing.html).
 The guest needs no Open-IOV packages.
 

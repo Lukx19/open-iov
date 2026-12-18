@@ -1,6 +1,6 @@
 # Hardware and Software Matrix
 
-**1.0.4 release track, reviewed 16 December 2026.** Match the board, host
+**1.0.5 release track, reviewed 17 December 2026.** Match the board, host
 kernel, physical GSP firmware and guest driver. A matching marketing name
 alone is insufficient. Check the host with `lspci -Dnn` and `uname -r`.
 
@@ -33,10 +33,12 @@ records the workloads and separate Rust-driver experiments.
 | TU104, `570.144` | Windows 10 x86-64 | `572.83`, `621.47` |
 | GB10, `580.178.04` | Linux Arm64 | `580.196.07`, `620.85.02` |
 
-The [development host device](Host-Video-Output.md) is a separate test
-dimension. The TU104 host display demonstration used a Linux `620.73.04`
-driver on virtual PCIe `8000:00:00.0`. The GB10 host demonstration used
-`580.178.04` for compute. Neither is a requirement for the release guest path.
+The [experimental host device](Host-Video-Output.md) ships in `1.0.5` behind
+dual feature flags (`VGSP_EXP_HOST_VIDEO=0` / `vgsp_exp_host_video=0` by default).
+The TU104 host display soak used stock `620.73.04-open` on virtual PCIe `8000:00:00.0`
+alongside Linux `620.85.02` and Windows 10 `621.47` guests (`297/297` cycles, 3 hours,
+`0` faults). The GB10 host soak used `580.178.04` for compute (`0` faults). Neither
+is a requirement for the default guest path.
 
 ## How many virtual GPUs will fit?
 

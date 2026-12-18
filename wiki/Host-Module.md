@@ -8,7 +8,7 @@
 > [`../docs/03-architecture/06-host-module-and-hybrid-model.md`](../docs/03-architecture/06-host-module-and-hybrid-model.md)
 > and [`../docs/03-architecture/10-interaction-and-scheduling.md`](../docs/03-architecture/10-interaction-and-scheduling.md).
 
-The code links use **1.0.4**. The scheduling measurements below are the
+The code links use **1.0.5**. The scheduling measurements below are the
 December 8 observations at `a224386c`, not fixed timing guarantees.
 
 ![Separate execution contexts handle management requests, GPU queue doorbells and CPU faults on the BAR1 window.](diagrams/rendered/Open-IOV-Internal-Scheduling-and-Threads.png)
@@ -26,6 +26,7 @@ December 8 observations at `a224386c`, not fixed timing guarantees.
 | `gsp_emulation.c`, `gsp_rm_emulation.c`, `gsp_display_engine.c` | Emulated GSP-RM control plane | Per-mdev `gsp_emu_N` thread, FWSEC/Booter & SEC2 COT v2 boot emulation, pinned `cmdq` header, `CONTINUATION_RECORD` (fn 71), RM controls/objects, `NVA083`/`NVA080` display & KMS |
 | `gsp_phys_verbatim.c`, `gsp_sema_service.c` | Verbatim Execution Plane (vEP) | Dedicated worker, pinned queue and page-table caches, per-address-space mirrors, lazy GR and copy channels, GB10B pipelining and completion handling |
 | `gsp_phys_gpu.c`, `gsp_phys_boot.c`, `gsp_phys_booter.c`, `gsp_phys_fwsec.c`, `gsp_phys_vbios.c` | Physical GPU backend | Platform D0 power lock, real Turing/Blackwell GSP boot, P0 boost (`PERF_BOOST_SET_2X` / Tegra BPMP + `0x2080e0af`), Host PMA GDDR6 arena, eager GB10B golden GR0, clean suspend/rebind |
+| `vgsp_host_video.c`, `vgsp_host_video.h` | Experimental host video output (`VGSP_EXP_HOST_VIDEO=1`, OFF by default) | Software PCIe host bridge (`8000:00:00.0`), software MSI domain, hybrid BAR0 (`NV_PDISP`/`NV_UDISP` passthrough + isolated shadow), userspace BAR0/BAR1 `mmap` redirection, display RM forwarding, and GDDR6 scanout mirroring |
 
 ---
 

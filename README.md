@@ -52,11 +52,11 @@ from `list --all` in step 4.
 
 ### 2. Install Open-IOV and initialize the GPU
 
-Build the [1.0.4 release](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.4)
-from source and run the rootless checks (this does not claim the GPU yet):
+Build the [1.0.5 release](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.5)
+from source and run the rootless checks (`47/47` assertions; this does not claim the GPU yet):
 
 ```bash
-git clone --branch 1.0.4 https://github.com/arthurrasmusson/open-iov.git
+git clone --branch 1.0.5 https://github.com/arthurrasmusson/open-iov.git
 cd open-iov
 make kernel
 make test-fast
@@ -64,7 +64,7 @@ make test-fast
 
 **Prefer automatic kernel-upgrade rebuilds on Debian or Ubuntu?** Download
 the release's DKMS package and `.sha256` checksum instead, verify the digest,
-run `sudo apt install ./vgsp-dkms_1.0.4_all.deb`, and check `dkms status vgsp`.
+run `sudo apt install ./vgsp-dkms_1.0.5_all.deb`, and check `dkms status vgsp`.
 Secure Boot requires a module signed by an enrolled key.
 
 **Load `vgsp.ko` first for the shared GPU.** A running display server must
@@ -182,21 +182,23 @@ stock host driver; verify the original PCI address with `nvidia-smi`.
 <details>
 <summary>Enable the experimental host device for bare-metal or hybrid use</summary>
 
-The [virtual host device](wiki/Host-Video-Output.md) is on the development branch. In a source checkout,
-switch branches **before** building in step 2. Build the opt-in variant
+The [virtual host device](wiki/Host-Video-Output.md) ships in `v1.0.5` behind a
+dual feature flag (disabled by default at both build and load time:
+`VGSP_EXP_HOST_VIDEO=0`, `vgsp_exp_host_video=0`). Build the opt-in variant
 **after** `make test-fast`, which restores the default build:
 
 ```bash
-git switch exp/host-video-output
 make test-fast
 make -C kernel VGSP_EXP_HOST_VIDEO=1 VGSP_DEBUG=0
 ```
 
-At physical GPU startup, add `vgsp_exp_host_video=1` to the board's module
-options. The [host device implementation](kernel/vgsp_host_video.c) creates a
-software PCI domain. Once it appears, the stock host `nvidia.ko` can bind to
-the new function. Use `nvidia-uvm` for CUDA and `nvidia-modeset` plus
-`nvidia-drm` for display. Check the binding with `lspci -Dnnk`.
+At physical GPU startup, add `vgsp_exp_host_video=1` (plus `vgsp_exp_host_vram_mb=1280`
+and `vgsp_exp_host_disp_passthrough=1` for discrete host display) to the board's
+module options. The [host device implementation](kernel/vgsp_host_video.c) creates a
+software PCI domain (`8000:00:00.0`). Once it appears, the stock host `nvidia.ko` can
+bind to the new function. Use `nvidia-uvm` for CUDA and `nvidia-modeset` plus
+`nvidia-drm modeset=1 fbdev=0` (after starting `nvidia-persistenced`) for display.
+Check the binding with `lspci -Dnnk`.
 
 For host-only operation, run your application on Linux. For hybrid operation,
 attach guest slices as above. The [display acceptance checks](tests/acceptance/t/08-host-video.sh)
@@ -220,16 +222,17 @@ GB10 host example is for compute.
 <details>
 <summary>What has run on real hardware?</summary>
 
-These are individual [reference runs](docs/README.md#2-where-is-the-project-today-v101-2026-12-11),
-not simultaneous results from the illustrated desktop. A memory quota does
-not reserve a fraction of the GPU's compute time.
+These are individual [reference runs](docs/README.md#2-where-is-the-project-today-v105-2026-12-17),
+not simultaneous results from the illustrated desktop unless stated otherwise.
+A memory quota does not reserve a fraction of the GPU's compute time.
 
 | Workload | Observation |
 | --- | --- |
 | Linux on TU104 | 15/15 CUDA checks passed. PyTorch FP16 matrix multiplication reached 21.79 TFLOPS. |
-| Windows 10 on TU104 | Unigine Heaven 4.0 ran at 60 to 77 FPS with Direct3D 11 and a stock WDDM driver. |
-| Two TU104 guests | The 64 MiB reuse test found zero words matching the previous tenant's pattern. The sibling VM's canary had zero mismatches under 32-stream load. |
-| Two DGX Spark guests | DeepSeek-V4.1-Flash with `TP=2` reached 96% to 103% of the paired bare-metal prefill rate at 8K and 32K tokens. |
+| Windows 10 on TU104 | Unigine Heaven 4.0 ran at 60 to 77 FPS with Direct3D 11 and a stock WDDM driver (`572.83` and `621.47`). |
+| Two TU104 guests | The 64 MiB reuse test found zero words matching the previous tenant's pattern. The sibling VM's canary had zero mismatches under 32-stream load (`0` faults, clean host rebind). |
+| 3-hour 3-OS hybrid soak on TU104 (`v1.0.5`) | 297/297 consecutive cycles (`10,802 s`) running Host `620.73.04-open` (BenQ `2560x1440@60Hz` Reverse PRIME + CUDA/VK/GL) + Win10 `621.47` (D3D11/D3D12/VK/GL/CUDA/Heaven) + Linux `620.85.02` (CUDA/VK/GL/Heaven) simultaneously with `0` GPU faults and flat VRAM/ioremap counters. |
+| Two DGX Spark GB10 nodes (`v1.0.5`) | DeepSeek-V4.1-Flash-1017 (`TP=2`) passed 90-min `EXP=0` (49/49) + 2-VM multi-tenant (`39,375.7 GFLOP/s`, Jain `0.941`) + `EXP=1` host+VM coexistence + 90-min `EXP=1` (49/49, `pp32k` up to `2999.7 tok/s`), `0` faults on both nodes. |
 
 </details>
 

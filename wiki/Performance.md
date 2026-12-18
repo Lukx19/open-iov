@@ -8,9 +8,11 @@
 > [`../docs/03-architecture/15-p2pdma-and-roce-rdma.md`](../docs/03-architecture/15-p2pdma-and-roce-rdma.md),
 > and [`../docs/03-architecture/16-vhost-blk-uring-storage.md`](../docs/03-architecture/16-vhost-blk-uring-storage.md).
 
-**Measurement record, December 2026.** Dates below identify the individual
-experiments. See [Project Status](Project-Status.md) for the current release
-and the outstanding development checks.
+**Measurement record, December 2026 (`v1.0.5`).** Dates below identify the
+individual experiments. See [Project Status](Project-Status.md) for the `v1.0.5`
+3-hour TU104 3-OS soak (`297/297` cycles, `0` faults) and 2× DGX Spark GB10
+multi-phase soak (`EXP=0` 2-VM `39,375.7 GFLOP/s` Jain `0.941`, `EXP=1` 90-min
+`TP=2` `pp32k` up to `2999.7 tok/s`, `0` faults).
 
 ## How to read the comparisons
 

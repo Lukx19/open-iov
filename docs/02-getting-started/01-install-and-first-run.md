@@ -1,17 +1,17 @@
 # Install and First Run
 
-> **Goal:** Build `vgsp.ko` (`1.0.0`), verify host unit/regression tests,
+> **Goal:** Build `vgsp.ko` (`1.0.5`), verify host unit/regression tests,
 > create a virtual GPU (`mdev`), and run **stock, unmodified NVIDIA Linux or
-> Windows 10 drivers** inside a KVM/QEMU guest on **x86_64 Turing (`570.144`
-> Linux / `572.83` Windows 10 WDDM)** or **aarch64 Blackwell DGX Spark GB10
-> (`580.196.07`)**, with zero VirtIO/software GPU fallback (`-vga none`).
+> Windows 10 drivers** inside a KVM/QEMU guest on **x86_64 Turing (`570.144`..`620.85.02`
+> Linux / `572.83`..`621.47` Windows 10 WDDM)** or **aarch64 Blackwell DGX Spark GB10
+> (`580.196.07` / `620.85.02`)**, with zero VirtIO/software GPU fallback (`-vga none`).
 >
 > **Safety prerequisite:** Before claiming a physical host GPU for live
 > execution, read the supervised operational safety checklist and clean-release
 > rules in [`../eng-ops.md`](../eng-ops.md) (Part II) and
 > [`../RUNBOOK.md`](../RUNBOOK.md). Never enable `gsp_phys_repower`.
 
-Status: **`v1.0.0` (2026-12-11)**.
+Status: **`v1.0.5` (2026-12-17)**.
 
 ---
 
@@ -50,22 +50,23 @@ for the complete support ladder (including the community Rust RTX 3090 fork at
 ### Option A: Out-of-tree DKMS `.deb` package (Debian / Ubuntu)
 
 Download `vgsp-dkms_<version>_all.deb` from the GitHub Release page (or build it
-locally with `make dkms-deb VERSION=1.0.4`), then install:
+locally with `make dkms-deb VERSION=1.0.5`), then install:
 
 ```bash
-sudo apt install ./vgsp-dkms_1.0.4_all.deb
+sha256sum -c vgsp-dkms_1.0.5_all.deb.sha256
+sudo apt install ./vgsp-dkms_1.0.5_all.deb
 dkms status vgsp
 ```
 
-DKMS installs the release sources (`VGSP_DEBUG=0`) to `/usr/src/vgsp-<version>/`
+DKMS installs the release sources (`VGSP_DEBUG=0`, `VGSP_EXP_HOST_VIDEO=0`) to `/usr/src/vgsp-<version>/`
 and automatically rebuilds `vgsp.ko` across kernel upgrades.
 
 ### Option B: Clone, Build & Verify From Source (Rootless Fast Gate)
 
 ```bash
-# Clone release tag 1.0.0 from GitHub or the self-hosted mirror:
-git clone --branch 1.0.0 https://github.com/arthurrasmusson/open-iov.git
-# Mirror: git clone --branch 1.0.0 https://git.vgpu.io/open-iov.git
+# Clone release tag 1.0.5 from GitHub or the self-hosted mirror:
+git clone --branch 1.0.5 https://github.com/arthurrasmusson/open-iov.git
+# Mirror: git clone --branch 1.0.5 https://git.vgpu.io/open-iov.git
 cd open-iov
 
 # 1. Build vgsp.ko (auto-detects Linux 6.8 native mdev vs Linux 7.0 mdev_compat)
@@ -74,7 +75,7 @@ make kernel
 # 2. Build userspace library and host tests
 make userspace
 
-# 3. Run rootless static & regression suite (36/36 assertions must pass)
+# 3. Run rootless static & regression suite (47/47 assertions must pass)
 make test-fast
 
 # 4. Optional (for high-IOPS virtual NVMe / Engram LLM workloads):
@@ -234,7 +235,52 @@ nvidia-smi   # confirms host GPU is back under stock host nvidia.ko
 
 ---
 
-## 8. Troubleshooting Index
+## 8. Experimental: Host Video Output (Dual-Gated, OFF by Default)
+
+Starting in **`v1.0.5`**, `vgsp.ko` includes an opt-in experimental host virtual
+PCIe device (`8000:00:00.0`) that allows the unmodified stock host `nvidia.ko` +
+`nvidia-modeset.ko` + `nvidia-drm.ko` stack to drive physical HDMI/DP outputs
+and host CUDA/OpenGL/Vulkan while simultaneously serving KVM/VFIO guests. It is
+disabled by default at both compile time (`VGSP_EXP_HOST_VIDEO=0`) and load time
+(`vgsp_exp_host_video=0`).
+
+1. **Build with the compile-time flag enabled** (after `make test-fast`, which
+   restores the default build):
+   ```bash
+   make -C kernel VGSP_EXP_HOST_VIDEO=1 VGSP_DEBUG=0 -j$(nproc)
+   ```
+   *(With DKMS, add `VGSP_EXP_HOST_VIDEO=1` to `MAKE[0]` in `/usr/src/vgsp-1.0.5/dkms.conf`
+   and run `sudo dkms install --force vgsp/1.0.5`.)*
+2. **Load `vgsp.ko` with the runtime flags enabled** (appending to your board's
+   Path B physical options):
+   ```bash
+   vgsp_exp_host_video=1 vgsp_exp_host_vram_mb=1280 vgsp_exp_host_disp_passthrough=1
+   ```
+   Confirm `8000:00:00.0` appears in `lspci -Dnn` and `/sys/kernel/debug/vgsp-host/state`
+   reports `active=1`.
+3. **Load the stock host NVIDIA stack in staged order** (keep `/etc/modprobe.d/99-vgsp-host-nvidia.conf`
+   setting `options nvidia NVreg_DynamicPowerManagement=0x00`):
+   ```bash
+   sudo modprobe nvidia NVreg_DynamicPowerManagement=0x00
+   sudo systemctl start nvidia-persistenced
+   nvidia-smi   # confirms 00008000:00:00.0
+   sudo modprobe nvidia-modeset
+   sudo modprobe nvidia-drm modeset=1 fbdev=0
+   bash tests/acceptance/t/08-host-video.sh
+   ```
+4. **Native 2-monitor GNOME Reverse PRIME (with an Intel iGPU):** configure
+   `/etc/X11/xorg.conf.d/10-intel-only.conf` with primary `Device "Intel"`
+   (`Driver "modesetting"`, `AutoAddGPU "false"`) and `GPUDevice "Nvidia"`
+   (`Driver "nvidia"`, `BusID "PCI:0@32768:0:0"`), restart `gdm3`, and arrange
+   your external HDMI/DP monitor in GNOME Displays.
+
+See [`../10-post-1.0/host-video-output-design.md`](../10-post-1.0/host-video-output-design.md)
+and [`../../wiki/Host-Video-Output.md`](../../wiki/Host-Video-Output.md) for the
+full architecture, verification record, and caveats.
+
+---
+
+## 9. Troubleshooting Index
 
 | Symptom | Where to Look |
 |---|---|

@@ -58,21 +58,22 @@ and
 
 ---
 
-## 2. Where Is the Project Today? (`v1.0.1`, 2026-12-11)
+## 2. Where Is the Project Today? (`v1.0.5`, 2026-12-17)
 
 A dated operational snapshot is maintained in
 [`../STATE-CURRENT.md`](../STATE-CURRENT.md).
 
-| Area | State | Verified Evidence (`v1.0.1`) |
+| Area | State | Verified Evidence (`v1.0.5`) |
 |---|---|---|
-| Emulated PCIe device, BARs, MSI-X, VFIO mdev | ✅ Working | Native `mdev.ko` on Linux `6.8` (`x86_64`) and self-contained `kernel/mdev_compat.c` on Linux `7.0` (`aarch64`, Secure Boot MOK-signed) |
-| GSP boot & GSP-RM control plane | ✅ Working | Dual-mode Turing FWSEC/Booter (`570.144` Linux / `572.83` Windows) + Blackwell SEC2 EMEM COT v2 (`580.178.04`/`580.196.07`), pinned `cmdq`, `CONTINUATION_RECORD` (fn 71), clean 11–229 ms host rebind |
-| Memory translation & physical VRAM | ✅ Working | Host demand-paged BAR1 GMMU (`bar1_mmu.c`), Turing coherent host PMA **GDDR6** (`300.6–318.3 GB/s`), Blackwell 5-level 57-bit **GMMU v3** + 2 MiB `PD0.big` huge-leaf PTEs + ARM SMMUv3 `sg_table` up to **128 GiB** |
-| CUDA compute & AI frameworks | ✅ Working | TU104: **15/15 PASS** CUDA 12.8 (`bad=0`), PyTorch **21.79 TFLOPS** FP16, vLLM **104 / 439 tok/s** CUDA Graphs. GB10: PyTorch **64.65–67.28 TFLOPS** FP8 (**101.1%** BM), BF16 **36.58 TFLOPS** (**99.6%** BM) |
+| Emulated PCIe device, BARs, MSI-X, VFIO mdev & DKMS packaging | ✅ Working | Native `mdev.ko` on Linux `6.8` (`x86_64`), self-contained `kernel/mdev_compat.c` on Linux `7.0` (`aarch64`, Secure Boot MOK-signed), cross-arch `vgsp-dkms_1.0.5_all.deb`, `47/47` `make test-fast` PASS, `0` `W=1` / `checkpatch.pl` errors |
+| GSP boot & GSP-RM control plane | ✅ Working | Dual-mode Turing FWSEC/Booter (`570.144`..`620.85.02` Linux / `572.83`..`621.47` Windows) + Blackwell SEC2 EMEM COT v2 (`580.178.04`/`580.196.07`/`620.85.02`), pinned `cmdq`, `CONTINUATION_RECORD` (fn 71), clean host rebind without reboot |
+| Memory translation & physical VRAM | ✅ Working | Host demand-paged BAR1 GMMU (`bar1_mmu.c`), Turing coherent host PMA **GDDR6** (`300.6–318.3 GB/s`), Blackwell 5-level 57-bit **GMMU v3** + atomic 2 MiB `PD0.big` huge-leaf PTE splits + ARM SMMUv3 `sg_table` up to **128 GiB** |
+| CUDA compute & AI frameworks | ✅ Working | TU104: **15/15 PASS** CUDA `12.8`/`13.5` (`bad=0`), PyTorch **21.79 TFLOPS** FP16, vLLM **104 / 439 tok/s** CUDA Graphs. GB10: PyTorch **64.65–67.28 TFLOPS** FP8 (**101.1%** BM), BF16 **36.58 TFLOPS** (**99.6%** BM) |
 | Linux OpenGL 4.6, Vulkan 1.4 & DXVK-Native | ✅ Working | TU104 (`-vga none`, 1080p): DOOM OpenGL **~244 FPS**, DOOM Vulkan **~89 FPS**, Half-Life 2 DXVK **93–114 FPS**, zero-copy 1080p60 BAR1 virtual display. GB10: `glmark2` **1,556** (3,139 FPS peak), `vkmark` **1,204** (1,276 FPS peak), Geometry & Mesh Shaders, simultaneous 3D + PyTorch (`0` faults) |
-| Windows 10 guests (WDDM / Direct3D 11 & 12 / OpenGL / Vulkan / CUDA) | ✅ Working | Stock signed WHQL `572.83` (`nvlddmkm.sys`) on TU104 + Looking Glass KVMFR (`-vga none`, physical GDDR6 PMA): **Unigine Heaven 4.0** D3D11 (`60–77 FPS`) & OpenGL (`38+ FPS`), **Crysis Remastered (Medium)** full Mission 1 desktop-to-beach gameplay & `RESTART LEVEL` with **0 graphical glitches and 0 GPU/MMU faults** |
-| Multi-tenant isolation, VRAM quotas & zero-scrub | ✅ Working | `test_multi_tenant.py` **ALL PASS** on TU104: 6/6 sysfs global VRAM budget & overcommit rejection, post-teardown zero-scrub **`leaked_words=0`**, 2-VM concurrent **`10,101 GFLOP/s`** (`mismatches=0`), 32-stream noisy-neighbor containment PASS. Independent formal security audit & adversarial fuzzing remain recommended before hostile untrusted multi-tenancy |
-| Multi-node RoCE & high-IOPS virtual storage | ✅ Working | 2× DGX Spark `DeepSeek-V4.1-Flash` (`TP=2`, dual-rail ConnectX-7 VFIO RoCE **`216.85 Gb/s`** = 100% BM, `tools/vhost-blk-uring` **179k–351k** 4 KiB IOPS): 8k/32k prefill **96%–103%** BM, C=1/C=2 decode **113%–144%** BM, `smoke.py` 3/3 PASS, 0 faults |
+| Windows 10 guests (WDDM / Direct3D 11 & 12 / OpenGL / Vulkan / CUDA) | ✅ Working | Stock signed WHQL `572.83` & `621.47` (`nvlddmkm.sys`) on TU104 + Looking Glass KVMFR (`-vga none`, physical GDDR6 PMA): **Unigine Heaven 4.0** D3D11 (`60–77 FPS`) & OpenGL (`38+ FPS`), **Crysis Remastered** full Mission 1 gameplay & `RESTART LEVEL` with **0 graphical glitches and 0 GPU/MMU faults** |
+| Experimental Host Video Output (dual-gated, OFF by default) | 🧪 Experimental (opt-in) | `VGSP_EXP_HOST_VIDEO=1` + `vgsp_exp_host_video=1` exposes virtual `8000:00:00.0` for stock unmodified host `nvidia` + `nvidia-modeset` + `nvidia-drm`. Verified in a **3-hour 297/297-cycle simultaneous 3-OS soak** (Host `620.73.04-open` BenQ `2560x1440@60.5Hz` Reverse PRIME + Win10 `621.47` + Linux `620.85.02`, `0` faults, `0` unexpected kernel warnings) and on 2× DGX Spark `GB10` (`580.178.04` host+VM coexistence + 90-min `TP=2` soak, `0` faults). See [`10-post-1.0/host-video-output-design.md`](10-post-1.0/host-video-output-design.md) |
+| Multi-tenant isolation, VRAM quotas & zero-scrub | ✅ Working | `test_multi_tenant.py` **ALL PASS** on TU104 (`EXP=0`: 6/6 sysfs, `leaked_words=0`, 2-VM Jain `0.996`, 32-stream containment, clean rebind) & GB10 (5/5 sysfs, `leaked_words=0`, 2-VM `39,375.7 GFLOP/s` / `444.16 GB/s` D2D / Jain `0.941`, `0` faults). Independent formal security audit & adversarial fuzzing remain recommended before hostile untrusted multi-tenancy |
+| Multi-node RoCE & high-IOPS virtual storage | ✅ Working | 2× DGX Spark `DeepSeek-V4.1-Flash-1017` (`TP=2`, dual-rail ConnectX-7 VFIO RoCE **`216.85 Gb/s`** = 100% BM, `tools/vhost-blk-uring` **179k–351k** 4 KiB IOPS): 90-min `EXP=0` (49/49) & 90-min `EXP=1` (49/49, `pp32k` up to `2999.7 tok/s`), `0` faults on both nodes |
 | Discrete-VRAM `dma-buf` / PCI P2PDMA export | 🟡 Roadmap | 0FB unified-memory RoCE (`B12X_ROCENANTE` / `NCCL 2.30.7`) runs at 100% bare metal; guest `CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED` is currently `0` |
 | Non-KVM hypervisor transports (Xen / Qubes / OpenXT) | 🔴 Roadmap | Emulation core is transport-independent; KVM/VFIO is reference today |
 

@@ -39,11 +39,17 @@ these independently.
 
 ## Can the host use the GPU while guests are running?
 
-The 1.0.4 release is the guest path. Use a different host display adapter or
-a headless host. The [experimental host device](Host-Video-Output.md) on the
-development branch allows the stock Linux driver to bind above vGSP. A TU104
-workstation demonstration combined host scanout with Linux and Windows VMs.
-GB10 host compute is a different result from host display support.
+Yes, via an opt-in experimental feature in `v1.0.5` (disabled by default at
+both build and load time: `VGSP_EXP_HOST_VIDEO=0`, `vgsp_exp_host_video=0`).
+The default release and `vgsp-dkms_1.0.5_all.deb` build keep the host on a
+separate display adapter or headless. Enabling the
+[experimental host device](Host-Video-Output.md) creates a software PCIe
+function (`8000:00:00.0`) so the unmodified stock Linux `nvidia` +
+`nvidia-modeset` + `nvidia-drm` stack binds above `vgsp.ko` — similar in spirit
+to legacy VGX merged host/vGPU drivers without patching NVIDIA or Linux. On
+TU104, this ran a 3-hour 297/297-cycle simultaneous Host GNOME Reverse PRIME +
+Windows 10 + Linux soak with `0` GPU faults. On GB10, host mode is validated
+for compute alongside KVM guests.
 
 ## Does Looking Glass render the guest's frames?
 

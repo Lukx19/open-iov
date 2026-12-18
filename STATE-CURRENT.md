@@ -1,5 +1,65 @@
 # Open-IOV Current State
 
+> **Snapshot: 2026-12-17 (`v1.0.5` release, `master`, mirrored identically on
+> both `github` (`github.com/arthurrasmusson/open-iov`) and `vgpu`
+> (`git.vgpu.io/open-iov.git`); supersedes `v1.0.4` and `v1.0.1` below).**
+> **Open-IOV (`vgsp.ko`) `1.0.5` ships Experimental Host Video Output
+> (dual-gated OFF by default via `VGSP_EXP_HOST_VIDEO=0` /
+> `vgsp_exp_host_video=0`), multi-OS simultaneous coexistence (Host + Windows 10
+> + Linux on one physical GPU), R620 driver validation (`620.73.04-open` host /
+> `620.85.02` Linux guest / `621.47` Windows 10 WHQL guest), cross-arch DKMS
+> `.deb` (`vgsp-dkms_1.0.5_all.deb`), and extensive multi-hour soak hardening
+> across both `TU104` (`x86_64`) and 2× DGX Spark `GB10` (`aarch64`).**
+>
+> - **Experimental Host Video Output (Dual-Gated, Disabled by Default):**
+>   * Software PCIe host bridge (`8000:00:00.0`) lets the completely unmodified
+>     stock host `nvidia.ko` + `nvidia-modeset.ko` + `nvidia-drm.ko` stack bind
+>     above `vgsp.ko` to drive real physical HDMI/DP outputs (native 2-monitor
+>     GNOME Reverse PRIME alongside an Intel iGPU) and host CUDA/OpenGL/Vulkan
+>     while simultaneously serving isolated KVM/VFIO guest VMs.
+>   * Default builds (`VGSP_EXP_HOST_VIDEO=0`, including `vgsp-dkms_1.0.5_all.deb`)
+>     compile out every host-video symbol, struct field, hook, and parameter
+>     (`elf-audit` PASS: `61` operational params, `0` forbidden hooks).
+> - **Multi-Tenant & Long-Soak Hardening Landed in `v1.0.5`:**
+>   * `kvzalloc`/`kvmalloc` for `struct gsp_verbatim_vas` and high-order host
+>     scan buffers; strict client-scoped non-WDDM VAS alias lookup; WDDM
+>     VAS-alias slot reuse & PDB-first lane resolution; `mmap_write_lock`
+>     serialization for BAR1/PRAMIN PTE zaps; per-channel `ce_initrel_*`
+>     isolation; time-sliced `gsp-sema-svc` RAM scans with `kernel_read()`
+>     readahead; atomic GB10B 2 MiB huge-leaf splits preserving VFIO pin
+>     intervals; RC watchdog notifier VAS isolation; pre-deduplication GFX VAS
+>     filtering & recycled-PDB candidate eviction.
+> - **Full `v1.0.5` Verification Record (2026-12-17):**
+>   * **Static / Build / Package Gates:** `checkpatch.pl` `0` errors / `0`
+>     warnings across 13,468 full-branch `kernel/` lines; 4-way `W=1` `0/0`;
+>     `elf-audit` PASS (`EXP=0` 61 params, `EXP=1` 64 params); `make test-fast`
+>     **47/47 PASS**; `vgsp-dkms_1.0.5_all.deb` built & verified.
+>   * **Turing `TU104` `EXP=0` Multi-Tenant + Clean Rebind:** sysfs **6/6 PASS**,
+>     `baseline_1vm 3971.8 GFLOP/s` (D2D `296.07 GB/s`), `zero_scrub`
+>     `leaked_words=0`, `scaling_1vm 4383.8 GFLOP/s` (`110.4%`, Jain `1.000`),
+>     `scaling_2vm 3176.7 GFLOP/s` (`80.0%`, agg D2D `152.40 GB/s`, Jain `0.996`),
+>     32-stream noisy-neighbor PASS, `faults: seen=0 wait_unmatched=0`, clean
+>     `0000:01:00.0` bare-metal `nvidia-smi` rebind without reboot.
+>   * **Turing `TU104` `EXP=1` 3-Hour Uninterrupted 3-OS Mixed API Soak:**
+>     **297/297 consecutive cycles PASS (`10,802 s`)** running Host `620.73.04-open`
+>     (CUDA med `4.80 s`, VK med `3.23 s`, GL med `1.06 s`, `08-host-video.sh`
+>     61/61 × 8/8, BenQ `+343,541` flips @ 60.5 Hz, `ioremap_live=28` flat) +
+>     Win10 `621.47` (D3D11 `17/17`×297, D3D12/VK/GL/CUDA×297, Unigine Heaven
+>     38 D3D11 + 37 GL) + Linux `620.85.02` (CUDA/VK×297, `glxgears`×223,
+>     Heaven GL×74) simultaneously while both Looking Glass clients stream live;
+>     `2,707,297` GSP RPCs, `60.27 GB to_fb`, `45.61 GB from_fb`, `72.23 GB zero`,
+>     `133,834 tlb_inval`, flat VRAM (`H=71M W=137M L=9M`), **`faults: seen=0`**,
+>     **0** critical/unexpected kernel warnings (`journalctl -k -p warning`), **0**
+>     Linux guest `BUG`/`Oops`/`Bad page state`/`Xid`.
+>   * **2× DGX Spark Blackwell `GB10` (`aarch64`, Linux `7.0.0-1019-nvidia`,
+>     Secure Boot MOK-signed) Full Multi-Phase Soak:** Phase 1 `EXP=0` 90-min
+>     `DeepSeek-V4.1-Flash-1017` (`TP=2`, 49/49 PASS, `pp32k=2948.2` tok/s) +
+>     Phase 1b `EXP=0` 2-VM MT (`39,375.7 GFLOP/s`, agg D2D `444.16 GB/s`, Jain
+>     `0.941`, `leaked_words=0`) + Phase 2a `EXP=1` host+VM coexistence
+>     (`25,757.1 GFLOP/s`, `leaked_words=0`) + Phase 2b `EXP=1` 90-min live
+>     `TP=2` (49/49 PASS, `pp32k=2967.1` max `2999.7` tok/s), **`faults=0/0`**,
+>     `0` `iommufd` warnings, clean rebind on both nodes.
+>
 > **Snapshot: 2026-12-11 (`v1.0.1` release, `master`, mirrored identically on
 > both `github` (`github.com/arthurrasmusson/open-iov`) and `vgpu`
 > (`git.vgpu.io/open-iov.git`); supersedes the `v1.0.0` entry below).**
