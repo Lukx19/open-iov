@@ -4380,6 +4380,14 @@ static struct {
 	unsigned long stamp;	/* r537: park time for the bounded fallback */
 } svc_vas_cand[SVC_VAS_CAND_MAX];
 
+static inline bool svc_is_gfx_vas(u32 h_vaspace)
+{
+	return h_vaspace == 0x10005u ||
+	       (h_vaspace & 0xffff0000u) == 0xbfef0000u ||
+	       (h_vaspace & 0xfff00000u) == 0xbee00000u ||
+	       (h_vaspace & 0xffff0000u) == 0xfade0000u;
+}
+
 static int svc_gmmu_walk(struct nv_vgpu_device *vgpu, u64 pdb, u32 entries,
 			 u64 va, int tap, u64 *addr, int *ap, bool trace);
 
@@ -4387,27 +4395,57 @@ void gsp_sema_service_vaspace_candidate_add(struct nv_vgpu_device *vgpu,
 					    u32 h_vaspace, u64 pdb,
 					    u32 entries, bool vidmem)
 {
-	int i;
+	unsigned long flags;
+	int i, free_i = -1;
+	bool matched = false;
 
 	if (!pdb || entries < 2 || entries > 4096)
 		return;
+	spin_lock_irqsave(&svc.vas_lock, flags);
+	/*
+	 * Evict stale candidates for the same (vgpu, pdb, vidmem) parked under
+	 * an older h_vaspace: when the guest kernel frees and recycles a PDB
+	 * page for a new VAS (e.g. a recycled GL/VK 0xbeef0300 page allocated
+	 * to a new UVM VAS 0xcaf29d2d), leaving the zombie entry lets
+	 * svc_vas_candidates_verify() falsely register the dead VAS on the
+	 * live PDB.
+	 */
 	for (i = 0; i < SVC_VAS_CAND_MAX; i++) {
-		if (svc_vas_cand[i].valid &&
-		    svc_vas_cand[i].vgpu == vgpu &&
-		    svc_vas_cand[i].h_vaspace == h_vaspace &&
-		    svc_vas_cand[i].pdb == pdb)
-			return;	/* already parked */
 		if (!svc_vas_cand[i].valid) {
-			svc_vas_cand[i].vgpu = vgpu;
-			svc_vas_cand[i].valid = true;
-			svc_vas_cand[i].h_vaspace = h_vaspace;
-			svc_vas_cand[i].pdb = pdb;
-			svc_vas_cand[i].entries = entries;
-			svc_vas_cand[i].vidmem = vidmem;
-			svc_vas_cand[i].aged_out = false; /* CONT.401: recycled slot */
-			svc_vas_cand[i].stamp = jiffies;
-			return;
+			if (free_i < 0)
+				free_i = i;
+			continue;
 		}
+		if (svc_vas_cand[i].vgpu == vgpu &&
+		    svc_vas_cand[i].pdb == pdb &&
+		    svc_vas_cand[i].vidmem == vidmem) {
+			if (svc_vas_cand[i].h_vaspace == h_vaspace) {
+				svc_vas_cand[i].entries = entries;
+				svc_vas_cand[i].aged_out = false;
+				svc_vas_cand[i].stamp = jiffies;
+				matched = true;
+			} else {
+				svc_vas_cand[i].valid = false;
+				if (free_i < 0)
+					free_i = i;
+			}
+		}
+	}
+	if (matched) {
+		spin_unlock_irqrestore(&svc.vas_lock, flags);
+		return;
+	}
+	if (free_i >= 0) {
+		svc_vas_cand[free_i].vgpu = vgpu;
+		svc_vas_cand[free_i].valid = true;
+		svc_vas_cand[free_i].h_vaspace = h_vaspace;
+		svc_vas_cand[free_i].pdb = pdb;
+		svc_vas_cand[free_i].entries = entries;
+		svc_vas_cand[free_i].vidmem = vidmem;
+		svc_vas_cand[free_i].aged_out = false; /* CONT.401: recycled slot */
+		svc_vas_cand[free_i].stamp = jiffies;
+		spin_unlock_irqrestore(&svc.vas_lock, flags);
+		return;
 	}
 	{
 		int victim = -1;
@@ -4446,6 +4484,7 @@ void gsp_sema_service_vaspace_candidate_add(struct nv_vgpu_device *vgpu,
 			svc_vas_cand[victim].stamp = jiffies;
 		}
 	}
+	spin_unlock_irqrestore(&svc.vas_lock, flags);
 }
 
 /*
@@ -4799,6 +4838,27 @@ static bool svc_pdb_reads_zero(struct nv_vgpu_device *vgpu, u64 pdb, int ap)
 	return true;
 }
 
+static bool svc_vas_pdb_verified_other(struct nv_vgpu_device *vgpu, u64 pdb,
+				       int ap, u32 h_vaspace)
+{
+	unsigned long flags;
+	bool found = false;
+	int i;
+
+	spin_lock_irqsave(&svc.vas_lock, flags);
+	for (i = 0; i < SVC_MAX_VASPACES; i++) {
+		if (svc.vas[i].valid && svc.vas[i].verified &&
+		    svc_vgpu_match(svc.vas[i].vgpu, vgpu) &&
+		    svc.vas[i].pdb == pdb && svc.vas[i].ap == ap &&
+		    svc.vas[i].h_vaspace != h_vaspace) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&svc.vas_lock, flags);
+	return found;
+}
+
 /*
  * Verify each parked candidate against one content-validated translation
  * (the ring VA -> PA the RAM scan just proved): walk the ring page through
@@ -4806,10 +4866,10 @@ static bool svc_pdb_reads_zero(struct nv_vgpu_device *vgpu, u64 pdb, int ap)
  * the service thread from the ring-scan latch; the walk itself is cheap (a
  * few table reads).
  */
-static void svc_vas_candidates_verify(struct nv_vgpu_device *vgpu, u64 va,
-				      u64 pa)
+static void svc_vas_candidates_verify(struct nv_vgpu_device *vgpu,
+				      u32 h_vaspace, u64 va, u64 pa)
 {
-	int i;
+	int pass, i;
 
 	/*
 	 * The walk reads guest page tables through vfio_dma_rw(), which
@@ -4822,36 +4882,69 @@ static void svc_vas_candidates_verify(struct nv_vgpu_device *vgpu, u64 va,
 	if (WARN_ON_ONCE(in_atomic()))
 		return;
 
-	for (i = 0; i < SVC_VAS_CAND_MAX; i++) {
-		u64 wpa = 0;
-		int wap = 0;
-		int ap = svc_vas_cand[i].vidmem ? SVC_APERTURE_FB
-						: SVC_APERTURE_SYS;
-		struct sema_vaspace_desc d;
+	for (pass = h_vaspace ? 0 : 1; pass < 2; pass++) {
+		for (i = 0; i < SVC_VAS_CAND_MAX; i++) {
+			unsigned long flags;
+			u64 cand_pdb, wpa = 0;
+			u32 cand_hvas, cand_entries;
+			bool cand_vidmem, cand_valid;
+			int wap = 0, ap;
+			struct sema_vaspace_desc d;
 
-		if (!svc_vas_cand[i].valid ||
-		    !svc_vgpu_match(svc_vas_cand[i].vgpu, vgpu))
-			continue;
-		if (gsp_sema_ce_ram &&
-		    !svc_pdb_l0_sane(vgpu, svc_vas_cand[i].pdb, ap))
-			continue;	/* r1777 (V12): freed/reused directory */
-		if (svc_gmmu_walk(vgpu, svc_vas_cand[i].pdb,
-				  svc_vas_cand[i].entries, va & ~0xfffULL,
-				  ap, &wpa, &wap, false) ||
-		    (wpa & ~0xfffULL) != (pa & ~0xfffULL))
-			continue;
-		memset(&d, 0, sizeof(d));
-		d.vgpu = vgpu;
-		d.h_vaspace = svc_vas_cand[i].h_vaspace;
-		d.pdb = svc_vas_cand[i].pdb;
-		d.num_entries = svc_vas_cand[i].entries;
-		d.b_vidmem = svc_vas_cand[i].vidmem;
-		d.verified = true;	/* CONT.400: verified ring walk */
-		gsp_sema_service_vaspace_add(&d);
-		svc_vas_cand[i].valid = false;
-		pr_info("sema-svc: VAS 0x%x page directory registered after verified ring walk (pdb=0x%llx entries=%u ap=%d)\n",
-			d.h_vaspace, d.pdb, d.num_entries, ap);
-		break;
+			spin_lock_irqsave(&svc.vas_lock, flags);
+			cand_valid = svc_vas_cand[i].valid &&
+				     svc_vgpu_match(svc_vas_cand[i].vgpu, vgpu);
+			cand_hvas = svc_vas_cand[i].h_vaspace;
+			cand_pdb = svc_vas_cand[i].pdb;
+			cand_entries = svc_vas_cand[i].entries;
+			cand_vidmem = svc_vas_cand[i].vidmem;
+			spin_unlock_irqrestore(&svc.vas_lock, flags);
+
+			if (!cand_valid)
+				continue;
+			if (pass == 0 && cand_hvas != h_vaspace)
+				continue;
+			if (pass == 1 && h_vaspace && cand_hvas == h_vaspace)
+				continue;
+			/*
+			 * Never let a UVM/compute channel verify a GFX VAS
+			 * candidate (or vice versa) across a recycled PDB page.
+			 */
+			if (h_vaspace &&
+			    svc_is_gfx_vas(cand_hvas) !=
+			    svc_is_gfx_vas(h_vaspace))
+				continue;
+			ap = cand_vidmem ? SVC_APERTURE_FB : SVC_APERTURE_SYS;
+			if (svc_vas_pdb_verified_other(vgpu, cand_pdb, ap,
+						       cand_hvas)) {
+				spin_lock_irqsave(&svc.vas_lock, flags);
+				if (svc_vas_cand[i].valid &&
+				    svc_vas_cand[i].h_vaspace == cand_hvas &&
+				    svc_vas_cand[i].pdb == cand_pdb)
+					svc_vas_cand[i].valid = false;
+				spin_unlock_irqrestore(&svc.vas_lock, flags);
+				continue;
+			}
+			if (gsp_sema_ce_ram &&
+			    !svc_pdb_l0_sane(vgpu, cand_pdb, ap))
+				continue;	/* r1777 (V12): freed/reused directory */
+			if (svc_gmmu_walk(vgpu, cand_pdb, cand_entries,
+					  va & ~0xfffULL, ap, &wpa, &wap,
+					  false) ||
+			    (wpa & ~0xfffULL) != (pa & ~0xfffULL))
+				continue;
+			memset(&d, 0, sizeof(d));
+			d.vgpu = vgpu;
+			d.h_vaspace = cand_hvas;
+			d.pdb = cand_pdb;
+			d.num_entries = cand_entries;
+			d.b_vidmem = cand_vidmem;
+			d.verified = true;	/* CONT.400: verified ring walk */
+			gsp_sema_service_vaspace_add(&d);
+			pr_info("sema-svc: VAS 0x%x page directory registered after verified ring walk (pdb=0x%llx entries=%u ap=%d)\n",
+				d.h_vaspace, d.pdb, d.num_entries, ap);
+			return;
+		}
 	}
 }
 
@@ -5047,7 +5140,9 @@ void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 			for (ci = 0; ci < SVC_VAS_CAND_MAX; ci++) {
 				if (svc_vas_cand[ci].valid &&
 				    svc_vgpu_match(svc_vas_cand[ci].vgpu, vgpu) &&
-				    svc_vas_cand[ci].h_vaspace == desc->h_vaspace)
+				    (svc_vas_cand[ci].h_vaspace == desc->h_vaspace ||
+				     (svc_vas_cand[ci].pdb == desc->pdb &&
+				      svc_vas_cand[ci].vidmem == desc->b_vidmem)))
 					svc_vas_cand[ci].valid = false;
 			}
 		}
@@ -5115,12 +5210,16 @@ void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace)
 {
 	unsigned long flags;
+	u64 dropped_pdb = 0;
+	bool dropped_vid = false;
 	int i;
 
 	spin_lock_irqsave(&svc.vas_lock, flags);
 	for (i = 0; i < SVC_MAX_VASPACES; i++) {
 		if (svc.vas[i].valid && svc.vas[i].h_vaspace == h_vaspace &&
 		    svc_vgpu_match(svc.vas[i].vgpu, vgpu)) {
+			dropped_pdb = svc.vas[i].pdb;
+			dropped_vid = (svc.vas[i].ap == SVC_APERTURE_FB);
 			svc.vas[i].valid = false;
 			svc.vas[i].vgpu = NULL;
 			svc.vas[i].fb_sys_pdb = 0;
@@ -5131,6 +5230,16 @@ void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace)
 			pr_info("sema-svc: VA space 0x%x page directory dropped\n",
 				h_vaspace);
 			break;
+		}
+	}
+	if (dropped_pdb) {
+		for (i = 0; i < SVC_VAS_CAND_MAX; i++) {
+			if (svc_vas_cand[i].valid &&
+			    svc_vgpu_match(svc_vas_cand[i].vgpu, vgpu) &&
+			    svc_vas_cand[i].h_vaspace == h_vaspace &&
+			    svc_vas_cand[i].pdb == dropped_pdb &&
+			    svc_vas_cand[i].vidmem == dropped_vid)
+				svc_vas_cand[i].valid = false;
 		}
 	}
 	spin_unlock_irqrestore(&svc.vas_lock, flags);
@@ -5673,14 +5782,6 @@ void gsp_sema_service_vas_force(u32 h_vas, u64 pdb, u32 entries, bool vid)
  * duplicate, and whichever page the guest reads gets the value. Used only
  * by the pool release/tracker writers, never by the general resolver.
  */
-static inline bool svc_is_gfx_vas(u32 h_vaspace)
-{
-	return h_vaspace == 0x10005u ||
-	       (h_vaspace & 0xffff0000u) == 0xbfef0000u ||
-	       (h_vaspace & 0xfff00000u) == 0xbee00000u ||
-	       (h_vaspace & 0xffff0000u) == 0xfade0000u;
-}
-
 static int svc_walk_vaspaces_collect_ex(struct nv_vgpu_device *vgpu, u64 va,
 					u64 *pas, int *aps, int max,
 					bool skip_gfx)
@@ -5801,7 +5902,7 @@ static int svc_walk_vaspaces_ex(struct nv_vgpu_device *vgpu, u64 va,
 		bool have_cur = false;
 
 		spin_lock_irqsave(&svc.vas_lock, flags);
-		if (cur_hvas) {
+		if (cur_hvas && !(sys_only && svc_is_gfx_vas(cur_hvas))) {
 			for (i = 0; i < SVC_MAX_VASPACES; i++) {
 				if (svc.vas[i].valid &&
 				    svc_vgpu_match(svc.vas[i].vgpu, vgpu) &&
@@ -5818,6 +5919,14 @@ static int svc_walk_vaspaces_ex(struct nv_vgpu_device *vgpu, u64 va,
 
 			if (!svc.vas[i].valid ||
 			    !svc_vgpu_match(svc.vas[i].vgpu, vgpu))
+				continue;
+			/*
+			 * Xorg/GL/Vulkan coexistence: filter graphics VASes
+			 * BEFORE (pdb, ap) deduplication so a newer GFX VAS
+			 * entry sharing a PDB can never overwrite and hide a
+			 * live UVM VAS in local[].
+			 */
+			if (sys_only && svc_is_gfx_vas(svc.vas[i].h_vaspace))
 				continue;
 			for (d = 0; d < n; d++) {
 				if (local[d].pdb == svc.vas[i].pdb &&
@@ -5859,14 +5968,6 @@ static int svc_walk_vaspaces_ex(struct nv_vgpu_device *vgpu, u64 va,
 
 		if (va >> SVC_MMU_VA_BITS)
 			break;
-		/*
-		 * Xorg/GL/Vulkan coexistence: graphics clients can map
-		 * 0x121000000 into SYSMEM (both on GB10B 0FB and on discrete
-		 * 620+ drivers). Never let foreign graphics VASes answer a
-		 * sys_only UVM semaphore pool lookup.
-		 */
-		if (sys_only && svc_is_gfx_vas(local[i].h_vaspace))
-			continue;
 		if (trace)
 			pr_info("sema-walk[%d]: va=0x%llx pdb=0x%llx entries=%u\n",
 				i, va, local[i].pdb, local[i].entries);
@@ -47522,8 +47623,8 @@ skip_shadow_scan:
 			 * a fallback for directories the control never
 			 * published.
 			 */
-			svc_vas_candidates_verify(vgpu, ch->gpfifo_va,
-						  hit_pa);
+			svc_vas_candidates_verify(vgpu, ch->h_vaspace,
+						  ch->gpfifo_va, hit_pa);
 			svc_xvas_pdb_discover(vgpu, ch->gpfifo_va, hit_pa);
 			/*
 			 * r1780 (V37): pin the pushes NOW, while the
@@ -66721,7 +66822,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 		svc_pdb_disc_pending = false;
 		pr_info("sema-pdb-disc: requested va=0x%llx pa=0x%llx\n",
 			svc_pdb_disc_va, svc_pdb_disc_pa);
-		svc_vas_candidates_verify(vgpu, svc_pdb_disc_va,
+		svc_vas_candidates_verify(vgpu, 0, svc_pdb_disc_va,
 					  svc_pdb_disc_pa);
 		svc_xvas_pdb_discover(vgpu, svc_pdb_disc_va,
 				      svc_pdb_disc_pa);
@@ -66783,7 +66884,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 	 * before the per-channel loop) without the atomic section.
 	 */
 	if (svc_lastgood_ring_pa)
-		svc_vas_candidates_verify(vgpu, svc_lastgood_ring_va,
+		svc_vas_candidates_verify(vgpu, 0, svc_lastgood_ring_va,
 					  svc_lastgood_ring_pa);
 
 	spin_lock_irqsave(&svc.chan_lock, flags);
@@ -67341,8 +67442,8 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 		 * a failed GR entry read is never retried with the fresh VAS).
 		 */
 		if (!rrc)
-			svc_vas_candidates_verify(vgpu, ch->gpfifo_va,
-						  ring_pa);
+			svc_vas_candidates_verify(vgpu, ch->h_vaspace,
+						  ch->gpfifo_va, ring_pa);
 
 		/*
 		 * r1780 round-5 (X/DDX idle-DMA liveness): follow the client's
