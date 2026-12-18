@@ -41,6 +41,7 @@ struct sema_channel_desc {
 	u32 cid;		/* RM channel id (the doorbell token vector) */
 	u32 h_vaspace;		/* r835: VAS handle the channel was allocated in */
 	bool device_vas;	/* GA10x: h_vaspace is the device default VAS key */
+	bool lane_tracked;	/* the lane gate tracks it (a lane or a candidate) */
 	u64 gpfifo_va;
 	u32 gpfifo_entries;
 	u64 userd_pa;		/* NvA06FControl: GPGet @0x88, GPPut @0x8c */

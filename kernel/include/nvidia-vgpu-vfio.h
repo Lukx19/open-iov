@@ -62,6 +62,37 @@ enum vgsp_gpu_arch {
 #define VGSP_PCI_DEVICE_GA102_RTX3090	0x2204u
 #define VGSP_PCI_DEVICE_GA104_RTXA4000	0x24b0u
 
+/*
+ * Chip capabilities. Each one names what a code path relies on, so a path is
+ * enabled by a chip's entry in vgsp_ga10x_variant() and never by a PCI ID.
+ * Enabling a path on another GA10x board is one table change; please run the
+ * guest suites on that board when doing it.
+ *
+ * VGSP_CAP_EXACT_CHANNELS: Linux guests. The RM emulation registers every VA
+ *	space and USERD that the guest declares (also UVM's internal channel VA
+ *	space), and the semaphore service and the hardware lanes resolve each
+ *	channel in its own VA space. Nothing is guessed from memory contents,
+ *	fanned out to other VA spaces or taken from another client.
+ * VGSP_CAP_WINDOWS: Windows (WDDM) guests. Boot registers that the Windows
+ *	driver reads, the WDDM kernel copy channels run by the CeUtils service
+ *	(semaphores, releases, interrupts) and video memory reads for them.
+ * VGSP_CAP_HW_VIDEO: NVENC and NVDEC channels on hardware lanes. Needs the
+ *	video engines of vgsp_lane_engines and VGSP_CAP_RUNLIST_TOKEN.
+ * VGSP_CAP_RUNLIST_TOKEN: work submit tokens of hardware lanes come from the
+ *	physical FIFO table (runlist in bits 22:16), never from a failed
+ *	GET_WORK_SUBMIT_TOKEN that echoed a value.
+ * VGSP_CAP_LANE_VA_EXT: 192 copy and video lane slots per VA space instead
+ *	of 32 (reserved guest VA up to 0xfc78000000).
+ * VGSP_CAP_COHERENT_LADDER: the host lanes' system memory (page directory,
+ *	probe pushbuffer, polled semaphore) is mapped coherent (SYS_COH, VOL).
+ */
+#define VGSP_CAP_EXACT_CHANNELS		BIT(0)
+#define VGSP_CAP_WINDOWS		BIT(1)
+#define VGSP_CAP_HW_VIDEO		BIT(2)
+#define VGSP_CAP_RUNLIST_TOKEN		BIT(3)
+#define VGSP_CAP_LANE_VA_EXT		BIT(4)
+#define VGSP_CAP_COHERENT_LADDER	BIT(5)
+
 struct vgsp_ga10x_variant {
 	u16 pci_device;
 	u8 impl;		/* NV_PMC_BOOT_0[23:20]: 2=GA102, 4=GA104 */
@@ -71,33 +102,65 @@ struct vgsp_ga10x_variant {
 	u32 vram_budget_mb;	/* guest-allocatable VRAM after GSP/WPR2 */
 	const char *name;	/* NV2080_CTRL_CMD_GPU_GET_NAME_STRING */
 	const char *vbios_fw;	/* optional /lib/firmware override */
+	u32 caps;		/* VGSP_CAP_* */
+	u32 ce_fault_buf_size;	/* copy engine fault/method buffer, 0 = default */
 };
 
+/*
+ * One entry per board. The die check in gsp_phys_probe() compares .impl with
+ * PMC_BOOT_0, so a consumer GA104 board (RTX 3070 / 3070 Ti, impl 4) only
+ * needs its own entry with its PCI ID, topology, VRAM budget and caps, plus
+ * the ID in the PCI tables. An unknown ID gets the first entry.
+ */
 static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 {
-	static const struct vgsp_ga10x_variant ga102_rtx3090 = {
-		.pci_device = VGSP_PCI_DEVICE_GA102_RTX3090, .impl = 0x2,
-		.n_gpc = 7, .tpc_per_gpc = 6, .sm_per_tpc = 2,
-		.vram_budget_mb = 22528,	/* 24 GiB GDDR6X */
-		.name = "NVIDIA GeForce RTX 3090",
-		.vbios_fw = "ga102_vbios.bin",
+	static const struct vgsp_ga10x_variant variants[] = {
+		{
+			.pci_device = VGSP_PCI_DEVICE_GA102_RTX3090, .impl = 0x2,
+			.n_gpc = 7, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 22528,	/* 24 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 3090",
+			.vbios_fw = "ga102_vbios.bin",
+			/* Validated on the A4000 (same die family and firmware). */
+			.caps = VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_GA104_RTXA4000, .impl = 0x4,
+			.n_gpc = 6, .tpc_per_gpc = 4, .sm_per_tpc = 2,	/* 48 SM */
+			/* 16 GiB GDDR6, 15 GiB usable with ECC (default on) */
+			.vram_budget_mb = 13312,
+			.name = "NVIDIA RTX A4000",
+			.vbios_fw = "ga104_vbios.bin",
+			.caps = VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS |
+				VGSP_CAP_HW_VIDEO | VGSP_CAP_RUNLIST_TOKEN |
+				VGSP_CAP_LANE_VA_EXT | VGSP_CAP_COHERENT_LADDER,
+			/* What the guest RM declares with 570.144 on GA104. */
+			.ce_fault_buf_size = 0x5000,
+		},
 	};
-	static const struct vgsp_ga10x_variant ga104_rtxa4000 = {
-		.pci_device = VGSP_PCI_DEVICE_GA104_RTXA4000, .impl = 0x4,
-		.n_gpc = 6, .tpc_per_gpc = 4, .sm_per_tpc = 2,	/* 48 SM */
-		/* 16 GiB GDDR6, 15 GiB usable with ECC (default on) */
-		.vram_budget_mb = 13312,
-		.name = "NVIDIA RTX A4000",
-		.vbios_fw = "ga104_vbios.bin",
-	};
+	unsigned int i;
 
-	switch (dev_id) {
-	case VGSP_PCI_DEVICE_GA104_RTXA4000:
-		return &ga104_rtxa4000;
-	case VGSP_PCI_DEVICE_GA102_RTX3090:
-	default:
-		return &ga102_rtx3090;
-	}
+	for (i = 0; i < ARRAY_SIZE(variants); i++)
+		if (variants[i].pci_device == dev_id)
+			return &variants[i];
+	return &variants[0];
+}
+
+/*
+ * VGSP_CAP_* of a physical board: only an exact table entry has any. Video
+ * lanes are scheduled through the runlist token, so HW_VIDEO needs it.
+ */
+static inline u32 vgsp_ga10x_caps(u16 dev_id)
+{
+	const struct vgsp_ga10x_variant *v = vgsp_ga10x_variant(dev_id);
+	u32 caps;
+
+	if (v->pci_device != dev_id)
+		return 0;
+	caps = v->caps;
+	if (!(caps & VGSP_CAP_RUNLIST_TOKEN))
+		caps &= ~VGSP_CAP_HW_VIDEO;
+	return caps;
 }
 
 /* NV_PMC_BOOT_0 / NV_PMC_BOOT_42 for revision A1 of a GA10x die. */
@@ -542,20 +605,34 @@ static inline void nv_vgpu_trigger_set(struct nv_vgpu_device *vgpu, u32 idx,
 		eventfd_ctx_put(trigger);
 }
 
-/* Any guest on the RTX A4000, the only GA104 board validated so far. */
-static inline bool nv_vgpu_is_a4000(const struct nv_vgpu_device *vgpu)
+/* VGSP_CAP_* of the board under this vGPU (GA10x table; 0 elsewhere). */
+static inline bool vgsp_has_cap(const struct nv_vgpu_device *vgpu, u32 cap)
 {
 	return vgpu && vgpu->arch == VGSP_ARCH_GA102 && vgpu->pdev &&
-	       vgpu->pdev->device == VGSP_PCI_DEVICE_GA104_RTXA4000;
+	       (vgsp_ga10x_caps(vgpu->pdev->device) & cap);
 }
 
 /*
- * A Linux guest on the RTX A4000. Before its first RPC a Windows guest is
- * not known as such yet, so boot code sees it as Linux here.
+ * A Linux guest with exact channel state (VGSP_CAP_EXACT_CHANNELS). Before
+ * its first RPC a Windows guest is not known as such yet, so boot code sees
+ * it as Linux here.
  */
-static inline bool nv_vgpu_is_a4000_linux(const struct nv_vgpu_device *vgpu)
+static inline bool vgsp_exact_channels(const struct nv_vgpu_device *vgpu)
 {
-	return nv_vgpu_is_a4000(vgpu) && !vgpu->is_wddm_guest;
+	return vgsp_has_cap(vgpu, VGSP_CAP_EXACT_CHANNELS) &&
+	       !vgpu->is_wddm_guest;
+}
+
+/* A Windows guest whose kernel copy channels vgsp runs (VGSP_CAP_WINDOWS). */
+static inline bool vgsp_wddm_ce(const struct nv_vgpu_device *vgpu)
+{
+	return vgsp_has_cap(vgpu, VGSP_CAP_WINDOWS) && vgpu->is_wddm_guest;
+}
+
+/* Either of the two above: the guest's channel state is exact. */
+static inline bool vgsp_exact_guest(const struct nv_vgpu_device *vgpu)
+{
+	return vgsp_exact_channels(vgpu) || vgsp_wddm_ce(vgpu);
 }
 
 /*
