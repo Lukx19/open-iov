@@ -506,5 +506,25 @@ int main(int argc, char **argv)
 	printf("VKFRAME_DONE frames=%d %ux%u saved=%d\n", i, W, H, saved);
 	vkDeviceWaitIdle(dev);
 	printf("VKFRAME_IDLE ok\n");
+	/*
+	 * Release everything before exit. Exiting with a live VkDevice leaves
+	 * the driver's background threads running into the process teardown;
+	 * with driver 570 that crashes now and then after all frames are done.
+	 */
+	vkDestroyFence(dev, fence, NULL);
+	vkFreeCommandBuffers(dev, cpool, 1, &cb);
+	vkDestroyCommandPool(dev, cpool, NULL);
+	vkDestroyDescriptorPool(dev, pool, NULL);
+	vkDestroyPipeline(dev, pipe, NULL);
+	vkDestroyPipelineLayout(dev, pl, NULL);
+	vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+	vkDestroyShaderModule(dev, shader, NULL);
+	vkDestroyImageView(dev, view, NULL);
+	vkDestroyImage(dev, image, NULL);
+	vkFreeMemory(dev, img_mem, NULL);
+	vkDestroyBuffer(dev, buf, NULL);
+	vkFreeMemory(dev, buf_mem, NULL);
+	vkDestroyDevice(dev, NULL);
+	vkDestroyInstance(inst, NULL);
 	return 0;
 }
