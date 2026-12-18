@@ -1264,9 +1264,9 @@ static ssize_t nv_vgpu_vfio_dev_write(struct vfio_device *vdev, const char __use
  * when the VMM opens the device; a running guest keeps its mapping.
  */
 static bool vgsp_bar0_trap_all;
-module_param_named(vgsp_bar0_trap_all, vgsp_bar0_trap_all, bool, 0644);
-MODULE_PARM_DESC(vgsp_bar0_trap_all,
-		 "Debug: do not mmap BAR0, trap every guest register access (default 0)");
+vgsp_dbg_param_named(vgsp_bar0_trap_all, vgsp_bar0_trap_all, bool, 0644);
+vgsp_dbg_param_desc(vgsp_bar0_trap_all,
+		    "Debug: do not mmap BAR0, trap every guest register access (default 0)");
 
 /*
  * Turing/Ampere BAR0 sparse mmap. Excluded (trapped) pages:
