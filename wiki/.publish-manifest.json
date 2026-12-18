@@ -46,11 +46,11 @@
  },
  "DirectX": {
   "file": "DirectX.wiki",
-  "new_revid": 24470,
-  "old_revid": 24433,
-  "source_sha": "83397fe1ded85f64",
-  "summary": "Refresh 1.0.4 guidance, link design to implementation and separate measurements from development status (cde6f1e)",
-  "timestamp": "2026-12-17T03:21:52Z",
+  "new_revid": 24545,
+  "old_revid": 24470,
+  "source_sha": "319d52216705c421",
+  "summary": "Update for Open-IOV vGSP v1.0.5 release",
+  "timestamp": "2026-12-18T04:29:08Z",
   "title": "DirectX"
  },
  "Documentation": {
@@ -73,20 +73,20 @@
  },
  "Experimental Host Acceleration": {
   "file": "Host-Video-Output.wiki",
-  "new_revid": 24467,
-  "old_revid": null,
-  "source_sha": "1367bebc95bef0b4",
-  "summary": "Add worked GMMU translations, deployment models, firmware porting and the experimental host guide (cde6f1e)",
-  "timestamp": "2026-12-17T03:21:36Z",
+  "new_revid": 24550,
+  "old_revid": 24467,
+  "source_sha": "57ef348cddbb3183",
+  "summary": "Update for Open-IOV vGSP v1.0.5 release",
+  "timestamp": "2026-12-18T04:29:14Z",
   "title": "Experimental Host Acceleration"
  },
  "FAQ": {
   "file": "FAQ.wiki",
-  "new_revid": 24473,
-  "old_revid": 24438,
-  "source_sha": "16bfe44319e51a46",
-  "summary": "Refresh 1.0.4 guidance, link design to implementation and separate measurements from development status (cde6f1e)",
-  "timestamp": "2026-12-17T03:21:55Z",
+  "new_revid": 24548,
+  "old_revid": 24473,
+  "source_sha": "0d151c5742a6613e",
+  "summary": "Update for Open-IOV vGSP v1.0.5 release",
+  "timestamp": "2026-12-18T04:29:12Z",
   "title": "FAQ"
  },
  "GMMU Multi-Tenant Protection": {
@@ -181,11 +181,11 @@
  },
  "Guest Drivers and Operating Systems": {
   "file": "Guest-Drivers-and-Operating-Systems.wiki",
-  "new_revid": 24477,
-  "old_revid": 24450,
-  "source_sha": "76cf0faec314fc69",
-  "summary": "Refresh 1.0.4 guidance, link design to implementation and separate measurements from development status (cde6f1e)",
-  "timestamp": "2026-12-17T03:22:00Z",
+  "new_revid": 24547,
+  "old_revid": 24477,
+  "source_sha": "57c3bb4965fbb945",
+  "summary": "Update for Open-IOV vGSP v1.0.5 release",
+  "timestamp": "2026-12-18T04:29:10Z",
   "title": "Guest Drivers and Operating Systems"
  },
  "HAAEEP and Collaboration": {
@@ -199,11 +199,11 @@
  },
  "Hardware and Software Matrix": {
   "file": "Hardware-Software-Matrix.wiki",
-  "new_revid": 24479,
-  "old_revid": 24451,
-  "source_sha": "5b0088e6faf5a0df",
-  "summary": "Refresh 1.0.4 guidance, link design to implementation and separate measurements from development status (cde6f1e)",
-  "timestamp": "2026-12-17T03:22:01Z",
+  "new_revid": 24544,
+  "old_revid": 24479,
+  "source_sha": "b09d6ad0ef62ad95",
+  "summary": "Update for Open-IOV vGSP v1.0.5 release",
+  "timestamp": "2026-12-18T04:29:06Z",
   "title": "Hardware and Software Matrix"
  },
  "High Assurance Platform + AI and Collaboration": {
@@ -217,11 +217,11 @@
  },
  "Install and First Run": {
   "file": "Install-and-First-Run.wiki",
-  "new_revid": 24482,
-  "old_revid": 24434,
-  "source_sha": "3b48059358855864",
-  "summary": "Refresh 1.0.4 guidance, link design to implementation and separate measurements from development status (cde6f1e)",
-  "timestamp": "2026-12-17T03:22:06Z",
+  "new_revid": 24542,
+  "old_revid": 24482,
+  "source_sha": "7e8a048a8b015ab3",
+  "summary": "Update for Open-IOV vGSP v1.0.5 release",
+  "timestamp": "2026-12-18T04:29:03Z",
   "title": "Install and First Run"
  },
  "Interfaces and Stability": {
@@ -262,11 +262,11 @@
  },
  "Main Page": {
   "file": "Main-Page.wiki",
-  "new_revid": 24539,
-  "old_revid": 24538,
-  "source_sha": "3a4abf635827ec4a",
-  "summary": "Use fresh 853px thumbnail width for refreshed topology diagram",
-  "timestamp": "2026-12-17T05:53:29Z",
+  "new_revid": 24541,
+  "old_revid": 24539,
+  "source_sha": "9efc2a828bae137a",
+  "summary": "Update Main Page for Open-IOV vGSP v1.0.5",
+  "timestamp": "2026-12-18T04:28:38Z",
   "title": "Main Page"
  },
  "MediaWiki:Sidebar": {
@@ -316,11 +316,11 @@
  },
  "Performance": {
   "file": "Performance.wiki",
-  "new_revid": 24488,
-  "old_revid": 24436,
-  "source_sha": "abf3d15a3787eb91",
-  "summary": "Refresh 1.0.4 guidance, link design to implementation and separate measurements from development status (cde6f1e)",
-  "timestamp": "2026-12-17T03:22:13Z",
+  "new_revid": 24546,
+  "old_revid": 24488,
+  "source_sha": "8190309fd764b4c7",
+  "summary": "Update for Open-IOV vGSP v1.0.5 release",
+  "timestamp": "2026-12-18T04:29:09Z",
   "title": "Performance"
  },
  "Physical GPU Backend and Guest Wiring": {
@@ -361,11 +361,11 @@
  },
  "Project Status": {
   "file": "Project-Status.wiki",
-  "new_revid": 24492,
-  "old_revid": 24432,
-  "source_sha": "56262090188fb086",
-  "summary": "Refresh 1.0.4 guidance, link design to implementation and separate measurements from development status (cde6f1e)",
-  "timestamp": "2026-12-17T03:22:15Z",
+  "new_revid": 24549,
+  "old_revid": 24492,
+  "source_sha": "feb38638aaac2d30",
+  "summary": "Update for Open-IOV vGSP v1.0.5 release",
+  "timestamp": "2026-12-18T04:29:13Z",
   "title": "Project Status"
  },
  "Projects": {
@@ -442,11 +442,11 @@
  },
  "The Host Module (vgsp.ko)": {
   "file": "Host-Module.wiki",
-  "new_revid": 24508,
-  "old_revid": 24481,
-  "source_sha": "5053a5c4971446d2",
-  "summary": "Clarify GMMU ownership and serve diagrams at widths matched to the new layouts (463a435)",
-  "timestamp": "2026-12-17T03:29:53Z",
+  "new_revid": 24543,
+  "old_revid": 24508,
+  "source_sha": "dfbc41f24fecebc6",
+  "summary": "Update for Open-IOV vGSP v1.0.5 release",
+  "timestamp": "2026-12-18T04:29:05Z",
   "title": "The Host Module (vgsp.ko)"
  },
  "The vGSP Execution Plane (vEP)": {
