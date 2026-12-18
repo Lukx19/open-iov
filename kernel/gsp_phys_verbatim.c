@@ -72,7 +72,7 @@ MODULE_PARM_DESC(gsp_phys_verbatim_gl,
 static bool gsp_phys_verbatim_video;
 module_param_named(gsp_phys_verbatim_video, gsp_phys_verbatim_video, bool, 0444);
 MODULE_PARM_DESC(gsp_phys_verbatim_video,
-	"Experimental NVENC0 and NVDEC0 user channels on boards with VGSP_CAP_HW_VIDEO (Linux and Windows guests); needs gsp_phys_verbatim_gl and gsp_phys_verbatim_ce (default off)");
+		 "Experimental NVENC0 and NVDEC0 user channels on boards with VGSP_CAP_HW_VIDEO (Linux and Windows guests); needs gsp_phys_verbatim_gl and gsp_phys_verbatim_ce (default off)");
 
 uint gsp_phys_verbatim_ce = 1u;
 module_param_named(gsp_phys_verbatim_ce, gsp_phys_verbatim_ce, uint, 0644);
@@ -259,9 +259,11 @@ vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_MAX_VAS_RECORDS	255u	/* guest VASes; most never need a slot */
 #define GSP_VERBATIM_MAX_VAS_ALIASES	512u	/* DUP_OBJECT / WDDM VAS alias pairs */
 #define GSP_VERBATIM_HW_GR_MAX		128u	/* global GR0 HW RM slots 0..127 */
-#define GSP_VERBATIM_HW_CE_MAX		GSP_PHYS_GDDR6_MIG_CE_SLOT	/* the last one is GDDR6 mig */
+/* the last copy slot is the GDDR6 migration lane */
+#define GSP_VERBATIM_HW_CE_MAX		GSP_PHYS_GDDR6_MIG_CE_SLOT
 #define GSP_VERBATIM_GR_VA_SLOTS	128u	/* per-VAS GR0 VA slices 0..127 (0..27 @4GiB, 28..127 @1008GiB) */
-#define GSP_VERBATIM_CE_VA_SLOTS	192u	/* per-VAS CE  VA slices, see gsp_phys_hw_ce_va_slots() */
+/* per-VAS copy and video VA slices, see gsp_phys_hw_ce_va_slots() */
+#define GSP_VERBATIM_CE_VA_SLOTS	192u
 #define GSP_VERBATIM_HW_SLOT_NONE	(~0u)
 #define GSP_VERBATIM_MAX_GR_LANES	128u	/* logical GR0 lanes (lazy HW) */
 #define GSP_VERBATIM_MAX_CE_LANES	192u	/* logical CE  lanes (lazy HW) */
@@ -1533,11 +1535,11 @@ static bool verbatim_fb_quiesce_users_locked(struct gsp_verbatim_vas *vas,
 		if (!blk || !blk_count) {
 			v->promote_busy = true;
 		} else if (v == vas) {
-			v->promote_busy = verbatim_fb_vas_maps_locked(
-				v, want, n);
+			v->promote_busy =
+				verbatim_fb_vas_maps_locked(v, want, n);
 		} else if (mutex_trylock(&v->mirror_lock)) {
-			v->promote_busy = verbatim_fb_vas_maps_locked(
-				v, want, n);
+			v->promote_busy =
+				verbatim_fb_vas_maps_locked(v, want, n);
 			mutex_unlock(&v->mirror_lock);
 		} else {
 			v->promote_busy = true;
@@ -4267,8 +4269,9 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 			if (!pw->promote_pending)
 				continue;
 			pw->promote_pending =
-				verbatim_fb_prepromote_win_locked(
-					vas, pw->guest_pte, true);
+				verbatim_fb_prepromote_win_locked(vas,
+								  pw->guest_pte,
+								  true);
 			if (pw->promote_pending)
 				vas->promote_pending = true;
 		}
@@ -4857,9 +4860,9 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					 * is 0FB coherent unified memory).
 					 */
 					promote_later = !is_gb10b &&
-						(verbatim_fb_prepromote_win_locked(
-							vas, sc->eff_pte,
-							allow_promote) ||
+						(verbatim_fb_prepromote_win_locked(vas,
+										   sc->eff_pte,
+										   allow_promote) ||
 						 !allow_promote);
 
 					if (is_gb10b && w->gb10b_batch_pinned &&
@@ -6863,10 +6866,11 @@ bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 				 * for, and its clients may never allocate an
 				 * engine object.
 				 */
-				if (gsp_phys_hw_video_child(
-						desc->raw_engine_type))
-					c->child_mask = gsp_phys_hw_video_child(
-							desc->raw_engine_type);
+				u32 video =
+					gsp_phys_hw_video_child(desc->raw_engine_type);
+
+				if (video)
+					c->child_mask = video;
 				c->ce_ready = true;
 				direct_promoted =
 					verbatim_promote_ce_cand_locked(c);
@@ -6889,7 +6893,7 @@ bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	if (!c)
 		pr_warn_ratelimited("vgsp-verbatim: no free candidate slot for hChan=0x%x; the software service keeps it\n",
 				    desc->h_object);
-	return c != NULL;
+	return c;
 }
 
 static u32 verbatim_child_bit(u32 class_id)
@@ -9753,9 +9757,9 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			lane->guest_userd_as = lane->guest_userd_wire_as;
 			restore = vgsp_exact_channels(vgpu) &&
 				  lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
-				  gsp_phys_verbatim_fb_needs_sysmem(
-					vgpu, lane->guest_userd_pa,
-					GSP_VERBATIM_USERD_SIZE, false);
+				  gsp_phys_verbatim_fb_needs_sysmem(vgpu,
+								    lane->guest_userd_pa,
+								    GSP_VERBATIM_USERD_SIZE, false);
 			if (lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
 			    gsp_phys_gddr6_enabled())
 				verbatim_fb_ensure_sysmem_locked(
@@ -9771,11 +9775,11 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			 */
 			if (restore) {
 				verbatim_lane_userd_write32(lane,
-					lane->guest_userd_pa,
+							    lane->guest_userd_pa,
 					lane->guest_userd_as,
 					GSP_VERBATIM_USERD_GPPUT_OFF, wp);
 				verbatim_lane_userd_write32(lane,
-					lane->guest_userd_pa,
+							    lane->guest_userd_pa,
 					lane->guest_userd_as,
 					GSP_VERBATIM_USERD_GPGET_OFF, wg);
 			}
@@ -9796,7 +9800,7 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 				dma_wmb();
 			}
 			if (verbatim_lane_userd_read32(lane,
-					lane->guest_userd_pa,
+						       lane->guest_userd_pa,
 					lane->guest_userd_as,
 					GSP_VERBATIM_USERD_GPGET_OFF,
 					&lane->userd_get))
@@ -11456,8 +11460,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 					WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 					WRITE_ONCE(lane->burst_active, false);
 					if (lane->burst_partial)
-						verbatim_lane_set_inflight(
-							lane, false);
+						verbatim_lane_set_inflight(lane,
+									   false);
 					lane->ring_frontier_active = false;
 					lane->ce_cov_pending = false;
 					do_wake_event = true;
@@ -11564,9 +11568,9 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 					} else {
 						/* No new burst: sync here. */
 						mutex_lock(&lane->vas->mirror_lock);
-						verbatim_full_mirror_locked(
-							lane->vas, "burst",
-							lane);
+						verbatim_full_mirror_locked(lane->vas,
+									    "burst",
+									    lane);
 						mutex_unlock(&lane->vas->mirror_lock);
 					}
 					mutex_unlock(&verbatim_lock);
