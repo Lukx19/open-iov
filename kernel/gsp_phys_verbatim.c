@@ -5544,7 +5544,8 @@ static void verbatim_vas_rebase_if_stale(struct gsp_verbatim_lane *lane)
 	if (!vas || !lane->guest_gpfifo_va ||
 	    !READ_ONCE(gsp_phys_verb_full_mirror))
 		return;
-	if (!gsp_sema_service_vaspace_pdb_for_va(lane->vgpu, vas->h_vaspace,
+	if (!gsp_sema_service_vaspace_pdb_for_va(lane->vgpu, vas->h_client,
+						 vas->h_vaspace,
 						 lane->guest_gpfifo_va,
 						 &pdb, &entries, &vidmem))
 		return;
@@ -9968,6 +9969,7 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 			bool vidmem = false;
 
 			if (gsp_sema_service_vaspace_pdb_for_va(lane->vgpu,
+								lane->h_client,
 								lane->h_vaspace,
 								lane->guest_gpfifo_va,
 								&pdb, &entries,
