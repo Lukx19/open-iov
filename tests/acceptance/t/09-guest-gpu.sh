@@ -7,9 +7,11 @@
 #   GPU_TEST_GUEST  ssh target, e.g. ubuntu@127.0.0.1 (unset: SKIP)
 #   GPU_TEST_PORT   ssh port (default 22)
 #   GPU_TEST_KEY    ssh identity file (optional)
-# Every program becomes one assertion (its exit status; 77 = SKIP). The
-# nightly lane also collects benchmark numbers into gpu-bench.txt.
-set -u
+# Every program becomes one assertion (its exit status; 77 = SKIP). A run
+# that does not report every program of its TAP plan, or whose runner fails
+# without a failed program, is a failure of its own. The nightly lane also
+# collects benchmark numbers into gpu-bench.txt.
+set -euo pipefail
 T_ID=guest-gpu
 # shellcheck source=../lib.sh
 . "$(dirname "$0")/../lib.sh"
@@ -32,24 +34,41 @@ tap_log=$(log_file guest-gpu-tap)
 rc=0
 timeout -k 10 900 bash "$REPO/tools/gpu-tests/run.sh" "${args[@]}" >"$tap_log" 2>&1 || rc=$?
 
-if grep -q '^Bail out!' "$tap_log"; then
-    t_not_ok "guest GPU tests build in the guest" "see $tap_log"
-elif [ "$rc" -eq 2 ]; then
-    t_not_ok "guest GPU tests reach the guest" "see $tap_log"
-fi
+plan=""
+reported=0
+failed=0
 while IFS= read -r line; do
     case "$line" in
+        "1.."*) plan=${line#1..} ;;
         "ok "*"# SKIP "*)
+            reported=$((reported + 1))
             name=${line#ok * - }
             t_skip "guest ${name%% # SKIP*}" "${line##*# SKIP }"
             ;;
-        "ok "*) t_ok "guest ${line#ok * - }" ;;
+        "ok "*)
+            reported=$((reported + 1))
+            t_ok "guest ${line#ok * - }"
+            ;;
         "not ok "*)
+            reported=$((reported + 1))
+            failed=$((failed + 1))
             name=${line#not ok * - }
-            t_not_ok "guest ${name%% (*}" "${name#* (}"
+            reason=${name#* (}
+            t_not_ok "guest ${name%% (*}" "${reason%)}"
             ;;
     esac
 done <"$tap_log"
+
+if grep -q '^Bail out!' "$tap_log"; then
+    t_not_ok "guest GPU tests build in the guest" "see $tap_log"
+elif [ -z "$plan" ]; then
+    t_not_ok "guest GPU tests report a TAP plan" "runner exit $rc, see $tap_log"
+elif [ "$reported" -ne "$plan" ]; then
+    t_not_ok "guest GPU tests report all $plan programs" \
+        "$reported reported, runner exit $rc, see $tap_log"
+elif [ "$rc" -ne 0 ] && [ "$failed" -eq 0 ]; then
+    t_not_ok "guest GPU test runner exits cleanly" "exit $rc, see $tap_log"
+fi
 if [ -f "$ART/gpu-bench.txt" ]; then
     t_info bench "benchmark numbers in $ART/gpu-bench.txt"
 fi
