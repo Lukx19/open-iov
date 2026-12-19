@@ -1165,6 +1165,33 @@ static void verbatim_fb_flip_ptes_to_sysmem_locked(
 }
 
 /*
+ * Fault injection (VGSP_DEBUG builds): the next N runs of blocks to copy back
+ * from GDDR6 fail without copying.
+ */
+static unsigned int gsp_phys_gddr6_demote_fail;
+vgsp_dbg_param_named(gddr6_demote_fail, gsp_phys_gddr6_demote_fail, uint,
+		     0644);
+vgsp_dbg_param_desc(gddr6_demote_fail,
+		    "fail the next N copies back from GDDR6");
+
+static int verbatim_fb_copy_back(struct nv_vgpu_device *vgpu, u64 roff,
+				 u32 rlen)
+{
+	unsigned int left = READ_ONCE(gsp_phys_gddr6_demote_fail);
+
+	if (left) {
+		WRITE_ONCE(gsp_phys_gddr6_demote_fail, left - 1);
+		pr_info("vgsp-gddr6: injected copy back failure off=0x%llx len=0x%x (%u left)\n",
+			roff, rlen, left - 1);
+		return -EIO;
+	}
+	return gsp_phys_gddr6_copy_from_fb(vgpu->gddr6_slice_off,
+					   vgpu->gddr6_slice_bytes, roff,
+					   (u8 *)vgpu->bars[1].vaddr + roff,
+					   rlen);
+}
+
+/*
  * Pull any GDDR6 blocks in [b0..b1] back to bars[1].vaddr under L2b
  * (verbatim_gddr6_lock) and set their state to >= min_state. *@demoted says
  * whether at least one block left GDDR6. A run whose copy back fails stays
@@ -1241,11 +1268,7 @@ static int verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 				u32 rlen = run_cnt << GSP_GDDR6_BLK_SHIFT;
 				int rc;
 
-				rc = gsp_phys_gddr6_copy_from_fb(
-					vgpu->gddr6_slice_off,
-					vgpu->gddr6_slice_bytes,
-					roff, (u8 *)vgpu->bars[1].vaddr + roff,
-					rlen);
+				rc = verbatim_fb_copy_back(vgpu, roff, rlen);
 				if (rc) {
 					pr_warn_ratelimited("vgsp-gddr6: demote copy_from_fb off=0x%llx len=0x%x rc=%d, blocks stay in GDDR6\n",
 							    roff, rlen, rc);
