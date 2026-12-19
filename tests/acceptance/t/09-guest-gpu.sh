@@ -8,9 +8,9 @@
 #   GPU_TEST_PORT   ssh port (default 22)
 #   GPU_TEST_KEY    ssh identity file (optional)
 # Every program becomes one assertion (its exit status; 77 = SKIP). A run
-# without exactly one valid TAP plan, with a result missing, repeated,
-# malformed or outside the plan, or whose runner fails without a failed
-# program, is a failure of its own. The nightly lane also
+# without exactly one valid TAP plan (1..N, N from 1 to 9999), with a result
+# missing, repeated, outside the plan or not of the form "ok N - NAME", or
+# whose runner fails without a failed program, is a failure of its own. The nightly lane also
 # collects benchmark numbers into gpu-bench.txt.
 set -euo pipefail
 T_ID=guest-gpu
@@ -42,15 +42,29 @@ failed=0
 malformed=0
 declare -A seen=()
 
-# Records the number of result line $1 ("ok N ..." or "not ok N ...").
-# Returns 1 for a number that is missing, not decimal or repeated.
-record_result() {
-    local num=${1#not ok }
+# Returns 0 when $1 is a count from 1 to 9999 without leading zeros, so it
+# cannot overflow and "1" and "01" cannot name the same program twice.
+is_count() {
+    case "$1" in
+        [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | [1-9][0-9][0-9][0-9]) return 0 ;;
+    esac
+    return 1
+}
 
-    num=${num#ok }
-    num=${num%% *}
-    case "$num" in
-        "" | *[!0-9]*) return 1 ;;
+# Records the number of result line $1 ("ok N - NAME" or "not ok N - NAME").
+# Returns 1 for a line without a valid number or a name, or a repeated number.
+record_result() {
+    local rest=${1#not ok }
+    local num
+
+    rest=${rest#ok }
+    num=${rest%% *}
+    if ! is_count "$num"; then
+        return 1
+    fi
+    case "${rest#"$num"}" in
+        " - "?*) ;;
+        *) return 1 ;;
     esac
     if [ -n "${seen[$num]:-}" ]; then
         return 1
@@ -94,19 +108,16 @@ while IFS= read -r line || [ -n "$line" ]; do
     esac
 done <"$tap_log"
 
-# One plan line "1..N" with a decimal N.
+# One plan line "1..N" with a count N (at least one program).
 plan_ok=0
-if [ "$plans" -eq 1 ]; then
-    case "$plan" in
-        "" | *[!0-9]*) ;;
-        *) plan_ok=1 ;;
-    esac
+if [ "$plans" -eq 1 ] && is_count "$plan"; then
+    plan_ok=1
 fi
 # Every result number lies in 1..N.
 in_plan=1
 if [ "$plan_ok" -eq 1 ]; then
     for num in "${!seen[@]}"; do
-        if [ "$((10#$num))" -lt 1 ] || [ "$((10#$num))" -gt "$((10#$plan))" ]; then
+        if [ "$num" -gt "$plan" ]; then
             in_plan=0
         fi
     done
@@ -118,7 +129,7 @@ elif [ "$plan_ok" -eq 0 ]; then
     t_not_ok "guest GPU tests report one valid TAP plan" \
         "$plans plan lines, runner exit $rc, see $tap_log"
 elif [ "$malformed" -ne 0 ] || [ "$in_plan" -eq 0 ] ||
-    [ "$reported" -ne "$((10#$plan))" ]; then
+    [ "$reported" -ne "$plan" ]; then
     t_not_ok "guest GPU tests report each of the $plan programs once" \
         "$reported valid, $malformed malformed or repeated, runner exit $rc, see $tap_log"
 elif [ "$rc" -ne 0 ] && [ "$failed" -eq 0 ]; then
