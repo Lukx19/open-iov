@@ -60,6 +60,7 @@
 #include "gsp_phys_booter.h"
 #include "gsp_phys_gpu.h"
 #include "gsp_phys_verbatim.h"
+#include "gsp_scrub_push.h"
 #include "vgsp_host_video.h"
 #include "gsp_cuda_bridge.h"
 
@@ -74490,22 +74491,24 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 	while (i < n) {
 		u32 hi = i;
 		u32 hdr = buf[i++];
-		u32 op = hdr >> 29, cnt = (hdr >> 16) & 0x1fffu;
-		u32 m = (hdr & 0xfffu) << 2, k = 0;
-		bool immd = op == 4;	/* one value, in the header */
+		struct svc_scrub_hdr h;
+		enum svc_scrub_hdr_kind kind;
+		u32 op, cnt, m, k = 0;
+		bool immd;
 
-		if (op == 7)		/* END_PB_SEGMENT */
+		kind = svc_scrub_hdr_decode(hdr, n - i, &h);
+		if (kind == SVC_SCRUB_HDR_PAD)
+			continue;
+		if (kind == SVC_SCRUB_HDR_END)
 			break;
-		if (op != 1 && op != 3 && op != 5 && !immd) {
-			ret = -EPROTO;
+		if (kind != SVC_SCRUB_HDR_METHODS) {
+			ret = -EPROTO;	/* not emulated, or truncated */
 			goto out;
 		}
-		if (immd) {
-			cnt = 1;
-		} else if (cnt > n - i) {
-			ret = -EPROTO;	/* truncated packet */
-			goto out;
-		}
+		op = h.op;
+		cnt = h.cnt;
+		m = h.mthd;
+		immd = h.is_immd;
 		if (resume) {
 			resume = false;
 			k = min(k0, cnt);
@@ -74517,7 +74520,7 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 				m += 4;
 		}
 		for (; k < cnt; k++) {
-			u32 v = immd ? (hdr >> 16) & 0x1fffu : buf[i++];
+			u32 v = immd ? h.immd : buf[i++];
 			int sem_op = -1;
 			u64 sem_va = 0;
 			u32 sem_pay = 0;

@@ -65,6 +65,28 @@ else
     t_skip "tools/gpu-tests sources follow tools/.clang-format" "clang-format not installed"
 fi
 
+# Hardware-independent unit tests of kernel helpers that build in userspace.
+ut_out="$ART/unit"
+mkdir -p "$ut_out"
+ut_log=$(log_file unit-scrub-push)
+if cc -std=gnu11 -Wall -Wextra -Werror -I "$REPO/kernel" \
+        -o "$ut_out/scrub_push_test" "$REPO/tests/unit/scrub_push_test.c" >"$ut_log" 2>&1 &&
+        "$ut_out/scrub_push_test" >>"$ut_log" 2>&1; then
+    t_ok "unit: scrub channel method header decoding"
+else
+    t_not_ok "unit: scrub channel method header decoding" "see $ut_log"
+fi
+if have_cmd clang-format; then
+    if clang-format --style="file:$REPO/tools/.clang-format" --dry-run --Werror \
+            "$REPO"/tests/unit/*.c >"$(log_file format-unit)" 2>&1; then
+        t_ok "tests/unit sources follow tools/.clang-format"
+    else
+        t_not_ok "tests/unit sources follow tools/.clang-format" "see $(log_file format-unit)"
+    fi
+else
+    t_skip "tests/unit sources follow tools/.clang-format" "clang-format not installed"
+fi
+
 # The shipped module may embed the public repo path (Kbuild does), but it
 # must not carry a private study tree or private notes reference.
 if strings "$REPO/kernel/vgsp.ko" | grep -qE 'nvidia-570\.144-reference|PRIVATE-|ARCHAEOLOGY'; then
