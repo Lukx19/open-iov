@@ -73952,7 +73952,9 @@ static u32 svc_scrub_other_vas(struct nv_vgpu_device *vgpu,
  * Read or write @len bytes at @pa of aperture @ap for the scrub path's own
  * words (pushes, GPFIFO entries, semaphores, USERD). Video memory is accessed
  * while no block of the range can move to or from GDDR6; any other aperture
- * keeps its plain access, whose failure is retried as -EIO.
+ * keeps its plain access. @pa comes from a translation that a later walk can
+ * correct, so a span outside the memory is -EIO (retried), not -ERANGE;
+ * -EBUSY means the range is moving.
  */
 static int svc_scrub_pa_rw(struct nv_vgpu_device *vgpu, u64 pa, u32 ap,
 			   void *buf, size_t len, bool write)
@@ -73961,8 +73963,9 @@ static int svc_scrub_pa_rw(struct nv_vgpu_device *vgpu, u64 pa, u32 ap,
 
 	if (ap == SVC_APERTURE_FB) {
 		if (!svc_span_ok(pa, len, svc_fb_shadow_size(vgpu)))
-			return -ERANGE;
-		return gsp_phys_verbatim_fb_access(vgpu, pa, buf, len, write);
+			return -EIO;
+		ret = gsp_phys_verbatim_fb_access(vgpu, pa, buf, len, write);
+		return ret == -ERANGE ? -EIO : ret;
 	}
 	if (write)
 		ret = svc_write_ap_raw(vgpu, pa, ap, buf, len);
@@ -74838,11 +74841,13 @@ static int svc_scrub_publish(struct nv_vgpu_device *vgpu, struct svc_scrub *s,
  * A release was not published. The record stays unauthored, so the next pass
  * publishes it again; the copies themselves are not run again (exec_next).
  */
-static void svc_scrub_publish_failed(struct svc_scrub *s, int ret)
+static void svc_scrub_publish_failed(struct svc_scrub *s, const char *step,
+				     int ret)
 {
 	if (!s->publish_fails++)
-		pr_info("sema-svc: scrub client=0x%x release not published (%d) submitted=%llu authored=%llu; retried next pass\n",
-			s->h_client, ret, s->submitted, s->authored);
+		pr_info_ratelimited("sema-svc: scrub client=0x%x release not published: %s failed (%d) submitted=%llu authored=%llu; retried next pass\n",
+				    s->h_client, step, ret, s->submitted,
+				    s->authored);
 }
 
 /* The release was published: report the end of a failure run. */
@@ -74850,15 +74855,32 @@ static void svc_scrub_published(struct svc_scrub *s)
 {
 	if (!s->publish_fails)
 		return;
-	pr_info("sema-svc: scrub client=0x%x release published after %u failures submitted=%llu\n",
-		s->h_client, s->publish_fails, s->submitted);
+	pr_info_ratelimited("sema-svc: scrub client=0x%x release published after %u failures submitted=%llu\n",
+			    s->h_client, s->publish_fails, s->submitted);
+	s->publish_fails = 0;
+}
+
+/*
+ * The release pair moved to another page (a new walk result or a learned
+ * mapping). A count still pending for the old page is not written to the new
+ * one: the next GP_PUT advance publishes there.
+ */
+static void svc_scrub_drop_pending(struct svc_scrub *s)
+{
+	if (!s->publish_fails)
+		return;
+	pr_info_ratelimited("sema-svc: scrub client=0x%x release pair moved; pending release dropped after %u failures submitted=%llu\n",
+			    s->h_client, s->publish_fails, s->submitted);
+	s->authored = s->submitted;
 	s->publish_fails = 0;
 }
 
 static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 {
 	u32 put = 0;
+	u32 userd_as;
 	u64 delta;
+	int get_ret;
 	int ret;
 
 	if (!s)
@@ -74911,7 +74933,7 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		 * finish word of 0 over the guest's count: try next pass.
 		 */
 		if (!ok) {
-			svc_scrub_publish_failed(s, -EIO);
+			svc_scrub_publish_failed(s, "release pair read", -EIO);
 			return;
 		}
 		/*
@@ -74953,7 +74975,7 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		ret = svc_scrub_publish(vgpu, s, idle, fin_new);
 		if (ret) {
 			s->fin_release = rel_prev;
-			svc_scrub_publish_failed(s, ret);
+			svc_scrub_publish_failed(s, "release pair", ret);
 			return;
 		}
 		if (gsp_sema_scrub_ramp)
@@ -75019,6 +75041,7 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 						hva, hva + 4, pa, pa + 4, hv);
 				}
 				svc_scrub_ring_reset(s); /* CONT.419 */
+				svc_scrub_drop_pending(s);
 				s->hsem_pa = pa;
 				s->fin_pa = pa + 4;
 			}
@@ -75080,6 +75103,7 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 			if (!svc_lookup(vgpu, hva, &pa, &ap) && pa &&
 			    svc_ap_of(ap) == SVC_APERTURE_SYS) {
 				svc_scrub_ring_reset(s); /* CONT.419 */
+				svc_scrub_drop_pending(s);
 				s->hsem_pa = pa;
 				s->fin_pa = pa + 4;
 				s->pa_ok = true;
@@ -75106,8 +75130,17 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		}
 		return;
 	}
-	ret = svc_scrub_pa_rw(vgpu, s->userd_pa + SVC_USERD_GP_PUT,
-			      s->userd_as, &put, sizeof(put), false);
+	/* GP_GET below is written through the aperture GP_PUT was read from. */
+	userd_as = s->userd_as;
+	ret = svc_scrub_pa_rw(vgpu, s->userd_pa + SVC_USERD_GP_PUT, userd_as,
+			      &put, sizeof(put), false);
+	if (ret && ret != -EBUSY) {
+		/* Retry through the alternate aperture (as registration did). */
+		userd_as = s->userd_as == SVC_APERTURE_FB ? SVC_APERTURE_SYS :
+							    SVC_APERTURE_FB;
+		ret = svc_scrub_pa_rw(vgpu, s->userd_pa + SVC_USERD_GP_PUT,
+				      userd_as, &put, sizeof(put), false);
+	}
 	if (ret == -EBUSY) {
 		/* The USERD block is moving to or from GDDR6: next pass. */
 		pr_info_ratelimited("sema-svc: scrub client=0x%x USERD busy userd=0x%llx\n",
@@ -75115,26 +75148,20 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		return;
 	}
 	if (ret) {
-		/* Retry through the alternate aperture (as registration did). */
-		if (svc_read_ap(vgpu, s->userd_pa + SVC_USERD_GP_PUT,
-				s->userd_as == SVC_APERTURE_FB ?
-				SVC_APERTURE_SYS : SVC_APERTURE_FB,
-				&put, sizeof(put))) {
-			if (s->log_budget < 12) {
-				s->log_budget++;
-				pr_info("sema-svc: scrub pass read-fail userd=0x%llx as=%u\n",
-					s->userd_pa, s->userd_as);
-			}
-			/*
-			 * CONT.408 A/B: authoring the sema/finish from a
-			 * stale geometry when the USERD is unreadable wrote a
-			 * repurposed page and panicked the guest (r1710,
-			 * Fatal exception in interrupt, RIP 0x0). Never write
-			 * without a readable put; the free-run below still
-			 * covers the readable-but-frozen case.
-			 */
-			return;
+		if (s->log_budget < 12) {
+			s->log_budget++;
+			pr_info("sema-svc: scrub pass read-fail userd=0x%llx as=%u\n",
+				s->userd_pa, s->userd_as);
 		}
+		/*
+		 * CONT.408 A/B: authoring the sema/finish from a stale
+		 * geometry when the USERD is unreadable wrote a repurposed
+		 * page and panicked the guest (r1710, Fatal exception in
+		 * interrupt, RIP 0x0). Never write without a readable put;
+		 * the free-run below still covers the readable-but-frozen
+		 * case.
+		 */
+		return;
 	}
 	if (put >= s->entries) {
 		/* m112b: junk-translation diagnostic (bounded). */
@@ -75182,7 +75209,7 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		s->consumed = put ? put - 1 : s->entries - 1;
 	} else if (s->submitted == s->authored &&
 		   s->authored_gen == s->pa_gen &&
-		   !s->registered) {
+		   !s->registered && !s->publish_fails) {
 		/*
 		 * CONT.414: re-author the release pair every pass while a
 		 * scanner-registered buffer has no observed submissions, so a
@@ -75205,14 +75232,12 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 	 * (CONT.408: authoring the put itself made sema == putIndex and the
 	 * wait could never pass), and the finish write releases the scrub
 	 * wait. Written only when GP_PUT advanced (or on the seeding pass) so
-	 * the per-pass cost is zero while the scrubber idles.
+	 * the per-pass cost is zero while the scrubber idles. A failed
+	 * GP_GET write does not hold back the release pair; the pass is
+	 * published again until all three words are written.
 	 */
-	ret = svc_scrub_pa_rw(vgpu, s->userd_pa + SVC_USERD_GP_GET,
-			      s->userd_as, &put, sizeof(put), true);
-	if (ret) {
-		svc_scrub_publish_failed(s, ret);
-		return;
-	}
+	get_ret = svc_scrub_pa_rw(vgpu, s->userd_pa + SVC_USERD_GP_GET,
+				  userd_as, &put, sizeof(put), true);
 	/*
 	 * CONT.414: a scanner-registered channel buffer with no observed
 	 * USERD GP_PUT submissions is the X DDX's vidheap scrub wait: the
@@ -75249,6 +75274,7 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		 * block either way.
 		 */
 		bool rel_sema = s->registered && !s->submitted;
+		bool from_ring = false;
 		u32 rel_prev = s->fin_release;
 		u32 idle = 0xffffffffu;
 		u32 sema = rel_sema ? idle : s->consumed;
@@ -75277,18 +75303,25 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 				u32 cur = 0;
 
 				/* A guessed word could move fin backwards. */
-				if (svc_read_ap(vgpu, s->fin_pa,
-						SVC_APERTURE_SYS, &cur,
-						sizeof(cur))) {
-					svc_scrub_publish_failed(s, -EIO);
+				ret = svc_read_ap(vgpu, s->fin_pa,
+						  SVC_APERTURE_SYS, &cur,
+						  sizeof(cur));
+				if (ret) {
+					svc_scrub_publish_failed(s, "fin read",
+								 ret);
 					return;
 				}
 				fin = svc_scrub_fin_next(s, cur);
 				/* The executor counts the slots it ran. */
 				if (!s->submitted &&
-				    !vgsp_has_cap(vgpu, VGSP_CAP_SCRUB_EXEC))
-					fin = svc_scrub_fin_next_ring(vgpu, s,
-								      fin);
+				    !vgsp_has_cap(vgpu, VGSP_CAP_SCRUB_EXEC)) {
+					u32 ring;
+
+					ring = svc_scrub_fin_next_ring(vgpu, s,
+								       fin);
+					from_ring = ring != fin;
+					fin = ring;
+				}
 			} else {
 				fin = idle;	/* legacy A/B */
 			}
@@ -75297,11 +75330,22 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		ret = svc_scrub_publish(vgpu, s, sema, fin);
 		if (ret) {
 			s->fin_release = rel_prev;
-			svc_scrub_publish_failed(s, ret);
+			/*
+			 * A ring count is not kept for a retry: the guest can
+			 * reset its scrubber and clear the ring meanwhile.
+			 * The ring is counted again from its content.
+			 */
+			if (from_ring)
+				svc_scrub_ring_reset(s);
+			svc_scrub_publish_failed(s, "release pair", ret);
 			return;
 		}
 		if (s->registered && gsp_sema_scrub_ramp)
 			s->fin_release = fin;
+	}
+	if (get_ret) {
+		svc_scrub_publish_failed(s, "GP_GET", get_ret);
+		return;
 	}
 	svc_scrub_published(s);
 	s->authored = s->submitted;
