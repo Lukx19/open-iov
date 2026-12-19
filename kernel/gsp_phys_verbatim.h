@@ -102,6 +102,9 @@ void gsp_phys_verbatim_quiesce_all(void);
  *   is currently resident in GDDR6 (or needs a BAR1 pin / epoch refresh).
  * - fb_require_sysmem*: quiesce GPU, demote GDDR6 blocks back to bars[1].vaddr,
  *   flip host VAS PTEs to SYSMEM, and optionally pin against re-promotion.
+ *   Returns an error when a block stays in GDDR6 (its copy back failed).
+ * - fb_access / fb_fill: read, write or fill guest vidmem through the shadow
+ *   while promotion of the range is held off; 0 only if every byte was done.
  * - fb_zero_if_gddr6: fast CE fill=0 directly in GDDR6 without demoting.
  * - fb_unpin_bar1_before: clear BAR1 pins stamped before @epoch after bar1_mmu
  *   zaps all BAR1 VMAs (MMU_INVALIDATE).
@@ -111,11 +114,15 @@ bool gsp_phys_verbatim_fb_needs_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 bool gsp_phys_verbatim_fb_needs_sysmem_epoch(struct nv_vgpu_device *vgpu,
 					     u64 fb_off, size_t len,
 					     bool pin_bar1, u64 bar1_epoch);
-void gsp_phys_verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
-					 u64 fb_off, size_t len, bool pin_bar1);
-void gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
-					       u64 fb_off, size_t len,
-					       bool pin_bar1, u64 bar1_epoch);
+int gsp_phys_verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
+					u64 fb_off, size_t len, bool pin_bar1);
+int gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
+					      u64 fb_off, size_t len,
+					      bool pin_bar1, u64 bar1_epoch);
+int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
+				void *buf, size_t len, bool write);
+int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,
+			      size_t len, const u8 *pat, size_t pat_len);
 bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 					u64 fb_off, size_t len);
 bool gsp_phys_verbatim_fb_has_bar1_pins(const struct nv_vgpu_device *vgpu);
