@@ -8166,16 +8166,16 @@ static bool verbatim_entry_is_memop_d_inval(struct gsp_verbatim_lane *lane,
 
 /*
  * The dropped entry cannot wait in the stream (it would park the PBDMA), and
- * this runs under verbatim_lock, so a failed invalidate is not retried here:
- * gsp_phys_gpu_l2_invalidate() backs off after a timeout. A failure is an
- * error: the batch may read stale lines.
+ * this runs under verbatim_lock, so the invalidate is polled once (no
+ * backoff: a batch needs it) and not retried. A failure is an error: the
+ * batch is not held for it and may read stale lines.
  */
 static void verbatim_l2_invalidate(enum gsp_phys_l2_inval what)
 {
-	int ret = gsp_phys_gpu_l2_invalidate(what);
+	int ret = gsp_phys_gpu_l2_invalidate(what, false);
 
 	if (ret)
-		pr_err_ratelimited("vgsp-verbatim: L2 %s invalidate failed (%d); the batch goes without it\n",
+		pr_err_ratelimited("vgsp-verbatim: L2 %s invalidate failed (%d); the batch is not held for it\n",
 				   what == GSP_PHYS_L2_INVAL_PEERMEM ?
 				   "peermem" : "sysmem", ret);
 }
@@ -11729,7 +11729,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 					if (lane->grwd_drop_log <
 					    GSP_VERBATIM_DBG1_CAP) {
 						lane->grwd_drop_log++;
-						pr_info("vgsp-verbatim: GRWD-MEMOP-DROP slot=%u hc=0x%x hChan=0x%x idx=%u e0=%08x e1=%08x m0=%08x m1=%08x (subch-6 L2 invalidate dropped; the host does it before submit)\n",
+						pr_info("vgsp-verbatim: GRWD-MEMOP-DROP slot=%u hc=0x%x hChan=0x%x idx=%u e0=%08x e1=%08x m0=%08x m1=%08x (subch-6 L2 invalidate entry matched)\n",
 							lane->slot,
 							lane->h_client,
 							lane->h_channel,

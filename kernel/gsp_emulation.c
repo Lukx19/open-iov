@@ -210,11 +210,13 @@ static int gsp_emu_l2_invalidate_for(u32 reg)
 	case GSP_EMU_REG_UFLUSH_L2_SYSMEM_INV:
 	case GSP_EMU_REG_VF_L2_SYSMEM_INV:
 	case GSP_EMU_REG_VF_L2_SYSMEM_INV_WIN:
-		return gsp_phys_gpu_l2_invalidate(GSP_PHYS_L2_INVAL_SYSMEM);
+		return gsp_phys_gpu_l2_invalidate(GSP_PHYS_L2_INVAL_SYSMEM,
+						  true);
 	case GSP_EMU_REG_UFLUSH_L2_PEERMEM_INV:
 	case GSP_EMU_REG_VF_L2_PEERMEM_INV:
 	case GSP_EMU_REG_VF_L2_PEERMEM_INV_WIN:
-		return gsp_phys_gpu_l2_invalidate(GSP_PHYS_L2_INVAL_PEERMEM);
+		return gsp_phys_gpu_l2_invalidate(GSP_PHYS_L2_INVAL_PEERMEM,
+						  true);
 	default:
 		return 0;
 	}
@@ -426,8 +428,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 * physical GPU, so a sysmem or peermem invalidate is done on its L2
 	 * first (a no-op without a claimed GPU); then the registers are
 	 * cleared. An invalidate that timed out leaves its register set: the
-	 * guest keeps polling and a later pass tries again (the physical L2
-	 * is not polled for 100 ms after a timeout).
+	 * guest keeps polling and a later pass tries again (after a timeout
+	 * the domain is polled again after 100 ms at the earliest).
 	 */
 	{
 		static const u32 uflush_regs[] = {
@@ -444,14 +446,23 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		};
 		unsigned int i;
 
+		BUILD_BUG_ON(ARRAY_SIZE(uflush_regs) > 32);
 		for (i = 0; i < ARRAY_SIZE(uflush_regs); i++) {
 			u32 val = gsp_emu_shadow_read32(ctx,
 							uflush_regs[i]);
 
-			if (!val)
+			if (!val) {
+				ctx->uflush_noted &= ~BIT(i);
 				continue;
-			/* The guest may have changed PTEs: note it either way. */
-			gsp_phys_verbatim_note_pte_dirty();
+			}
+			/*
+			 * The guest may have changed PTEs: note it when the
+			 * request is first seen, even if it does not complete.
+			 */
+			if (!(ctx->uflush_noted & BIT(i))) {
+				gsp_phys_verbatim_note_pte_dirty();
+				ctx->uflush_noted |= BIT(i);
+			}
 			if (gsp_emu_l2_invalidate_for(uflush_regs[i]))
 				continue;
 			if (uflush_regs[i] == GSP_EMU_REG_UFLUSH_FB_FLUSH &&
@@ -460,6 +471,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 				vgsp_host_sync_disp_inst_mem(ctx->vgpu);
 			}
 			gsp_emu_shadow_write32(ctx, uflush_regs[i], 0);
+			ctx->uflush_noted &= ~BIT(i);
+			gsp_phys_verbatim_note_pte_dirty();
 			pr_info_ratelimited("vgsp-boot: UFLUSH[0x%x] 0x%x auto-cleared\n",
 					    uflush_regs[i], val);
 		}
