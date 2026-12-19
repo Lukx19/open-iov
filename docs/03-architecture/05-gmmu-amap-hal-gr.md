@@ -48,8 +48,10 @@ on silicon; not vendor-guaranteed stable across future architectures):
   windows alone (their pages stay pinned) and tries again on the next sync.
   A WDDM semaphore release first brings the host mappings up to date; if a
   table is still unread, the release is written anyway and logged
-  (`WDDM release ... written while a guest page table is unread`), since a
-  refused or held fence makes the guest reset the GPU.
+  (`writing WDDM release ... while a guest page table is unread`), since a
+  refused or held fence makes the guest reset the GPU. If memory to queue an
+  unpin cannot be allocated, the page stays pinned for good rather than
+  being released before the TLB invalidate.
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
   pages above `gsp_phys_gddr6_min_off` (`32 MiB`) are promoted into real
   physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with L2-cacheable
