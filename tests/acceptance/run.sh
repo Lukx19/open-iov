@@ -8,10 +8,11 @@
 # running campaign):
 #   fast      static hygiene + full build + syntax checks        (~2-5 min)
 #   live      one GSP boot + guest CUDA/GL acceptance            (~15-30 min)
+#   gpu       guest GPU tests in a running guest (GPU_TEST_GUEST) (~2 min)
 #   nightly   live + performance + soak                          (~60-120 min)
 #
 # Usage:
-#   tests/acceptance/run.sh [--lane fast|live|nightly] [--json FILE]
+#   tests/acceptance/run.sh [--lane fast|live|gpu|nightly] [--json FILE]
 #                           [--list] [--keep-live] [--module KO]
 #                           [--params FILE] [--verbose]
 #
@@ -45,10 +46,11 @@ done
 
 case "$LANE" in
     fast)       TESTS="00-static.sh 01-build.sh" ;;
-    live)       TESTS="02-host-boot.sh 03-guest-cuda.sh 04-guest-gl.sh" ;;
+    live)       TESTS="02-host-boot.sh 03-guest-cuda.sh 04-guest-gl.sh 09-guest-gpu.sh" ;;
     host-video) TESTS="00-static.sh 01-build.sh 08-host-video.sh" ;;
-    nightly)    TESTS="00-static.sh 01-build.sh 02-host-boot.sh 03-guest-cuda.sh 04-guest-gl.sh 05-perf.sh 06-soak.sh 08-host-video.sh" ;;
-    all)        TESTS="00-static.sh 01-build.sh 02-host-boot.sh 03-guest-cuda.sh 04-guest-gl.sh 05-perf.sh 06-soak.sh 08-host-video.sh" ;;
+    gpu)        TESTS="09-guest-gpu.sh" ;;
+    nightly)    TESTS="00-static.sh 01-build.sh 02-host-boot.sh 03-guest-cuda.sh 04-guest-gl.sh 05-perf.sh 06-soak.sh 08-host-video.sh 09-guest-gpu.sh" ;;
+    all)        TESTS="00-static.sh 01-build.sh 02-host-boot.sh 03-guest-cuda.sh 04-guest-gl.sh 05-perf.sh 06-soak.sh 08-host-video.sh 09-guest-gpu.sh" ;;
     *) echo "invalid lane: $LANE" >&2; exit 2 ;;
 esac
 
