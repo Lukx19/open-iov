@@ -4127,25 +4127,17 @@ static void verbatim_unpin_push(struct gsp_verbatim_vas *vas,
 			vec->cap = new_cap;
 		} else {
 			/*
-			 * Under extreme allocation pressure, invalidate host TLB
-			 * now so accumulated pages can be safely released and
-			 * their buffer reused.
+			 * The live page table may still name this page until
+			 * the new PTE is committed and the TLB invalidated
+			 * (phase 3), so nothing may be released here. Keep
+			 * the page pinned for good instead: a leaked pin under
+			 * allocation pressure, never a page the GPU can still
+			 * reach after it was freed. Queued pages wait for the
+			 * checked invalidate as usual.
 			 */
-			if (vas->hw_vas.active && vas->hw_vas.h_vas)
-				gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
-			verbatim_unpin_flush(vas->vgpu, vec);
-			if (vec->cap == 0) {
-				if (ap)
-					verbatim_page_own_del(vas->vgpu,
-							      page_base, ap);
-				if (vas->vgpu && vas->vgpu->is_gb10b)
-					verbatim_gb10b_unmap_and_unpin(vas->vgpu,
-								       page_base,
-								       dma, pg);
-				else
-					put_page(pg);
-				return;
-			}
+			pr_err_ratelimited("vgsp-verbatim: no memory to queue an unpin; page 0x%llx stays pinned\n",
+					   page_base);
+			return;
 		}
 	}
 	vec->items[vec->n].pg = pg;
@@ -7619,8 +7611,9 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
  * writes fresh valid PDEs/PTEs without issuing MMU_INVALIDATE (Turing does not
  * cache negative entries), so an already-submitted physical GPU lane waiting
  * on the paging fence would otherwise wake and fault before hostVas mirrors
- * the new PDE/PTE. Returns -EAGAIN when a guest table could not be read: the
- * caller must hold the fence back, since a host mapping may still be stale.
+ * the new PDE/PTE. Returns -EAGAIN when a guest table could not be read, so a
+ * host mapping may still be stale; the release path logs that and still
+ * writes the fence (holding it makes the guest reset the GPU).
  *
  * Lock order: briefly takes L1 (verbatim_lock) to collect & refcount VASes,
  * drops L1, then syncs each VAS under L2 (vas->mirror_lock). Must NOT be

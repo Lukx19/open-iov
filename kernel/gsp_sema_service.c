@@ -10281,7 +10281,7 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	 */
 	if (sync_verbatim_vas && vgpu && vgpu->is_wddm_guest &&
 	    gsp_phys_verbatim_sync_all_vas(vgpu))
-		pr_warn_ratelimited("sema-svc: WDDM release va=0x%llx val=0x%x written while a guest page table is unread\n",
+		pr_warn_ratelimited("sema-svc: writing WDDM release va=0x%llx val=0x%x while a guest page table is unread\n",
 				    va, val);
 	rc = svc_write_ap(vgpu, addr, wap, &val, sizeof(val));
 	rb_ok = !rc && !svc_read_ap(vgpu, addr, wap, &back, sizeof(back));
