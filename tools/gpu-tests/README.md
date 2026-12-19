@@ -1,0 +1,67 @@
+# Guest GPU tests
+
+Small C programs that exercise the GPU paths a vGPU guest depends on:
+Vulkan queues and semaphores, sharing between devices and with CUDA, uploads
+and mapped memory, EGL/GL drawing and GPU memory contents. Each program checks
+its own results, so the same binaries serve as regression tests and, with
+`-B`, as benchmarks. They build with a C compiler and the Vulkan/EGL/GL
+headers only; CUDA is loaded at run time and SPIR-V is committed.
+
+## Running
+
+```bash
+tools/gpu-tests/run.sh                         # inside a guest or on bare metal
+tools/gpu-tests/run.sh --bench out.txt         # also collect benchmark numbers
+tools/gpu-tests/run.sh --guest ubuntu@127.0.0.1 --port 2222 --key vm/id_vgsp
+GPU_TEST_GUEST=ubuntu@127.0.0.1 GPU_TEST_PORT=2222 make test-gpu
+```
+
+`run.sh` builds the programs (`make`), runs each with its fast defaults under
+a timeout (`GPU_TEST_TIMEOUT`, default 60 s) and prints TAP: exit 0 is `ok`,
+77 is `SKIP` (no Vulkan GPU, no CUDA, missing extension), anything else is
+`not ok`. CHECK lines are echoed as TAP comments; full output and stderr are
+in `logs/` (or `--logs DIR`). With `--guest` it copies the sources over SSH,
+builds and runs them in the guest and removes its temporary directory.
+
+## Conventions (all programs)
+
+* stdout carries only `CHECK <name> PASS|FAIL [detail]` and `SKIP <reason>`
+  lines; diagnostics go to stderr, `-v` adds detail.
+* Benchmark numbers are optional: `-B FILE` (`-` = stdout) appends
+  `KEY value unit` lines. Without `-B` no numbers are printed.
+* Exit status: 0 all checks passed, 1 a check failed, 2 usage or setup error,
+  77 SKIP. `-h` prints usage.
+* Defaults are short (about 5 s or less); heavier runs are options.
+* Shared code: `gpu_test.h` (reporting), `gpu_test_vk.h` (Vulkan setup),
+  `gpu_test_cuda.h` (libcuda via `dlopen`).
+
+## Programs
+
+| Program | What it checks | Default run |
+|---|---|---|
+| `vk_chain` | frame streaming chain: producer, ingress blit, fan-out into memory exported to a second VkDevice, receiver; pair 0 recreates its receiver. Per-stage GPU timestamps; slow cycles are broken down on stderr. `-t MS` adds a per-cycle budget check | 3 pairs x 20 cycles |
+| `vk_sync` | ordering through binary and timeline semaphores (one queue, two queues, fork/join, GPU-CPU-GPU) and between two VkDevices sharing memory and semaphores by fd; data is only right if every job ran in order. `-g process` adds a second process | 200 jobs per group |
+| `vk_lat` | round trip of one tiny job, sleeping in `vkWaitForFences` and polling; the GPU-written value is checked every round. Job kinds fill, copy, disp, nop, sem, same | 1 s per mode |
+| `vk_semlat` | delay from a binary semaphore signal to completion of a job that was already waiting, on another queue or another device; also checks the waiter did not run early | 100 iterations |
+| `vk_pairs` | producers sharing one queue behind one mutex, each uploading 1920x1080 textures per cycle; every texture is read back. Optional probe thread and competing load | 2 producers x 24 cycles |
+| `vk_upload` | per-phase timing of a frame-by-frame texture upload (allocate, map, copy, submit, wait, free); textures read back | 5 frames |
+| `vk_mapbw` | CPU write/read bandwidth of every host-visible memory type; pattern read back per type | 1 MiB x 4 |
+| `vk_cuda` | Vulkan-CUDA interop: shared buffer and semaphores in both directions, device UUIDs match; `-s` adds the speed mode | 4 rounds, 1 MiB |
+| `vk_churn` | memory allocated right after a quiet period is usable at once, Vulkan and CUDA | 8 rounds |
+| `gl_tri` | headless desktop GL on the NVIDIA EGL device: shaders, depth test, per-pixel readback | 30 frames |
+| `gl_rate` | tiny-draw frame rate, finished and flushed; last frame's pixels checked | 0.5 s per mode |
+| `vram_scan` | GPU memory pattern write and readback (`check`); `fill`, `scan`, `verify` modes for isolation tests between guests | 256 MiB |
+
+Each program's header comment lists its options, CHECK names and `-B` keys.
+
+## Building
+
+```bash
+make -C tools/gpu-tests              # groups whose headers are installed
+make -C tools/gpu-tests WERROR=1     # as the fast acceptance lane builds it
+make -C tools/gpu-tests spv          # regenerate vk_*_spv.h (glslangValidator)
+make -C tools/gpu-tests check-format # tools/.clang-format
+```
+
+Guest packages: `build-essential`, `libvulkan-dev`, and for the GL programs
+`libegl-dev` and `libgl-dev`.
