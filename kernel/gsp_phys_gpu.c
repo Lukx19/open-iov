@@ -1768,33 +1768,46 @@ void __iomem *gsp_phys_gpu_bar0(void)
 #define GSP_PHYS_L2_INVAL_OUTSTANDING		BIT(1)
 #define GSP_PHYS_L2_INVAL_TIMEOUT_US		10000u
 
-static DEFINE_SPINLOCK(gsp_phys_l2_lock);
+/*
+ * Serialises the invalidates, and keeps BAR0 mapped while one runs: every
+ * path that clears phys.claimed does it under this lock
+ * (gsp_phys_set_unclaimed()) before BAR0 can be unmapped. The callers run in
+ * thread context, so the poll sleeps.
+ */
+static DEFINE_MUTEX(gsp_phys_l2_lock);
+
+static void gsp_phys_set_unclaimed(void)
+{
+	mutex_lock(&gsp_phys_l2_lock);
+	WRITE_ONCE(phys.claimed, false);
+	mutex_unlock(&gsp_phys_l2_lock);
+}
 
 int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what)
 {
 	void __iomem *reg;
-	unsigned long flags;
-	u32 off, val;
+	u32 off, val = 0;
 	int ret;
 
-	if (!phys.claimed || !phys.bar0)
-		return 0;
-	if (phys.arch != VGSP_ARCH_TU104 && phys.arch != VGSP_ARCH_GA102)
-		return 0;
-
+	might_sleep();
 	if (what == GSP_PHYS_L2_INVAL_PEERMEM)
 		off = GSP_PHYS_VF_L2_PEERMEM_INVALIDATE;
 	else
 		off = GSP_PHYS_VF_L2_SYSMEM_INVALIDATE;
-	reg = phys.bar0 + GSP_PHYS_VF_FULL_PHYS_OFFSET + off;
 
-	spin_lock_irqsave(&gsp_phys_l2_lock, flags);
+	mutex_lock(&gsp_phys_l2_lock);
+	if (!READ_ONCE(phys.claimed) || !phys.bar0 ||
+	    (phys.arch != VGSP_ARCH_TU104 && phys.arch != VGSP_ARCH_GA102)) {
+		mutex_unlock(&gsp_phys_l2_lock);
+		return 0;
+	}
+	reg = phys.bar0 + GSP_PHYS_VF_FULL_PHYS_OFFSET + off;
 	iowrite32(GSP_PHYS_L2_INVAL_PENDING, reg);
-	ret = readl_poll_timeout_atomic(reg, val,
-					!(val & (GSP_PHYS_L2_INVAL_PENDING |
-						 GSP_PHYS_L2_INVAL_OUTSTANDING)),
-					1, GSP_PHYS_L2_INVAL_TIMEOUT_US);
-	spin_unlock_irqrestore(&gsp_phys_l2_lock, flags);
+	ret = readl_poll_timeout(reg, val,
+				 !(val & (GSP_PHYS_L2_INVAL_PENDING |
+					  GSP_PHYS_L2_INVAL_OUTSTANDING)),
+				 10, GSP_PHYS_L2_INVAL_TIMEOUT_US);
+	mutex_unlock(&gsp_phys_l2_lock);
 
 	if (ret)
 		pr_warn_ratelimited("vgsp-phys: L2 %s invalidate timed out (reg=0x%x val=0x%x)\n",
@@ -3370,7 +3383,7 @@ static void gsp_phys_remove(struct pci_dev *pdev)
 		mutex_unlock(&phys_probe_lock);
 		return;
 	}
-	phys.claimed = false;
+	gsp_phys_set_unclaimed();
 	gsp_phys_unmap(pdev);
 	phys.pdev = NULL;
 	mutex_unlock(&phys_probe_lock);
@@ -3566,7 +3579,7 @@ static void gsp_phys_claim_failed(struct pci_dev *pdev)
 		pci_unregister_driver(&gsp_phys_driver);
 		phys.drv_registered = false;
 	}
-	phys.claimed = false;
+	gsp_phys_set_unclaimed();
 
 	ret = device_attach(&pdev->dev);
 	drv = pdev->dev.driver;
@@ -3998,7 +4011,7 @@ err_board:
 	mutex_lock(&phys_probe_lock);
 	phys.target_pdev = NULL;
 	mutex_unlock(&phys_probe_lock);
-	phys.claimed = false;
+	gsp_phys_set_unclaimed();
 	/*
 	 * Balance note: the runtime-PM reference is taken only after this
 	 * board check passes, so a claim that fails here never held one and
@@ -4110,7 +4123,7 @@ void gsp_phys_gpu_release(void)
 	mutex_lock(&phys_probe_lock);
 	phys.target_pdev = NULL;
 	mutex_unlock(&phys_probe_lock);
-	phys.claimed = false;
+	gsp_phys_set_unclaimed();
 
 	if (pdev) {
 		/*
