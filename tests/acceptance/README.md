@@ -63,7 +63,8 @@ always torn down (exact-PID kill, mdev removal, `rmmod vgsp`), unless
   program result missing, repeated, outside the plan or not of the form
   `ok N - NAME` / `not ok N - NAME`, optionally followed by `# SKIP reason`
   or a failure's `(reason)` (N from 1 to 9999 without leading zeros, one
-  result per program name), an unterminated last line, a missing or
+  result per program name; a line is a result when it starts with `ok`, or
+  with `not` and `ok`), an unterminated last line, a missing or
   unreadable TAP log, or a runner that
   fails (SSH error, timeout) without a failed program. Never starts or stops a guest;
   without `GPU_TEST_GUEST` it is SKIP. The nightly lane also writes the
