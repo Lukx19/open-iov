@@ -1517,8 +1517,8 @@ int nv_vgpu_bar1_read(struct nv_vgpu_device *vgpu, u64 bar1_off,
 
 	if (!nv_vgpu_bar1_mmu_active(vgpu)) {
 		if (bar1_off + count <= fb_size)
-			return gsp_phys_verbatim_fb_access_cpu(vgpu, bar1_off,
-							       dst, count, false);
+			return gsp_phys_verbatim_fb_access(vgpu, bar1_off, dst,
+							   count, false);
 		return 0;
 	}
 
@@ -1533,10 +1533,9 @@ int nv_vgpu_bar1_read(struct nv_vgpu_device *vgpu, u64 bar1_off,
 			if (tr.pa + chunk >= tr.pa && tr.pa + chunk <= fb_size) {
 				int ret;
 
-				ret = gsp_phys_verbatim_fb_access_cpu(vgpu,
-								      tr.pa,
-								      (u8 *)dst + done,
-								      chunk, false);
+				ret = gsp_phys_verbatim_fb_access(vgpu, tr.pa,
+								  (u8 *)dst + done,
+								  chunk, false);
 				if (ret)
 					return ret;
 			}
@@ -1569,9 +1568,9 @@ int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,
 
 	if (!nv_vgpu_bar1_mmu_active(vgpu)) {
 		if (bar1_off + count <= fb_size)
-			return gsp_phys_verbatim_fb_access_cpu(vgpu, bar1_off,
-							       (void *)src,
-							       count, true);
+			return gsp_phys_verbatim_fb_access(vgpu, bar1_off,
+							   (void *)src, count,
+							   true);
 		return 0;
 	}
 
@@ -1586,10 +1585,9 @@ int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,
 			if (tr.pa + chunk >= tr.pa && tr.pa + chunk <= fb_size) {
 				int ret;
 
-				ret = gsp_phys_verbatim_fb_access_cpu(vgpu,
-								      tr.pa,
-								      (u8 *)src + done,
-								      chunk, true);
+				ret = gsp_phys_verbatim_fb_access(vgpu, tr.pa,
+								  (u8 *)src + done,
+								  chunk, true);
 				if (ret)
 					return ret;
 			}
@@ -1867,8 +1865,8 @@ void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
 	}
 	if (tr.kind == BAR1_TGT_VIDMEM &&
 	    tr.pa + len <= nv_vgpu_fb_emul_size(vgpu) && vgpu->bars[1].vaddr) {
-		int ret = gsp_phys_verbatim_fb_access_cpu(vgpu, tr.pa, buf,
-							  len, write);
+		int ret = gsp_phys_verbatim_fb_access(vgpu, tr.pa, buf, len,
+						      write);
 
 		/* A failed access must not show old memory: all ones. */
 		if (ret) {
