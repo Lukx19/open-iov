@@ -4,11 +4,12 @@
 // gpu_test_cuda.h - CUDA driver API for the guest GPU tests, loaded at run time.
 //
 // Build machines have no cuda.h and guests may have no libcuda, so the tests
-// do not link -lcuda. gt_cuda_load() opens libcuda.so.1 with dlopen() and
-// fills struct gt_cuda with the entry points the tests use, under their
-// exported symbol names (the _v2 names where the driver API has them). The
-// few CUDA types the tests need are declared here with the ABI layout of
-// cuda.h; the static asserts pin the structure sizes.
+// do not link -lcuda. gt_cuda_load() opens libcuda.so.1 with dlopen() (on
+// Windows nvcuda.dll with LoadLibrary) and fills struct gt_cuda with the entry
+// points the tests use, under their exported symbol names (the _v2 names where
+// the driver API has them). The few CUDA types the tests need are declared
+// here with the ABI layout of cuda.h; the static asserts pin the structure
+// sizes.
 //
 // Typical use:
 //
@@ -26,14 +27,23 @@
 #ifndef _GPU_TEST_CUDA_H_
 #define _GPU_TEST_CUDA_H_
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "gpu_test.h"
 
+#ifdef _WIN32
+#define GT_CUDA_LIBRARY "nvcuda.dll"
+#else
 #define GT_CUDA_LIBRARY "libcuda.so.1"
+#endif
 
 // CUresult values the tests look at.
 #define GT_CUDA_SUCCESS 0
@@ -206,10 +216,50 @@ static inline int gt_cu_ok(gt_cu_result_t r, const char *what) {
     return -1;
 }
 
+// The three calls of the dynamic loader; LoadLibrary on Windows.
+#ifdef _WIN32
+static inline void *gt_cuda_lib_open(void) {
+    return (void *)LoadLibraryA(GT_CUDA_LIBRARY);
+}
+
+static inline void *gt_cuda_lib_sym(void *library, const char *name) {
+    FARPROC sym = GetProcAddress((HMODULE)library, name);
+    void *ptr;
+
+    memcpy(&ptr, &sym, sizeof(ptr));
+    return ptr;
+}
+
+static inline void gt_cuda_lib_close(void *library) {
+    FreeLibrary((HMODULE)library);
+}
+
+static inline void gt_cuda_lib_report(void) {
+    fprintf(stderr, "LoadLibrary %s failed: error %lu\n", GT_CUDA_LIBRARY,
+            (unsigned long)GetLastError());
+}
+#else
+static inline void *gt_cuda_lib_open(void) {
+    return dlopen(GT_CUDA_LIBRARY, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+}
+
+static inline void *gt_cuda_lib_sym(void *library, const char *name) {
+    return dlsym(library, name);
+}
+
+static inline void gt_cuda_lib_close(void *library) {
+    dlclose(library);
+}
+
+static inline void gt_cuda_lib_report(void) {
+    fprintf(stderr, "%s\n", dlerror());
+}
+#endif
+
 // Closes the library opened by gt_cuda_load(). Safe on a zeroed struct.
 static inline void gt_cuda_unload(struct gt_cuda *cu) {
     if (cu->library != NULL) {
-        dlclose(cu->library);
+        gt_cuda_lib_close(cu->library);
     }
     memset(cu, 0, sizeof(*cu));
 }
@@ -255,14 +305,14 @@ static inline int gt_cuda_load(struct gt_cuda *cu) {
         {"cuDestroyExternalSemaphore", &cu->cuDestroyExternalSemaphore},
     };
 
-    cu->library = dlopen(GT_CUDA_LIBRARY, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+    cu->library = gt_cuda_lib_open();
     if (cu->library == NULL) {
-        fprintf(stderr, "%s\n", dlerror());
+        gt_cuda_lib_report();
         gt_skip("no CUDA driver (" GT_CUDA_LIBRARY " not found)");
         return GT_EXIT_SKIP;
     }
     for (size_t i = 0; i < sizeof(symbols) / sizeof(symbols[0]); i++) {
-        void *sym = dlsym(cu->library, symbols[i].name);
+        void *sym = gt_cuda_lib_sym(cu->library, symbols[i].name);
 
         if (sym == NULL) {
             fprintf(stderr, "error: %s has no %s\n", GT_CUDA_LIBRARY, symbols[i].name);

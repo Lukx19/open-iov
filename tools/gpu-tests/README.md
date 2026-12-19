@@ -2,10 +2,12 @@
 
 Small C programs that exercise the GPU paths a vGPU guest depends on:
 Vulkan queues and semaphores, sharing between devices and with CUDA, uploads
-and mapped memory, EGL/GL drawing and GPU memory contents. Each program checks
-its own results, so the same binaries serve as regression tests and, with
-`-B`, as benchmarks. They build with a C compiler and the Vulkan/EGL/GL
-headers only; CUDA is loaded at run time and SPIR-V is committed.
+and mapped memory, EGL/GL drawing, GPU memory contents and NVENC/NVDEC video.
+Each program checks its own results, so the same binaries serve as regression
+tests and, with `-B`, as benchmarks. They build with a C compiler and the
+Vulkan/EGL/GL headers only; CUDA, NVENC and NVDEC are loaded from the driver
+at run time and SPIR-V is committed. A subset, plus D3D11 tests, also runs in
+Windows guests (see [Windows guests](#windows-guests)).
 
 ## Running
 
@@ -14,6 +16,7 @@ tools/gpu-tests/run.sh                         # inside a guest or on bare metal
 tools/gpu-tests/run.sh --bench out.txt         # also collect benchmark numbers
 tools/gpu-tests/run.sh --guest ubuntu@127.0.0.1 --port 2222 --key vm/id_vgsp
 GPU_TEST_GUEST=ubuntu@127.0.0.1 GPU_TEST_PORT=2222 make test-gpu
+tools/gpu-tests/run.sh --windows --guest vgsp@127.0.0.1 --port 2224 --key vm/id_vgsp
 ```
 
 `run.sh` builds the programs (`make`), runs each with its fast defaults under
@@ -33,7 +36,7 @@ builds and runs them in the guest and removes its temporary directory.
   77 SKIP. `-h` prints usage.
 * Defaults are short (about 5 s or less); heavier runs are options.
 * Shared code: `gpu_test.h` (reporting), `gpu_test_vk.h` (Vulkan setup),
-  `gpu_test_cuda.h` (libcuda via `dlopen`).
+  `gpu_test_cuda.h` (libcuda via `dlopen`, or `nvcuda.dll` on Windows).
 
 ## Programs
 
@@ -50,6 +53,7 @@ builds and runs them in the guest and removes its temporary directory.
 | `vk_churn` | memory allocated right after a quiet period is usable at once, Vulkan and CUDA | 8 rounds |
 | `gl_tri` | headless desktop GL on the NVIDIA EGL device: shaders, depth test, per-pixel readback | 30 frames |
 | `gl_rate` | tiny-draw frame rate, finished and flushed; last frame's pixels checked | 0.5 s per mode |
+| `nv_video` | NVENC encode and NVDEC decode, H.264 and HEVC: a CUDA kernel draws 1080p NV12 frames (frame number as a bit bar, a moving square), the encoder reads them from CUDA memory, the decoder writes them back; every decoded frame must carry its own frame number and reach a minimum PSNR. All sessions encode in parallel, then decode in parallel. `-s 1,4,8 -n 120` is a longer benchmark | 4 sessions x 30 frames per codec |
 | `vram_scan` | Two-client isolation check (`check`): a child client fills memory and exits, then a new client takes at least as much and reads it before writing (all zero, no stale pattern) and verifies its own pattern; `fill`, `scan`, `verify` modes for tests between guests; `-m 0` covers all free memory | 256 MiB |
 
 Each program's header comment lists its options, CHECK names and `-B` keys.
@@ -61,7 +65,30 @@ make -C tools/gpu-tests              # groups whose headers are installed
 make -C tools/gpu-tests WERROR=1     # as the fast acceptance lane builds it
 make -C tools/gpu-tests spv          # regenerate vk_*_spv.h (glslangValidator)
 make -C tools/gpu-tests check-format # tools/.clang-format
+make -C tools/gpu-tests windows      # Windows set into build/windows (mingw-w64)
 ```
 
 Guest packages: `build-essential`, `libvulkan-dev`, and for the GL programs
-`libegl-dev` and `libgl-dev`.
+`libegl-dev` and `libgl-dev`. `nv_video` needs the driver's video libraries at
+run time (Ubuntu: `libnvidia-encode-NNN` and `libnvidia-decode-NNN` for driver
+branch NNN, which the desktop driver packages pull in) and SKIPs without them.
+
+## Third-party code
+
+`third_party/nv-codec-headers/` holds an unmodified copy of the
+[nv-codec-headers](https://git.videolan.org/?p=ffmpeg/nv-codec-headers.git)
+12.1.14.0 headers (MIT; NVENC/NVDEC API and the run-time loader). Provenance,
+hashes and the update procedure are in its `README.md`, the license text in
+its `LICENSE`; both are listed in the repository `SBOM.md`. Everything else
+here is BSD-3-Clause.
+
+## Windows guests
+
+`windows/` cross-compiles the portable programs on a Linux host and runs them
+in a Windows 10/11 guest over SSH: `vk_lat`, `vk_semlat`, `vk_pairs`,
+`vk_upload`, `vk_mapbw`, `vk_churn`, `nv_video` (CUDA input and, with
+`-i d3d11`, D3D11 input) and `d3d11_test` (D3D11 compute, copies and clears,
+D3D11/Vulkan texture and fence sharing, D3D11/CUDA buffer sharing). The other
+programs use Linux interfaces (file descriptors, `fork`, EGL) and are not
+built for Windows. See [windows/README.md](windows/README.md) for the guest
+VM setup and the host packages.
