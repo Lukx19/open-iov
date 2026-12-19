@@ -10273,11 +10273,15 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	}
 	/*
 	 * A release must not let the guest reuse memory while a host mapping
-	 * may still be stale: hold it until every guest table was read.
+	 * may still be stale: until every guest table was read, queue the
+	 * absolute value for the retry pass (svc_apply_pending(), which comes
+	 * back here) instead of writing it, so no caller loses the release.
 	 */
 	if (sync_verbatim_vas && vgpu && vgpu->is_wddm_guest &&
-	    gsp_phys_verbatim_sync_all_vas(vgpu))
+	    gsp_phys_verbatim_sync_all_vas(vgpu)) {
+		svc_pending_add(va, val, 0);
 		return -EAGAIN;
+	}
 	rc = svc_write_ap(vgpu, addr, wap, &val, sizeof(val));
 	rb_ok = !rc && !svc_read_ap(vgpu, addr, wap, &back, sizeof(back));
 	/*

@@ -38,8 +38,12 @@ on silicon; not vendor-guaranteed stable across future architectures):
   GDDR6 is retried 8 times and a pin that races BAR1 invalidates 64 times;
   then the fault fails (`SIGBUS`; KVM stops the guest with "Bad address")
   and `BAR1 page at video memory ... not mapped` is logged, instead of
-  mapping a stale shadow page. BAR1 region reads and writes return the
-  error; a failed BAR2 read returns all ones (`BAR2 read ... failed`).
+  mapping a stale shadow page. BAR1 region and BAR2 reads and writes of a
+  range a batch may still use do not move it: each 64 KiB block is accessed
+  where it lives (GDDR6 through the migration copy engine), since a copy back
+  under a running batch could lose the batch's later writes. Other failures
+  return the error; a failed BAR2 read returns all ones (`BAR2 read ...
+  failed`).
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
   pages above `gsp_phys_gddr6_min_off` (`32 MiB`) are promoted into real
   physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with L2-cacheable

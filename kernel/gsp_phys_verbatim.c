@@ -2027,9 +2027,54 @@ static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 }
 
 /*
+ * Access @len bytes at @fb_off where each 64 KiB block lives, without moving
+ * any: blocks in GDDR6 through the migration copy engine, the others in the
+ * vidmem shadow, with verbatim_gddr6_lock held so no block moves meanwhile.
+ * For a range a batch may still use: copying it back could lose GPU writes
+ * made after the copy, and failing would lose the CPU access.
+ */
+static int verbatim_fb_access_in_place(struct nv_vgpu_device *vgpu, u64 fb_off,
+				       void *buf, size_t len, bool write)
+{
+	u64 end = fb_off + len;
+	u64 off = fb_off;
+	int ret = 0;
+
+	mutex_lock(&verbatim_gddr6_lock);
+	while (off < end) {
+		u64 blk_end = min(end, round_down(off, GSP_GDDR6_BLK_SIZE) +
+				       GSP_GDDR6_BLK_SIZE);
+		u32 n = (u32)(blk_end - off);
+		u8 *p = (u8 *)buf + (off - fb_off);
+		u8 *shadow = (u8 *)vgpu->bars[1].vaddr + off;
+
+		if (!gsp_phys_verbatim_fb_needs_sysmem(vgpu, off, n, false)) {
+			if (write)
+				memcpy(shadow, p, n);
+			else
+				memcpy(p, shadow, n);
+		} else if (write) {
+			ret = gsp_phys_gddr6_copy_to_fb(vgpu->gddr6_slice_off,
+							vgpu->gddr6_slice_bytes,
+							off, p, n);
+		} else {
+			ret = gsp_phys_gddr6_copy_from_fb(vgpu->gddr6_slice_off,
+							  vgpu->gddr6_slice_bytes,
+							  off, p, n);
+		}
+		if (ret)
+			break;
+		off = blk_end;
+	}
+	mutex_unlock(&verbatim_gddr6_lock);
+	return ret;
+}
+
+/*
  * Read (@write false) or write @len bytes at @fb_off of the guest's video
  * memory through the vidmem shadow, while no block of the range can move
- * between the shadow and GDDR6.
+ * between the shadow and GDDR6. A range a batch may still use is accessed
+ * in place instead (verbatim_fb_access_in_place()).
  */
 int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 				void *buf, size_t len, bool write)
@@ -2038,6 +2083,9 @@ int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 	int ret;
 
 	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len);
+	if (ret == -EBUSY)
+		return verbatim_fb_access_in_place(vgpu, fb_off, buf, len,
+						   write);
 	if (ret)
 		return ret;
 	base = (u8 *)vgpu->bars[1].vaddr + fb_off;
@@ -4418,6 +4466,17 @@ static void verbatim_lane_set_partial(struct gsp_verbatim_lane *lane)
 }
 
 /*
+ * A sync left a guest table unread (under mirror_lock): the host mapping may be
+ * stale. Keep the VAS due for the next sync: no current generation matches
+ * synced_pte_gen, so no generation shortcut (PTE-smart, sync_all_vas) skips it.
+ */
+static void verbatim_sync_note_unread(struct gsp_verbatim_vas *vas)
+{
+	vas->sync_incomplete = true;
+	vas->synced_pte_gen = (u64)atomic64_read(&verbatim_pte_gen) - 1;
+}
+
+/*
  * Read one guest leaf page table for the VAS sync walk.  Returns 0 when the
  * table was read, -ENOENT when the PDE names no valid table and -EIO when a
  * valid table could not be read.  An unread table is not an empty one: the
@@ -4614,8 +4673,10 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 			return -EINVAL;
 		if (verbatim_guest_read_locked(vas->vgpu, vas, vas->guest_pdb_pa,
 					       root_ap, sc->pd4,
-					       (size_t)pd4_entries * 8, true))
+					       (size_t)pd4_entries * 8, true)) {
+			verbatim_sync_note_unread(vas);
 			return -ENOENT;
+		}
 		e4 = sc->pd4[0];
 		vas->last_root_e[0] = e4;
 		if (!e4 || (e4 & 1ULL))
@@ -4624,10 +4685,13 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		if (ap3 < 0)
 			return 0;
 		pd3_pa = verbatim_entry_addr_ex(e4, ap3 == GSP_VERBATIM_AP_FB, true);
-		if (!pd3_pa ||
-		    verbatim_guest_read_locked(vas->vgpu, vas, pd3_pa, (u32)ap3,
-					       sc->pd3, sizeof(sc->pd3), true))
+		if (!pd3_pa)
 			return -ENOENT;
+		if (verbatim_guest_read_locked(vas->vgpu, vas, pd3_pa, (u32)ap3,
+					       sc->pd3, sizeof(sc->pd3), true)) {
+			verbatim_sync_note_unread(vas);
+			return -ENOENT;
+		}
 		root_entries = (u32)ARRAY_SIZE(sc->pd3);
 		{
 			u32 r;
@@ -4638,8 +4702,10 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	} else {
 		if (verbatim_guest_read_locked(vas->vgpu, vas, vas->guest_pdb_pa,
 					       root_ap, sc->pd3,
-					       (size_t)root_entries * 8, true))
+					       (size_t)root_entries * 8, true)) {
+			verbatim_sync_note_unread(vas);
 			return -ENOENT;
+		}
 		{
 			u32 r;
 
@@ -5766,13 +5832,16 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		verbatim_fb_reconcile_one_vas_locked(vas);
 
 	vas->sync_count++;
-	vas->sync_incomplete = read_incomplete;
+	if (read_incomplete) {
+		verbatim_sync_note_unread(vas);
+	} else {
+		vas->sync_incomplete = false;
+		if (!ret)
+			vas->synced_pte_gen = pte_gen_start;
+	}
 	if (!ret) {
 		vas->last_sync_start_ns = sync_start_ns;
 		vas->last_sync_ns = ktime_get_ns();
-		/* A table left unread keeps the VAS due for the next sync. */
-		if (!read_incomplete)
-			vas->synced_pte_gen = pte_gen_start;
 	}
 	vas->last_root_entries = root_entries;
 	vas->last_added = n_new_ops;
@@ -7559,7 +7628,8 @@ int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 		    !vas->lane_refs)
 			continue;
 		if (READ_ONCE(vas->synced_pte_gen) == pte_gen &&
-		    !atomic_read(&vas->inflight_lanes))
+		    !atomic_read(&vas->inflight_lanes) &&
+		    !READ_ONCE(vas->sync_incomplete))
 			continue;
 		if (n < ARRAY_SIZE(matched)) {
 			kref_get(&vas->ref);
@@ -7572,7 +7642,7 @@ int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 		vas = matched[i];
 		mutex_lock(&vas->mirror_lock);
 		if (!vas->dead && vas->hw_vas.active &&
-		    (vas->synced_pte_gen != pte_gen ||
+		    (vas->synced_pte_gen != pte_gen || vas->sync_incomplete ||
 		     atomic_read(&vas->inflight_lanes) > 0)) {
 			(void)gsp_phys_verbatim_sync_vas_locked(vas, false,
 								false);
