@@ -592,10 +592,13 @@ invalidates (dropped from the verbatim stream with `gsp_phys_verbatim_grwd`
 bit 0). The host does each sysmem or peermem invalidate on the physical L2
 (`gsp_phys_gpu_l2_invalidate()`, 10 ms poll) under a mutex that also keeps
 BAR0 mapped. A guest register stays pending while the invalidate times out,
-so the guest RM keeps polling and can time out itself; a dropped `MEM_OP_D`
-entry cannot wait, so its batch is submitted and the failure is logged as an
-error. After a timeout the L2 is not polled again for 100 ms: further
-requests fail at once, which bounds the polling cost of a stuck L2.
+so the guest RM keeps polling and can time out itself. After a timeout the
+emulation pass polls that domain again after 100 ms at the earliest, which
+bounds the polling cost of a stuck L2; any completed invalidate of the
+domain ends the backoff. A dropped `MEM_OP_D` entry cannot wait in the
+stream, so its invalidate is always polled (no backoff), once; on failure
+the batch is not held and the error is logged. If every entry of a batch
+matches, nothing is dropped and the host does no invalidate.
 
 ### 3.5a Copy-out change detection: fingerprint rule
 
@@ -1167,4 +1170,4 @@ left by killed clients).
 | 2026-10-08 | Created: canonical name (vGSP Execution Plane, vEP), four domains, component/data-flow/mode-matrix diagrams, discovery/truth/release/completion/submit reality, GR chain vocabulary, arbitrary-CUDA program, challenges, iteration plan, portability paths, CUDA/architecture mapping, future gaps, 3D interaction, framing. Tree `66388560`. |
 | 2026-10-08 | Review pass: status hash refreshed to `master @ 1f571dda`; drifted line anchors updated for the post-`66388560` code (`svc_thread`, `svc_gr_request`, `svc_pending_add`, H3 guard, readiness gate); GR completion §3.4/§6.1 reconciled with FORENSICS-grv5 (wake-up fires; the counter publication is the leading reading); discovery cadence wording corrected (2-second paced passes, not "milliseconds"); mode-matrix source note corrected. |
 | 2026-10-18 | m91-class I-fetch section: FAULT-CAP first-fault capture (`vgsp-m91: FAULT-CAP`, 20/cycle) and the default-on forwarded-QMD instruction-cache invalidate (`gsp_phys_gr_icache_inv`) with the retry-state analysis (identical content, fresh ring entry + lane-enable replay; stale engine-side fetch state at reused shadow VAs). |
-| 2026-12-19 | §3.5: physical L2 invalidates for guest `NV_UFLUSH_*`/VF writes and dropped `MEM_OP_D` entries, their timeout and 100 ms backoff. |
+| 2026-12-19 | §3.5: physical L2 invalidates for guest `NV_UFLUSH_*`/VF writes and dropped `MEM_OP_D` entries, their timeout and per-domain 100 ms backoff (none for dropped entries). |

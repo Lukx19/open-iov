@@ -92,9 +92,11 @@
  * L2 cache-op completion registers (NV_UFLUSH_*): the driver writes PENDING
  * (bit 0) to issue FB flush / L2 invalidate / L2 clean+dirty flush and then
  * spins in kmemsysDoCacheOp_GM107 until the polled bits read back 0. On real
- * hardware the L2 clears them when the operation completes. Here a sysmem or
- * peermem invalidate is done on the physical L2 first and its register stays
- * pending while that times out; every other operation completes at once.
+ * hardware the L2 clears them when the operation completes. Here the
+ * emulation pass clears them: a sysmem or peermem invalidate is done on the
+ * physical L2 first, and its register stays pending while that times out
+ * (after a timeout the L2 is polled again after 100 ms at the earliest);
+ * every other operation completes on the next pass.
  *
  * On Turing the sysmem/peermem invalidate registers are reached through the
  * virtual-register window (GPU_VREG_*: BAR0 + sriovState.virtualRegPhysOffset
@@ -212,6 +214,7 @@ struct gsp_emu_context {
 	u32 boot_stage;         /* enum gsp_emu_boot_stage */
 	u32 flcn_kick_count;    /* STARTCPU kicks seen since last ENGINE reset */
 	u32 wpr2_addr_lo;       /* WPR2_ADDR_LO value to report after FWSEC */
+	u32 uflush_noted;       /* bit i: pending UFLUSH/VF register i noted */
 
 	/* GSP-RM msgq emulation (physical path, guest-sysmem queues) */
 	struct gsp_rm_emu *rm_emu;

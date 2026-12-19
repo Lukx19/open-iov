@@ -56,6 +56,7 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/slab.h>
 #include <linux/elf.h>
 #include <linux/crc32.h>
@@ -1767,8 +1768,9 @@ void __iomem *gsp_phys_gpu_bar0(void)
 #define GSP_PHYS_L2_INVAL_PENDING		BIT(0)
 #define GSP_PHYS_L2_INVAL_OUTSTANDING		BIT(1)
 #define GSP_PHYS_L2_INVAL_TIMEOUT_US		10000u
-/* After a timeout, further invalidates fail at once for this long. */
+/* After a timeout, invalidates that may back off fail at once this long. */
 #define GSP_PHYS_L2_INVAL_BACKOFF_MS		100u
+#define GSP_PHYS_L2_INVAL_DOMAINS		2
 
 /*
  * Serialises the invalidates, and keeps BAR0 mapped while one runs: every
@@ -1779,16 +1781,18 @@ void __iomem *gsp_phys_gpu_bar0(void)
 static DEFINE_MUTEX(gsp_phys_l2_lock);
 
 /*
- * Set after an invalidate timed out (under gsp_phys_l2_lock): until
- * gsp_phys_l2_retry_at the L2 is not polled again, so a stuck L2 costs at
- * most one timed-out poll per backoff period, whoever asks.
+ * Per domain, under gsp_phys_l2_lock: set when the last invalidate timed out.
+ * Until retry_at, a caller that may back off is not polled again, so a stuck
+ * L2 costs it at most one timed-out poll per backoff period. Any completed
+ * invalidate of the domain ends the backoff.
  */
-static bool gsp_phys_l2_stuck;
-static unsigned long gsp_phys_l2_retry_at;
+static bool gsp_phys_l2_stuck[GSP_PHYS_L2_INVAL_DOMAINS];
+static unsigned long gsp_phys_l2_retry_at[GSP_PHYS_L2_INVAL_DOMAINS];
 
+#if VGSP_DEBUG
 /*
- * Fault injection (VGSP_DEBUG builds): the next N polled invalidates report a
- * timeout after the real poll.
+ * Fault injection: the next N polled invalidates report a timeout after the
+ * real poll.
  */
 static unsigned int gsp_phys_l2_inval_fail;
 vgsp_dbg_param_named(l2_inval_fail, gsp_phys_l2_inval_fail, uint, 0644);
@@ -1801,16 +1805,27 @@ static int gsp_phys_l2_inval_injected(int ret)
 
 	if (ret || !left)
 		return ret;
-	WRITE_ONCE(gsp_phys_l2_inval_fail, left - 1);
+	/* A concurrent write of the parameter wins. */
+	if (cmpxchg(&gsp_phys_l2_inval_fail, left, left - 1) != left)
+		return ret;
 	pr_info("vgsp-phys: injected L2 invalidate timeout (%u left)\n",
 		left - 1);
 	return -ETIMEDOUT;
 }
+#else
+static inline int gsp_phys_l2_inval_injected(int ret)
+{
+	return ret;
+}
+#endif
 
 static void gsp_phys_set_claimed(void)
 {
+	unsigned int i;
+
 	mutex_lock(&gsp_phys_l2_lock);
-	gsp_phys_l2_stuck = false;
+	for (i = 0; i < GSP_PHYS_L2_INVAL_DOMAINS; i++)
+		gsp_phys_l2_stuck[i] = false;
 	WRITE_ONCE(phys.claimed, true);
 	mutex_unlock(&gsp_phys_l2_lock);
 }
@@ -1822,14 +1837,15 @@ static void gsp_phys_set_unclaimed(void)
 	mutex_unlock(&gsp_phys_l2_lock);
 }
 
-int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what)
+int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 {
+	unsigned int d = what == GSP_PHYS_L2_INVAL_PEERMEM ? 1 : 0;
 	void __iomem *reg;
 	u32 off, val = 0;
 	int ret;
 
 	might_sleep();
-	if (what == GSP_PHYS_L2_INVAL_PEERMEM)
+	if (d)
 		off = GSP_PHYS_VF_L2_PEERMEM_INVALIDATE;
 	else
 		off = GSP_PHYS_VF_L2_SYSMEM_INVALIDATE;
@@ -1840,7 +1856,8 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what)
 		mutex_unlock(&gsp_phys_l2_lock);
 		return 0;
 	}
-	if (gsp_phys_l2_stuck && time_before(jiffies, gsp_phys_l2_retry_at)) {
+	if (may_back_off && gsp_phys_l2_stuck[d] &&
+	    time_before(jiffies, gsp_phys_l2_retry_at[d])) {
 		mutex_unlock(&gsp_phys_l2_lock);
 		return -EAGAIN;
 	}
@@ -1851,10 +1868,10 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what)
 					  GSP_PHYS_L2_INVAL_OUTSTANDING)),
 				 10, GSP_PHYS_L2_INVAL_TIMEOUT_US);
 	ret = gsp_phys_l2_inval_injected(ret);
-	gsp_phys_l2_stuck = ret != 0;
+	gsp_phys_l2_stuck[d] = ret != 0;
 	if (ret)
-		gsp_phys_l2_retry_at = jiffies +
-				       msecs_to_jiffies(GSP_PHYS_L2_INVAL_BACKOFF_MS);
+		gsp_phys_l2_retry_at[d] = jiffies +
+			msecs_to_jiffies(GSP_PHYS_L2_INVAL_BACKOFF_MS);
 	mutex_unlock(&gsp_phys_l2_lock);
 
 	if (ret)
