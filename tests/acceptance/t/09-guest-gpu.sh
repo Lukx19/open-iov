@@ -8,8 +8,9 @@
 #   GPU_TEST_PORT   ssh port (default 22)
 #   GPU_TEST_KEY    ssh identity file (optional)
 # Every program becomes one assertion (its exit status; 77 = SKIP). A run
-# that does not report every program of its TAP plan, or whose runner fails
-# without a failed program, is a failure of its own. The nightly lane also
+# without exactly one valid TAP plan, with a result missing, repeated,
+# malformed or outside the plan, or whose runner fails without a failed
+# program, is a failure of its own. The nightly lane also
 # collects benchmark numbers into gpu-bench.txt.
 set -euo pipefail
 T_ID=guest-gpu
@@ -35,11 +36,45 @@ rc=0
 timeout -k 10 900 bash "$REPO/tools/gpu-tests/run.sh" "${args[@]}" >"$tap_log" 2>&1 || rc=$?
 
 plan=""
+plans=0
 reported=0
 failed=0
-while IFS= read -r line; do
+malformed=0
+declare -A seen=()
+
+# Records the number of result line $1 ("ok N ..." or "not ok N ...").
+# Returns 1 for a number that is missing, not decimal or repeated.
+record_result() {
+    local num=${1#not ok }
+
+    num=${num#ok }
+    num=${num%% *}
+    case "$num" in
+        "" | *[!0-9]*) return 1 ;;
+    esac
+    if [ -n "${seen[$num]:-}" ]; then
+        return 1
+    fi
+    seen[$num]=1
+}
+
+while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
     case "$line" in
-        "1.."*) plan=${line#1..} ;;
+        "1.."*)
+            plans=$((plans + 1))
+            plan=${line#1..}
+            continue
+            ;;
+        "ok "* | "not ok "*)
+            if ! record_result "$line"; then
+                malformed=$((malformed + 1))
+                continue
+            fi
+            ;;
+        *) continue ;;
+    esac
+    case "$line" in
         "ok "*"# SKIP "*)
             reported=$((reported + 1))
             name=${line#ok * - }
@@ -59,13 +94,33 @@ while IFS= read -r line; do
     esac
 done <"$tap_log"
 
+# One plan line "1..N" with a decimal N.
+plan_ok=0
+if [ "$plans" -eq 1 ]; then
+    case "$plan" in
+        "" | *[!0-9]*) ;;
+        *) plan_ok=1 ;;
+    esac
+fi
+# Every result number lies in 1..N.
+in_plan=1
+if [ "$plan_ok" -eq 1 ]; then
+    for num in "${!seen[@]}"; do
+        if [ "$((10#$num))" -lt 1 ] || [ "$((10#$num))" -gt "$((10#$plan))" ]; then
+            in_plan=0
+        fi
+    done
+fi
+
 if grep -q '^Bail out!' "$tap_log"; then
     t_not_ok "guest GPU tests build in the guest" "see $tap_log"
-elif [ -z "$plan" ]; then
-    t_not_ok "guest GPU tests report a TAP plan" "runner exit $rc, see $tap_log"
-elif [ "$reported" -ne "$plan" ]; then
-    t_not_ok "guest GPU tests report all $plan programs" \
-        "$reported reported, runner exit $rc, see $tap_log"
+elif [ "$plan_ok" -eq 0 ]; then
+    t_not_ok "guest GPU tests report one valid TAP plan" \
+        "$plans plan lines, runner exit $rc, see $tap_log"
+elif [ "$malformed" -ne 0 ] || [ "$in_plan" -eq 0 ] ||
+    [ "$reported" -ne "$((10#$plan))" ]; then
+    t_not_ok "guest GPU tests report each of the $plan programs once" \
+        "$reported valid, $malformed malformed or repeated, runner exit $rc, see $tap_log"
 elif [ "$rc" -ne 0 ] && [ "$failed" -eq 0 ]; then
     t_not_ok "guest GPU test runner exits cleanly" "exit $rc, see $tap_log"
 fi
