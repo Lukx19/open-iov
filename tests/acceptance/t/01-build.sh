@@ -33,6 +33,38 @@ else
     t_not_ok "host unit regressions (test_vgsp_regressions) PASS" "unit test failed"
 fi
 
+# Guest GPU tests (tools/gpu-tests): every program whose headers are installed
+# builds warning-free; groups without headers are reported as SKIP.
+gt_out="$ART/gpu-tests-build"
+gt_log=$(log_file build-gpu-tests)
+if ( cd "$REPO/tools/gpu-tests" && timeout -k 10 300 make WERROR=1 OUT="$gt_out" ) >"$gt_log" 2>&1; then
+    t_ok "tools/gpu-tests build with -Werror"
+else
+    t_not_ok "tools/gpu-tests build with -Werror" "see $gt_log"
+fi
+for group in vk gl; do
+    case "$group" in
+        vk) hdr=/usr/include/vulkan/vulkan.h; probe=vk_chain ;;
+        gl) hdr=/usr/include/EGL/egl.h; probe=gl_tri ;;
+    esac
+    if [ ! -f "$hdr" ]; then
+        t_skip "tools/gpu-tests $group programs built" "$hdr not installed"
+    elif [ -x "$gt_out/$probe" ]; then
+        t_ok "tools/gpu-tests $group programs built"
+    else
+        t_not_ok "tools/gpu-tests $group programs built" "$gt_out/$probe missing"
+    fi
+done
+if have_cmd clang-format; then
+    if make -C "$REPO/tools/gpu-tests" check-format >"$(log_file format-gpu-tests)" 2>&1; then
+        t_ok "tools/gpu-tests sources follow tools/.clang-format"
+    else
+        t_not_ok "tools/gpu-tests sources follow tools/.clang-format" "see $(log_file format-gpu-tests)"
+    fi
+else
+    t_skip "tools/gpu-tests sources follow tools/.clang-format" "clang-format not installed"
+fi
+
 # The shipped module may embed the public repo path (Kbuild does), but it
 # must not carry a private study tree or private notes reference.
 if strings "$REPO/kernel/vgsp.ko" | grep -qE 'nvidia-570\.144-reference|PRIVATE-|ARCHAEOLOGY'; then
