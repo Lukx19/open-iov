@@ -8092,12 +8092,35 @@ static bool verbatim_entry_is_memop_d_inval(struct gsp_verbatim_lane *lane,
  * and the other operations stay dropped as before: a flush must follow the
  * GPU work ahead of it in the stream, which a host-side flush here cannot.
  */
+#define GSP_VERBATIM_L2_INVAL_TRIES	3u
+
+/*
+ * The dropped entry cannot wait in the stream (it would park the PBDMA), so a
+ * timed-out invalidate is tried again before the batch goes; a lasting
+ * failure is an error: the batch may read stale lines.
+ */
+static void verbatim_l2_invalidate(enum gsp_phys_l2_inval what)
+{
+	u32 tries;
+	int ret = 0;
+
+	for (tries = 0; tries < GSP_VERBATIM_L2_INVAL_TRIES; tries++) {
+		ret = gsp_phys_gpu_l2_invalidate(what);
+		if (!ret)
+			return;
+	}
+	pr_err_ratelimited("vgsp-verbatim: L2 %s invalidate failed %u times (%d); batch submitted without it\n",
+			   what == GSP_PHYS_L2_INVAL_PEERMEM ? "peermem" :
+							       "sysmem",
+			   tries, ret);
+}
+
 static void verbatim_memop_d_do_invalidates(u32 ops)
 {
 	if (ops & BIT(0x0eu))	/* NVC46F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE */
-		gsp_phys_gpu_l2_invalidate(GSP_PHYS_L2_INVAL_SYSMEM);
+		verbatim_l2_invalidate(GSP_PHYS_L2_INVAL_SYSMEM);
 	if (ops & BIT(0x0du))	/* NVC46F_MEM_OP_D_OPERATION_L2_PEERMEM_INVALIDATE */
-		gsp_phys_gpu_l2_invalidate(GSP_PHYS_L2_INVAL_PEERMEM);
+		verbatim_l2_invalidate(GSP_PHYS_L2_INVAL_PEERMEM);
 }
 
 /*
