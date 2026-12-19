@@ -1641,6 +1641,7 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 	}
 
 	spin_unlock_irqrestore(&ctx->shadow_lock, flags);
+	gsp_emu_kick(vgpu, offset);
 
 	if (trapped) {
 		nv_vgpu_dbg(vgpu, "BAR0 trap: offset=0x%llx, size=%zu, write=0x%x",
