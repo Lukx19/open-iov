@@ -1567,6 +1567,10 @@ struct svc_scrub {
 	u32	exec_next;	/* first ring slot whose copy has not run */
 	u32	exec_fails;	/* consecutive passes stuck at exec_next */
 	unsigned long exec_retry_at;	/* earliest retry of a stuck slot */
+	unsigned long exec_fail_at;	/* first failure of exec_next */
+	unsigned long exec_report_at;	/* next "still cannot run" line */
+	bool	exec_parked;	/* exec_next failed for good: not retried */
+	bool	author_log;	/* log the next authoring after a recovery */
 	/*
 	 * WDDM (VGSP_CAP_WINDOWS): the method state of the channel, kept across pushes as
 	 * the hardware keeps it, and where a wait or a failure stopped the
@@ -1576,6 +1580,7 @@ struct svc_scrub {
 	 */
 	struct svc_scrub_mstate {
 		u32	src_mode, dst_mode, line_len;
+		bool	len_set;	/* LINE_LENGTH_IN was written */
 		u32	const_a, const_b, comps;
 		u64	off_in, off_out;
 		u32	host_sem_a, host_sem_b, host_sem_c;
@@ -4271,6 +4276,7 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 				s->authored_gen = 0;
 				s->exec_next = 0;
 				s->exec_fails = 0;
+				s->exec_parked = false;
 				s->exec_dw = 0;
 				s->exec_skip_copy = false;
 				s->exec_waits = 0;
@@ -74071,23 +74077,55 @@ static bool svc_scrub_ce_span_ok(struct nv_vgpu_device *vgpu, u64 addr,
 	return ap == SVC_APERTURE_SYS && svc_span_ok(addr, len, svc_pa_max());
 }
 
-static int svc_scrub_ce_copy(struct nv_vgpu_device *vgpu, u64 dst, u32 dap,
-			     u64 src, u32 sap, u32 len)
+/* The finish word the guest polls, for the failure and recovery lines. */
+static u32 svc_scrub_fin_word(struct nv_vgpu_device *vgpu,
+			      const struct svc_scrub *s)
 {
-	u8 bounce[256];
-	u32 o;
+	u32 fin = 0;
+
+	if (s->pa_ok)
+		svc_read_ap(vgpu, s->fin_pa, SVC_APERTURE_SYS, &fin,
+			    sizeof(fin));
+	return fin;
+}
+
+/* Bounce buffer of one copy or fill launch. */
+#define SVC_SCRUB_BOUNCE	SZ_64K
+/* A physical fill or copy is done in steps of this size. */
+#define SVC_SCRUB_PHYS_STEP	SZ_64M
+
+/*
+ * Read or write guest memory for the scrub path. Video memory goes through
+ * the vidmem shadow while no block of the range can move to or from GDDR6.
+ */
+static int svc_scrub_rw(struct nv_vgpu_device *vgpu, u64 addr, u32 ap,
+			void *buf, u32 len, bool write)
+{
+	if (!svc_scrub_ce_span_ok(vgpu, addr, ap, len))
+		return -ERANGE;
+	if (ap == SVC_APERTURE_FB)
+		return gsp_phys_verbatim_fb_access(vgpu, addr, buf, len, write);
+	if (write)
+		return svc_write(vgpu, addr, buf, len);
+	return svc_read(vgpu, addr, buf, len);
+}
+
+static int svc_scrub_ce_copy(struct nv_vgpu_device *vgpu, u64 dst, u32 dap,
+			     u64 src, u32 sap, u32 len, u8 *bounce)
+{
+	u32 o, n;
+	int ret;
 
 	if (!svc_scrub_ce_span_ok(vgpu, src, sap, len) ||
 	    !svc_scrub_ce_span_ok(vgpu, dst, dap, len))
 		return -ERANGE;
-	if (sap == SVC_APERTURE_FB)
-		gsp_phys_verbatim_fb_require_sysmem(vgpu, src, len, false);
-	for (o = 0; o < len; o += sizeof(bounce)) {
-		u32 n = min_t(u32, len - o, sizeof(bounce));
-
-		if (svc_read_ap(vgpu, src + o, sap, bounce, n) ||
-		    svc_write_ap(vgpu, dst + o, dap, bounce, n))
-			return -EIO;
+	for (o = 0; o < len; o += n) {
+		n = min_t(u32, len - o, SVC_SCRUB_BOUNCE);
+		ret = svc_scrub_rw(vgpu, src + o, sap, bounce, n, false);
+		if (!ret)
+			ret = svc_scrub_rw(vgpu, dst + o, dap, bounce, n, true);
+		if (ret)
+			return ret;
 	}
 	return 0;
 }
@@ -74124,11 +74162,12 @@ static int svc_scrub_opnd_at(struct nv_vgpu_device *vgpu,
 	return 0;
 }
 
-/* Linear copy with at least one virtual operand. */
+/* Linear copy with at least one virtual operand, page by page. */
 static int svc_scrub_virt_copy(struct nv_vgpu_device *vgpu,
 			       const struct svc_scrub *s,
 			       const struct svc_scrub_opnd *dst,
-			       const struct svc_scrub_opnd *src, u32 len)
+			       const struct svc_scrub_opnd *src, u32 len,
+			       u8 *bounce)
 {
 	u32 o, n;
 
@@ -74142,7 +74181,8 @@ static int svc_scrub_virt_copy(struct nv_vgpu_device *vgpu,
 		if (!ret)
 			ret = svc_scrub_opnd_at(vgpu, s, dst, o, &dpa, &dap, &n);
 		if (!ret)
-			ret = svc_scrub_ce_copy(vgpu, dpa, dap, spa, sap, n);
+			ret = svc_scrub_ce_copy(vgpu, dpa, dap, spa, sap, n,
+						bounce);
 		if (ret)
 			return ret;
 		cond_resched();
@@ -74172,12 +74212,12 @@ static u32 svc_scrub_fill_pat(const struct svc_scrub_mstate *ms, u8 *pat,
 
 /*
  * Memset of @len bytes at a virtual address, or at a physical address in
- * system memory.
+ * system memory, page by page.
  */
 static int svc_scrub_virt_fill(struct nv_vgpu_device *vgpu,
 			       const struct svc_scrub *s,
 			       const struct svc_scrub_opnd *dst,
-			       u8 *pat, u32 pat_len, u64 len)
+			       u8 *pat, u64 len)
 {
 	u64 o;
 	u32 n;
@@ -74187,21 +74227,16 @@ static int svc_scrub_virt_fill(struct nv_vgpu_device *vgpu,
 		u32 ap;
 		int ret;
 
-		n = min_t(u64, len - o, pat_len);
+		n = min_t(u64, len - o, SVC_SCRUB_BOUNCE);
 		ret = svc_scrub_opnd_at(vgpu, s, dst, o, &pa, &ap, &n);
+		if (!ret)
+			ret = svc_scrub_rw(vgpu, pa, ap, pat, n, true);
 		if (ret)
 			return ret;
-		if (!svc_scrub_ce_span_ok(vgpu, pa, ap, n))
-			return -ERANGE;
-		if (svc_write_ap(vgpu, pa, ap, pat, n))
-			return -EIO;
 		cond_resched();
 	}
 	return 0;
 }
-
-/* A physical fill or copy is done in steps of this size. */
-#define SVC_SCRUB_PHYS_STEP	SZ_64M
 
 /*
  * Fault injection (VGSP_DEBUG builds): the next N physical video memory
@@ -74213,71 +74248,65 @@ vgsp_dbg_param_named(sema_scrub_fill_fail, gsp_sema_scrub_fill_fail, uint,
 vgsp_dbg_param_desc(sema_scrub_fill_fail,
 		    "fail the next N physical scrub fills halfway");
 
-static bool svc_scrub_fill_fail_now(void)
+/* Returns the injections left after this one, or -1 for none. */
+static int svc_scrub_fill_fail_now(void)
 {
 	unsigned int left = READ_ONCE(gsp_sema_scrub_fill_fail);
 
 	if (!left)
-		return false;
+		return -1;
 	WRITE_ONCE(gsp_sema_scrub_fill_fail, left - 1);
-	return true;
+	return (int)min_t(unsigned int, left - 1, INT_MAX);
 }
 
 /*
  * Memset of @len bytes at physical video memory @addr: the guest's scrub of
- * freed memory. A zero fill of memory that lives in GDDR6 runs on the GPU;
- * anything else moves the blocks back to the vidmem shadow and fills them
- * there. If a block is back in GDDR6 after the CPU fill, the fill may have
- * missed it, and the launch fails so that it runs again.
+ * freed memory. Every step is filled where its memory lives, with promotion
+ * held off (gsp_phys_verbatim_fb_fill()).
  */
-static int svc_scrub_fb_fill(struct nv_vgpu_device *vgpu, u64 addr,
-			     const u8 *pat, u32 pat_len, u64 len)
+static int svc_scrub_fb_fill(struct nv_vgpu_device *vgpu,
+			     struct svc_scrub *s, u64 addr, u8 *pat, u64 len)
 {
-	bool zero = !memchr_inv(pat, 0, pat_len);
-	u8 *base = vgpu->bars[1].vaddr;
-	bool fail = svc_scrub_fill_fail_now();
-	u64 o, i;
-	u64 n;
-
-	if (!base || !svc_span_ok(addr, len, svc_fb_shadow_size(vgpu)))
-		return -ERANGE;
-	if (fail)
-		len = round_down(len / 2, pat_len);
-	for (o = 0; o < len; o += n) {
-		n = min_t(u64, len - o, SVC_SCRUB_PHYS_STEP);
-		if (zero &&
-		    gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, addr + o, n)) {
-			cond_resched();
-			continue;
-		}
-		gsp_phys_verbatim_fb_require_sysmem(vgpu, addr + o, n, false);
-		if (zero) {
-			memset(base + addr + o, 0, n);
-		} else {
-			for (i = 0; i < n; i += pat_len)
-				memcpy(base + addr + o + i, pat,
-				       min_t(u64, n - i, pat_len));
-		}
-		if (gsp_phys_verbatim_fb_needs_sysmem(vgpu, addr + o, n, false))
-			return -EBUSY;
-		cond_resched();
-	}
-	return fail ? -EIO : 0;
-}
-
-/* Physical to physical copy, in steps. */
-static int svc_scrub_phys_copy(struct nv_vgpu_device *vgpu,
-			       const struct svc_scrub_opnd *dst,
-			       const struct svc_scrub_opnd *src, u64 len)
-{
-	u64 o;
-	u32 n;
+	int inject = svc_scrub_fill_fail_now();
+	u64 o, n;
 	int ret;
 
+	if (!svc_span_ok(addr, len, svc_fb_shadow_size(vgpu)))
+		return -ERANGE;
+	if (inject >= 0) {
+		/* Elements are at most 4 bytes and @addr is aligned to one. */
+		len = round_down(len / 2, 4);
+		pr_info("sema-svc: scrub client=0x%x slot %u injected fill failure after 0x%llx bytes (%d left) fin=0x%x\n",
+			s->h_client, s->exec_next, len, inject,
+			svc_scrub_fin_word(vgpu, s));
+	}
 	for (o = 0; o < len; o += n) {
 		n = min_t(u64, len - o, SVC_SCRUB_PHYS_STEP);
+		ret = gsp_phys_verbatim_fb_fill(vgpu, addr + o, n, pat,
+						SVC_SCRUB_BOUNCE);
+		if (ret)
+			return ret;
+		cond_resched();
+	}
+	return inject >= 0 ? -EIO : 0;
+}
+
+/* Physical to physical copy; both spans are checked before any write. */
+static int svc_scrub_phys_copy(struct nv_vgpu_device *vgpu,
+			       const struct svc_scrub_opnd *dst,
+			       const struct svc_scrub_opnd *src, u32 len,
+			       u8 *bounce)
+{
+	u32 o, n;
+	int ret;
+
+	if (!svc_scrub_ce_span_ok(vgpu, src->addr, src->ap, len) ||
+	    !svc_scrub_ce_span_ok(vgpu, dst->addr, dst->ap, len))
+		return -ERANGE;
+	for (o = 0; o < len; o += n) {
+		n = min_t(u32, len - o, SVC_SCRUB_PHYS_STEP);
 		ret = svc_scrub_ce_copy(vgpu, dst->addr + o, dst->ap,
-					src->addr + o, src->ap, n);
+					src->addr + o, src->ap, n, bounce);
 		if (ret)
 			return ret;
 		cond_resched();
@@ -74287,9 +74316,8 @@ static int svc_scrub_phys_copy(struct nv_vgpu_device *vgpu,
 
 /*
  * The data part of a LAUNCH_DMA: a copy or a fill (remap with a constant),
- * with virtual or physical operands. Every launch that moves data either
- * runs here or fails; none is skipped, so its completion is never reported
- * for work that did not happen.
+ * with virtual or physical operands. A launch either runs to the end here
+ * or returns an error; its slot is then not reported as complete.
  */
 static int svc_scrub_ce_data(struct nv_vgpu_device *vgpu,
 			     struct svc_scrub *s,
@@ -74301,39 +74329,56 @@ static int svc_scrub_ce_data(struct nv_vgpu_device *vgpu,
 	struct svc_scrub_opnd dst = {
 		ms->off_out, svc_scrub_ce_ap(ms->dst_mode),
 		DMA_DST_TYPE_PHYSICAL(v) };
-	u8 pat[256];
+	u8 *bounce;
 	u32 esz;
 	u64 len;
+	int ret;
 
-	if (!(v & 3u) || !ms->line_len)
+	if (!(v & 3u))
 		return 0;		/* no data transfer */
+	if (!ms->len_set)
+		return -EPROTO;		/* LINE_LENGTH_IN never written */
+	if (!ms->line_len)
+		return 0;
 	/*
 	 * Not emulated: several lines, and bit 23 (VPR on GA10x, the scrub
 	 * engine on later copy classes).
 	 */
 	if (v & (BIT(23) | BIT(9)))
 		return -EOPNOTSUPP;
+	bounce = kmalloc(SVC_SCRUB_BOUNCE, GFP_KERNEL);
+	if (!bounce)
+		return -ENOMEM;
 	if (!DMA_REMAP_ENABLE(v)) {
 		if (dst.phys && src.phys)
-			return svc_scrub_phys_copy(vgpu, &dst, &src,
-						   ms->line_len);
-		return svc_scrub_virt_copy(vgpu, s, &dst, &src, ms->line_len);
+			ret = svc_scrub_phys_copy(vgpu, &dst, &src,
+						  ms->line_len, bounce);
+		else
+			ret = svc_scrub_virt_copy(vgpu, s, &dst, &src,
+						  ms->line_len, bounce);
+		goto out;
 	}
-	esz = svc_scrub_fill_pat(ms, pat, sizeof(pat));
-	if (!esz || (dst.addr & (esz - 1u)))
-		return -EOPNOTSUPP;
+	esz = svc_scrub_fill_pat(ms, bounce, SVC_SCRUB_BOUNCE);
+	if (!esz || (dst.addr & (esz - 1u))) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
 	len = (u64)ms->line_len * esz;
-	if (!dst.phys || dst.ap == SVC_APERTURE_SYS)
-		return svc_scrub_virt_fill(vgpu, s, &dst, pat, sizeof(pat),
-					   len);
-	if (dst.ap != SVC_APERTURE_FB)
-		return -EOPNOTSUPP;	/* peer memory */
-	if (s->fill_log < 8) {
-		s->fill_log++;
-		pr_info("sema-svc: scrub client=0x%x physical fill dst=0x%llx len=0x%llx esz=%u\n",
-			s->h_client, dst.addr, len, esz);
+	if (!dst.phys || dst.ap == SVC_APERTURE_SYS) {
+		ret = svc_scrub_virt_fill(vgpu, s, &dst, bounce, len);
+	} else if (dst.ap != SVC_APERTURE_FB) {
+		ret = -EOPNOTSUPP;	/* peer memory */
+	} else {
+		if (s->fill_log < 8) {
+			s->fill_log++;
+			pr_info("sema-svc: scrub client=0x%x physical fill dst=0x%llx len=0x%llx esz=%u\n",
+				s->h_client, dst.addr, len, esz);
+		}
+		ret = svc_scrub_fb_fill(vgpu, s, dst.addr, bounce, len);
 	}
-	return svc_scrub_fb_fill(vgpu, dst.addr, pat, sizeof(pat), len);
+out:
+	kfree(bounce);
+	return ret;
 }
 
 /*
@@ -74413,8 +74458,8 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 	u32 buf[SVC_SCRUB_EXEC_MAX_PUSH / 4];
 	u32 n = len / 4, i = 0;
 	bool wddm = svc_scrub_wddm(vgpu);
-	struct svc_scrub_mstate local = {};
-	struct svc_scrub_mstate *ms = wddm ? &s->ms : &local;
+	/* The method state persists across pushes, as on the hardware. */
+	struct svc_scrub_mstate *ms = &s->ms;
 	bool resume = false, irq = false, skip_copy = false;
 	u32 k0 = 0;
 	int ret;
@@ -74433,8 +74478,8 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 	ret = svc_scrub_read_va(vgpu, s, pb_va, buf, len);
 	if (ret)
 		return ret;
-	if (wddm && s->exec_dw && s->exec_dw <= n) {
-		/* Continue at the method that waited. */
+	if (s->exec_dw && s->exec_dw <= n) {
+		/* Continue at the method that waited or failed. */
 		i = s->exec_dw - 1;
 		k0 = s->exec_k;
 		resume = true;
@@ -74447,22 +74492,32 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 		u32 hdr = buf[i++];
 		u32 op = hdr >> 29, cnt = (hdr >> 16) & 0x1fffu;
 		u32 m = (hdr & 0xfffu) << 2, k = 0;
+		bool immd = op == 4;	/* one value, in the header */
 
-		if (op == 4)		/* IMMD: data in the header */
-			continue;
-		if (op != 1 && op != 3 && op != 5)
+		if (op == 7)		/* END_PB_SEGMENT */
 			break;
+		if (op != 1 && op != 3 && op != 5 && !immd) {
+			ret = -EPROTO;
+			goto out;
+		}
+		if (immd) {
+			cnt = 1;
+		} else if (cnt > n - i) {
+			ret = -EPROTO;	/* truncated packet */
+			goto out;
+		}
 		if (resume) {
 			resume = false;
 			k = min(k0, cnt);
-			i += k;
+			if (!immd)
+				i += k;
 			if (op == 1)
 				m += 4 * k;
 			else if (op == 5 && k)
 				m += 4;
 		}
-		for (; k < cnt && i < n; k++, i++) {
-			u32 v = buf[i];
+		for (; k < cnt; k++) {
+			u32 v = immd ? (hdr >> 16) & 0x1fffu : buf[i++];
 			int sem_op = -1;
 			u64 sem_va = 0;
 			u32 sem_pay = 0;
@@ -74577,6 +74632,7 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 				break;
 			case CE_M_LINE_LENGTH_IN:
 				ms->line_len = v;
+				ms->len_set = true;
 				break;
 			case CE_M_SET_REMAP_CONST_A:
 				ms->const_a = v;
@@ -74595,12 +74651,10 @@ static int svc_scrub_exec_push(struct nv_vgpu_device *vgpu,
 							  &release_failed);
 				skip_copy = false;
 				if (ret) {
-					/* WDDM resumes at this method. */
-					if (wddm) {
-						s->exec_dw = hi + 1;
-						s->exec_k = k;
-						s->exec_skip_copy = release_failed;
-					}
+					/* Resume at this method. */
+					s->exec_dw = hi + 1;
+					s->exec_k = k;
+					s->exec_skip_copy = release_failed;
 					goto out;
 				}
 				break;
@@ -74621,11 +74675,62 @@ out:
 /*
  * Run the copies submitted up to @put. Returns the put position whose progress
  * may be authored: the first slot that has not run. That is @put, or earlier
- * when the pass budget ran out or a slot failed; a failed slot is retried on
- * later passes, slowly once it looks permanent, and never reported as complete.
+ * when the pass budget ran out or a slot failed. A failed slot is never
+ * reported as complete; it is retried or parked as described below.
  */
-#define SVC_SCRUB_EXEC_LOG_FAILS	100u
+/*
+ * A failed slot is retried on every pass for SVC_SCRUB_EXEC_FAST_TRIES
+ * passes, then every SVC_SCRUB_EXEC_RETRY_MS, and after
+ * SVC_SCRUB_EXEC_SLOW_AFTER_MS every SVC_SCRUB_EXEC_SLOW_MS, with a line
+ * every SVC_SCRUB_EXEC_REPORT_MS. An error no retry can cure parks the slot
+ * at once. The slot is never reported as complete.
+ */
+#define SVC_SCRUB_EXEC_FAST_TRIES	100u
 #define SVC_SCRUB_EXEC_RETRY_MS	100u
+#define SVC_SCRUB_EXEC_SLOW_AFTER_MS	10000u
+#define SVC_SCRUB_EXEC_SLOW_MS		1000u
+#define SVC_SCRUB_EXEC_REPORT_MS	60000u
+
+static bool svc_scrub_exec_permanent(int ret)
+{
+	return ret == -EOPNOTSUPP || ret == -EPROTO || ret == -ERANGE ||
+	       ret == -E2BIG;
+}
+
+static void svc_scrub_exec_failed(struct nv_vgpu_device *vgpu,
+				  struct svc_scrub *s, u32 put, int ret)
+{
+	unsigned long now = jiffies;
+	unsigned int wait_ms = 0;
+
+	if (!s->exec_fails++) {
+		s->exec_fail_at = now;
+		s->exec_report_at = now +
+			msecs_to_jiffies(SVC_SCRUB_EXEC_REPORT_MS);
+		pr_info("sema-svc: scrub client=0x%x slot %u failed (%d) put=%u submitted=%llu authored=%llu fin=0x%x\n",
+			s->h_client, s->exec_next, ret, put, s->submitted,
+			s->authored, svc_scrub_fin_word(vgpu, s));
+	}
+	if (svc_scrub_exec_permanent(ret)) {
+		s->exec_parked = true;
+		pr_err("sema-svc: scrub client=0x%x slot %u cannot run (%d); its channel stays at this entry and the slot is not retried\n",
+		       s->h_client, s->exec_next, ret);
+		return;
+	}
+	if (time_after(now, s->exec_report_at)) {
+		s->exec_report_at = now +
+			msecs_to_jiffies(SVC_SCRUB_EXEC_REPORT_MS);
+		pr_err("sema-svc: scrub client=0x%x slot %u still cannot run (%d) after %u tries in %u s; its channel stays at this entry\n",
+		       s->h_client, s->exec_next, ret, s->exec_fails,
+		       jiffies_to_msecs(now - s->exec_fail_at) / 1000u);
+	}
+	if (s->exec_fails >= SVC_SCRUB_EXEC_FAST_TRIES)
+		wait_ms = SVC_SCRUB_EXEC_RETRY_MS;
+	if (time_after(now, s->exec_fail_at +
+		       msecs_to_jiffies(SVC_SCRUB_EXEC_SLOW_AFTER_MS)))
+		wait_ms = SVC_SCRUB_EXEC_SLOW_MS;
+	s->exec_retry_at = now + msecs_to_jiffies(wait_ms);
+}
 
 static u32 svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
 			      struct svc_scrub *s, u32 put)
@@ -74634,8 +74739,8 @@ static u32 svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
 
 	if (vgpu->arch != VGSP_ARCH_GA102 || !s->gpfifo_va || !s->entries)
 		return put;
-	if (s->exec_fails >= SVC_SCRUB_EXEC_LOG_FAILS &&
-	    time_before(jiffies, s->exec_retry_at))
+	if (s->exec_parked ||
+	    (s->exec_fails && time_before(jiffies, s->exec_retry_at)))
 		return s->exec_next;
 	while (s->exec_next != put && budget--) {
 		u32 e[2];
@@ -74651,14 +74756,17 @@ static u32 svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
 		if (ret == -EAGAIN)	/* a semaphore wait: same slot next pass */
 			break;
 		if (ret) {
-			s->exec_retry_at = jiffies +
-				msecs_to_jiffies(SVC_SCRUB_EXEC_RETRY_MS);
-			if (++s->exec_fails == SVC_SCRUB_EXEC_LOG_FAILS)
-				pr_err("sema-svc: scrub client=0x%x slot %u cannot run (%d); its channel stays at this entry\n",
-				       s->h_client, s->exec_next, ret);
+			svc_scrub_exec_failed(vgpu, s, put, ret);
 			break;
 		}
-		s->exec_fails = 0;
+		if (s->exec_fails) {
+			pr_info("sema-svc: scrub client=0x%x slot %u ran after %u failures put=%u submitted=%llu authored=%llu fin=0x%x\n",
+				s->h_client, s->exec_next, s->exec_fails, put,
+				s->submitted, s->authored,
+				svc_scrub_fin_word(vgpu, s));
+			s->exec_fails = 0;
+			s->author_log = true;
+		}
 		s->exec_next = (s->exec_next + 1) % s->entries;
 	}
 	return s->exec_next;
@@ -74977,8 +75085,10 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		return;		/* nothing new; no guest writes */
 	}
 
-	if (s->log_budget < 64) {
-		s->log_budget++;
+	if (s->log_budget < 64 || s->author_log) {
+		if (s->log_budget < 64)
+			s->log_budget++;
+		s->author_log = false;
 		pr_info("sema-svc: scrub author put=%u consumed=%u submitted=%llu fin_pa=0x%llx\n",
 			put, s->consumed, s->submitted, s->fin_pa);
 	}
