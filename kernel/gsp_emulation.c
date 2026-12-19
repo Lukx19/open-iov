@@ -426,7 +426,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 * physical GPU, so a sysmem or peermem invalidate is done on its L2
 	 * first (a no-op without a claimed GPU); then the registers are
 	 * cleared. An invalidate that timed out leaves its register set: the
-	 * guest keeps polling and the next pass tries again.
+	 * guest keeps polling and a later pass tries again (the physical L2
+	 * is not polled for 100 ms after a timeout).
 	 */
 	{
 		static const u32 uflush_regs[] = {
@@ -449,6 +450,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 
 			if (!val)
 				continue;
+			/* The guest may have changed PTEs: note it either way. */
+			gsp_phys_verbatim_note_pte_dirty();
 			if (gsp_emu_l2_invalidate_for(uflush_regs[i]))
 				continue;
 			if (uflush_regs[i] == GSP_EMU_REG_UFLUSH_FB_FLUSH &&
@@ -457,7 +460,6 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 				vgsp_host_sync_disp_inst_mem(ctx->vgpu);
 			}
 			gsp_emu_shadow_write32(ctx, uflush_regs[i], 0);
-			gsp_phys_verbatim_note_pte_dirty();
 			pr_info_ratelimited("vgsp-boot: UFLUSH[0x%x] 0x%x auto-cleared\n",
 					    uflush_regs[i], val);
 		}

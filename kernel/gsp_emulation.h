@@ -92,8 +92,9 @@
  * L2 cache-op completion registers (NV_UFLUSH_*): the driver writes PENDING
  * (bit 0) to issue FB flush / L2 invalidate / L2 clean+dirty flush and then
  * spins in kmemsysDoCacheOp_GM107 until the polled bits read back 0. On real
- * hardware the L2 clears them when the operation completes; the emulated L2
- * completes instantly, so auto-clear any pending bits.
+ * hardware the L2 clears them when the operation completes. Here a sysmem or
+ * peermem invalidate is done on the physical L2 first and its register stays
+ * pending while that times out; every other operation completes at once.
  *
  * On Turing the sysmem/peermem invalidate registers are reached through the
  * virtual-register window (GPU_VREG_*: BAR0 + sriovState.virtualRegPhysOffset

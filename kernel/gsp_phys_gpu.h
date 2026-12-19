@@ -26,6 +26,11 @@ enum gsp_phys_l2_inval {
 	GSP_PHYS_L2_INVAL_PEERMEM,
 };
 
+/*
+ * 0 when done or not needed (no claimed TU104/GA102); -ETIMEDOUT when the L2
+ * did not finish within 10 ms; -EAGAIN within 100 ms of such a timeout, when
+ * the L2 is not polled. May sleep.
+ */
 int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what);
 
 /*
