@@ -1588,6 +1588,7 @@ struct svc_scrub {
 	u32	exec_len;
 	bool	exec_skip_copy;
 	u32	exec_waits;	/* bounded wait log */
+	u32	fill_log;	/* bounded physical fill log */
 };
 /*
  * One scrubber record per guest-channel buffer: every guest's PMA has its
@@ -74149,28 +74150,44 @@ static int svc_scrub_virt_copy(struct nv_vgpu_device *vgpu,
 	return 0;
 }
 
-/* Memset of @count elements of 1, 2 or 4 bytes at a virtual address. */
+/*
+ * Pattern of a remapped (memset) launch: one constant of 1, 2 or 4 bytes,
+ * repeated over @pat. Returns the element size, or 0 for any other remap.
+ */
+static u32 svc_scrub_fill_pat(const struct svc_scrub_mstate *ms, u8 *pat,
+			      u32 pat_len)
+{
+	u32 esz = ((ms->comps >> 16) & 3u) + 1u;
+	u32 dst_x = ms->comps & 7u;
+	u32 v = dst_x == 5u ? ms->const_b : ms->const_a;
+	u32 i;
+
+	if ((dst_x != 4u && dst_x != 5u) || esz == 3u ||
+	    ((ms->comps >> 24) & 3u))
+		return 0;
+	for (i = 0; i < pat_len; i++)
+		pat[i] = v >> (8u * (i % esz));
+	return esz;
+}
+
+/*
+ * Memset of @len bytes at a virtual address, or at a physical address in
+ * system memory.
+ */
 static int svc_scrub_virt_fill(struct nv_vgpu_device *vgpu,
 			       const struct svc_scrub *s,
 			       const struct svc_scrub_opnd *dst,
-			       u32 comps, u32 const_a, u32 const_b, u32 count)
+			       u8 *pat, u32 pat_len, u64 len)
 {
-	u32 esz = ((comps >> 16) & 3u) + 1u, dst_x = comps & 7u;
-	u32 v = dst_x == 5u ? const_b : const_a, n, i;
-	u64 o, len = (u64)count * esz;
-	u8 pat[256];
+	u64 o;
+	u32 n;
 
-	if ((dst_x != 4u && dst_x != 5u) || esz == 3u ||
-	    ((comps >> 24) & 3u) || (dst->addr & (esz - 1u)))
-		return -EOPNOTSUPP;
-	for (i = 0; i < sizeof(pat); i++)
-		pat[i] = v >> (8u * (i % esz));
 	for (o = 0; o < len; o += n) {
 		u64 pa;
 		u32 ap;
 		int ret;
 
-		n = min_t(u64, len - o, sizeof(pat));
+		n = min_t(u64, len - o, pat_len);
 		ret = svc_scrub_opnd_at(vgpu, s, dst, o, &pa, &ap, &n);
 		if (ret)
 			return ret;
@@ -74181,6 +74198,142 @@ static int svc_scrub_virt_fill(struct nv_vgpu_device *vgpu,
 		cond_resched();
 	}
 	return 0;
+}
+
+/* A physical fill or copy is done in steps of this size. */
+#define SVC_SCRUB_PHYS_STEP	SZ_64M
+
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N physical video memory
+ * fills clear only the first half of their range and then fail.
+ */
+static unsigned int gsp_sema_scrub_fill_fail;
+vgsp_dbg_param_named(sema_scrub_fill_fail, gsp_sema_scrub_fill_fail, uint,
+		     0644);
+vgsp_dbg_param_desc(sema_scrub_fill_fail,
+		    "fail the next N physical scrub fills halfway");
+
+static bool svc_scrub_fill_fail_now(void)
+{
+	unsigned int left = READ_ONCE(gsp_sema_scrub_fill_fail);
+
+	if (!left)
+		return false;
+	WRITE_ONCE(gsp_sema_scrub_fill_fail, left - 1);
+	return true;
+}
+
+/*
+ * Memset of @len bytes at physical video memory @addr: the guest's scrub of
+ * freed memory. A zero fill of memory that lives in GDDR6 runs on the GPU;
+ * anything else moves the blocks back to the vidmem shadow and fills them
+ * there. If a block is back in GDDR6 after the CPU fill, the fill may have
+ * missed it, and the launch fails so that it runs again.
+ */
+static int svc_scrub_fb_fill(struct nv_vgpu_device *vgpu, u64 addr,
+			     const u8 *pat, u32 pat_len, u64 len)
+{
+	bool zero = !memchr_inv(pat, 0, pat_len);
+	u8 *base = vgpu->bars[1].vaddr;
+	bool fail = svc_scrub_fill_fail_now();
+	u64 o, i;
+	u64 n;
+
+	if (!base || !svc_span_ok(addr, len, svc_fb_shadow_size(vgpu)))
+		return -ERANGE;
+	if (fail)
+		len = round_down(len / 2, pat_len);
+	for (o = 0; o < len; o += n) {
+		n = min_t(u64, len - o, SVC_SCRUB_PHYS_STEP);
+		if (zero &&
+		    gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, addr + o, n)) {
+			cond_resched();
+			continue;
+		}
+		gsp_phys_verbatim_fb_require_sysmem(vgpu, addr + o, n, false);
+		if (zero) {
+			memset(base + addr + o, 0, n);
+		} else {
+			for (i = 0; i < n; i += pat_len)
+				memcpy(base + addr + o + i, pat,
+				       min_t(u64, n - i, pat_len));
+		}
+		if (gsp_phys_verbatim_fb_needs_sysmem(vgpu, addr + o, n, false))
+			return -EBUSY;
+		cond_resched();
+	}
+	return fail ? -EIO : 0;
+}
+
+/* Physical to physical copy, in steps. */
+static int svc_scrub_phys_copy(struct nv_vgpu_device *vgpu,
+			       const struct svc_scrub_opnd *dst,
+			       const struct svc_scrub_opnd *src, u64 len)
+{
+	u64 o;
+	u32 n;
+	int ret;
+
+	for (o = 0; o < len; o += n) {
+		n = min_t(u64, len - o, SVC_SCRUB_PHYS_STEP);
+		ret = svc_scrub_ce_copy(vgpu, dst->addr + o, dst->ap,
+					src->addr + o, src->ap, n);
+		if (ret)
+			return ret;
+		cond_resched();
+	}
+	return 0;
+}
+
+/*
+ * The data part of a LAUNCH_DMA: a copy or a fill (remap with a constant),
+ * with virtual or physical operands. Every launch that moves data either
+ * runs here or fails; none is skipped, so its completion is never reported
+ * for work that did not happen.
+ */
+static int svc_scrub_ce_data(struct nv_vgpu_device *vgpu,
+			     struct svc_scrub *s,
+			     const struct svc_scrub_mstate *ms, u32 v)
+{
+	struct svc_scrub_opnd src = {
+		ms->off_in, svc_scrub_ce_ap(ms->src_mode),
+		DMA_SRC_TYPE_PHYSICAL(v) };
+	struct svc_scrub_opnd dst = {
+		ms->off_out, svc_scrub_ce_ap(ms->dst_mode),
+		DMA_DST_TYPE_PHYSICAL(v) };
+	u8 pat[256];
+	u32 esz;
+	u64 len;
+
+	if (!(v & 3u) || !ms->line_len)
+		return 0;		/* no data transfer */
+	/*
+	 * Not emulated: several lines, and bit 23 (VPR on GA10x, the scrub
+	 * engine on later copy classes).
+	 */
+	if (v & (BIT(23) | BIT(9)))
+		return -EOPNOTSUPP;
+	if (!DMA_REMAP_ENABLE(v)) {
+		if (dst.phys && src.phys)
+			return svc_scrub_phys_copy(vgpu, &dst, &src,
+						   ms->line_len);
+		return svc_scrub_virt_copy(vgpu, s, &dst, &src, ms->line_len);
+	}
+	esz = svc_scrub_fill_pat(ms, pat, sizeof(pat));
+	if (!esz || (dst.addr & (esz - 1u)))
+		return -EOPNOTSUPP;
+	len = (u64)ms->line_len * esz;
+	if (!dst.phys || dst.ap == SVC_APERTURE_SYS)
+		return svc_scrub_virt_fill(vgpu, s, &dst, pat, sizeof(pat),
+					   len);
+	if (dst.ap != SVC_APERTURE_FB)
+		return -EOPNOTSUPP;	/* peer memory */
+	if (s->fill_log < 8) {
+		s->fill_log++;
+		pr_info("sema-svc: scrub client=0x%x physical fill dst=0x%llx len=0x%llx esz=%u\n",
+			s->h_client, dst.addr, len, esz);
+	}
+	return svc_scrub_fb_fill(vgpu, dst.addr, pat, sizeof(pat), len);
 }
 
 /*
@@ -74202,56 +74355,16 @@ static noinline int svc_scrub_ce_launch(struct nv_vgpu_device *vgpu,
 		return svc_scrub_sem(vgpu, s, 0, SVC_SCRUB_SEM_UNSUPP, 0) ?:
 		       -EOPNOTSUPP;
 	/* Its copy ran already; only the release failed. */
-	if (skip_copy) {
-		/* nothing to copy */
-	} else if ((v & 3u) && ms->line_len &&
-	    (!DMA_DST_TYPE_PHYSICAL(v) ||
-	     (!DMA_REMAP_ENABLE(v) &&
-	      !DMA_SRC_TYPE_PHYSICAL(v)))) {
-		struct svc_scrub_opnd src = {
-			ms->off_in, svc_scrub_ce_ap(ms->src_mode),
-			DMA_SRC_TYPE_PHYSICAL(v) };
-		struct svc_scrub_opnd dst = {
-			ms->off_out, svc_scrub_ce_ap(ms->dst_mode),
-			DMA_DST_TYPE_PHYSICAL(v) };
-		int rc;
+	if (!skip_copy) {
+		int rc = svc_scrub_ce_data(vgpu, s, ms, v);
 
-		/* Scrub engine or several lines. */
-		if (v & (BIT(23) | BIT(9)))
-			rc = -EOPNOTSUPP;
-		else if (DMA_REMAP_ENABLE(v))
-			rc = svc_scrub_virt_fill(vgpu, s,
-						 &dst, ms->comps, ms->const_a,
-				ms->const_b, ms->line_len);
-		else
-			rc = svc_scrub_virt_copy(vgpu, s,
-						 &dst, &src, ms->line_len);
-		if (s->log_budget < 64) {
-			s->log_budget++;
-			pr_info("sema-svc: scrub CE %s launch=0x%x src=0x%llx dst=0x%llx count=%u rc=%d\n",
-				DMA_REMAP_ENABLE(v) ?
-				"virtual memset" :
-				"virtual copy", v,
-				ms->off_in, ms->off_out,
+		if (s->log_budget < 64 || (rc && s->exec_fails == 0)) {
+			if (s->log_budget < 64)
+				s->log_budget++;
+			pr_info("sema-svc: scrub CE launch=0x%x src=0x%llx/%u dst=0x%llx/%u count=%u rc=%d\n",
+				v, ms->off_in, ms->src_mode & 3u,
+				ms->off_out, ms->dst_mode & 3u,
 				ms->line_len, rc);
-		}
-		if (rc)
-			return rc;	/* retry the copy, not earlier work */
-	} else if ((v & 3u) &&
-	    !DMA_REMAP_ENABLE(v) && !(v & BIT(23)) &&
-	    !(v & BIT(9)) &&
-	    DMA_SRC_TYPE_PHYSICAL(v) &&
-	    DMA_DST_TYPE_PHYSICAL(v) && ms->line_len &&
-	    ms->line_len <= SZ_16M) {
-		int rc = svc_scrub_ce_copy(vgpu, ms->off_out,
-			svc_scrub_ce_ap(ms->dst_mode), ms->off_in,
-			svc_scrub_ce_ap(ms->src_mode), ms->line_len);
-
-		if (s->log_budget < 64) {
-			s->log_budget++;
-			pr_info("sema-svc: scrub CE copy src=0x%llx/%u dst=0x%llx/%u len=%u rc=%d\n",
-				ms->off_in, ms->src_mode & 3u, ms->off_out,
-				ms->dst_mode & 3u, ms->line_len, rc);
 		}
 		if (rc)
 			return rc;	/* retry the copy, not earlier work */
