@@ -105,6 +105,9 @@ void gsp_phys_verbatim_quiesce_all(void);
  *   Returns an error when a block stays in GDDR6 (its copy back failed).
  * - fb_access / fb_fill: read, write or fill guest vidmem through the shadow
  *   while promotion of the range is held off; 0 only if every byte was done.
+ *   fb_access returns -EBUSY while a batch may still use the range;
+ *   fb_access_cpu (guest CPU access through a BAR) demotes after the quiesce
+ *   deadline instead, since a batch may be waiting for that very access.
  * - fb_zero_if_gddr6: fast CE fill=0 directly in GDDR6 without demoting.
  * - fb_unpin_bar1_before: clear BAR1 pins stamped before @epoch after bar1_mmu
  *   zaps all BAR1 VMAs (MMU_INVALIDATE).
@@ -121,6 +124,8 @@ int gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
 					      bool pin_bar1, u64 bar1_epoch);
 int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 				void *buf, size_t len, bool write);
+int gsp_phys_verbatim_fb_access_cpu(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    void *buf, size_t len, bool write);
 int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,
 			      size_t len, const u8 *pat, size_t pat_len);
 bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
