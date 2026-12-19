@@ -458,22 +458,28 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 				continue;
 			}
 			/*
-			 * The guest may have changed PTEs: note it when the
-			 * request is first seen and on every real attempt
-			 * (not a backed-off one), before the register clears.
+			 * The guest may have changed PTEs: note it as soon as
+			 * the request is seen (before the invalidate, which
+			 * can take 10 ms), after a timed-out attempt (the
+			 * guest may rewrite the register meanwhile) and right
+			 * before the register clears.
 			 */
-			ret = gsp_emu_l2_invalidate_for(uflush_regs[i]);
-			if (!(ctx->uflush_noted & BIT(i)) || ret != -EAGAIN) {
+			if (!(ctx->uflush_noted & BIT(i))) {
 				gsp_phys_verbatim_note_pte_dirty();
 				ctx->uflush_noted |= BIT(i);
 			}
-			if (ret)
+			ret = gsp_emu_l2_invalidate_for(uflush_regs[i]);
+			if (ret) {
+				if (ret != -EAGAIN)
+					gsp_phys_verbatim_note_pte_dirty();
 				continue;
+			}
 			if (uflush_regs[i] == GSP_EMU_REG_UFLUSH_FB_FLUSH &&
 			    vgsp_is_host_client(ctx->vgpu)) {
 				vgsp_host_sync_bar2_to_fb(ctx->vgpu);
 				vgsp_host_sync_disp_inst_mem(ctx->vgpu);
 			}
+			gsp_phys_verbatim_note_pte_dirty();
 			gsp_emu_shadow_write32(ctx, uflush_regs[i], 0);
 			ctx->uflush_noted &= ~BIT(i);
 			pr_info_ratelimited("vgsp-boot: UFLUSH[0x%x] 0x%x auto-cleared\n",
