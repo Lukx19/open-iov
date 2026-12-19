@@ -15,8 +15,9 @@
 # 9999 without leading zeros; NAME starts with a character other than
 # whitespace or "#" and names one program; it may be followed by
 # " # SKIP reason" or, for a failure, " (reason)", and nothing else ends it.
-# A line is read as a result when it starts with "ok" or with "not" and
-# "ok"; other output (SSH banners, diagnostics) is ignored. The nightly lane also
+# A line is read as a result when its first word is "ok", or it is "not"
+# alone or followed by the word "ok"; other output (SSH banners,
+# diagnostics) is ignored. A failure's reason is its last balanced "(...)". The nightly lane also
 # collects benchmark numbers into gpu-bench.txt.
 set -euo pipefail
 T_ID=guest-gpu
@@ -51,6 +52,7 @@ declare -A names=()
 res_kind=""
 res_name=""
 res_reason=""
+split_name=""
 
 # Returns 0 when $1 is a count from 1 to 9999 without leading zeros, so it
 # cannot overflow and "1" and "01" cannot name the same program twice.
@@ -61,9 +63,9 @@ is_count() {
     return 1
 }
 
-# Returns 0 when line $1 looks like a result: it starts with the word "ok",
-# or with "not" followed by nothing or a word starting with "ok". Other lines
-# (SSH banners, runner diagnostics, indented program output) are not results.
+# Returns 0 when line $1 looks like a result: its first word is "ok", or it
+# is "not" alone or followed by the word "ok". Other lines (SSH banners,
+# runner diagnostics, indented program output) are not results.
 is_status_line() {
     local w1=""
     local w2=""
@@ -76,11 +78,40 @@ is_status_line() {
         ok) return 0 ;;
         not)
             case "$w2" in
-                "" | ok*) return 0 ;;
+                "" | ok) return 0 ;;
             esac
             ;;
     esac
     return 1
+}
+
+# Splits failure text $1 that ends with ")" at the " (" that opens that
+# last parenthesis, so parentheses inside the reason (a path) or inside the
+# name stay where they belong. Sets split_name and res_reason; without a
+# balanced " (" the whole text is the name.
+split_reason() {
+    local text=$1
+    local depth=0
+    local i
+    local c
+
+    split_name=$text
+    for ((i = ${#text} - 1; i > 0; i--)); do
+        c=${text:i:1}
+        if [ "$c" = ")" ]; then
+            depth=$((depth + 1))
+        elif [ "$c" = "(" ]; then
+            depth=$((depth - 1))
+            if [ "$depth" -eq 0 ]; then
+                if [ "${text:i-1:1}" = " " ]; then
+                    split_name=${text:0:i-1}
+                    res_reason=${text:i+1}
+                    res_reason=${res_reason%)}
+                fi
+                return 0
+            fi
+        fi
+    done
 }
 
 # Parses result line $1 ("ok N - NAME", "ok N - NAME # SKIP reason" or
@@ -116,17 +147,18 @@ record_result() {
     name=${rest#" - "}
     # Only the documented suffixes end the name.
     case "$res_kind:$name" in
-        "ok:"*" # SKIP" | "ok:"*" # SKIP "*)
+        "ok:"*" # SKIP "*)
             res_kind=skip
-            res_reason=${name#* # SKIP}
-            res_reason=${res_reason# }
-            name=${name%% # SKIP*}
+            res_reason=${name#* # SKIP }
+            name=${name%% # SKIP *}
+            ;;
+        "ok:"*" # SKIP")
+            res_kind=skip
+            name=${name% # SKIP}
             ;;
         "fail:"*" ("*")")
-            # The runner appends the reason last; a name may hold " (".
-            res_reason=${name##* (}
-            res_reason=${res_reason%)}
-            name=${name% (*}
+            split_reason "$name"
+            name=$split_name
             ;;
     esac
     name=${name%"${name##*[![:space:]]}"}
