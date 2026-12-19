@@ -11,8 +11,10 @@
 # without exactly one valid TAP plan (1..N), with a result missing, repeated,
 # outside the plan or not of the form "ok N - NAME" / "not ok N - NAME", with
 # an unterminated last line, or whose runner fails without a failed program,
-# is a failure of its own. N is 1 to 9999 without leading zeros; NAME starts
-# with a character other than a space or "#" and names one program. The nightly lane also
+# is a failure of its own, as is a missing or unreadable TAP log. N is 1 to
+# 9999 without leading zeros; NAME starts with a character other than
+# whitespace or "#" and names one program; it may be followed by
+# " # SKIP reason" or, for a failure, " (reason)". The nightly lane also
 # collects benchmark numbers into gpu-bench.txt.
 set -euo pipefail
 T_ID=guest-gpu
@@ -76,8 +78,11 @@ record_result() {
         " - "[![:space:]#]*) ;;
         *) return 1 ;;
     esac
+    # The name ends where a " # directive" or a " (reason)" starts.
     name=${rest#" - "}
-    name=${name%%[[:space:]]*}
+    name=${name%% # *}
+    name=${name%% (*}
+    name=${name%"${name##*[![:space:]]}"}
     if [ -n "${seen[$num]:-}" ] || [ -n "${names[$name]:-}" ]; then
         return 1
     fi
@@ -108,7 +113,7 @@ while :; do
             plan=${line#1..}
             continue
             ;;
-        "ok" | "ok"[[:space:]]* | "not ok" | "not ok"[[:space:]]*)
+        "ok" | "ok"[[:space:]]* | "not" | "not"[[:space:]]*)
             if ! record_result "$line"; then
                 malformed=$((malformed + 1))
                 continue

@@ -61,8 +61,10 @@ always torn down (exact-PID kill, mdev removal, `rmmod vgsp`), unless
   that cannot run in that guest is SKIP. One more failed assertion marks a
   run that cannot be trusted: no or more than one valid TAP plan (`1..N`), a
   program result missing, repeated, outside the plan or not of the form
-  `ok N - NAME` / `not ok N - NAME` (N from 1 to 9999 without leading zeros,
-  one result per program name), an unterminated last line, or a runner that
+  `ok N - NAME` / `not ok N - NAME`, optionally followed by `# SKIP reason`
+  or a failure's `(reason)` (N from 1 to 9999 without leading zeros, one
+  result per program name), an unterminated last line, a missing or
+  unreadable TAP log, or a runner that
   fails (SSH error, timeout) without a failed program. Never starts or stops a guest;
   without `GPU_TEST_GUEST` it is SKIP. The nightly lane also writes the
   benchmark numbers to `gpu-bench.txt` in the artifacts.
