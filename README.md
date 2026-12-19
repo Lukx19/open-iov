@@ -14,7 +14,7 @@ no license server and no datacenter-only card: one open-source Linux module
 
 [Quick start](#quick-start) · [Supported hardware](#supported-hardware) · [Choose where to run](#choose-where-to-run) · [Architecture](#how-it-works) · [Portability](#portability-across-gpus-and-firmware) · [Documentation](docs/README.md) · [Wiki](https://open-iov.org/) · [Contribute](#contribute)
 
-![Open-IOV vGSP. The vgsp.ko module loads first, boots the physical GSP and presents virtual GPUs to stock drivers. The GMMU separates their address spaces. One example shows Windows Direct3D and Linux CUDA in KVM guests alongside native Linux OpenGL and CUDA.](assets/readme-topology.png)
+![Open-IOV vGSP. The vgsp.ko module loads first, boots the physical GSP and presents virtual GPUs to stock drivers. The GMMU separates their address spaces. One example shows Windows VM (Direct3D 11/12, Vulkan, OpenGL, CUDA) and Linux VM (CUDA, Vulkan, OpenGL, DXVK) in KVM guests alongside native Linux host (OpenGL, Vulkan, CUDA).](assets/readme-topology.png)
 
 *One example with experimental host acceleration. The illustration includes a
 frame from the native OpenGL demo. [Looking Glass](wiki/Looking-Glass-KVMFR.md)
