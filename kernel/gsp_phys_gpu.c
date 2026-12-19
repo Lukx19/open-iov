@@ -1767,6 +1767,8 @@ void __iomem *gsp_phys_gpu_bar0(void)
 #define GSP_PHYS_L2_INVAL_PENDING		BIT(0)
 #define GSP_PHYS_L2_INVAL_OUTSTANDING		BIT(1)
 #define GSP_PHYS_L2_INVAL_TIMEOUT_US		10000u
+/* After a timeout, further invalidates fail at once for this long. */
+#define GSP_PHYS_L2_INVAL_BACKOFF_MS		100u
 
 /*
  * Serialises the invalidates, and keeps BAR0 mapped while one runs: every
@@ -1775,6 +1777,43 @@ void __iomem *gsp_phys_gpu_bar0(void)
  * thread context, so the poll sleeps.
  */
 static DEFINE_MUTEX(gsp_phys_l2_lock);
+
+/*
+ * Set after an invalidate timed out (under gsp_phys_l2_lock): until
+ * gsp_phys_l2_retry_at the L2 is not polled again, so a stuck L2 costs at
+ * most one timed-out poll per backoff period, whoever asks.
+ */
+static bool gsp_phys_l2_stuck;
+static unsigned long gsp_phys_l2_retry_at;
+
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N polled invalidates report a
+ * timeout after the real poll.
+ */
+static unsigned int gsp_phys_l2_inval_fail;
+vgsp_dbg_param_named(l2_inval_fail, gsp_phys_l2_inval_fail, uint, 0644);
+vgsp_dbg_param_desc(l2_inval_fail,
+		    "report the next N physical L2 invalidates as timed out");
+
+static int gsp_phys_l2_inval_injected(int ret)
+{
+	unsigned int left = READ_ONCE(gsp_phys_l2_inval_fail);
+
+	if (ret || !left)
+		return ret;
+	WRITE_ONCE(gsp_phys_l2_inval_fail, left - 1);
+	pr_info("vgsp-phys: injected L2 invalidate timeout (%u left)\n",
+		left - 1);
+	return -ETIMEDOUT;
+}
+
+static void gsp_phys_set_claimed(void)
+{
+	mutex_lock(&gsp_phys_l2_lock);
+	gsp_phys_l2_stuck = false;
+	WRITE_ONCE(phys.claimed, true);
+	mutex_unlock(&gsp_phys_l2_lock);
+}
 
 static void gsp_phys_set_unclaimed(void)
 {
@@ -1801,12 +1840,21 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what)
 		mutex_unlock(&gsp_phys_l2_lock);
 		return 0;
 	}
+	if (gsp_phys_l2_stuck && time_before(jiffies, gsp_phys_l2_retry_at)) {
+		mutex_unlock(&gsp_phys_l2_lock);
+		return -EAGAIN;
+	}
 	reg = phys.bar0 + GSP_PHYS_VF_FULL_PHYS_OFFSET + off;
 	iowrite32(GSP_PHYS_L2_INVAL_PENDING, reg);
 	ret = readl_poll_timeout(reg, val,
 				 !(val & (GSP_PHYS_L2_INVAL_PENDING |
 					  GSP_PHYS_L2_INVAL_OUTSTANDING)),
 				 10, GSP_PHYS_L2_INVAL_TIMEOUT_US);
+	ret = gsp_phys_l2_inval_injected(ret);
+	gsp_phys_l2_stuck = ret != 0;
+	if (ret)
+		gsp_phys_l2_retry_at = jiffies +
+				       msecs_to_jiffies(GSP_PHYS_L2_INVAL_BACKOFF_MS);
 	mutex_unlock(&gsp_phys_l2_lock);
 
 	if (ret)
@@ -3361,7 +3409,7 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		gsp_phys_dump_falcon();
 	}
 
-	phys.claimed = true;
+	gsp_phys_set_claimed();
 	pr_info("vgsp: claimed %s\n", pci_name(pdev));
 	return 0;
 

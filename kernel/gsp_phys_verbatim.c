@@ -8171,27 +8171,21 @@ static bool verbatim_entry_is_memop_d_inval(struct gsp_verbatim_lane *lane,
  * and the other operations stay dropped as before: a flush must follow the
  * GPU work ahead of it in the stream, which a host-side flush here cannot.
  */
-#define GSP_VERBATIM_L2_INVAL_TRIES	3u
 
 /*
- * The dropped entry cannot wait in the stream (it would park the PBDMA), so a
- * timed-out invalidate is tried again before the batch goes; a lasting
- * failure is an error: the batch may read stale lines.
+ * The dropped entry cannot wait in the stream (it would park the PBDMA), and
+ * this runs under verbatim_lock, so a failed invalidate is not retried here:
+ * gsp_phys_gpu_l2_invalidate() backs off after a timeout. A failure is an
+ * error: the batch may read stale lines.
  */
 static void verbatim_l2_invalidate(enum gsp_phys_l2_inval what)
 {
-	u32 tries;
-	int ret = 0;
+	int ret = gsp_phys_gpu_l2_invalidate(what);
 
-	for (tries = 0; tries < GSP_VERBATIM_L2_INVAL_TRIES; tries++) {
-		ret = gsp_phys_gpu_l2_invalidate(what);
-		if (!ret)
-			return;
-	}
-	pr_err_ratelimited("vgsp-verbatim: L2 %s invalidate failed %u times (%d); batch submitted without it\n",
-			   what == GSP_PHYS_L2_INVAL_PEERMEM ? "peermem" :
-							       "sysmem",
-			   tries, ret);
+	if (ret)
+		pr_err_ratelimited("vgsp-verbatim: L2 %s invalidate failed (%d); the batch goes without it\n",
+				   what == GSP_PHYS_L2_INVAL_PEERMEM ?
+				   "peermem" : "sysmem", ret);
 }
 
 static void verbatim_memop_d_do_invalidates(u32 ops)
@@ -11738,7 +11732,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 					if (lane->grwd_drop_log <
 					    GSP_VERBATIM_DBG1_CAP) {
 						lane->grwd_drop_log++;
-						pr_info("vgsp-verbatim: GRWD-MEMOP-DROP slot=%u hc=0x%x hChan=0x%x idx=%u e0=%08x e1=%08x m0=%08x m1=%08x (subch-6 L2 invalidate done on the host)\n",
+						pr_info("vgsp-verbatim: GRWD-MEMOP-DROP slot=%u hc=0x%x hChan=0x%x idx=%u e0=%08x e1=%08x m0=%08x m1=%08x (subch-6 L2 invalidate dropped; the host does it before submit)\n",
 							lane->slot,
 							lane->h_client,
 							lane->h_channel,
