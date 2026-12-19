@@ -58,7 +58,10 @@ always torn down (exact-PID kill, mdev removal, `rmmod vgsp`), unless
   runs every program with its fast defaults: Vulkan semaphores, latency,
   uploads, mapped memory, cross-device sharing, Vulkan-CUDA interop, EGL/GL
   draw and a GPU memory pattern check. One assertion per program; a program
-  that cannot run in that guest is SKIP. Never starts or stops a guest;
+  that cannot run in that guest is SKIP. One more failed assertion marks a
+  run that cannot be trusted: no or more than one valid TAP plan, a program
+  result missing, repeated, malformed or outside the plan, or a runner that
+  fails (SSH error, timeout) without a failed program. Never starts or stops a guest;
   without `GPU_TEST_GUEST` it is SKIP. The nightly lane also writes the
   benchmark numbers to `gpu-bench.txt` in the artifacts.
 
