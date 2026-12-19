@@ -55,6 +55,19 @@ for group in vk gl; do
         t_not_ok "tools/gpu-tests $group programs built" "$gt_out/$probe missing"
     fi
 done
+# The Windows set cross-compiles warning-free (mingw-w64, optional).
+if have_cmd x86_64-w64-mingw32-gcc && [ -d /usr/include/vulkan ]; then
+    gw_log=$(log_file build-gpu-tests-windows)
+    if WERROR=1 timeout -k 10 300 "$REPO/tools/gpu-tests/windows/build.sh" "$gt_out/windows" \
+        >"$gw_log" 2>&1; then
+        t_ok "tools/gpu-tests Windows set cross-compiles with -Werror"
+    else
+        t_not_ok "tools/gpu-tests Windows set cross-compiles with -Werror" "see $gw_log"
+    fi
+else
+    t_skip "tools/gpu-tests Windows set cross-compiles with -Werror" \
+        "mingw-w64 or Vulkan headers not installed"
+fi
 if have_cmd clang-format; then
     if make -C "$REPO/tools/gpu-tests" check-format >"$(log_file format-gpu-tests)" 2>&1; then
         t_ok "tools/gpu-tests sources follow tools/.clang-format"

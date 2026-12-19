@@ -45,6 +45,7 @@ for f in "$HERE"/run.sh "$HERE"/lib.sh "$HERE"/expectations.env \
          "$REPO"/tools/guest-diag/final-video-scene.sh \
          "$REPO"/tools/guest-diag/final-video-record.sh \
          "$REPO"/tools/gpu-tests/run.sh \
+         "$REPO"/tools/gpu-tests/windows/build.sh \
          "$REPO"/scripts/vgpu_vm.py; do
     [ -f "$f" ] || continue
     case "$f" in *.py) python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$f" 2>/dev/null || bad=$((bad + 1)) ;;
@@ -53,15 +54,17 @@ done
 [ "$bad" -eq 0 ] && t_ok "suite and live-harness scripts parse" || \
     t_not_ok "suite and live-harness scripts parse" "$bad file(s) failed"
 
-# The guest GPU test runner is ShellCheck clean (tools/gpu-tests).
+# The guest GPU test scripts are ShellCheck clean (tools/gpu-tests).
 if have_cmd shellcheck; then
-    if shellcheck "$REPO/tools/gpu-tests/run.sh" >"$(log_file shellcheck-gpu-tests)" 2>&1; then
-        t_ok "tools/gpu-tests/run.sh is ShellCheck clean"
+    if shellcheck "$REPO/tools/gpu-tests/run.sh" "$REPO/tools/gpu-tests/windows/build.sh" \
+        >"$(log_file shellcheck-gpu-tests)" 2>&1; then
+        t_ok "tools/gpu-tests shell scripts are ShellCheck clean"
     else
-        t_not_ok "tools/gpu-tests/run.sh is ShellCheck clean" "see $(log_file shellcheck-gpu-tests)"
+        t_not_ok "tools/gpu-tests shell scripts are ShellCheck clean" \
+            "see $(log_file shellcheck-gpu-tests)"
     fi
 else
-    t_skip "tools/gpu-tests/run.sh is ShellCheck clean" "shellcheck not installed"
+    t_skip "tools/gpu-tests shell scripts are ShellCheck clean" "shellcheck not installed"
 fi
 
 # Python sources of the live harness compile.

@@ -24,6 +24,14 @@
 #include <string.h>
 #include <time.h>
 
+// mingw-w64 (Windows builds) checks printf formats against the C99 printf it
+// provides with __USE_MINGW_ANSI_STDIO, which is "gnu_printf" there.
+#ifdef __MINGW32__
+#define GT_PRINTF_FORMAT(fmt, args) __attribute__((format(gnu_printf, fmt, args)))
+#else
+#define GT_PRINTF_FORMAT(fmt, args) __attribute__((format(printf, fmt, args)))
+#endif
+
 #define GT_EXIT_PASS 0
 #define GT_EXIT_FAIL 1
 #define GT_EXIT_ERROR 2
@@ -79,8 +87,8 @@ static inline void gt_bench(const char *key, double value, const char *unit) {
 }
 
 // Records one assertion and prints its CHECK line. Returns ok.
-__attribute__((format(printf, 3, 4))) static inline int gt_check(const char *name, int ok,
-                                                                 const char *detail_fmt, ...) {
+GT_PRINTF_FORMAT(3, 4)
+static inline int gt_check(const char *name, int ok, const char *detail_fmt, ...) {
     gt_report_state.checks++;
     if (!ok) {
         gt_report_state.failed++;

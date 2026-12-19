@@ -2,11 +2,13 @@
 # Copyright (c) 2026 Open-IOV contributors
 #
 # Guest GPU tests: build in the guest (or on a bare-metal reference host)
-# with only a C compiler and the Vulkan/EGL/GL development headers. CUDA is
-# loaded at run time (dlopen), so no CUDA toolkit is needed.
+# with only a C compiler and the Vulkan/EGL/GL development headers. CUDA,
+# NVENC and NVDEC are loaded at run time (dlopen), so no CUDA toolkit or
+# video SDK is needed; nv_video uses the headers in third_party/.
 #
 #   make            build every program whose headers are installed
 #   make vk|gl|cuda build one group
+#   make windows    cross-compile the Windows set (windows/build.sh, mingw-w64)
 #   make spv        regenerate the SPIR-V headers (needs glslangValidator)
 #   make check-format
 #   make clean
@@ -25,7 +27,7 @@ GLSLANG ?= glslangValidator
 
 VK_PROGS := vk_chain vk_sync vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_cuda vk_churn
 GL_PROGS := gl_tri gl_rate
-CUDA_PROGS := vram_scan
+CUDA_PROGS := vram_scan nv_video
 SPV_HEADERS := vk_step_spv.h vk_flops_spv.h
 
 HAVE_VK := $(shell test -f /usr/include/vulkan/vulkan.h && echo 1)
@@ -41,13 +43,14 @@ endif
 
 VK_LIBS := -lvulkan -ldl -lm
 GL_LIBS := -lEGL -lGL -lm
-CUDA_LIBS := -ldl
+CUDA_LIBS := -ldl -lm
+NV_CODEC_INCLUDE := -isystem third_party/nv-codec-headers/include
 
 HEADERS := gpu_test.h gpu_test_vk.h gpu_test_cuda.h $(SPV_HEADERS)
 SOURCES := $(wildcard *.c)
-FORMAT_FILES := $(SOURCES) gpu_test.h gpu_test_vk.h gpu_test_cuda.h
+FORMAT_FILES := $(SOURCES) gpu_test.h gpu_test_vk.h gpu_test_cuda.h windows/d3d11_test.c
 
-.PHONY: all vk gl cuda spv check-format clean list
+.PHONY: all vk gl cuda windows spv check-format clean list
 
 all: $(ALL_GROUPS)
 
@@ -68,7 +71,10 @@ $(addprefix $(OUT)/,$(GL_PROGS)): $(OUT)/%: %.c $(HEADERS) | $(OUT)
 	$(CC) $(CFLAGS) -o $@ $< $(GL_LIBS)
 
 $(addprefix $(OUT)/,$(CUDA_PROGS)): $(OUT)/%: %.c $(HEADERS) | $(OUT)
-	$(CC) $(CFLAGS) -o $@ $< $(CUDA_LIBS)
+	$(CC) $(CFLAGS) $(NV_CODEC_INCLUDE) -o $@ $< $(CUDA_LIBS)
+
+windows:
+	WERROR=$(WERROR) ./windows/build.sh $(OUT)/windows
 
 # The generated headers are committed so a build needs no shader compiler.
 spv:

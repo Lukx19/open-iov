@@ -9,6 +9,9 @@
 # In a guest over SSH (copies the sources, builds and runs there, removes
 # its temporary directory afterwards):
 #   tools/gpu-tests/run.sh --guest user@host [--port N] [--key FILE] [--bench FILE] ...
+# In a Windows guest over SSH (cross-compiles here with windows/build.sh,
+# copies the programs, runs windows/run.ps1 there; see windows/README.md):
+#   tools/gpu-tests/run.sh --windows --guest user@host [--port N] [--key FILE] ...
 #
 # Every program runs with its fast defaults under a per-test timeout. A
 # program's CHECK lines are echoed as TAP comments; its exit status decides
@@ -19,7 +22,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TESTS="vk_chain vk_sync vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_cuda vk_churn gl_tri gl_rate vram_scan"
+TESTS="vk_chain vk_sync vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_cuda vk_churn gl_tri gl_rate vram_scan nv_video"
 TEST_TIMEOUT="${GPU_TEST_TIMEOUT:-60}"
 
 bench=""
@@ -28,9 +31,10 @@ only=""
 guest=""
 port=22
 key=""
+windows=0
 
 usage() {
-    sed -n '5,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '5,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -41,6 +45,7 @@ while [ $# -gt 0 ]; do
     --guest) guest="${2:?}"; shift 2 ;;
     --port) port="${2:?}"; shift 2 ;;
     --key) key="${2:?}"; shift 2 ;;
+    --windows) windows=1; shift ;;
     -h | --help) usage; exit 0 ;;
     *) echo "run.sh: unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -48,6 +53,10 @@ done
 
 if [ -n "$only" ]; then
     TESTS="$only"
+fi
+if [ "$windows" = 1 ] && [ -z "$guest" ]; then
+    echo "run.sh: --windows needs --guest" >&2
+    exit 2
 fi
 
 # The remote commands are built on this side on purpose: the only value
@@ -85,6 +94,63 @@ run_in_guest() {
     return "$rc"
 }
 
+# Windows guests run PowerShell as the SSH shell (windows/setup-guest.ps1).
+# The programs are built here; the guest only needs the NVIDIA driver.
+# shellcheck disable=SC2029
+run_in_windows_guest() {
+    local ssh_opts=(-o BatchMode=yes -o ConnectTimeout=10 -p "$port")
+    local scp_opts=(-o BatchMode=yes -o ConnectTimeout=10 -P "$port")
+    local out="$HERE/build/windows"
+    local remote remote_scp args rc=0
+
+    if [ -n "$key" ]; then
+        ssh_opts+=(-i "$key")
+        scp_opts+=(-i "$key")
+    fi
+    if [ -z "$logs" ]; then
+        logs="$HERE/logs/windows"
+    fi
+    mkdir -p "$logs"
+    if ! "$HERE/windows/build.sh" "$out" >"$logs/build.log" 2>&1; then
+        echo "Bail out! Windows build failed, see $logs/build.log"
+        exit 2
+    fi
+    remote=$(ssh "${ssh_opts[@]}" "$guest" \
+        '$d = Join-Path $env:TEMP ("gpu-tests-" + [guid]::NewGuid().ToString("N")); New-Item -ItemType Directory -Path $d | Out-Null; Write-Output $d' |
+        tr -d '\r') || {
+        echo "run.sh: cannot reach $guest" >&2
+        exit 2
+    }
+    if ! [[ "$remote" =~ ^[A-Za-z]:\\[^\'\"]+$ ]]; then
+        echo "run.sh: unexpected guest temporary folder: $remote" >&2
+        exit 2
+    fi
+    # scp addresses a Windows path as /C:/dir.
+    remote_scp="/${remote//\\//}"
+    scp -q "${scp_opts[@]}" "$out"/*.exe "$out/run.ps1" "$guest:$remote_scp/"
+    args="-Only '$TESTS'"
+    if [ -z "$only" ]; then
+        args=""
+    fi
+    if [ -n "$bench" ]; then
+        args+=" -Bench '$remote\\bench.txt'"
+    fi
+    ssh "${ssh_opts[@]}" "$guest" \
+        "powershell -NoProfile -ExecutionPolicy Bypass -File '$remote\\run.ps1' $args" |
+        tr -d '\r' || rc=$?
+    if [ -n "$bench" ] &&
+        scp -q "${scp_opts[@]}" "$guest:$remote_scp/bench.txt" "$logs/bench.txt"; then
+        tr -d '\r' <"$logs/bench.txt" >>"$bench"
+    fi
+    scp -q -r "${scp_opts[@]}" "$guest:$remote_scp/logs" "$logs/" || true
+    ssh "${ssh_opts[@]}" "$guest" "Remove-Item -Recurse -Force -LiteralPath '$remote'" || true
+    return "$rc"
+}
+
+if [ "$windows" = 1 ]; then
+    run_in_windows_guest
+    exit $?
+fi
 if [ -n "$guest" ]; then
     run_in_guest
     exit $?
