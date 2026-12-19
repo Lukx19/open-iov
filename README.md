@@ -4,6 +4,11 @@
 physical GPU across Linux and Windows KVM guests with completely unmodified
 stock drivers and no proprietary vGPU license.
 
+> **[Join the Open-IOV Community Discord](https://discord.gg/Rb9K9DYxKK)** —
+> for users and developers: come here if you need install or setup support,
+> want to help test new hardware, are building software that uses our APIs, or
+> are a kernel developer looking to contribute.
+
 Unlike API-remoting or paravirtualized GPUs that translate graphics and
 compute calls in host software, Open-IOV uses the GPU's own **GMMU page
 tables** and hardware channel scheduling to isolate guest memory and execute
