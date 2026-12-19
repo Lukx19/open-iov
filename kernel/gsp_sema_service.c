@@ -35708,6 +35708,7 @@ static void svc_pending_seed_owner_vas(struct nv_vgpu_device *vgpu, u32 h,
 
 static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 {
+	const u32 decode_vas = READ_ONCE(svc_cur_vas);
 	u32 i = 0;
 
 	while (i < svc_pending_n) {
@@ -35718,6 +35719,16 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 			i++;
 			continue;
 		}
+		/*
+		 * A WDDM guest resolves every VA only through svc_cur_vas,
+		 * which names the channel decoded last, possibly another
+		 * guest's. Resolve each entry in the VAS it was decoded in;
+		 * otherwise a release waits until this guest decodes again,
+		 * and a guest whose processes wait for that very fence never
+		 * does.
+		 */
+		if (vgpu && vgpu->is_wddm_guest)
+			WRITE_ONCE(svc_cur_vas, p->vas ? p->vas : decode_vas);
 		if (p->h && gsp_phys_verbatim_chan_exempt(vgpu, 0, p->h)) {
 			i++;
 			continue;
@@ -35852,6 +35863,7 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 		}
 		i++;	/* unresolved: try again next pass */
 	}
+	WRITE_ONCE(svc_cur_vas, decode_vas);
 }
 
 /*
