@@ -14,7 +14,7 @@
 # is a failure of its own, as is a missing or unreadable TAP log. N is 1 to
 # 9999 without leading zeros; NAME starts with a character other than
 # whitespace or "#" and names one program; it may be followed by
-# " # SKIP reason" or, for a failure, " (reason)", and nothing else ends it.
+# " # SKIP [reason]" or, for a failure, " (reason)", and nothing else ends it.
 # A line is read as a result when its first word is "ok", or it is "not"
 # alone or followed by the word "ok"; other output (SSH banners,
 # diagnostics) is ignored. A failure's reason is its last balanced "(...)". The nightly lane also
@@ -87,8 +87,8 @@ is_status_line() {
 
 # Splits failure text $1 that ends with ")" at the " (" that opens that
 # last parenthesis, so parentheses inside the reason (a path) or inside the
-# name stay where they belong. Sets split_name and res_reason; without a
-# balanced " (" the whole text is the name.
+# name stay where they belong. Sets split_name and res_reason. When the
+# parentheses do not balance, the first " (" starts the reason.
 split_reason() {
     local text=$1
     local depth=0
@@ -112,6 +112,9 @@ split_reason() {
             fi
         fi
     done
+    split_name=${text%% (*}
+    res_reason=${text#* (}
+    res_reason=${res_reason%)}
 }
 
 # Parses result line $1 ("ok N - NAME", "ok N - NAME # SKIP reason" or
