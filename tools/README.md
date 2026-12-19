@@ -77,6 +77,19 @@ Creates an mdev device and verifies basic functionality.
 ### `test/benchmark_vgpu.sh`
 Runs performance benchmarks on vGPU.
 
+## Guest Vulkan Probes
+
+### `vk/vk_chain.c`
+Times a multi-stream frame streaming chain on one Vulkan queue: per cycle a
+producer copy, an ingress convert, a fan-out copy into memory exported to a
+second VkDevice, and the receiver's copy there. Optionally one pair recreates
+its receiver every N cycles. Each slow cycle is split into lock waits,
+vkQueueSubmit time, submit to GPU start, GPU run time and GPU end to CPU
+seen, plus fence/command buffer setup and teardown. Run it in a guest and on
+bare metal to separate vGPU driver-call latency from GPU execution. Build:
+`cc -O2 -Wall -pthread -o vk_chain vk_chain.c -lvulkan`; `-k` keeps fences
+and command buffers, `-r 0` disables the receiver recreation.
+
 ## VM Management
 
 ### `vm/create_test_vm.sh`
