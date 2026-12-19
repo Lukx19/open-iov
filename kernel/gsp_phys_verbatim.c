@@ -12761,12 +12761,20 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 			}
 		}
 		if (vas_dirty) {
+			int irc = 0;
+
 			dma_wmb();
 			if (vas->hw_vas.active && vas->hw_vas.h_vas)
-				gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+				irc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
 			vas->last_sync_ns = 0;
-			data_unpinned += unpins.n;
-			verbatim_unpin_flush(vgpu, &unpins);
+			/* Never unpin pages the GPU may still cache. */
+			if (irc) {
+				pr_err("vgsp-verbatim: dma_unmap TLB invalidate failed (%d), %u pages stay pinned\n",
+				       irc, unpins.n);
+			} else {
+				data_unpinned += unpins.n;
+				verbatim_unpin_flush(vgpu, &unpins);
+			}
 		}
 		verbatim_unpin_free(&unpins);
 		mutex_unlock(&vas->mirror_lock);
