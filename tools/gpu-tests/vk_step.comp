@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Open-IOV contributors
+//
+// vk_step.comp - one ordered step for vk_sync: t[i] = s[i] * 1664525 + k + i.
+// The result depends on the order in which the jobs ran, so a missing
+// semaphore or memory dependency shows up as wrong words.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430) buffer B {
+    uint v[];
+};
+
+layout(push_constant) uniform P {
+    B s;
+    B t;
+    uint k;
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+
+    t.v[i] = s.v[i] * 1664525u + k + i;
+}

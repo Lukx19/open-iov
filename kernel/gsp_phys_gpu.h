@@ -20,6 +20,14 @@ void gsp_phys_gpu_release(void);
 void __iomem *gsp_phys_gpu_bar0(void);
 u32 gsp_phys_gpu_fw_crc32(void);
 
+/* L2 cache maintenance a guest asks for (see gsp_phys_gpu_l2_invalidate). */
+enum gsp_phys_l2_inval {
+	GSP_PHYS_L2_INVAL_SYSMEM,
+	GSP_PHYS_L2_INVAL_PEERMEM,
+};
+
+int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what);
+
 /*
  * Read by the backend session to enforce the mdev-owned start gate; the
  * gsp_phys_gpu module parameter itself is owned by main.c.

@@ -931,14 +931,28 @@ struct gsp_phys_hw_vas {
 #define GSP_PHYS_HW_CHILD_GR3D		BIT(3)	/* 0xc597 */
 #define GSP_PHYS_HW_CHILD_COMPUTE	BIT(4)	/* 0xc5c0 */
 
+#define GSP_PHYS_HW_CHILD_NVENC		BIT(5)
+#define GSP_PHYS_HW_CHILD_NVDEC		BIT(6)
+#define GSP_PHYS_ENGINE_NVDEC0		0x13u /* NV2080_ENGINE_TYPE_BSP */
+#define GSP_PHYS_ENGINE_NVENC0		0x1bu /* NV2080_ENGINE_TYPE_MSENC */
+#define GSP_PHYS_CLASS_NVDEC_AMP	0xc7b0u /* NVC7B0_VIDEO_DECODER */
+#define GSP_PHYS_CLASS_NVENC_AMP	0xc7b7u /* NVC7B7_VIDEO_ENCODER */
+
+/* The engine object of a video channel, or 0 for any other engine. */
+static inline u32 gsp_phys_hw_video_child(u32 engine)
+{
+	return engine == GSP_PHYS_ENGINE_NVENC0 ? GSP_PHYS_HW_CHILD_NVENC :
+	       engine == GSP_PHYS_ENGINE_NVDEC0 ? GSP_PHYS_HW_CHILD_NVDEC : 0;
+}
+
 struct gsp_phys_hw_lane_cfg {
 	u32 lane_slot;		/* 0..127 global host RM handle slot */
-	u32 va_slot;		/* per-VAS VA slice: 0..127 GR0, 0..31 CE */
+	u32 va_slot;		/* per-VAS VA slice: 0..127 GR0, 0..191 CE */
 	u32 h_vas;		/* parent host FERMI_VASPACE_A handle */
 	u32 shared_h_tsg;	/* optional existing host TSG to join */
 	u32 shared_h_ctxshare;	/* optional existing host ContextShare to join */
 	u32 child_mask;		/* GSP_PHYS_HW_CHILD_* bitmask */
-	u32 ce_engine_type;	/* 0xc5b5 engineType (9=COPY0/GRCE0, fallback 10) */
+	u32 ce_engine_type;	/* COPYn, NVENC0 or NVDEC0 on shared async slots */
 	u32 gp_fifo_entries;	/* 4096 (8-page ring = 32 KiB; 512 fallback) */
 	bool user_auth;		/* true -> USER privilege + DENY_PHYS_CE */
 };
@@ -962,7 +976,7 @@ struct gsp_phys_hw_lane {
 	u32 lane_slot;
 	bool is_ce;
 	bool shared_tsg;	/* joined another lane's h_tsg/h_ctxshare */
-	u32 engine_type;	/* GR0(1) or COPY0..COPY4(9..13) */
+	u32 engine_type;	/* GR0, COPYn, NVENC0 or NVDEC0 */
 	u32 h_vas, h_tsg, h_ctxshare, h_channel;
 	u32 h_obj_2d, h_obj_ce, h_obj_i2m, h_obj_3d, h_obj_compute;
 	u32 h_fb_main, h_fb_pm, h_fb_patch, h_fb_fault[2], h_fb_notif, h_fb_inst;
@@ -975,13 +989,16 @@ struct gsp_phys_hw_lane {
 	struct gsp_phys_hw_pt gb10b_pm;		/* 0xb000 (11 pages) SYSMEM PM */
 	struct gsp_phys_hw_pt gb10b_patch;	/* 0x4000 (4 pages) SYSMEM PATCH */
 	u32 ring_pages;		/* contiguous coherent pages backing c[RING] */
+	struct gsp_phys_hw_pt flcn_ctx;	/* video falcon context, sysmem */
+	u32 flcn_ctx_pages;
 	u32 ctxpt_pages, ctx_first_win;
 	u64 main_pa, pm_pa, patch_pa, notif_pa, inst_fb;
 	u32 main_size, pm_size, patch_size;
-	u64 va_base, va_ring, va_pb_tail, va_sem;
+	u64 va_base, va_ring, va_pb_tail, va_sem, va_flcn_ctx;
 	u32 gp_fifo_entries;	/* 4096 (or 512 fallback) */
 	u32 token;		/* host PF doorbell token */
 	bool ready;
+	bool stuck;		/* the RM did not free the channel */
 };
 
 bool gsp_phys_hw_verbatim_ready(void);
@@ -997,10 +1014,13 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out);
 void gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas);
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			   struct gsp_phys_hw_lane *out);
-void gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw);
+int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw);
+void gsp_phys_hw_vas_abandon(struct gsp_phys_hw_vas *vas);
+u32 gsp_phys_hw_ce_va_slots(void);
+u64 gsp_phys_hw_va_ext_end(void);
 int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			      struct gsp_phys_hw_lane *out);
-void gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw);
+int gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw);
 int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 				u32 n_ops, bool tlb_inval);
 int gsp_phys_hw_tlb_invalidate(u32 h_vas);
@@ -1029,7 +1049,7 @@ void gsp_phys_hw_fe_sem_read(u32 *addr_hi, u32 *addr_lo, u32 *payload,
  * compute workloads.
  */
 #define GSP_PHYS_GDDR6_MIG_VAS_SLOT	63u
-#define GSP_PHYS_GDDR6_MIG_CE_SLOT	63u
+#define GSP_PHYS_GDDR6_MIG_CE_SLOT	191u
 
 bool gsp_phys_gddr6_enabled(void);
 u64 gsp_phys_gddr6_min_off(void);

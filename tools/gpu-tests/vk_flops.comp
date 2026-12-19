@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Open-IOV contributors
+//
+// vk_flops.comp - n rounds of two vec4 FMA chains per invocation; writes
+// o.f[id] only when n > 0. vk_lat dispatches it with n = 0 (an empty job).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430) buffer O {
+    float f[];
+};
+
+layout(push_constant) uniform P {
+    O o;
+    uint n;
+    float x;
+};
+
+void main() {
+    vec4 a = vec4(x);
+    vec4 b = vec4(x);
+
+    for (uint i = 0; i < n; i++) {
+        a = fma(a, vec4(.5), vec4(.5));
+        b = fma(b, vec4(.5), vec4(.5));
+    }
+    if (n > 0) {
+        o.f[gl_GlobalInvocationID.x] = dot(a, vec4(1)) + dot(b, vec4(1));
+    }
+}

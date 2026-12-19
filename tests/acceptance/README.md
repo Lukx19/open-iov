@@ -8,10 +8,12 @@ live lane never disturbs a running campaign.
 tests/acceptance/run.sh --lane fast      # ~3 min, no root: static + full build
 tests/acceptance/run.sh --lane live      # GSP boot + guest CUDA/GL acceptance
 tests/acceptance/run.sh --lane nightly   # live + performance + soak
+GPU_TEST_GUEST=ubuntu@127.0.0.1 GPU_TEST_PORT=2222 \
+  tests/acceptance/run.sh --lane gpu     # guest GPU tests in a running guest
 tests/acceptance/run.sh --lane fast --json out.json
 ```
 
-`make test-fast`, `make test-live`, `make test-nightly` are the same commands.
+`make test-fast`, `make test-live`, `make test-gpu`, `make test-nightly` are the same commands.
 CI adapter: `tools/ci/nightly.sh` (JSON result, artifact retention; optional
 systemd timer in `tools/ci/`).  An optional pre-push fast lane lives in
 `.githooks/pre-push` (`git config core.hooksPath .githooks`).
@@ -22,6 +24,7 @@ systemd timer in `tools/ci/`).  An optional pre-push fast lane lives in
 |---|---|---|---|
 | fast | 2-5 min | no | repo + firmware identity, every build, script/python syntax, expectation sanity |
 | live | 15-30 min | yes | one real GSP boot (stage-4 ladder), mdev+QEMU, guest agent, kernel unit tests, real 570.x adapter, CUDA functional, real NVIDIA GL context + frame readback, X/glxgears |
+| gpu | ~2 min | no | the guest GPU tests (`tools/gpu-tests`) in a guest that is already running |
 | nightly | 60-120 min | yes | live plus performance ceilings and a repeated-work soak with OOM/dmesg assertions |
 
 The live lane takes `/tmp/opencode/vgpu-live.lock` for its whole run.  If a
@@ -50,6 +53,14 @@ always torn down (exact-PID kill, mdev removal, `rmmod vgsp`), unless
   kernel wall time, GL selftest wall time.  Metrics land in `perf.json`.
 * `t/06-soak.sh` - three repeated CUDA+GL passes: guest MemFree, guest/host
   dmesg (no OOM/BUG/panic), stack survival, timing stability.
+* `t/09-guest-gpu.sh` - copies `tools/gpu-tests` into the guest named by
+  `GPU_TEST_GUEST` (`GPU_TEST_PORT`, `GPU_TEST_KEY`), builds it there and
+  runs every program with its fast defaults: Vulkan semaphores, latency,
+  uploads, mapped memory, cross-device sharing, Vulkan-CUDA interop, EGL/GL
+  draw and a GPU memory pattern check. One assertion per program; a program
+  that cannot run in that guest is SKIP. Never starts or stops a guest;
+  without `GPU_TEST_GUEST` it is SKIP. The nightly lane also writes the
+  benchmark numbers to `gpu-bench.txt` in the artifacts.
 
 Guest-side assertions come from `tools/guest-diag/guest-accept.sh` (TAP).  The
 final video runs the same script in the terminal ("acceptance suite" scene),
