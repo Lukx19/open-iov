@@ -6232,6 +6232,8 @@ static void gsp_phys_store_side_log(void __iomem *bar0, const char *tag,
 	static u32 ss_n;
 	u32 si, sph[6], sphu[6], rr_a, rr_b, ds, ds2, mminfo, mmex;
 	u32 mm2, mm3, mm4, fex[4], fed[4];
+	/* The 3D class of this architecture (0xc597 on Turing). */
+	u32 cls3d = gsp_phys_rmcall_class_gr_3d();
 
 	if (!bar0 || ss_n >= 40u)
 		return;
@@ -6264,20 +6266,20 @@ static void gsp_phys_store_side_log(void __iomem *bar0, const char *tag,
 		fed[0], fed[1], fed[2], fed[3],
 		fex[0], fex[1], fex[2], fex[3]);
 	/*
-	 * MME shadow-RAM readback for the draw-relevant C597 methods (tracked
+	 * MME shadow-RAM readback for the draw-relevant 3D-class methods (tracked
 	 * methods show the last value the MME saw; zeros = never tracked).
 	 * Also probe the MME setup pair and the draw trigger/vertex-start.
 	 */
-	pr_info("vgsp-store: %s h=0x%x shadow[c597] 0x114=%08x 0x11c=%08x 0x124=%08x 0x260=%08x 0x840=%08x 0xd74=%08x 0xd78=%08x 0x1618=%08x\n",
-		tag, h_object,
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x114u),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x11cu),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x124u),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x260u),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x840u),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0xd74u),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0xd78u),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1618u));
+	pr_info("vgsp-store: %s h=0x%x shadow[%04x] 0x114=%08x 0x11c=%08x 0x124=%08x 0x260=%08x 0x840=%08x 0xd74=%08x 0xd78=%08x 0x1618=%08x\n",
+		tag, h_object, cls3d,
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x114u),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x11cu),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x124u),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x260u),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x840u),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0xd74u),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0xd78u),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x1618u));
 	/*
 	 * r1453 capture (LOG-ONLY, zero behaviour change): the engine's own
 	 * macro-state shadow values for the slow-path STATE 0xD24/0xD25
@@ -6295,12 +6297,12 @@ static void gsp_phys_store_side_log(void __iomem *bar0, const char *tag,
 
 		if (d24_d25_cap_n < 8u) {
 			d24_d25_cap_n++;
-			pr_info("vgsp-store: %s h=0x%x shadow[c597] d24d25 0x3490=%08x 0x3494=%08x 0xd24=%08x 0xd25=%08x\n",
-				tag, h_object,
-				gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3490u),
-				gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3494u),
-				gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0xd24u),
-				gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0xd25u));
+			pr_info("vgsp-store: %s h=0x%x shadow[%04x] d24d25 0x3490=%08x 0x3494=%08x 0xd24=%08x 0xd25=%08x\n",
+				tag, h_object, cls3d,
+				gsp_phys_mme_shadow_read(bar0, cls3d, 0x3490u),
+				gsp_phys_mme_shadow_read(bar0, cls3d, 0x3494u),
+				gsp_phys_mme_shadow_read(bar0, cls3d, 0xd24u),
+				gsp_phys_mme_shadow_read(bar0, cls3d, 0xd25u));
 		}
 	}
 	/*
@@ -6309,17 +6311,17 @@ static void gsp_phys_store_side_log(void __iomem *bar0, const char *tag,
 	 * (does a read clear?), and the dword-address interpretation of the
 	 * draw/RT methods (0xd74>>2, 0x840>>2) to pin the index units.
 	 */
-	pr_info("vgsp-store: %s h=0x%x shadow2[c597] 0x3800=%08x 0x3810=%08x 0x3910=%08x 0x3938=%08x 0x3940=%08x 0x840r=%08x 0xd74dw=%08x 0x840dw=%08x 0x1618r=%08x\n",
-		tag, h_object,
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3800u),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3810u),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3910u),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3938u),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x3940u),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x840u),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0xd74u >> 2),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x840u >> 2),
-		gsp_phys_mme_shadow_read(bar0, gsp_phys_rmcall_class_gr_3d(), 0x1618u >> 2));
+	pr_info("vgsp-store: %s h=0x%x shadow2[%04x] 0x3800=%08x 0x3810=%08x 0x3910=%08x 0x3938=%08x 0x3940=%08x 0x840r=%08x 0xd74dw=%08x 0x840dw=%08x 0x1618r=%08x\n",
+		tag, h_object, cls3d,
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x3800u),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x3810u),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x3910u),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x3938u),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x3940u),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x840u),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0xd74u >> 2),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x840u >> 2),
+		gsp_phys_mme_shadow_read(bar0, cls3d, 0x1618u >> 2));
 }
 
 /*
