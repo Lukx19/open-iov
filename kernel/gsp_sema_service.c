@@ -1762,7 +1762,7 @@ void gsp_sema_service_scrub_release(struct nv_vgpu_device *vgpu, u32 h_client,
 {
 	int i;
 
-	if (!vgpu || vgpu->arch != VGSP_ARCH_GA102 || !h_client)
+	if (!vgsp_has_cap(vgpu, VGSP_CAP_SCRUB_EXEC) || !h_client)
 		return;
 	mutex_lock(&svc_scrub_lock);
 	for (i = 0; i < SVC_MAX_GUESTS * SVC_SCRUB_RECS; i++) {
@@ -3717,8 +3717,8 @@ static void svc_scrub_bind_vas(struct svc_scrub *s, u32 h_vaspace, u64 ring_va)
  */
 void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 {
-	bool ga10x = desc && desc->vgpu &&
-		     desc->vgpu->arch == VGSP_ARCH_GA102;
+	bool scrub_exec = desc &&
+			  vgsp_has_cap(desc->vgpu, VGSP_CAP_SCRUB_EXEC);
 	struct svc_channel *ch = NULL;
 	unsigned long flags;
 	u64 prev_notify2d_va = 0;
@@ -4126,7 +4126,7 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		ch->userd_reg = (desc->userd_as == SVC_APERTURE_FB &&
 				 desc->userd_pa != 0) ||
 				desc->userd_pa >= 0x10000000ULL;
-		ch->rm_ceutils = ga10x && svc_ce_rm_ceutils(desc, ch);
+		ch->rm_ceutils = scrub_exec && svc_ce_rm_ceutils(desc, ch);
 		/*
 		 * Exact channels: user channels run on hardware only. Until the lane is
 		 * built, the ring guesses here can match UVM's ring and take
@@ -4226,24 +4226,27 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		 * zero - the vkAllocateMemory -2 gate).
 		 */
 		if ((!(desc->vgpu && desc->vgpu->is_wddm_guest) ||
-		     (ga10x && ch->rm_ceutils)) &&
+		     (scrub_exec && ch->rm_ceutils)) &&
 		    desc->gpfifo_entries == 4096 && desc->gpfifo_va &&
 		    desc->userd_pa &&
-		    (!ga10x || ch->rm_ceutils)) {
+		    (!scrub_exec || ch->rm_ceutils)) {
 			struct svc_scrub *s;
 
 			mutex_lock(&svc_scrub_lock);
-			s = ga10x ? svc_scrub_claim(desc->vgpu, desc->h_client,
-						    desc->h_object) :
-				    svc_scrub_get(desc->vgpu, desc->h_client,
+			if (scrub_exec)
+				s = svc_scrub_claim(desc->vgpu, desc->h_client,
+						    desc->h_object);
+			else
+				s = svc_scrub_get(desc->vgpu, desc->h_client,
 						  true);
 			if (!s) {
 				/*
-				 * Table full. A GA10x channel stays idle then:
-				 * the generic pump would replay its copies.
+				 * Table full. An executor channel stays idle
+				 * then: the generic pump would replay its
+				 * copies.
 				 */
 				mutex_unlock(&svc_scrub_lock);
-				if (ga10x)
+				if (scrub_exec)
 					pr_err("sema-svc: no scrub record for client=0x%x h=0x%x\n",
 					       desc->h_client, desc->h_object);
 				goto scrub_done;
@@ -4283,7 +4286,7 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 				s->exec_waits = 0;
 				memset(&s->ms, 0, sizeof(s->ms));
 			}
-			if (ga10x) {
+			if (scrub_exec) {
 				s->h_client = desc->h_client;
 				svc_scrub_bind_vas(s, desc->h_vaspace,
 						   desc->gpfifo_va);
@@ -74740,7 +74743,8 @@ static u32 svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
 {
 	u32 budget = 64;
 
-	if (vgpu->arch != VGSP_ARCH_GA102 || !s->gpfifo_va || !s->entries)
+	if (!vgsp_has_cap(vgpu, VGSP_CAP_SCRUB_EXEC) || !s->gpfifo_va ||
+	    !s->entries)
 		return put;
 	if (s->exec_parked ||
 	    (s->exec_fails && time_before(jiffies, s->exec_retry_at)))
@@ -75171,9 +75175,9 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 				svc_read_ap(vgpu, s->fin_pa, SVC_APERTURE_SYS,
 					   &cur, sizeof(cur));
 				fin = svc_scrub_fin_next(s, cur);
-				/* GA10x counts the slots it ran: no guess. */
+				/* The executor counts the slots it ran. */
 				if (!s->submitted &&
-				    vgpu->arch != VGSP_ARCH_GA102)
+				    !vgsp_has_cap(vgpu, VGSP_CAP_SCRUB_EXEC))
 					fin = svc_scrub_fin_next_ring(vgpu, s,
 								      fin);
 			} else {

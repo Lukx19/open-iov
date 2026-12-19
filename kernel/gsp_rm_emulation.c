@@ -4562,8 +4562,7 @@ static void gsp_rm_dev_vas_note(struct gsp_emu_context *ctx, u32 h_client,
 	struct gsp_rm_dev_vas *d;
 	u32 index = 0, i;
 
-	if (!ctx->vgpu || ctx->vgpu->arch != VGSP_ARCH_GA102 ||
-	    ctx->vgpu->is_wddm_guest || !h_client || params_size < 4)
+	if (!vgsp_exact_channels(ctx->vgpu) || !h_client || params_size < 4)
 		return;
 	memcpy(&index, params, 4);
 	if (index != GSPRM_VASPACE_INDEX_GPU_DEVICE)
