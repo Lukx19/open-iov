@@ -929,7 +929,7 @@ static int read_gpu_times(struct pair *p, struct sample *s) {
     return 0;
 }
 
-// One sender/receiver cycle; QAR's sender half then its receive half.
+// One sender/receiver cycle: the sender half, then the receiver half.
 static int run_cycle(struct pair *p, struct sample *s) {
     struct gpu *g = p->g;
     struct stage_submit ss[STAGES];
