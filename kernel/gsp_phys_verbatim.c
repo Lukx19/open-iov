@@ -8240,22 +8240,25 @@ static bool verbatim_entry_is_memop_d_inval(struct gsp_verbatim_lane *lane,
  * backoff: a batch needs it) and not retried. A failure is an error: the
  * batch is not held for it and may read stale lines.
  */
-static void verbatim_l2_invalidate(enum gsp_phys_l2_inval what)
+static void verbatim_l2_invalidate(const struct gsp_verbatim_lane *lane,
+				   enum gsp_phys_l2_inval what)
 {
 	int ret = gsp_phys_gpu_l2_invalidate(what, false);
 
 	if (ret)
-		pr_err_ratelimited("vgsp-verbatim: L2 %s invalidate failed (%d); the batch is not held for it\n",
+		pr_err_ratelimited("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x L2 %s invalidate failed (%d); the batch is not held for it\n",
+				   lane->slot, lane->h_client, lane->h_channel,
 				   what == GSP_PHYS_L2_INVAL_PEERMEM ?
 				   "peermem" : "sysmem", ret);
 }
 
-static void verbatim_memop_d_do_invalidates(u32 ops)
+static void verbatim_memop_d_do_invalidates(const struct gsp_verbatim_lane *lane,
+					    u32 ops)
 {
 	if (ops & BIT(0x0eu))	/* NVC46F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE */
-		verbatim_l2_invalidate(GSP_PHYS_L2_INVAL_SYSMEM);
+		verbatim_l2_invalidate(lane, GSP_PHYS_L2_INVAL_SYSMEM);
 	if (ops & BIT(0x0du))	/* NVC46F_MEM_OP_D_OPERATION_L2_PEERMEM_INVALIDATE */
-		verbatim_l2_invalidate(GSP_PHYS_L2_INVAL_PEERMEM);
+		verbatim_l2_invalidate(lane, GSP_PHYS_L2_INVAL_PEERMEM);
 }
 
 /*
@@ -11391,6 +11394,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		u32 ring_cap = min_t(u32, GSP_VERBATIM_BATCH_MAX,
 				     lane->hw.gp_fifo_entries - 2u);
 		u32 rem, n = 0, n_orig, chunk_end, i, seq = 0;
+		u32 memop_inval_ops = 0;	/* invalidates of dropped entries */
 		u32 tail_seq_now = 0, scan_left = 0;
 		int scan_err = 0;
 		bool append_tail = false, tail_decided = false, scan_ok = false;
@@ -11818,7 +11822,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			}
 			if (dst) {
 				n = dst;
-				verbatim_memop_d_do_invalidates(dropped_ops);
+				/* Done right before the submit, not on deferral. */
+				memop_inval_ops = dropped_ops;
 			} else {
 				pr_warn_ratelimited("vgsp-verbatim: GRWD-MEMOP-DROP slot=%u all %u entries matched; keeping batch\n",
 						    lane->slot, n_orig);
@@ -12157,6 +12162,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			if (patched)
 				submit_ents = patched;
 
+			verbatim_memop_d_do_invalidates(lane, memop_inval_ops);
 			perf_first_ns = ktime_get_ns();
 			if (submit_n == 0 && !append_tail)
 				ret = 0;

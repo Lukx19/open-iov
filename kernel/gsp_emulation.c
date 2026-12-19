@@ -429,7 +429,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 * first (a no-op without a claimed GPU); then the registers are
 	 * cleared. An invalidate that timed out leaves its register set: the
 	 * guest keeps polling and a later pass tries again (after a timeout
-	 * the domain is polled again after 100 ms at the earliest).
+	 * here the domain is polled again after 100 ms at the earliest; ring
+	 * batches always poll and a success of theirs ends the wait).
 	 */
 	{
 		static const u32 uflush_regs[] = {
@@ -445,6 +446,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			GSP_EMU_REG_VF_L2_PEERMEM_INV_WIN,
 		};
 		unsigned int i;
+		int ret;
 
 		BUILD_BUG_ON(ARRAY_SIZE(uflush_regs) > 32);
 		for (i = 0; i < ARRAY_SIZE(uflush_regs); i++) {
@@ -457,13 +459,15 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			}
 			/*
 			 * The guest may have changed PTEs: note it when the
-			 * request is first seen, even if it does not complete.
+			 * request is first seen and on every real attempt
+			 * (not a backed-off one), before the register clears.
 			 */
-			if (!(ctx->uflush_noted & BIT(i))) {
+			ret = gsp_emu_l2_invalidate_for(uflush_regs[i]);
+			if (!(ctx->uflush_noted & BIT(i)) || ret != -EAGAIN) {
 				gsp_phys_verbatim_note_pte_dirty();
 				ctx->uflush_noted |= BIT(i);
 			}
-			if (gsp_emu_l2_invalidate_for(uflush_regs[i]))
+			if (ret)
 				continue;
 			if (uflush_regs[i] == GSP_EMU_REG_UFLUSH_FB_FLUSH &&
 			    vgsp_is_host_client(ctx->vgpu)) {
@@ -472,7 +476,6 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			}
 			gsp_emu_shadow_write32(ctx, uflush_regs[i], 0);
 			ctx->uflush_noted &= ~BIT(i);
-			gsp_phys_verbatim_note_pte_dirty();
 			pr_info_ratelimited("vgsp-boot: UFLUSH[0x%x] 0x%x auto-cleared\n",
 					    uflush_regs[i], val);
 		}
