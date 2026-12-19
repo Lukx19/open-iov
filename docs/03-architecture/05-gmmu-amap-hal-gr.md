@@ -43,7 +43,11 @@ on silicon; not vendor-guaranteed stable across future architectures):
   where it lives (GDDR6 through the migration copy engine), since a copy back
   under a running batch could lose the batch's later writes. Other failures
   return the error; a failed BAR2 read returns all ones (`BAR2 read ...
-  failed`).
+  failed`). While a guest page table cannot be read (a failed copy back, a
+  migration TLB invalidate or a guest RAM pin), the VAS sync leaves its
+  windows alone and a WDDM guest's semaphore releases are held with their
+  resolved address (at most 128). They are applied in order, never moving a
+  fence backwards, once every table was read again.
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
   pages above `gsp_phys_gddr6_min_off` (`32 MiB`) are promoted into real
   physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with L2-cacheable

@@ -3921,6 +3921,12 @@ static bool verbatim_gb10b_prepare_huge_change_locked(struct gsp_verbatim_vas *v
 	return false;
 }
 
+/*
+ * Translates a guest VA through the guest page tables. Returns 0 with the
+ * leaf, -ENOENT when the tables map nothing there and -EIO when a valid table
+ * on the path could not be read (no answer is known; callers must not take
+ * another VAS's translation for it).
+ */
 static int verbatim_guest_walk_va(struct nv_vgpu_device *vgpu,
 				  u64 pdb_pa, u32 pdb_entries, bool pdb_vidmem,
 				  u64 va, u64 *pa_out, u32 *ap_out)
@@ -3968,10 +3974,11 @@ static int verbatim_guest_walk_va(struct nv_vgpu_device *vgpu,
 			}
 			idx = (u32)((va >> shift) & ((1u << bits) - 1u));
 		}
+		/* An unread directory is not an empty one. */
 		if (verbatim_guest_read_locked(vgpu, NULL,
 					       table + (u64)idx * 8ULL,
 					       tap, &e, sizeof(e), true))
-			return -ENOENT;
+			return -EIO;
 		if (e & 1ULL)
 			return -ENOENT;
 		eap = verbatim_pde_ap(e);
@@ -3988,7 +3995,7 @@ static int verbatim_guest_walk_va(struct nv_vgpu_device *vgpu,
 	if (verbatim_guest_read_locked(vgpu, NULL,
 				       table + (u64)((va >> 21) & 0xffu) * 16ULL,
 				       tap, dual, sizeof(dual), true))
-		return -ENOENT;
+		return -EIO;
 	big = dual[0];
 	small = dual[1];
 
@@ -4040,12 +4047,15 @@ static int verbatim_guest_walk_va(struct nv_vgpu_device *vgpu,
 						       bap == (int)GSP_VERBATIM_AP_FB,
 						       is_gb10b);
 		u64 pte = 0;
+		u64 pte_pa;
 
-		if (verbatim_pa_valid(pt, bap) &&
-		    !verbatim_guest_read_locked(vgpu, NULL,
-				pt + (u64)((va >> 16) & 0x1fu) * 8ULL,
-				(u32)bap, &pte, sizeof(pte), true) &&
-		    (pte & 1ULL)) {
+		if (!verbatim_pa_valid(pt, bap))
+			return -ENOENT;
+		pte_pa = pt + (u64)((va >> 16) & 0x1fu) * 8ULL;
+		if (verbatim_guest_read_locked(vgpu, NULL, pte_pa, (u32)bap,
+					       &pte, sizeof(pte), true))
+			return -EIO;
+		if (pte & 1ULL) {
 			leaf_ap = verbatim_pte_ap(pte);
 			if (leaf_ap >= 0) {
 				*pa_out = verbatim_entry_addr_ex(pte,
@@ -4686,12 +4696,11 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		}
 		e4 = sc->pd4[0];
 		vas->last_root_e[0] = e4;
-		/* An empty root was read: nothing is left unread. */
-		ap3 = (!e4 || (e4 & 1ULL)) ? -1 : verbatim_pde_ap(e4);
-		if (ap3 < 0) {
-			vas->sync_incomplete = false;
+		if (!e4 || (e4 & 1ULL))
 			return 0;
-		}
+		ap3 = verbatim_pde_ap(e4);
+		if (ap3 < 0)
+			return 0;
 		pd3_pa = verbatim_entry_addr_ex(e4, ap3 == GSP_VERBATIM_AP_FB, true);
 		if (!pd3_pa)
 			return -ENOENT;
