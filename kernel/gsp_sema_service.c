@@ -9330,8 +9330,6 @@ static bool svc_gl_shsurf_sync(struct nv_vgpu_device *vgpu, u32 h, u64 va,
  * and every write is the existing forward-only, read-back-proven path.
  */
 static int svc_sem_read(struct nv_vgpu_device *vgpu, u64 va, u32 *val);
-static void svc_held_read_own(struct nv_vgpu_device *vgpu, u64 addr, u32 wap,
-			      u32 *val);
 static int svc_sem_write(struct nv_vgpu_device *vgpu, u32 h, u64 va, u32 val);
 static void svc_pending_add(u64 va, u32 payload, u32 op);
 static bool svc_gl_hold_load(u32 h, u64 *prog, u64 *param, u32 *psize,
@@ -10013,8 +10011,6 @@ static int svc_sem_read(struct nv_vgpu_device *vgpu, u64 va, u32 *val)
 		goto out;
 	}
 	rc = svc_read_ap(vgpu, addr, svc_ap_of(ap), val, sizeof(*val));
-	if (!rc && vgpu && vgpu->is_wddm_guest)
-		svc_held_read_own(vgpu, addr, svc_ap_of(ap), val);
 out:
 	if (gsp_sema_dbg && va >= 0x120001000ULL && va < 0x120001100ULL) {
 		static u32 trk_log;
@@ -10157,191 +10153,6 @@ static void svc_wddm_release_irq(struct nv_vgpu_device *vgpu, u32 irq_h)
 		gsp_emu_raise_nonstall_irq(vgpu->gsp_comm_ctx, nvec);
 }
 
-/*
- * WDDM releases held by the page-table gate in svc_sem_write_irq(). Each keeps
- * the physical target resolved when it was decoded, so a later write cannot
- * land in another client's semaphore, and the held releases of a guest are
- * applied in order before any newer release of that guest. Only the service
- * paths that may sleep use them, under svc_held_lock.
- */
-struct svc_held_release {
-	struct nv_vgpu_device *vgpu;
-	u64 addr;
-	u32 wap;
-	u32 val;
-	u32 irq_h;
-};
-
-#define SVC_HELD_MAX	128u
-
-static DEFINE_MUTEX(svc_held_lock);
-static struct svc_held_release svc_held[SVC_HELD_MAX];
-static u32 svc_held_n;
-
-/*
- * Fault injection (VGSP_DEBUG builds): writing N closes the gate for N ms from
- * its next check, so releases are held as if a guest table were unread.
- */
-static unsigned int gsp_sema_held_gate_fail;
-vgsp_dbg_param_named(sema_held_gate_fail, gsp_sema_held_gate_fail, uint, 0644);
-vgsp_dbg_param_desc(sema_held_gate_fail,
-		    "close the WDDM release gate for the next N ms");
-static unsigned long svc_held_inject_until;
-
-/* True while a guest table of @vgpu is unread: its releases must wait. */
-static bool svc_held_gate_closed(struct nv_vgpu_device *vgpu)
-{
-	unsigned int inject_ms = READ_ONCE(gsp_sema_held_gate_fail);
-	unsigned long until;
-
-	if (inject_ms) {
-		WRITE_ONCE(gsp_sema_held_gate_fail, 0);
-		WRITE_ONCE(svc_held_inject_until,
-			   jiffies + msecs_to_jiffies(inject_ms));
-	}
-	until = READ_ONCE(svc_held_inject_until);
-	if (until && time_before(jiffies, until))
-		return true;
-	return gsp_phys_verbatim_sync_all_vas(vgpu) != 0;
-}
-
-/* Index of the newest release held for this word, or -1 (svc_held_lock). */
-static int svc_held_find_locked(struct nv_vgpu_device *vgpu, u64 addr, u32 wap)
-{
-	int i;
-
-	for (i = (int)svc_held_n - 1; i >= 0; i--) {
-		if (svc_held[i].vgpu == vgpu && svc_held[i].addr == addr &&
-		    svc_held[i].wap == wap)
-			return i;
-	}
-	return -1;
-}
-
-/*
- * A semaphore read sees the newest held value of its word, so a release
- * that is held is neither issued again nor added to as if it were missing.
- */
-static void svc_held_read_own(struct nv_vgpu_device *vgpu, u64 addr, u32 wap,
-			      u32 *val)
-{
-	int i;
-
-	if (!READ_ONCE(svc_held_n))
-		return;
-	mutex_lock(&svc_held_lock);
-	i = svc_held_find_locked(vgpu, addr, wap);
-	if (i >= 0)
-		*val = svc_held[i].val;
-	mutex_unlock(&svc_held_lock);
-}
-
-/* Returns 0 when the release is held, -EAGAIN when the table is full. */
-static int svc_held_add(struct nv_vgpu_device *vgpu, u64 addr, u32 wap,
-			u32 val, u32 irq_h)
-{
-	int ret = -EAGAIN;
-	int last;
-
-	mutex_lock(&svc_held_lock);
-	last = svc_held_find_locked(vgpu, addr, wap);
-	if (last >= 0 && svc_held[last].val == val &&
-	    svc_held[last].irq_h == irq_h) {
-		/* The same release again: it is already held. */
-		mutex_unlock(&svc_held_lock);
-		return 0;
-	}
-	if (svc_held_n < SVC_HELD_MAX) {
-		svc_held[svc_held_n] = (struct svc_held_release) {
-			.vgpu = vgpu,
-			.addr = addr,
-			.wap = wap,
-			.val = val,
-			.irq_h = irq_h,
-		};
-		WRITE_ONCE(svc_held_n, svc_held_n + 1);
-		ret = 0;
-	}
-	mutex_unlock(&svc_held_lock);
-	if (ret)
-		pr_err_ratelimited("sema-svc: %u WDDM releases already held; release pa=0x%llx val=0x%x not held\n",
-				   SVC_HELD_MAX, addr, val);
-	else
-		pr_info_ratelimited("sema-svc: WDDM release pa=0x%llx val=0x%x held until every guest table was read\n",
-				    addr, val);
-	return ret;
-}
-
-/* Applies, in order, the releases held for @vgpu (gate open). */
-static void svc_held_flush(struct nv_vgpu_device *vgpu)
-{
-	u32 i, k = 0;
-	u32 done = 0, ahead = 0, lost = 0;
-	u32 cur;
-
-	if (!READ_ONCE(svc_held_n))
-		return;
-	mutex_lock(&svc_held_lock);
-	for (i = 0; i < svc_held_n; i++) {
-		struct svc_held_release *r = &svc_held[i];
-
-		if (r->vgpu != vgpu) {
-			svc_held[k++] = *r;
-			continue;
-		}
-		/*
-		 * Forward only: the GPU or another release path may have
-		 * moved the fence past this value while it was held, and a
-		 * rewind would read as a fence that went backwards.
-		 */
-		if (!svc_read_ap(vgpu, r->addr, r->wap, &cur, sizeof(cur)) &&
-		    (s32)(cur - r->val) > 0) {
-			svc_wddm_release_irq(vgpu, r->irq_h);
-			ahead++;
-			continue;
-		}
-		if (svc_write_ap(vgpu, r->addr, r->wap, &r->val,
-				 sizeof(r->val))) {
-			pr_err_ratelimited("sema-svc: held WDDM release pa=0x%llx val=0x%x not written\n",
-					   r->addr, r->val);
-			lost++;
-			continue;
-		}
-		svc_wddm_release_irq(vgpu, r->irq_h);
-		done++;
-	}
-	WRITE_ONCE(svc_held_n, k);
-	mutex_unlock(&svc_held_lock);
-	if (done || ahead || lost)
-		pr_info_ratelimited("sema-svc: held WDDM releases applied=%u already-passed=%u failed=%u\n",
-				    done, ahead, lost);
-}
-
-/* Drops the held releases of @vgpu, or of every guest when @vgpu is NULL. */
-static void svc_held_drop(struct nv_vgpu_device *vgpu)
-{
-	u32 i, k = 0;
-
-	mutex_lock(&svc_held_lock);
-	for (i = 0; i < svc_held_n; i++) {
-		if (vgpu && svc_held[i].vgpu != vgpu)
-			svc_held[k++] = svc_held[i];
-	}
-	WRITE_ONCE(svc_held_n, k);
-	mutex_unlock(&svc_held_lock);
-}
-
-/*
- * The service pass applies held releases once every guest table was read,
- * also when no newer release comes.
- */
-static void svc_held_poll(struct nv_vgpu_device *vgpu)
-{
-	if (!vgpu || !vgpu->is_wddm_guest || !READ_ONCE(svc_held_n))
-		return;
-	if (!svc_held_gate_closed(vgpu))
-		svc_held_flush(vgpu);
-}
 
 /*
  * irq_h names the channel whose non-stall vector a WDDM guest is sent after
@@ -10462,17 +10273,16 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 		cur = cur0;
 	}
 	/*
-	 * A release must not let the guest reuse memory while a host mapping
-	 * may still be stale: while a guest table is unread (a failed copy
-	 * back from GDDR6, a migration TLB invalidate or a guest RAM pin; some
-	 * recover), the resolved write is held and applied in order once
-	 * every table was read (svc_held_*). Earlier held releases go first.
+	 * Bring the host mappings up to date before a release lets the guest
+	 * reuse memory. If a guest table is still unread, the release is
+	 * written anyway: refusing or holding it loses or reorders the fence
+	 * and the guest resets the GPU, while the stale window keeps its pages
+	 * pinned, so the risk stays inside this guest's own memory.
 	 */
-	if (sync_verbatim_vas && vgpu && vgpu->is_wddm_guest) {
-		if (svc_held_gate_closed(vgpu))
-			return svc_held_add(vgpu, addr, (u32)wap, val, irq_h);
-		svc_held_flush(vgpu);
-	}
+	if (sync_verbatim_vas && vgpu && vgpu->is_wddm_guest &&
+	    gsp_phys_verbatim_sync_all_vas(vgpu))
+		pr_warn_ratelimited("sema-svc: WDDM release va=0x%llx val=0x%x written while a guest page table is unread\n",
+				    va, val);
 	rc = svc_write_ap(vgpu, addr, wap, &val, sizeof(val));
 	rb_ok = !rc && !svc_read_ap(vgpu, addr, wap, &back, sizeof(back));
 	/*
@@ -35496,7 +35306,6 @@ static void svc_session_flush(void)
 	 */
 	svc_pending_n = 0;
 	svc_pending_next = 0;
-	svc_held_drop(NULL);
 	/*
 	 * ISSUE-0002 (r62): the previous client's held releases belong to
 	 * waiters that no longer exist; drop the slots instead of resolving
@@ -35901,7 +35710,6 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 {
 	u32 i = 0;
 
-	svc_held_poll(vgpu);
 	while (i < svc_pending_n) {
 		struct svc_pending_release *p = &svc_pending[i];
 		u32 cur = 0;
@@ -76494,7 +76302,6 @@ void gsp_sema_service_vgpu_cleanup(struct nv_vgpu_device *vgpu)
 	if (READ_ONCE(svc_fwd_hold.active) && svc_fwd_hold.vgpu == vgpu)
 		WRITE_ONCE(svc_fwd_hold.aborted, true);
 	gsp_sema_service_work_resume();
-	svc_held_drop(vgpu);
 
 	if (READ_ONCE(svc_fwd_hold.active) && svc_fwd_hold.vgpu == vgpu) {
 		/*
