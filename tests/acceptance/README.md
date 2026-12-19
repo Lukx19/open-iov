@@ -61,7 +61,7 @@ always torn down (exact-PID kill, mdev removal, `rmmod vgsp`), unless
   that cannot run in that guest is SKIP. One more failed assertion marks a
   run that cannot be trusted: no or more than one valid TAP plan (`1..N`), a
   program result missing, repeated, outside the plan or not of the form
-  `ok N - NAME` / `not ok N - NAME`, optionally followed by `# SKIP reason`
+  `ok N - NAME` / `not ok N - NAME`, optionally followed by `# SKIP [reason]`
   or a failure's `(reason)` (N from 1 to 9999 without leading zeros, one
   result per program name; a line is a result when its first word is `ok`,
   or it is `not` alone or followed by the word `ok`), an unterminated last line, a missing or
