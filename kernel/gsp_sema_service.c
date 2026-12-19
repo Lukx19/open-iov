@@ -7913,8 +7913,13 @@ static int svc_vas_lookup_h(struct nv_vgpu_device *vgpu, u32 h_vaspace,
 		if (!svc.vas[i].valid ||
 		    svc.vas[i].h_vaspace != h_vaspace)
 			continue;
-		/* Two guests can use the same handle. */
-		if (vgsp_exact_channels(vgpu) &&
+		/*
+		 * Two guests can use the same handle. A WDDM guest resolves
+		 * only through this lookup, so it must never walk another
+		 * guest's tables either.
+		 */
+		if ((vgsp_exact_channels(vgpu) ||
+		     (vgpu && vgpu->is_wddm_guest)) &&
 		    !svc_vgpu_match(svc.vas[i].vgpu, vgpu))
 			continue;
 		if (svc_gmmu_walk(vgpu, svc.vas[i].pdb, svc.vas[i].entries,
@@ -7934,10 +7939,25 @@ static int svc_vas_lookup_h(struct nv_vgpu_device *vgpu, u32 h_vaspace,
 	return -ENOENT;
 }
 
+/*
+ * The pending pass resolves each release in the VAS it was decoded in. That
+ * scope is private to the thread running the pass: other threads (the
+ * booter's retire witness) keep reading svc_cur_vas, the decode scope.
+ */
+static struct task_struct *svc_scoped_task;
+static u32 svc_scoped_vas;
+
+static u32 svc_lookup_vas(void)
+{
+	if (READ_ONCE(svc_scoped_task) == current)
+		return svc_scoped_vas;
+	return READ_ONCE(svc_cur_vas);
+}
+
 static int svc_chanvas_lookup(struct nv_vgpu_device *vgpu, u64 va, u64 *addr,
 			      int *ap)
 {
-	return svc_vas_lookup_h(vgpu, READ_ONCE(svc_cur_vas), va, addr, ap);
+	return svc_vas_lookup_h(vgpu, svc_lookup_vas(), va, addr, ap);
 }
 
 /*
@@ -8086,7 +8106,7 @@ static int svc_lookup_trusted(struct nv_vgpu_device *vgpu, u64 va, u64 *addr,
 	 * channel's own VAS, or Process B executes Process A's pushbuffer and
 	 * drops its own global CE0/CE2 fence release.
 	 */
-	if (vgpu && vgpu->is_wddm_guest && READ_ONCE(svc_cur_vas)) {
+	if (vgpu && vgpu->is_wddm_guest && svc_lookup_vas()) {
 		if (!svc_chanvas_lookup(vgpu, va, addr, ap)) {
 			svc_trust_src = 1;
 			return 0;
@@ -11580,7 +11600,7 @@ static int svc_op_translate(struct nv_vgpu_device *vgpu, u64 va, u64 *addr,
 
 	svc.op_tr_src = 0;
 
-	if (vgpu && vgpu->is_wddm_guest && READ_ONCE(svc_cur_vas)) {
+	if (vgpu && vgpu->is_wddm_guest && svc_lookup_vas()) {
 		if (!svc_chanvas_lookup(vgpu, va, &pa, &ap)) {
 			*addr = pa;
 			*aperture = (ap == SVC_APERTURE_FB) ? CE_APERTURE_VID :
@@ -11906,7 +11926,7 @@ static int svc_fill_dst_page_pa(struct nv_vgpu_device *vgpu, u64 va,
 	u64 pa = 0, lpa = 0;
 	u32 aper = 0, lap = 0;
 
-	if (vgpu && vgpu->is_wddm_guest && READ_ONCE(svc_cur_vas)) {
+	if (vgpu && vgpu->is_wddm_guest && svc_lookup_vas()) {
 		if (!svc_op_translate(vgpu, page, &pa, &aper)) {
 			*prov_out = 3;
 			*pa_out = pa;
@@ -35135,6 +35155,10 @@ static void svc_pending_add(u64 va, u32 payload, u32 op)
 		if (vgsp_exact_channels(vgpu) &&
 		    svc_pending[i].h != svc.cur_ch)
 			continue;
+		/* WDDM processes use the same VAs, each in its own VAS. */
+		if (vgpu && vgpu->is_wddm_guest &&
+		    svc_pending[i].vas != svc_lookup_vas())
+			continue;
 		/*
 		 * Stall-class fix (R1): only an EXACT duplicate may be
 		 * dropped. The old rule dropped every release behind an
@@ -35178,7 +35202,7 @@ static void svc_pending_add(u64 va, u32 payload, u32 op)
 	svc_pending[i].op = op;
 	svc_pending[i].tries = 0;
 	svc_pending[i].h = svc.cur_ch;
-	svc_pending[i].vas = READ_ONCE(svc_cur_vas);
+	svc_pending[i].vas = svc_lookup_vas();
 }
 
 /*
@@ -35709,7 +35733,13 @@ static void svc_pending_seed_owner_vas(struct nv_vgpu_device *vgpu, u32 h,
 static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 {
 	const u32 decode_vas = READ_ONCE(svc_cur_vas);
+	const bool wddm = vgpu && vgpu->is_wddm_guest;
 	u32 i = 0;
+
+	if (wddm) {
+		svc_scoped_vas = decode_vas;
+		WRITE_ONCE(svc_scoped_task, current);
+	}
 
 	while (i < svc_pending_n) {
 		struct svc_pending_release *p = &svc_pending[i];
@@ -35720,15 +35750,15 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 			continue;
 		}
 		/*
-		 * A WDDM guest resolves every VA only through svc_cur_vas,
+		 * A WDDM guest resolves every VA only through the decode VAS,
 		 * which names the channel decoded last, possibly another
-		 * guest's. Resolve each entry in the VAS it was decoded in;
-		 * otherwise a release waits until this guest decodes again,
-		 * and a guest whose processes wait for that very fence never
-		 * does.
+		 * guest's. Resolve each entry in the VAS it was decoded in
+		 * (svc_lookup_vas()); otherwise a release waits until this
+		 * guest decodes again, and a guest whose processes wait for
+		 * that very fence never does.
 		 */
-		if (vgpu && vgpu->is_wddm_guest)
-			WRITE_ONCE(svc_cur_vas, p->vas ? p->vas : decode_vas);
+		if (wddm)
+			svc_scoped_vas = p->vas ? p->vas : decode_vas;
 		if (p->h && gsp_phys_verbatim_chan_exempt(vgpu, 0, p->h)) {
 			i++;
 			continue;
@@ -35863,7 +35893,8 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 		}
 		i++;	/* unresolved: try again next pass */
 	}
-	WRITE_ONCE(svc_cur_vas, decode_vas);
+	if (wddm)
+		WRITE_ONCE(svc_scoped_task, NULL);
 }
 
 /*
