@@ -10273,15 +10273,18 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	}
 	/*
 	 * A release must not let the guest reuse memory while a host mapping
-	 * may still be stale: until every guest table was read, queue the
-	 * absolute value for the retry pass (svc_apply_pending(), which comes
-	 * back here) instead of writing it, so no caller loses the release.
+	 * may still be stale, so it is held (fail closed) until every guest
+	 * table was read. A table stays unreadable only when its copy back
+	 * from GDDR6 failed: the migration copy engine is broken for good, or
+	 * an allocation failed. The release is not queued here: the retry
+	 * queue resolves through the service's current VAS and channel, so it
+	 * could land in another client's semaphore. Callers that keep their
+	 * releases (the pending pass) retry; others lose it and the guest
+	 * waits, which is the fail-closed outcome in that state.
 	 */
 	if (sync_verbatim_vas && vgpu && vgpu->is_wddm_guest &&
-	    gsp_phys_verbatim_sync_all_vas(vgpu)) {
-		svc_pending_add(va, val, 0);
+	    gsp_phys_verbatim_sync_all_vas(vgpu))
 		return -EAGAIN;
-	}
 	rc = svc_write_ap(vgpu, addr, wap, &val, sizeof(val));
 	rb_ok = !rc && !svc_read_ap(vgpu, addr, wap, &back, sizeof(back));
 	/*

@@ -2083,9 +2083,16 @@ int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 	int ret;
 
 	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len);
-	if (ret == -EBUSY)
-		return verbatim_fb_access_in_place(vgpu, fb_off, buf, len,
-						   write);
+	if (ret == -EBUSY) {
+		/*
+		 * A failed in-place access is still "busy" to the caller: the
+		 * memory is where it was, so retrying the same aperture later
+		 * is right (the scrub would otherwise try the other one).
+		 */
+		if (verbatim_fb_access_in_place(vgpu, fb_off, buf, len, write))
+			return -EBUSY;
+		return 0;
+	}
 	if (ret)
 		return ret;
 	base = (u8 *)vgpu->bars[1].vaddr + fb_off;
@@ -4679,11 +4686,12 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		}
 		e4 = sc->pd4[0];
 		vas->last_root_e[0] = e4;
-		if (!e4 || (e4 & 1ULL))
+		/* An empty root was read: nothing is left unread. */
+		ap3 = (!e4 || (e4 & 1ULL)) ? -1 : verbatim_pde_ap(e4);
+		if (ap3 < 0) {
+			vas->sync_incomplete = false;
 			return 0;
-		ap3 = verbatim_pde_ap(e4);
-		if (ap3 < 0)
-			return 0;
+		}
 		pd3_pa = verbatim_entry_addr_ex(e4, ap3 == GSP_VERBATIM_AP_FB, true);
 		if (!pd3_pa)
 			return -ENOENT;
