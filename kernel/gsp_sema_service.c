@@ -10271,8 +10271,13 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 		}
 		cur = cur0;
 	}
-	if (sync_verbatim_vas && vgpu && vgpu->is_wddm_guest)
-		gsp_phys_verbatim_sync_all_vas(vgpu);
+	/*
+	 * A release must not let the guest reuse memory while a host mapping
+	 * may still be stale: hold it until every guest table was read.
+	 */
+	if (sync_verbatim_vas && vgpu && vgpu->is_wddm_guest &&
+	    gsp_phys_verbatim_sync_all_vas(vgpu))
+		return -EAGAIN;
 	rc = svc_write_ap(vgpu, addr, wap, &val, sizeof(val));
 	rb_ok = !rc && !svc_read_ap(vgpu, addr, wap, &back, sizeof(back));
 	/*

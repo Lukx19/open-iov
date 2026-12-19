@@ -459,6 +459,7 @@ struct gsp_verbatim_vas {
 	u32 lane_refs;
 	atomic_t inflight_lanes;
 	bool unmap_deferred;
+	bool sync_incomplete;	/* the last sync left a guest table unread */
 	bool unmap_force;	/* this sync applies unmaps with lanes in flight */
 	u64 unmap_hold_ns;	/* start of a submission hold for unmap_deferred */
 	bool hw_stuck;		/* a channel was not freed: keep all pages */
@@ -2003,7 +2004,7 @@ int gsp_phys_verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
  * has accessed the shadow and dropped the lock.
  */
 static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
-				   size_t len, bool strict)
+				   size_t len)
 {
 	u32 tries;
 	int ret;
@@ -2013,7 +2014,7 @@ static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 		return -ERANGE;
 	for (tries = 0; tries < GSP_VERBATIM_FB_ACCESS_TRIES; tries++) {
 		ret = verbatim_fb_require_sysmem(vgpu, fb_off, len, false, 0,
-						 strict);
+						 true);
 		if (ret)
 			return ret;
 		mutex_lock(&verbatim_gddr6_lock);
@@ -2030,13 +2031,13 @@ static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
  * memory through the vidmem shadow, while no block of the range can move
  * between the shadow and GDDR6.
  */
-static int verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
-			      void *buf, size_t len, bool write, bool strict)
+int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
+				void *buf, size_t len, bool write)
 {
 	u8 *base;
 	int ret;
 
-	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len, strict);
+	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len);
 	if (ret)
 		return ret;
 	base = (u8 *)vgpu->bars[1].vaddr + fb_off;
@@ -2046,24 +2047,6 @@ static int verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 		memcpy(buf, base, len);
 	mutex_unlock(&verbatim_gddr6_lock);
 	return 0;
-}
-
-int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
-				void *buf, size_t len, bool write)
-{
-	return verbatim_fb_access(vgpu, fb_off, buf, len, write, true);
-}
-
-/*
- * The same for a CPU access the guest makes through a BAR (a region read or
- * write): a batch may be waiting for this very write, so the range is moved
- * out of GDDR6 after the quiesce deadline as before, instead of failing with
- * -EBUSY. A block whose copy back fails still fails the access.
- */
-int gsp_phys_verbatim_fb_access_cpu(struct nv_vgpu_device *vgpu, u64 fb_off,
-				    void *buf, size_t len, bool write)
-{
-	return verbatim_fb_access(vgpu, fb_off, buf, len, write, false);
 }
 
 /*
@@ -2084,7 +2067,7 @@ int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,
 		return -EINVAL;
 	if (zero && gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, fb_off, len))
 		return 0;
-	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len, true);
+	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len);
 	if (ret)
 		return ret;
 	base = (u8 *)vgpu->bars[1].vaddr + fb_off;
@@ -5783,10 +5766,13 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		verbatim_fb_reconcile_one_vas_locked(vas);
 
 	vas->sync_count++;
+	vas->sync_incomplete = read_incomplete;
 	if (!ret) {
 		vas->last_sync_start_ns = sync_start_ns;
 		vas->last_sync_ns = ktime_get_ns();
-		vas->synced_pte_gen = pte_gen_start;
+		/* A table left unread keeps the VAS due for the next sync. */
+		if (!read_incomplete)
+			vas->synced_pte_gen = pte_gen_start;
 	}
 	vas->last_root_entries = root_entries;
 	vas->last_added = n_new_ops;
@@ -7547,21 +7533,23 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
  * writes fresh valid PDEs/PTEs without issuing MMU_INVALIDATE (Turing does not
  * cache negative entries), so an already-submitted physical GPU lane waiting
  * on the paging fence would otherwise wake and fault before hostVas mirrors
- * the new PDE/PTE.
+ * the new PDE/PTE. Returns -EAGAIN when a guest table could not be read: the
+ * caller must hold the fence back, since a host mapping may still be stale.
  *
  * Lock order: briefly takes L1 (verbatim_lock) to collect & refcount VASes,
  * drops L1, then syncs each VAS under L2 (vas->mirror_lock). Must NOT be
  * called with verbatim_lock or mirror_lock held.
  */
-void gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
+int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 {
 	struct gsp_verbatim_vas *matched[GSP_VERBATIM_MAX_VAS];
 	struct gsp_verbatim_vas *vas;
 	u64 pte_gen;
 	u32 n = 0, i;
+	int ret = 0;
 
 	if (!vgpu || !atomic_read(&verbatim_active_lanes))
-		return;
+		return 0;
 
 	pte_gen = (u64)atomic64_read(&verbatim_pte_gen);
 
@@ -7585,12 +7573,16 @@ void gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 		mutex_lock(&vas->mirror_lock);
 		if (!vas->dead && vas->hw_vas.active &&
 		    (vas->synced_pte_gen != pte_gen ||
-		     atomic_read(&vas->inflight_lanes) > 0))
+		     atomic_read(&vas->inflight_lanes) > 0)) {
 			(void)gsp_phys_verbatim_sync_vas_locked(vas, false,
 								false);
+			if (vas->sync_incomplete)
+				ret = -EAGAIN;
+		}
 		mutex_unlock(&vas->mirror_lock);
 		kref_put(&vas->ref, verbatim_vas_release);
 	}
+	return ret;
 }
 
 /*
@@ -10326,15 +10318,20 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 			struct gsp_verbatim_vas *kmd_v =
 				verbatim_vas_find_direct_locked(
 					lane->vgpu, 0, 0xff000870u);
-			bool mapped = vas && vas->guest_pdb_pa &&
-				      verbatim_guest_walk_va(
-					      lane->vgpu, vas->guest_pdb_pa,
-					      vas->guest_pdb_entries,
-					      vas->guest_pdb_vidmem,
-					      lane->guest_gpfifo_va,
-					      &chk_pa, &chk_ap) == 0;
+			int wrc = -ENOENT;
+			bool mapped;
 
-			if (!mapped && kmd_v && kmd_v != vas &&
+			if (vas && vas->guest_pdb_pa)
+				wrc = verbatim_guest_walk_va(lane->vgpu,
+							     vas->guest_pdb_pa,
+							     vas->guest_pdb_entries,
+							     vas->guest_pdb_vidmem,
+							     lane->guest_gpfifo_va,
+							     &chk_pa, &chk_ap);
+			mapped = !wrc;
+
+			/* An unread table is not a miss: do not switch VAS. */
+			if (!mapped && wrc != -EIO && kmd_v && kmd_v != vas &&
 			    kmd_v->guest_pdb_pa &&
 			    verbatim_guest_walk_va(
 				    lane->vgpu, kmd_v->guest_pdb_pa,
