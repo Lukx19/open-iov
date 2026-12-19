@@ -1282,6 +1282,66 @@ vm_fault_t nv_vgpu_fault_done(struct nv_vgpu_device *vgpu,
 	return VM_FAULT_RETRY;
 }
 
+/*
+ * A BAR1 page of video memory is mapped only when no block of it is in GDDR6
+ * (the shadow would hold old data) and it is pinned for the current BAR1
+ * epoch (a promotion could otherwise move it while the guest maps it). A
+ * failed copy back from GDDR6 is retried a few times; a pin that keeps
+ * racing BAR1 invalidates gets more tries. After that the fault fails:
+ * mapping the page anyway would show the guest stale memory.
+ */
+#define BAR1_FAULT_GDDR6_TRIES	8
+#define BAR1_FAULT_PIN_TRIES	64
+
+static DEFINE_RATELIMIT_STATE(bar1_fault_rs, 5 * HZ, 10);
+
+/* Demotion attempts of one BAR1 fault. */
+struct bar1_fault_try {
+	int tries;
+	int last_ret;
+};
+
+static bool bar1_fault_may_retry(struct nv_vgpu_device *vgpu, u64 fb_off,
+				 const struct bar1_fault_try *t)
+{
+	bool in_gddr6;
+
+	if (t->tries < BAR1_FAULT_GDDR6_TRIES)
+		return true;
+	in_gddr6 = gsp_phys_verbatim_fb_needs_sysmem(vgpu, fb_off, PAGE_SIZE,
+						     false);
+	if (!in_gddr6 && t->tries < BAR1_FAULT_PIN_TRIES)
+		return true;
+	if (__ratelimit(&bar1_fault_rs))
+		nv_vgpu_err(vgpu,
+			    "BAR1 page at video memory 0x%llx not mapped: %s after %d tries (last error %d)\n",
+			    fb_off, in_gddr6 ? "still in GDDR6" : "not pinned",
+			    t->tries, t->last_ret);
+	return false;
+}
+
+/*
+ * Called with bar1_mmu_sem held for reading. Returns 0 when the video memory
+ * page at @fb_off can be mapped now. Otherwise bar1_mmu_sem has been dropped
+ * and the return value is -EAGAIN (demoted or pinned: fault again) or
+ * -EIO (give up).
+ */
+static int bar1_fault_vidmem_ready(struct nv_vgpu_device *vgpu, u64 fb_off,
+				   u64 bar1_epoch, struct bar1_fault_try *t)
+{
+	if (!gsp_phys_verbatim_fb_needs_sysmem_epoch(vgpu, fb_off, PAGE_SIZE,
+						     true, bar1_epoch))
+		return 0;
+	up_read(&vgpu->bar1_mmu_sem);
+	if (!bar1_fault_may_retry(vgpu, fb_off, t))
+		return -EIO;
+	t->last_ret = gsp_phys_verbatim_fb_require_sysmem_epoch(vgpu, fb_off,
+								PAGE_SIZE, true,
+								bar1_epoch);
+	t->tries++;
+	return -EAGAIN;
+}
+
 static vm_fault_t nv_vgpu_bar1_vma_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -1294,7 +1354,8 @@ static vm_fault_t nv_vgpu_bar1_vma_fault(struct vm_fault *vmf)
 	struct bar1_translation tr;
 	vm_fault_t ret;
 	u64 bar1_epoch;
-	int gddr6_retries = 0;
+	struct bar1_fault_try demote = { 0 };
+	int busy;
 
 	if (!vgpu || !vgpu->bars[1].vaddr || !vgpu->bar1_sparse_page)
 		return VM_FAULT_SIGBUS;
@@ -1312,17 +1373,10 @@ retry_fault:
 
 	if (!READ_ONCE(nv_vgpu_bar1_mmu) || !vgpu->bar1_pd2_valid) {
 		if (bar1_off + PAGE_SIZE <= fb_size) {
-			if (gddr6_retries < 8 &&
-			    gsp_phys_verbatim_fb_needs_sysmem_epoch(
-					vgpu, bar1_off, PAGE_SIZE, true,
-					bar1_epoch)) {
-				up_read(&vgpu->bar1_mmu_sem);
-				gsp_phys_verbatim_fb_require_sysmem_epoch(
-					vgpu, bar1_off, PAGE_SIZE, true,
-					bar1_epoch);
-				gddr6_retries++;
-				goto retry_fault;
-			}
+			busy = bar1_fault_vidmem_ready(vgpu, bar1_off,
+						       bar1_epoch, &demote);
+			if (busy)
+				goto not_ready;
 			pfn = vmalloc_to_pfn((u8 *)vgpu->bars[1].vaddr +
 					     bar1_off);
 		} else {
@@ -1333,19 +1387,10 @@ retry_fault:
 		if (tr.kind == BAR1_TGT_VIDMEM &&
 		    tr.pa + PAGE_SIZE >= tr.pa &&
 		    tr.pa + PAGE_SIZE <= fb_size) {
-			if (gddr6_retries < 8 &&
-			    gsp_phys_verbatim_fb_needs_sysmem_epoch(
-					vgpu, tr.pa, PAGE_SIZE, true,
-					bar1_epoch)) {
-				u64 demote_pa = tr.pa;
-
-				up_read(&vgpu->bar1_mmu_sem);
-				gsp_phys_verbatim_fb_require_sysmem_epoch(
-					vgpu, demote_pa, PAGE_SIZE, true,
-					bar1_epoch);
-				gddr6_retries++;
-				goto retry_fault;
-			}
+			busy = bar1_fault_vidmem_ready(vgpu, tr.pa,
+						       bar1_epoch, &demote);
+			if (busy)
+				goto not_ready;
 			pfn = vmalloc_to_pfn((u8 *)vgpu->bars[1].vaddr + tr.pa);
 		} else if (tr.kind == BAR1_TGT_SYSMEM &&
 			   gsp_phys_guest_ram_active_vgpu(vgpu)) {
@@ -1372,6 +1417,12 @@ retry_fault:
 	ret = vmf_insert_pfn(vma, vmf->address & PAGE_MASK, pfn);
 	up_read(&vgpu->bar1_mmu_sem);
 	return nv_vgpu_fault_done(vgpu, vmf, ret);
+
+not_ready:
+	/* bar1_mmu_sem was dropped. */
+	if (busy == -EAGAIN)
+		goto retry_fault;
+	return VM_FAULT_SIGBUS;
 }
 
 static const struct vm_operations_struct nv_vgpu_bar1_vm_ops = {
@@ -1458,11 +1509,9 @@ int nv_vgpu_bar1_read(struct nv_vgpu_device *vgpu, u64 bar1_off,
 	memset(dst, 0, count);
 
 	if (!nv_vgpu_bar1_mmu_active(vgpu)) {
-		if (bar1_off + count <= fb_size) {
-			gsp_phys_verbatim_fb_require_sysmem(vgpu, bar1_off,
-							    count, false);
-			memcpy(dst, (u8 *)vgpu->bars[1].vaddr + bar1_off, count);
-		}
+		if (bar1_off + count <= fb_size)
+			return gsp_phys_verbatim_fb_access(vgpu, bar1_off, dst,
+							   count, false);
 		return 0;
 	}
 
@@ -1475,10 +1524,13 @@ int nv_vgpu_bar1_read(struct nv_vgpu_device *vgpu, u64 bar1_off,
 		nv_vgpu_bar1_translate(vgpu, cur, true, &tr);
 		if (tr.kind == BAR1_TGT_VIDMEM) {
 			if (tr.pa + chunk >= tr.pa && tr.pa + chunk <= fb_size) {
-				gsp_phys_verbatim_fb_require_sysmem(vgpu, tr.pa,
-								    chunk, false);
-				memcpy((u8 *)dst + done,
-				       (u8 *)vgpu->bars[1].vaddr + tr.pa, chunk);
+				int ret;
+
+				ret = gsp_phys_verbatim_fb_access(vgpu, tr.pa,
+								  (u8 *)dst + done,
+								  chunk, false);
+				if (ret)
+					return ret;
 			}
 		} else if (tr.kind == BAR1_TGT_SYSMEM) {
 			if (vgsp_is_host_client(vgpu))
@@ -1508,11 +1560,10 @@ int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,
 		return -EINVAL;
 
 	if (!nv_vgpu_bar1_mmu_active(vgpu)) {
-		if (bar1_off + count <= fb_size) {
-			gsp_phys_verbatim_fb_require_sysmem(vgpu, bar1_off,
-							    count, true);
-			memcpy((u8 *)vgpu->bars[1].vaddr + bar1_off, src, count);
-		}
+		if (bar1_off + count <= fb_size)
+			return gsp_phys_verbatim_fb_access(vgpu, bar1_off,
+							   (void *)src, count,
+							   true);
 		return 0;
 	}
 
@@ -1525,10 +1576,13 @@ int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,
 		nv_vgpu_bar1_translate(vgpu, cur, true, &tr);
 		if (tr.kind == BAR1_TGT_VIDMEM) {
 			if (tr.pa + chunk >= tr.pa && tr.pa + chunk <= fb_size) {
-				gsp_phys_verbatim_fb_require_sysmem(vgpu, tr.pa,
-								    chunk, true);
-				memcpy((u8 *)vgpu->bars[1].vaddr + tr.pa,
-				       (const u8 *)src + done, chunk);
+				int ret;
+
+				ret = gsp_phys_verbatim_fb_access(vgpu, tr.pa,
+								  (u8 *)src + done,
+								  chunk, true);
+				if (ret)
+					return ret;
 			}
 		} else if (tr.kind == BAR1_TGT_SYSMEM) {
 			if (vgsp_is_host_client(vgpu))
@@ -1804,11 +1858,19 @@ void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
 	}
 	if (tr.kind == BAR1_TGT_VIDMEM &&
 	    tr.pa + len <= nv_vgpu_fb_emul_size(vgpu) && vgpu->bars[1].vaddr) {
-		gsp_phys_verbatim_fb_require_sysmem(vgpu, tr.pa, len, false);
-		if (write)
-			memcpy((u8 *)vgpu->bars[1].vaddr + tr.pa, buf, len);
-		else
-			memcpy(buf, (u8 *)vgpu->bars[1].vaddr + tr.pa, len);
+		int ret = gsp_phys_verbatim_fb_access(vgpu, tr.pa, buf, len,
+						      write);
+
+		/* A failed access must not show old memory: all ones. */
+		if (ret) {
+			if (!write)
+				memset(buf, 0xff, len);
+			if (__ratelimit(&bar1_fault_rs))
+				nv_vgpu_err(vgpu,
+					    "BAR2 %s of video memory 0x%llx failed (%d)\n",
+					    write ? "write" : "read", tr.pa,
+					    ret);
+		}
 		return;
 	}
 	if (tr.kind == BAR1_TGT_SYSMEM) {
