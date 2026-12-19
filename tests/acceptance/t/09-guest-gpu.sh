@@ -14,7 +14,9 @@
 # is a failure of its own, as is a missing or unreadable TAP log. N is 1 to
 # 9999 without leading zeros; NAME starts with a character other than
 # whitespace or "#" and names one program; it may be followed by
-# " # SKIP reason" or, for a failure, " (reason)". The nightly lane also
+# " # SKIP reason" or, for a failure, " (reason)", and nothing else ends it.
+# A line is read as a result when it starts with "ok" or with "not" and
+# "ok"; other output (SSH banners, diagnostics) is ignored. The nightly lane also
 # collects benchmark numbers into gpu-bench.txt.
 set -euo pipefail
 T_ID=guest-gpu
@@ -46,6 +48,9 @@ failed=0
 malformed=0
 declare -A seen=()
 declare -A names=()
+res_kind=""
+res_name=""
+res_reason=""
 
 # Returns 0 when $1 is a count from 1 to 9999 without leading zeros, so it
 # cannot overflow and "1" and "01" cannot name the same program twice.
@@ -56,17 +61,47 @@ is_count() {
     return 1
 }
 
-# Records result line $1 ("ok N - NAME ..." or "not ok N - NAME ...").
-# Returns 1 for a line without a valid number or name, or a repeated number
-# or name.
+# Returns 0 when line $1 looks like a result: it starts with the word "ok",
+# or with "not" followed by nothing or a word starting with "ok". Other lines
+# (SSH banners, runner diagnostics, indented program output) are not results.
+is_status_line() {
+    local w1=""
+    local w2=""
+
+    case "$1" in
+        [[:space:]]*) return 1 ;;
+    esac
+    read -r w1 w2 _ <<<"$1" || true
+    case "$w1" in
+        ok) return 0 ;;
+        not)
+            case "$w2" in
+                "" | ok*) return 0 ;;
+            esac
+            ;;
+    esac
+    return 1
+}
+
+# Parses result line $1 ("ok N - NAME", "ok N - NAME # SKIP reason" or
+# "not ok N - NAME (reason)") into res_kind (ok, skip or fail), res_name and
+# res_reason. Returns 1 for a line without a valid number or name, or a
+# repeated number or name.
 record_result() {
     local rest
     local num
     local name
 
+    res_reason=""
     case "$1" in
-        "not ok "*) rest=${1#not ok } ;;
-        "ok "*) rest=${1#ok } ;;
+        "not ok "*)
+            rest=${1#not ok }
+            res_kind=fail
+            ;;
+        "ok "*)
+            rest=${1#ok }
+            res_kind=ok
+            ;;
         *) return 1 ;;
     esac
     num=${rest%% *}
@@ -78,16 +113,30 @@ record_result() {
         " - "[![:space:]#]*) ;;
         *) return 1 ;;
     esac
-    # The name ends where a " # directive" or a " (reason)" starts.
     name=${rest#" - "}
-    name=${name%% # *}
-    name=${name%% (*}
+    # Only the documented suffixes end the name.
+    case "$res_kind:$name" in
+        "ok:"*" # SKIP" | "ok:"*" # SKIP "*)
+            res_kind=skip
+            res_reason=${name#* # SKIP}
+            res_reason=${res_reason# }
+            name=${name%% # SKIP*}
+            ;;
+        "fail:"*" ("*")")
+            # The runner appends the reason last; a name may hold " (".
+            res_reason=${name##* (}
+            res_reason=${res_reason%)}
+            name=${name% (*}
+            ;;
+    esac
     name=${name%"${name##*[![:space:]]}"}
-    if [ -n "${seen[$num]:-}" ] || [ -n "${names[$name]:-}" ]; then
+    if [ -z "$name" ] || [ -n "${seen[$num]:-}" ] ||
+        [ -n "${names[$name]:-}" ]; then
         return 1
     fi
     seen[$num]=1
     names[$name]=1
+    res_name=$name
 }
 
 if [ ! -f "$tap_log" ] || [ ! -r "$tap_log" ]; then
@@ -113,30 +162,27 @@ while :; do
             plan=${line#1..}
             continue
             ;;
-        "ok" | "ok"[[:space:]]* | "not" | "not"[[:space:]]*)
+        *)
+            if ! is_status_line "$line"; then
+                continue
+            fi
             if ! record_result "$line"; then
                 malformed=$((malformed + 1))
                 continue
             fi
             ;;
-        *) continue ;;
     esac
-    case "$line" in
-        "ok "*"# SKIP "*)
-            reported=$((reported + 1))
-            name=${line#ok * - }
-            t_skip "guest ${name%% # SKIP*}" "${line##*# SKIP }"
+    reported=$((reported + 1))
+    case "$res_kind" in
+        skip)
+            t_skip "guest $res_name" "$res_reason"
             ;;
-        "ok "*)
-            reported=$((reported + 1))
-            t_ok "guest ${line#ok * - }"
+        ok)
+            t_ok "guest $res_name"
             ;;
-        "not ok "*)
-            reported=$((reported + 1))
+        fail)
             failed=$((failed + 1))
-            name=${line#not ok * - }
-            reason=${name#* (}
-            t_not_ok "guest ${name%% (*}" "${reason%)}"
+            t_not_ok "guest $res_name" "$res_reason"
             ;;
     esac
 done <"$tap_log"
