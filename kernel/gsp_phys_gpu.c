@@ -1781,10 +1781,11 @@ void __iomem *gsp_phys_gpu_bar0(void)
 static DEFINE_MUTEX(gsp_phys_l2_lock);
 
 /*
- * Per domain, under gsp_phys_l2_lock: set when the last invalidate timed out.
- * Until retry_at, a caller that may back off is not polled again, so a stuck
- * L2 costs it at most one timed-out poll per backoff period. Any completed
- * invalidate of the domain ends the backoff.
+ * Per domain, under gsp_phys_l2_lock: set when an invalidate of a caller that
+ * may back off timed out. Until retry_at such a caller is not polled again,
+ * so a stuck L2 costs it at most one timed-out poll per backoff period. Any
+ * completed invalidate of the domain ends the backoff; a timeout of a caller
+ * that never backs off (a ring batch) does not extend it.
  */
 static bool gsp_phys_l2_stuck[GSP_PHYS_L2_INVAL_DOMAINS];
 static unsigned long gsp_phys_l2_retry_at[GSP_PHYS_L2_INVAL_DOMAINS];
@@ -1868,10 +1869,13 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 					  GSP_PHYS_L2_INVAL_OUTSTANDING)),
 				 10, GSP_PHYS_L2_INVAL_TIMEOUT_US);
 	ret = gsp_phys_l2_inval_injected(ret);
-	gsp_phys_l2_stuck[d] = ret != 0;
-	if (ret)
+	if (!ret) {
+		gsp_phys_l2_stuck[d] = false;
+	} else if (may_back_off) {
+		gsp_phys_l2_stuck[d] = true;
 		gsp_phys_l2_retry_at[d] = jiffies +
 			msecs_to_jiffies(GSP_PHYS_L2_INVAL_BACKOFF_MS);
+	}
 	mutex_unlock(&gsp_phys_l2_lock);
 
 	if (ret)

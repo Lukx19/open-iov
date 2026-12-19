@@ -596,8 +596,10 @@ so the guest RM keeps polling and can time out itself. After a timeout the
 emulation pass polls that domain again after 100 ms at the earliest, which
 bounds the polling cost of a stuck L2; any completed invalidate of the
 domain ends the backoff. A dropped `MEM_OP_D` entry cannot wait in the
-stream, so its invalidate is always polled (no backoff), once; on failure
-the batch is not held and the error is logged. If every entry of a batch
+stream, so its invalidate is polled once right before the batch is
+submitted (not while the batch is deferred), with no backoff, and its
+timeout does not extend the register path's backoff; on failure the batch
+is not held and the error is logged with the lane. If every entry of a batch
 matches, nothing is dropped and the host does no invalidate.
 
 ### 3.5a Copy-out change detection: fingerprint rule

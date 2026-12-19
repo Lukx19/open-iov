@@ -95,8 +95,9 @@
  * hardware the L2 clears them when the operation completes. Here the
  * emulation pass clears them: a sysmem or peermem invalidate is done on the
  * physical L2 first, and its register stays pending while that times out
- * (after a timeout the L2 is polled again after 100 ms at the earliest);
- * every other operation completes on the next pass.
+ * (after a timeout the register path polls the L2 again after 100 ms at the
+ * earliest; ring batches always poll); every other operation completes on
+ * the next pass.
  *
  * On Turing the sysmem/peermem invalidate registers are reached through the
  * virtual-register window (GPU_VREG_*: BAR0 + sriovState.virtualRegPhysOffset
