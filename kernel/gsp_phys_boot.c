@@ -549,15 +549,17 @@ err:
  *
  *  - fbSize: kmemsysReadUsableFbSize_GA102() reads NV_USABLE_FB_SIZE_IN_MB,
  *    which VBIOS devinit publishes.  On ECC / row-remapper boards (RTX A-series)
- *    this is *not* LOCAL_MEMORY_RANGE * 15/16.
+ *    this is *not* LOCAL_MEMORY_RANGE * 15/16.  A value above the
+ *    LOCAL_MEMORY_RANGE size is not used: FRTS and WPR2 would leave FB.
  *  - vgaWorkspaceOffset: NV_PDISP_VGA_WORKSPACE_BASE when STATUS_VALID (moved
  *    to fbSize - 128 KiB if it sits below fbSize - 1 MiB), else fbSize - 1 MiB.
- *  - vbiosReservedOffset: min(MMU_LOCK_LO, vgaWorkspaceOffset) when the
- *    VBIOS-locked range is valid (bug 2974274: the row remapper's few MiB at
- *    the end of FB are MMU-locked).  gspFwWprEnd = align_down(that, 128 KiB).
+ *  - vbiosReservedOffset: vgaWorkspaceOffset.  OpenRM 570.144 reads the
+ *    VBIOS MMU lock (bug 2974274) only on GA100; GA102 and later use a stub
+ *    that reports it invalid (memmgrReadMmuLock_ccda6f), so the lock is only
+ *    logged here.  gspFwWprEnd = align_down(vbiosReservedOffset, 128 KiB).
  *
- * Placing FRTS inside the MMU-locked range makes FWSEC-FRTS fail (observed on
- * RTX A4000: SCRATCH_0E error 0xbf, WPR2 never raised).
+ * FRTS above NV_USABLE_FB_SIZE_IN_MB makes FWSEC-FRTS fail (observed on RTX
+ * A4000: SCRATCH_0E error 0xbf, WPR2 never raised).
  */
 #define GSP_PHYS_GA10X_USABLE_FB_SIZE_IN_MB	0x001183a4
 #define GSP_PHYS_GA10X_PDISP_VGA_WS_BASE	0x00625f04
@@ -585,8 +587,13 @@ static void gsp_phys_ga10x_fb_top(void __iomem *bar0, u64 *fb_size,
 
 	if (!gsp_phys_ga10x_pri_err(mb) && mb &&
 	    ((u64)mb << 20) >= GSP_PHYS_FB_SIZE_MIN &&
-	    ((u64)mb << 20) <= GSP_PHYS_FB_SIZE_MAX)
-		*fb_size = (u64)mb << 20;
+	    ((u64)mb << 20) <= GSP_PHYS_FB_SIZE_MAX) {
+		if (((u64)mb << 20) <= decoded)
+			*fb_size = (u64)mb << 20;
+		else
+			pr_warn("vgsp-boot: GA10x USABLE_FB_SIZE_IN_MB=0x%08x exceeds the LOCAL_MEMORY_RANGE size 0x%llx; using the latter\n",
+				mb, decoded);
+	}
 
 	*vga_off = *fb_size - GSP_PHYS_PRAMIN_SIZE;
 	if (!gsp_phys_ga10x_pri_err(vga) &&
@@ -605,9 +612,6 @@ static void gsp_phys_ga10x_fb_top(void __iomem *bar0, u64 *fb_size,
 		lock_lo = (u64)((lo_r >> 4) & 0x0fffffffu) << 12;
 		lock_hi = (u64)((hi_r >> 4) & 0x0fffffffu) << 12;
 		lock_valid = lock_hi >= lock_lo;
-		/* Only honour a lock that sits in the top part of FB. */
-		if (lock_valid && lock_lo > (*fb_size >> 1))
-			*vbios_rsvd = min_t(u64, lock_lo, *vga_off);
 	}
 
 	pr_info("vgsp-boot: GA10x FB top: USABLE_FB_SIZE_IN_MB=0x%08x -> fb=0x%llx (LOCAL_MEMORY_RANGE decode 0x%llx) VGA_WS_BASE=0x%08x -> vga=0x%llx MMU_LOCK plm=0x%08x lo=0x%llx hi=0x%llx valid=%u -> vbiosReserved=0x%llx\n",
