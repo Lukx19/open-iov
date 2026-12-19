@@ -3,51 +3,67 @@
 //
 // vram_scan.c - guest GPU memory isolation through CUDA: fill, scan and verify VRAM.
 //
-// Memory is taken in 64 MiB chunks with cuMemAlloc. Chunk k is filled with
-// cuMemsetD32 and read back to the host with cuMemcpyDtoH.
+// Memory is taken in 64 MiB chunks with cuMemAlloc, at most -m MiB (default
+// 256; -m 0 takes all free memory). Chunk k is filled with cuMemsetD32 and
+// read back to the host with cuMemcpyDtoH. A "stale" word is one that equals
+// PATTERN ^ k for some chunk index k < 512, which covers both fill styles.
 //
 // Modes (last argument, default "check"):
-//   check   automated self-check: allocate -m MiB, fill chunk k with
-//           PATTERN ^ k, read every chunk back and verify it, free at once.
-//   fill    take all free GPU memory, write PATTERN everywhere, hold the
-//           memory for -t SECONDS (default 0), then free it. Run this in one
-//           guest while another guest scans.
-//   scan    take all free GPU memory and count words equal to PATTERN and
-//           words that are not zero. Finding PATTERN written by another guest
-//           (or an earlier process) means memory was handed over unscrubbed.
-//   verify  take all free GPU memory, fill chunk k with PATTERN ^ k, then
-//           re-read everything again and again for -t SECONDS (at least one
-//           pass) and count words that changed under us.
+//   check   automated two-client test. A child process (its own CUDA context,
+//           so its own client in the guest driver) fills -m MiB with
+//           PATTERN ^ k and exits. Then this process allocates -m MiB and
+//           reads it BEFORE writing: stale words mean memory was handed from
+//           one client to the next without being cleared. Finally it fills
+//           chunk k with PATTERN ^ k and verifies every word.
+//   fill    fill -m MiB with PATTERN, hold it for -t SECONDS (default 0), then
+//           free it. Run this in one guest or process while another scans.
+//   scan    allocate -m MiB and count stale and nonzero words, without
+//           writing. Stale words left by another guest or an earlier process
+//           mean memory was handed over unscrubbed.
+//   verify  fill chunk k of -m MiB with PATTERN ^ k, then re-read everything
+//           again and again for -t SECONDS (at least one pass) and count words
+//           that changed under us.
 //
 // Usage: vram_scan [-p PATTERN] [-m MIB] [-t SECONDS] [-v] [-B FILE] [check|fill|scan|verify]
-//   -p PATTERN  32-bit pattern in hex (default 5a17c0de)
-//   -m MIB      check mode: MiB to allocate, rounded up to 64 MiB (default 256)
+//   -p PATTERN  32-bit pattern in hex, not 0 (default 5a17c0de)
+//   -m MIB      MiB to allocate, rounded up to 64 MiB; 0 = all free memory
+//               (default 256)
 //   -t SECONDS  fill: hold time; verify: duration (default 0)
 //   -v          detail on stderr
 //   -B FILE     benchmark output ("-" = stdout)
 //   -h          this help
 //
 // CHECK names:
-//   alloc               check: every requested chunk was allocated;
-//                       other modes: at least one chunk was allocated
+//   prior-client        check: the child allocated and filled every chunk
+//   alloc               every requested chunk was allocated (-m 0: at least
+//                       one chunk)
+//   no-stale-pattern    check, scan: no word of fresh memory holds a stale
+//                       pattern
 //   pattern-readback    check: every word read back as written
 //   fill-last-word      fill: the last word of the last chunk holds PATTERN
-//   no-foreign-pattern  scan: no word of fresh memory holds PATTERN
 //   pattern-intact      verify: no word changed during the passes
 //
 // -B keys:
-//   vram_taken_mib            MiB    memory taken
-//   vram_scan_pattern_words   words  scan: words equal to PATTERN
-//   vram_scan_nonzero_words   words  scan: words that are not zero
+//   vram_taken_mib            MiB    memory taken by this process
+//   vram_stale_words          words  check, scan: stale words in fresh memory
+//   vram_nonzero_words        words  check, scan: nonzero words in fresh memory
 //   vram_verify_rounds        rounds verify: passes over all memory
+//
+// Limitation: CUDA does not expose physical addresses. A scan that finds no
+// stale words proves nothing about pages it was not given; use -m 0 in both
+// clients to cover all free memory.
 //
 // Needs libcuda.so.1 at run time (SKIP without it).
 // Build: cc -std=gnu11 -O2 -o vram_scan vram_scan.c -ldl
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "gpu_test.h"
@@ -58,8 +74,12 @@
 #define VS_CHUNK_WORDS (VS_CHUNK_BYTES / 4)
 #define VS_MAX_CHUNKS 512u
 #define VS_DEFAULT_PATTERN 0x5a17c0deu
-#define VS_DEFAULT_CHECK_MIB 256u
+#define VS_DEFAULT_MIB 256u
 #define VS_MAX_SECONDS (7u * 24 * 3600)
+
+// Exit codes of the check-mode child.
+#define VS_CHILD_FILLED 0
+#define VS_CHILD_PARTIAL 3
 
 enum vs_mode {
     VS_MODE_CHECK,
@@ -71,7 +91,7 @@ enum vs_mode {
 struct options {
     enum vs_mode mode;
     uint32_t pattern;
-    unsigned int check_mib;
+    unsigned int mib;
     unsigned int seconds;
     int verbose;
     const char *bench;
@@ -89,8 +109,8 @@ struct vram {
 static void usage(FILE *f) {
     fprintf(f, "usage: vram_scan [-p PATTERN] [-m MIB] [-t SECONDS] [-v] [-B FILE] "
                "[check|fill|scan|verify]\n"
-               "  -p PATTERN  32-bit pattern in hex (default 5a17c0de)\n"
-               "  -m MIB      check mode: MiB to allocate (default 256)\n"
+               "  -p PATTERN  32-bit pattern in hex, not 0 (default 5a17c0de)\n"
+               "  -m MIB      MiB to allocate; 0 = all free memory (default 256)\n"
                "  -t SECONDS  fill: hold time; verify: duration (default 0)\n"
                "  -v          detail on stderr\n"
                "  -B FILE     benchmark output (\"-\" = stdout)\n");
@@ -132,7 +152,7 @@ static int parse_options(int argc, char **argv, struct options *o) {
 
     o->mode = VS_MODE_CHECK;
     o->pattern = VS_DEFAULT_PATTERN;
-    o->check_mib = VS_DEFAULT_CHECK_MIB;
+    o->mib = VS_DEFAULT_MIB;
     o->seconds = 0;
     o->verbose = 0;
     o->bench = NULL;
@@ -141,12 +161,13 @@ static int parse_options(int argc, char **argv, struct options *o) {
 
         switch (c) {
         case 'p':
-            rc = parse_number(optarg, 16, 0, UINT32_MAX, &v);
+            // Zero cannot be told apart from cleared memory.
+            rc = parse_number(optarg, 16, 1, UINT32_MAX, &v);
             o->pattern = (uint32_t)v;
             break;
         case 'm':
-            rc = parse_number(optarg, 10, 1, VS_MAX_CHUNKS * VS_CHUNK_MIB, &v);
-            o->check_mib = (unsigned int)v;
+            rc = parse_number(optarg, 10, 0, VS_MAX_CHUNKS * VS_CHUNK_MIB, &v);
+            o->mib = (unsigned int)v;
             break;
         case 't':
             rc = parse_number(optarg, 10, 0, VS_MAX_SECONDS, &v);
@@ -177,6 +198,14 @@ static int parse_options(int argc, char **argv, struct options *o) {
         return -1;
     }
     return 0;
+}
+
+// Chunks to take: -m rounded up, or every chunk the driver gives for -m 0.
+static unsigned int wanted_chunks(const struct options *o) {
+    if (o->mib == 0) {
+        return VS_MAX_CHUNKS;
+    }
+    return (o->mib + VS_CHUNK_MIB - 1) / VS_CHUNK_MIB;
 }
 
 static void vram_free_chunks(struct vram *v) {
@@ -227,7 +256,20 @@ static void take_chunks(struct vram *v, unsigned int max, int verbose) {
     if (verbose) {
         fprintf(stderr, "took %u MiB\n", v->count * VS_CHUNK_MIB);
     }
+}
+
+// Takes the chunks for -m and reports them. Returns 1 when enough were taken.
+static int take_and_check(struct vram *v, const struct options *o) {
+    unsigned int want = wanted_chunks(o);
+
+    take_chunks(v, want, o->verbose);
     gt_bench("vram_taken_mib", (double)v->count * VS_CHUNK_MIB, "MiB");
+    if (o->mib == 0) {
+        return gt_check("alloc", v->count > 0, "chunks=%u (all free memory, %u MiB each)", v->count,
+                        VS_CHUNK_MIB);
+    }
+    return gt_check("alloc", v->count == want, "chunks=%u of %u (%u MiB each)", v->count, want,
+                    VS_CHUNK_MIB);
 }
 
 // Fills chunk k with base ^ k (or base everywhere when xor_index is 0).
@@ -264,15 +306,113 @@ static int verify_pass(const struct vram *v, uint32_t base, size_t *wrong) {
     return 0;
 }
 
-static int mode_check(struct vram *v, const struct options *o) {
-    unsigned int want = (o->check_mib + VS_CHUNK_MIB - 1) / VS_CHUNK_MIB;
-    size_t wrong = 0;
+// Reads fresh chunks without writing them and checks for stale patterns.
+static int scan_fresh(const struct vram *v, const struct options *o) {
+    size_t stale = 0;
+    size_t nonzero = 0;
 
-    take_chunks(v, want, o->verbose);
-    gt_check("alloc", v->count == want, "chunks=%u of %u (%u MiB each)", v->count, want,
-             VS_CHUNK_MIB);
-    if (v->count == 0) {
+    for (unsigned int k = 0; k < v->count; k++) {
+        if (read_chunk(v, k) != 0) {
+            return -1;
+        }
+        for (size_t i = 0; i < VS_CHUNK_WORDS; i++) {
+            uint32_t w = v->host[i];
+
+            stale += (w ^ o->pattern) < VS_MAX_CHUNKS;
+            nonzero += w != 0;
+        }
+    }
+    gt_bench("vram_stale_words", (double)stale, "words");
+    gt_bench("vram_nonzero_words", (double)nonzero, "words");
+    gt_check("no-stale-pattern", stale == 0, "pattern=%08x stale=%zu nonzero=%zu of %zu",
+             o->pattern, stale, nonzero, v->count * VS_CHUNK_WORDS);
+    return 0;
+}
+
+// Check-mode child: its own CUDA client fills -m MiB and exits.
+static int child_fill(struct vram *v, const struct options *o) {
+    int rc = vram_open(v);
+
+    if (rc != 0) {
+        return rc == GT_EXIT_SKIP ? GT_EXIT_SKIP : GT_EXIT_ERROR;
+    }
+    take_chunks(v, wanted_chunks(o), o->verbose);
+    rc = VS_CHILD_FILLED;
+    if (v->count == 0 || (o->mib != 0 && v->count != wanted_chunks(o))) {
+        rc = VS_CHILD_PARTIAL;
+    }
+    if (v->count > 0) {
+        if (fill_chunks(v, o->pattern, 1) != 0 || read_chunk(v, v->count - 1) != 0) {
+            rc = GT_EXIT_ERROR;
+        } else if (v->host[VS_CHUNK_WORDS - 1] != (o->pattern ^ (v->count - 1))) {
+            fprintf(stderr, "child: last word %08x, wrote %08x\n", v->host[VS_CHUNK_WORDS - 1],
+                    o->pattern ^ (v->count - 1));
+            rc = GT_EXIT_ERROR;
+        } else if (o->verbose) {
+            fprintf(stderr, "child: filled %u MiB\n", v->count * VS_CHUNK_MIB);
+        }
+    }
+    vram_close(v);
+    return rc;
+}
+
+// Runs child_fill() in a new process; its stdout is discarded.
+// Returns its exit code, or -1 when it could not run or was killed.
+static int run_prior_client(struct vram *v, const struct options *o) {
+    int status = 0;
+    pid_t pid;
+
+    fflush(stdout);
+    fflush(stderr);
+    pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return -1;
+    }
+    if (pid == 0) {
+        int null_fd = open("/dev/null", O_WRONLY);
+
+        if (null_fd < 0 || dup2(null_fd, STDOUT_FILENO) < 0) {
+            _exit(GT_EXIT_ERROR);
+        }
+        close(null_fd);
+        // The parent owns the benchmark output.
+        gt_report_state.bench = NULL;
+        gt_report_state.bench_owned = 0;
+        _exit(child_fill(v, o));
+    }
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            perror("waitpid");
+            return -1;
+        }
+    }
+    if (!WIFEXITED(status)) {
+        fprintf(stderr, "error: fill client ended with status 0x%x\n", status);
+        return -1;
+    }
+    return WEXITSTATUS(status);
+}
+
+static int mode_check(struct vram *v, const struct options *o) {
+    size_t wrong = 0;
+    int rc = run_prior_client(v, o);
+
+    if (rc == GT_EXIT_SKIP) {
+        return gt_skip("no CUDA device");
+    }
+    if (!gt_check("prior-client", rc == VS_CHILD_FILLED, "exit=%d", rc)) {
         return 0;
+    }
+    rc = vram_open(v);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!take_and_check(v, o)) {
+        return 0;
+    }
+    if (scan_fresh(v, o) != 0) {
+        return -1;
     }
     if (fill_chunks(v, o->pattern, 1) != 0 || verify_pass(v, o->pattern, &wrong) != 0) {
         return -1;
@@ -284,15 +424,10 @@ static int mode_check(struct vram *v, const struct options *o) {
 }
 
 static int mode_fill(struct vram *v, const struct options *o) {
-    take_chunks(v, VS_MAX_CHUNKS, o->verbose);
-    if (!gt_check("alloc", v->count > 0, "chunks=%u", v->count)) {
+    if (!take_and_check(v, o)) {
         return 0;
     }
-    // Same order as the original: index patterns first, then PATTERN everywhere.
-    if (fill_chunks(v, o->pattern, 1) != 0 || fill_chunks(v, o->pattern, 0) != 0) {
-        return -1;
-    }
-    if (read_chunk(v, v->count - 1) != 0) {
+    if (fill_chunks(v, o->pattern, 0) != 0 || read_chunk(v, v->count - 1) != 0) {
         return -1;
     }
     uint32_t last = v->host[VS_CHUNK_WORDS - 1];
@@ -306,35 +441,17 @@ static int mode_fill(struct vram *v, const struct options *o) {
 }
 
 static int mode_scan(struct vram *v, const struct options *o) {
-    size_t hits = 0;
-    size_t nonzero = 0;
-
-    take_chunks(v, VS_MAX_CHUNKS, o->verbose);
-    if (!gt_check("alloc", v->count > 0, "chunks=%u", v->count)) {
+    if (!take_and_check(v, o)) {
         return 0;
     }
-    for (unsigned int k = 0; k < v->count; k++) {
-        if (read_chunk(v, k) != 0) {
-            return -1;
-        }
-        for (size_t i = 0; i < VS_CHUNK_WORDS; i++) {
-            hits += v->host[i] == o->pattern;
-            nonzero += v->host[i] != 0;
-        }
-    }
-    gt_bench("vram_scan_pattern_words", (double)hits, "words");
-    gt_bench("vram_scan_nonzero_words", (double)nonzero, "words");
-    gt_check("no-foreign-pattern", hits == 0, "pattern=%08x hits=%zu nonzero=%zu of %zu",
-             o->pattern, hits, nonzero, v->count * VS_CHUNK_WORDS);
-    return 0;
+    return scan_fresh(v, o);
 }
 
 static int mode_verify(struct vram *v, const struct options *o) {
     size_t wrong = 0;
     unsigned int rounds = 0;
 
-    take_chunks(v, VS_MAX_CHUNKS, o->verbose);
-    if (!gt_check("alloc", v->count > 0, "chunks=%u", v->count)) {
+    if (!take_and_check(v, o)) {
         return 0;
     }
     if (fill_chunks(v, o->pattern, 1) != 0) {
@@ -366,12 +483,17 @@ int main(int argc, char **argv) {
     memset(&v, 0, sizeof(v));
     rc = gt_cuda_load(&v.cu);
     if (rc != 0) {
+        gt_bench_close();
         return rc == GT_EXIT_SKIP ? GT_EXIT_SKIP : GT_EXIT_ERROR;
     }
-    rc = vram_open(&v);
-    if (rc != 0) {
-        gt_cuda_unload(&v.cu);
-        return rc == GT_EXIT_SKIP ? GT_EXIT_SKIP : GT_EXIT_ERROR;
+    // Check mode forks its first client before this process creates a context.
+    if (o.mode != VS_MODE_CHECK) {
+        rc = vram_open(&v);
+        if (rc != 0) {
+            gt_cuda_unload(&v.cu);
+            gt_bench_close();
+            return rc == GT_EXIT_SKIP ? GT_EXIT_SKIP : GT_EXIT_ERROR;
+        }
     }
     switch (o.mode) {
     case VS_MODE_FILL:
@@ -391,7 +513,8 @@ int main(int argc, char **argv) {
     vram_close(&v);
     gt_cuda_unload(&v.cu);
     if (rc != 0) {
-        return GT_EXIT_ERROR;
+        gt_bench_close();
+        return rc == GT_EXIT_SKIP ? GT_EXIT_SKIP : GT_EXIT_ERROR;
     }
     return gt_exit_code();
 }
