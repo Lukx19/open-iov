@@ -5180,6 +5180,7 @@ static int vgsp_host_init_vgpu_client(struct vgsp_host_video_dev *hdev,
 	vgpu->nonstall_vec_gr0 = U32_MAX;
 	vgpu->nonstall_vec_ce_any = U32_MAX;
 	mutex_init(&vgpu->lock);
+	spin_lock_init(&vgpu->trigger_lock);
 	init_rwsem(&vgpu->vfio_io_rwsem);
 	init_waitqueue_head(&vgpu->vfio_dev_close_wait);
 	atomic_set(&vgpu->vfio_closing, 0);
