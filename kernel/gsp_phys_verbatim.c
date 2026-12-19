@@ -1889,6 +1889,14 @@ bool gsp_phys_verbatim_fb_needs_sysmem_epoch(struct nv_vgpu_device *vgpu,
 		return false;
 	if (!pin_bar1 && !atomic_read(&vgpu->gddr6_active_blks))
 		return false;
+	/*
+	 * Blocks past GSP_GDDR6_BLK_MAX are not tracked and never promoted:
+	 * they are always in the shadow and take no pin (the demotion returns
+	 * at once for them), also before the block table exists.
+	 */
+	if ((max_t(u64, fb_off, min_off) >> GSP_GDDR6_BLK_SHIFT) >=
+	    GSP_GDDR6_BLK_MAX)
+		return false;
 
 	blk = READ_ONCE(vgpu->gddr6_blk);
 	epoch = READ_ONCE(vgpu->gddr6_bar1_epoch);
@@ -2248,6 +2256,23 @@ void gsp_phys_verbatim_fb_unpin_bar1_before(struct nv_vgpu_device *vgpu,
 static int verbatim_pt_cache_read_locked(struct gsp_verbatim_vas *vas,
 					 u64 pa, void *buf, size_t len);
 
+/*
+ * Move a guest page-table range out of GDDR6 (and pin it with @pin_pt) before
+ * it is read through the shadow. Returns true when a block of it is still
+ * in GDDR6 after a failed copy back: its shadow is old and must not be read.
+ */
+static bool verbatim_guest_read_demote(struct nv_vgpu_device *vgpu,
+				       struct gsp_verbatim_vas *locked_vas,
+				       u64 pa, size_t len, bool pin_pt)
+{
+	u8 state = pin_pt ? GDDR6_BLK_PT_PIN : GDDR6_BLK_SYSMEM;
+
+	if (!verbatim_fb_ensure_sysmem_locked(vgpu, pa, len, state, 0,
+					      locked_vas, false))
+		return false;
+	return gsp_phys_verbatim_fb_needs_sysmem(vgpu, pa, len, false);
+}
+
 static int verbatim_guest_read_locked(struct nv_vgpu_device *vgpu,
 				      struct gsp_verbatim_vas *locked_vas,
 				      u64 pa, u32 ap, void *buf, size_t len,
@@ -2284,12 +2309,10 @@ static int verbatim_guest_read_locked(struct nv_vgpu_device *vgpu,
 					}
 				}
 			}
-			if (need)
-				verbatim_fb_ensure_sysmem_locked(
-					vgpu, pa, len,
-					pin_pt ? GDDR6_BLK_PT_PIN :
-						 GDDR6_BLK_SYSMEM,
-					0, locked_vas, false);
+			if (need &&
+			    verbatim_guest_read_demote(vgpu, locked_vas, pa,
+						       len, pin_pt))
+				return -EIO;
 		}
 	}
 	return gsp_sema_service_guest_read(vgpu, pa, ap, buf, len);
