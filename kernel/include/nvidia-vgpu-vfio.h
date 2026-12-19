@@ -77,14 +77,24 @@ enum vgsp_gpu_arch {
  *	driver reads, the WDDM kernel copy channels run by the CeUtils service
  *	(semaphores, releases, interrupts) and video memory reads for them.
  * VGSP_CAP_HW_VIDEO: NVENC and NVDEC channels on hardware lanes. Needs the
- *	video engines of vgsp_lane_engines and VGSP_CAP_RUNLIST_TOKEN.
+ *	NVENC0 and NVDEC0 lane engines (GSP_PHYS_VIDEO_ENGINES) and
+ *	VGSP_CAP_RUNLIST_TOKEN.
  * VGSP_CAP_RUNLIST_TOKEN: work submit tokens of hardware lanes come from the
  *	physical FIFO table (runlist in bits 22:16), never from a failed
  *	GET_WORK_SUBMIT_TOKEN that echoed a value.
  * VGSP_CAP_LANE_VA_EXT: 192 copy and video lane slots per VA space instead
- *	of 32 (reserved guest VA up to 0xfc78000000).
+ *	of 32 (reserved guest VA up to 0xfc78000000). VGSP_CAP_EXACT_CHANNELS
+ *	needs it: an exact channel is serviced on a lane only, so with 32 slots
+ *	the 33rd copy channel of a VA space would never run.
  * VGSP_CAP_COHERENT_LADDER: the host lanes' system memory (page directory,
  *	probe pushbuffer, polled semaphore) is mapped coherent (SYS_COH, VOL).
+ * VGSP_CAP_SCRUB_EXEC: the semaphore service runs the copies and fills that
+ *	the guest RM's CeUtils channel pushes (the scrub of freed video memory)
+ *	before it reports their completion, with one record per CeUtils channel.
+ *	Without it, completion is reported as on TU104 and nothing is executed.
+ * VGSP_CAP_DIE_GR: the GR setup takes the GPC count and the TPC count of
+ *	SET_SHADER_LOCAL_MEMORY_NON_THROTTLED from this table instead of the
+ *	TU104 values (6 GPCs, 24 TPCs).
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -92,6 +102,8 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_RUNLIST_TOKEN		BIT(3)
 #define VGSP_CAP_LANE_VA_EXT		BIT(4)
 #define VGSP_CAP_COHERENT_LADDER	BIT(5)
+#define VGSP_CAP_SCRUB_EXEC		BIT(6)
+#define VGSP_CAP_DIE_GR			BIT(7)
 
 struct vgsp_ga10x_variant {
 	u16 pci_device;
@@ -121,8 +133,12 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vram_budget_mb = 22528,	/* 24 GiB GDDR6X */
 			.name = "NVIDIA GeForce RTX 3090",
 			.vbios_fw = "ga102_vbios.bin",
-			/* Validated on the A4000 (same die family and firmware). */
-			.caps = VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT,
+			/*
+			 * No capability: every A4000 path depends on lane
+			 * execution, buffer sizes or memory timing that have
+			 * not been measured on a GA102 board.
+			 */
+			.caps = 0,
 		},
 		{
 			.pci_device = VGSP_PCI_DEVICE_GA104_RTXA4000, .impl = 0x4,
@@ -133,7 +149,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vbios_fw = "ga104_vbios.bin",
 			.caps = VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS |
 				VGSP_CAP_HW_VIDEO | VGSP_CAP_RUNLIST_TOKEN |
-				VGSP_CAP_LANE_VA_EXT | VGSP_CAP_COHERENT_LADDER,
+				VGSP_CAP_LANE_VA_EXT | VGSP_CAP_COHERENT_LADDER |
+				VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},
@@ -148,7 +165,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 
 /*
  * VGSP_CAP_* of a physical board: only an exact table entry has any. Video
- * lanes are scheduled through the runlist token, so HW_VIDEO needs it.
+ * lanes are scheduled through the runlist token, so HW_VIDEO needs it, and
+ * exact channels need the extended lane slots.
  */
 static inline u32 vgsp_ga10x_caps(u16 dev_id)
 {
@@ -160,6 +178,8 @@ static inline u32 vgsp_ga10x_caps(u16 dev_id)
 	caps = v->caps;
 	if (!(caps & VGSP_CAP_RUNLIST_TOKEN))
 		caps &= ~VGSP_CAP_HW_VIDEO;
+	if (!(caps & VGSP_CAP_LANE_VA_EXT))
+		caps &= ~VGSP_CAP_EXACT_CHANNELS;
 	return caps;
 }
 

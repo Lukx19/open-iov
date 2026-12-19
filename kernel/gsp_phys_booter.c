@@ -22543,18 +22543,17 @@ int gsp_phys_backend_guest_ce_copy(u64 src_hpa, u32 src_off, u64 dst_hpa,
 
 /*
  * SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C carries the TPC count that the
- * per-TPC local memory budget is sized for. On GA10x it comes from the die:
- * GA104 (RTX A4000) 6 x 4 = 24, GA102 (RTX 3090) 7 x 6 = 42.
+ * per-TPC local memory budget is sized for. With VGSP_CAP_DIE_GR it comes
+ * from the die (GA104 / RTX A4000: 6 x 4 = 24); otherwise the TU104 value.
  */
 static u32 gsp_phys_rmcall_gr_tpc_count(void)
 {
-	const struct vgsp_ga10x_variant *v;
+	const struct vgsp_ga10x_variant *v = gsp_phys_ga10x();
 
-	if (boot_stage.arch != VGSP_ARCH_GA102 || !boot_stage.pdev)
+	if (!gsp_phys_has_cap(VGSP_CAP_DIE_GR) || !v->n_gpc ||
+	    !v->tpc_per_gpc)
 		return GSP_PHYS_RMCALL_GR_MAX_SM_COUNT;
-	v = vgsp_ga10x_variant(boot_stage.pdev->device);
-	return v && v->n_gpc && v->tpc_per_gpc ?
-	       (u32)v->n_gpc * v->tpc_per_gpc : GSP_PHYS_RMCALL_GR_MAX_SM_COUNT;
+	return (u32)v->n_gpc * v->tpc_per_gpc;
 }
 /*
  * r434 CWD-slot-count path: the falcon PRI write (CUDA's
@@ -38173,15 +38172,14 @@ static bool gsp_phys_gr_fault_active(void)
 #define GSP_PHYS_GR_GPC_COUNT		6u	/* TU104 */
 #define GSP_PHYS_GR_GPC_MMU_MATCH_MASK	0x0b00087du
 
-/* GA10x: the die's GPC count (GA104 6, GA102 7); TU104 and others: 6. */
+/* With VGSP_CAP_DIE_GR the die's GPC count (GA104 6); otherwise 6. */
 static unsigned int gsp_phys_gr_gpc_count(void)
 {
-	const struct vgsp_ga10x_variant *v;
+	const struct vgsp_ga10x_variant *v = gsp_phys_ga10x();
 
-	if (boot_stage.arch != VGSP_ARCH_GA102 || !boot_stage.pdev)
+	if (!gsp_phys_has_cap(VGSP_CAP_DIE_GR) || !v->n_gpc)
 		return GSP_PHYS_GR_GPC_COUNT;
-	v = vgsp_ga10x_variant(boot_stage.pdev->device);
-	return v && v->n_gpc ? v->n_gpc : GSP_PHYS_GR_GPC_COUNT;
+	return v->n_gpc;
 }
 
 static void gsp_phys_rmcall_gr_gpc_mmu_init(void __iomem *bar0)
