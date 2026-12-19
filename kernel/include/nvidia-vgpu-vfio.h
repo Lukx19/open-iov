@@ -121,6 +121,11 @@ enum vgsp_gpu_arch {
  *	with Linux guests (page table walk skip, no settle window after queries,
  *	async compute in the graphics TSG, GDDR6 from 2 MiB, BINAPI query 7
  *	reply, interrupt view). Each has a module parameter that overrides it.
+ * VGSP_CAP_EMU_KICK: guest writes of NV_PGSP_QUEUE_HEAD(0), the TLB
+ *	invalidate triggers and the L2/FB cache-op registers wake the emulation
+ *	thread at once instead of at its next poll. Measured on the RTX A4000
+ *	with Linux guests (an 8 MiB Vulkan host-visible allocation: 56 ms
+ *	before). Please run the guest suites on a board before adding it there.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -133,6 +138,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_SHARED_NOTIF		BIT(8)
 #define VGSP_CAP_FB_ORIGIN_2M		BIT(9)
 #define VGSP_CAP_PERF_DEFAULTS		BIT(10)
+#define VGSP_CAP_EMU_KICK		BIT(11)
 
 #define VGSP_GA10X_FULL_CAPS ( \
 	VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | \
@@ -271,7 +277,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vram_budget_mb = 13312,
 			.name = "NVIDIA RTX A4000",
 			.vbios_fw = "ga104_vbios.bin",
-			.caps = VGSP_GA10X_FULL_CAPS,
+			.caps = VGSP_GA10X_FULL_CAPS | VGSP_CAP_EMU_KICK,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},

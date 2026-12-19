@@ -223,6 +223,89 @@ static int gsp_emu_l2_invalidate_for(u32 reg)
 }
 
 /*
+ * Registers the guest sets and then spins on until the emulation thread
+ * clears them: TLB invalidate triggers and the L2/FB cache-op PENDING bits.
+ */
+static const u32 gsp_emu_tlb_inv_regs[] = {
+	GSP_EMU_REG_MMU_INVALIDATE,
+	GSP_EMU_REG_MMU_INVALIDATE_WIN,
+};
+
+static const u32 gsp_emu_uflush_regs[] = {
+	GSP_EMU_REG_UFLUSH_FB_FLUSH,
+	GSP_EMU_REG_UFLUSH_L2_SYSMEM_INV,
+	GSP_EMU_REG_UFLUSH_L2_PEERMEM_INV,
+	GSP_EMU_REG_UFLUSH_L2_CLEAN_COMPTAGS,
+	GSP_EMU_REG_UFLUSH_L2_FLUSH_DIRTY,
+	GSP_EMU_REG_UFLUSH_L2_WAIT_SYS_READS,
+	GSP_EMU_REG_VF_L2_SYSMEM_INV,
+	GSP_EMU_REG_VF_L2_PEERMEM_INV,
+	GSP_EMU_REG_VF_L2_SYSMEM_INV_WIN,
+	GSP_EMU_REG_VF_L2_PEERMEM_INV_WIN,
+};
+
+/* NV_PGSP_QUEUE_HEAD(0): the guest RM rings it after queueing an RPC. */
+#define GSP_EMU_REG_GSP_QUEUE_HEAD0	0x110c00u
+
+static bool gsp_emu_reg_in(u32 offset, const u32 *regs, unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		if (regs[i] == offset)
+			return true;
+	}
+	return false;
+}
+
+/* Guest register writes wake the emulation thread (VGSP_CAP_EMU_KICK). */
+static bool gsp_emu_kicks(const struct nv_vgpu_device *vgpu)
+{
+	return vgsp_has_cap(vgpu, VGSP_CAP_EMU_KICK);
+}
+
+/*
+ * Wake the emulation thread for a register write it must answer. Without
+ * this the guest waits for the thread's next poll: up to one jiffy (1 ms at
+ * HZ=1000) per RPC, TLB invalidate or cache op, and a guest allocation of a
+ * few MiB issues dozens of those in a row. Called from the BAR0 write path.
+ */
+void gsp_emu_kick(struct nv_vgpu_device *vgpu, u64 offset)
+{
+	struct gsp_emu_context *ctx = READ_ONCE(vgpu->gsp_comm_ctx);
+	u32 off = (u32)offset;
+
+	if (!ctx || ctx->stopping || offset > U32_MAX || !gsp_emu_kicks(vgpu))
+		return;
+	if (off != GSP_EMU_REG_GSP_QUEUE_HEAD0 &&
+	    !gsp_emu_reg_in(off, gsp_emu_tlb_inv_regs,
+			    ARRAY_SIZE(gsp_emu_tlb_inv_regs)) &&
+	    !gsp_emu_reg_in(off, gsp_emu_uflush_regs,
+			    ARRAY_SIZE(gsp_emu_uflush_regs)))
+		return;
+	atomic_set(&ctx->kicked, 1);
+	wake_up_interruptible(&ctx->kick_wq);
+}
+
+/*
+ * Sleep up to @max_us, or less when gsp_emu_kick() reports guest work.
+ * Without kicks, sleep @min_us to @max_us.
+ */
+static void gsp_emu_idle_wait(struct gsp_emu_context *ctx,
+			      unsigned long min_us, unsigned long max_us)
+{
+	if (!gsp_emu_kicks(ctx->vgpu)) {
+		usleep_range(min_us, max_us);
+		return;
+	}
+	wait_event_interruptible_hrtimeout(ctx->kick_wq,
+					   atomic_read(&ctx->kicked) ||
+					   kthread_should_stop(),
+					   ns_to_ktime((u64)max_us *
+						       NSEC_PER_USEC));
+}
+
+/*
  * gsp_emu_poll_boot - drive the guest's physical GSP boot to completion.
  *
  * The guest driver kicks falcon ucodes (FWSEC for FRTS, then Booter Load for
@@ -380,13 +463,10 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 * osDevReadReg032.
 	 */
 	{
-		static const u32 tlb_inv_regs[] = {
-			GSP_EMU_REG_MMU_INVALIDATE,
-			GSP_EMU_REG_MMU_INVALIDATE_WIN,
-		};
+		const u32 *tlb_inv_regs = gsp_emu_tlb_inv_regs;
 		unsigned int i;
 
-		for (i = 0; i < ARRAY_SIZE(tlb_inv_regs); i++) {
+		for (i = 0; i < ARRAY_SIZE(gsp_emu_tlb_inv_regs); i++) {
 			u32 val = gsp_emu_shadow_read32(ctx, tlb_inv_regs[i]);
 			u32 lo, hi;
 			u64 pdb_gpa;
@@ -442,25 +522,13 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 * batches always poll and a success of theirs ends the wait).
 	 */
 	{
-		static const u32 uflush_regs[] = {
-			GSP_EMU_REG_UFLUSH_FB_FLUSH,
-			GSP_EMU_REG_UFLUSH_L2_SYSMEM_INV,
-			GSP_EMU_REG_UFLUSH_L2_PEERMEM_INV,
-			GSP_EMU_REG_UFLUSH_L2_CLEAN_COMPTAGS,
-			GSP_EMU_REG_UFLUSH_L2_FLUSH_DIRTY,
-			GSP_EMU_REG_UFLUSH_L2_WAIT_SYS_READS,
-			GSP_EMU_REG_VF_L2_SYSMEM_INV,
-			GSP_EMU_REG_VF_L2_PEERMEM_INV,
-			GSP_EMU_REG_VF_L2_SYSMEM_INV_WIN,
-			GSP_EMU_REG_VF_L2_PEERMEM_INV_WIN,
-		};
 		unsigned int i;
 		int ret;
 
-		BUILD_BUG_ON(ARRAY_SIZE(uflush_regs) > 32);
-		for (i = 0; i < ARRAY_SIZE(uflush_regs); i++) {
+		BUILD_BUG_ON(ARRAY_SIZE(gsp_emu_uflush_regs) > 32);
+		for (i = 0; i < ARRAY_SIZE(gsp_emu_uflush_regs); i++) {
 			u32 val = gsp_emu_shadow_read32(ctx,
-							uflush_regs[i]);
+							gsp_emu_uflush_regs[i]);
 
 			if (!val) {
 				ctx->uflush_noted &= ~BIT(i);
@@ -477,13 +545,13 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 				gsp_phys_verbatim_note_pte_dirty();
 				ctx->uflush_noted |= BIT(i);
 			}
-			ret = gsp_emu_l2_invalidate_for(uflush_regs[i]);
+			ret = gsp_emu_l2_invalidate_for(gsp_emu_uflush_regs[i]);
 			if (ret) {
 				if (ret != -EAGAIN)
 					gsp_phys_verbatim_note_pte_dirty();
 				continue;
 			}
-			if (uflush_regs[i] == GSP_EMU_REG_UFLUSH_FB_FLUSH &&
+			if (gsp_emu_uflush_regs[i] == GSP_EMU_REG_UFLUSH_FB_FLUSH &&
 			    vgsp_is_host_client(ctx->vgpu)) {
 				vgsp_host_sync_bar2_to_fb(ctx->vgpu);
 				vgsp_host_sync_disp_inst_mem(ctx->vgpu);
@@ -491,12 +559,12 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			/* Before the guest sees that the flush is complete. */
 			if (vgsp_perf_defaults(ctx->vgpu))
 				gsp_phys_verbatim_note_pte_flushed();
-			gsp_emu_shadow_write32(ctx, uflush_regs[i], 0);
+			gsp_emu_shadow_write32(ctx, gsp_emu_uflush_regs[i], 0);
 			if (!vgsp_perf_defaults(ctx->vgpu))
 				gsp_phys_verbatim_note_pte_dirty();
 			ctx->uflush_noted &= ~BIT(i);
 			pr_info_ratelimited("vgsp-boot: UFLUSH[0x%x] 0x%x auto-cleared\n",
-					    uflush_regs[i], val);
+					    gsp_emu_uflush_regs[i], val);
 		}
 	}
 
@@ -1247,6 +1315,9 @@ static int gsp_emu_thread_fn(void *data)
 	nv_vgpu_info(ctx->vgpu, "GSP emulation thread started");
 
 	while (!kthread_should_stop()) {
+		/* Writes after this point wake the idle waits below. */
+		atomic_set(&ctx->kicked, 0);
+
 		/* Keep the guest-visible GPU timer advancing (RM timed waits) */
 		gsp_emu_tick_ptimer(ctx);
 
@@ -1314,9 +1385,14 @@ static int gsp_emu_thread_fn(void *data)
 				    vgsp_exact_channels(ctx->vgpu) ||
 				    vgsp_perf_defaults(ctx->vgpu))) {
 				if (ktime_get_ns() - ctx->gb10b_last_rm_ns < 50000000ULL)
-					usleep_range(50, 150);
+					gsp_emu_idle_wait(ctx, 50, 150);
 				else
-					usleep_range(500, 1000);
+					gsp_emu_idle_wait(ctx, 500, 1000);
+			} else if (gsp_emu_kicks(ctx->vgpu)) {
+				/* One jiffy, as before, unless the guest kicks. */
+				gsp_emu_idle_wait(ctx, jiffies_to_usecs(1),
+						  jiffies_to_usecs(1));
+				ctx->poll_count = 0;
 			} else {
 				/* Use interruptible sleep so kthread_stop can wake us */
 				schedule_timeout_interruptible(usecs_to_jiffies(GSP_EMU_POLL_SLEEP_MAX_US));
@@ -1355,6 +1431,8 @@ int gsp_emu_init(struct nv_vgpu_device *vgpu)
 	ctx->stopping = false;
 	init_completion(&ctx->thread_stopped);
 	spin_lock_init(&ctx->lock);
+	init_waitqueue_head(&ctx->kick_wq);
+	atomic_set(&ctx->kicked, 0);
 
 	/*
 	 * Physical GSP boot emulation state. wpr2_addr_lo matches what the
