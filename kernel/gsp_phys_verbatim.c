@@ -832,7 +832,8 @@ static void verbatim_gddr6_vgpu_release_l2b(struct nv_vgpu_device *vgpu)
  * (safe while verbatim_lock is held because the physical GPU updates the
  * semaphore via DMA independently of verbatim_lock).
  */
-static void verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
+/* Returns false when a batch was still running at the deadline. */
+static bool verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
 {
 	/*
 	 * On Windows WDDM, a GR0 lane (e.g. KMD slot=2 or a user GR0 channel)
@@ -890,11 +891,11 @@ static void verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
 			}
 		}
 		if (!any_busy)
-			return;
+			return true;
 		if (ktime_after(ktime_get(), deadline)) {
 			if (!fast_quiesce)
 				pr_warn_ratelimited("vgsp-gddr6: quiesce_gpu timed out waiting for inflight batch\n");
-			return;
+			return false;
 		}
 		cpu_relax();
 	}
@@ -1412,13 +1413,38 @@ static bool verbatim_fb_quiesce_range_locked(struct nv_vgpu_device *vgpu,
  *   necessarily L1 (e.g. MMU_INVALIDATE path); only L2b -> L3 are taken.
  */
 /*
+ * Fault injection (VGSP_DEBUG builds): the next N strict demotions find the
+ * GPU still using their blocks.
+ */
+static unsigned int gsp_phys_gddr6_busy_fail;
+vgsp_dbg_param_named(gddr6_busy_fail, gsp_phys_gddr6_busy_fail, uint, 0644);
+vgsp_dbg_param_desc(gddr6_busy_fail,
+		    "report the next N strict demotions as still in use");
+
+static bool verbatim_fb_busy_inject(u32 b0, u32 b1)
+{
+	unsigned int left = READ_ONCE(gsp_phys_gddr6_busy_fail);
+
+	if (!left)
+		return false;
+	WRITE_ONCE(gsp_phys_gddr6_busy_fail, left - 1);
+	pr_info("vgsp-gddr6: injected busy demotion blks [%u..%u] (%u left)\n",
+		b0, b1, left - 1);
+	return true;
+}
+
+/*
  * Returns 0, or an error when a block of the range could not leave GDDR6
- * (it stays there, authoritative) or the range is invalid.
+ * (it stays there, authoritative) or the range is invalid. With @strict, a
+ * range that a batch may still use is not moved at all and -EBUSY is
+ * returned; without it the demotion goes ahead after the wait, as callers
+ * that cannot handle a failure expect.
  */
 static int verbatim_fb_ensure_sysmem_locked(struct nv_vgpu_device *vgpu,
 					    u64 fb_off, size_t len,
 					    u8 min_state, u64 bar1_epoch,
-					    struct gsp_verbatim_vas *locked_vas)
+					    struct gsp_verbatim_vas *locked_vas,
+					    bool strict)
 {
 	u64 min_off = gsp_phys_gddr6_min_off();
 	u64 end;
@@ -1449,7 +1475,9 @@ static int verbatim_fb_ensure_sysmem_locked(struct nv_vgpu_device *vgpu,
 	if (!locked_vas) {
 		u8 *blk = READ_ONCE(vgpu->gddr6_blk);
 		u32 blk_count = READ_ONCE(vgpu->gddr6_blk_count);
+		u32 wait_us = GSP_VERBATIM_DEMOTE_WAIT_US;
 		bool need_quiesce = false;
+		bool idle = true;
 
 		if (blk && blk_count) {
 			u32 b, lim = min_t(u32, b1, blk_count - 1u);
@@ -1462,10 +1490,18 @@ static int verbatim_fb_ensure_sysmem_locked(struct nv_vgpu_device *vgpu,
 			}
 		}
 		if (need_quiesce && !vgsp_exact_channels(vgpu))
-			verbatim_fb_quiesce_gpu_locked(vgpu);
-		else if (need_quiesce &&
-			 !verbatim_fb_quiesce_range_locked(vgpu, b0, b1,
-							   GSP_VERBATIM_DEMOTE_WAIT_US))
+			idle = verbatim_fb_quiesce_gpu_locked(vgpu);
+		else if (need_quiesce)
+			idle = verbatim_fb_quiesce_range_locked(vgpu, b0, b1,
+								wait_us);
+		if (strict && need_quiesce && verbatim_fb_busy_inject(b0, b1))
+			idle = false;
+		if (!idle && strict) {
+			pr_info_ratelimited("vgsp-gddr6: blks [%u..%u] still in use; not demoted\n",
+					    b0, b1);
+			return -EBUSY;
+		}
+		if (!idle && vgsp_exact_channels(vgpu))
 			pr_warn_ratelimited("vgsp-gddr6: demote blks [%u..%u] while a batch still uses them\n",
 					    b0, b1);
 	}
@@ -1914,9 +1950,9 @@ static void verbatim_fb_wait_unused(struct nv_vgpu_device *vgpu, u64 fb_off,
 	}
 }
 
-int gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
-					      u64 fb_off, size_t len,
-					      bool pin_bar1, u64 bar1_epoch)
+static int verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
+				      u64 fb_off, size_t len, bool pin_bar1,
+				      u64 bar1_epoch, bool strict)
 {
 	int ret;
 
@@ -1929,9 +1965,17 @@ int gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
 	ret = verbatim_fb_ensure_sysmem_locked(vgpu, fb_off, len,
 					       pin_bar1 ? GDDR6_BLK_BAR1_PIN :
 							  GDDR6_BLK_SYSMEM,
-					       bar1_epoch, NULL);
+					       bar1_epoch, NULL, strict);
 	mutex_unlock(&verbatim_lock);
 	return ret;
+}
+
+int gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
+					      u64 fb_off, size_t len,
+					      bool pin_bar1, u64 bar1_epoch)
+{
+	return verbatim_fb_require_sysmem(vgpu, fb_off, len, pin_bar1,
+					  bar1_epoch, false);
 }
 
 int gsp_phys_verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
@@ -1960,8 +2004,8 @@ static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 	    fb_off + len < fb_off || fb_off + len > nv_vgpu_fb_emul_size(vgpu))
 		return -ERANGE;
 	for (tries = 0; tries < GSP_VERBATIM_FB_ACCESS_TRIES; tries++) {
-		ret = gsp_phys_verbatim_fb_require_sysmem(vgpu, fb_off, len,
-							  false);
+		ret = verbatim_fb_require_sysmem(vgpu, fb_off, len, false, 0,
+						 true);
 		if (ret)
 			return ret;
 		mutex_lock(&verbatim_gddr6_lock);
@@ -2100,7 +2144,7 @@ void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
 	mutex_lock(&verbatim_lock);
 	verbatim_fb_ensure_sysmem_locked(vgpu, userd_pa,
 					 GSP_VERBATIM_USERD_SIZE,
-					 GDDR6_BLK_PT_PIN, 0, NULL);
+					 GDDR6_BLK_PT_PIN, 0, NULL, false);
 	mutex_unlock(&verbatim_lock);
 }
 
@@ -2245,7 +2289,7 @@ static int verbatim_guest_read_locked(struct nv_vgpu_device *vgpu,
 					vgpu, pa, len,
 					pin_pt ? GDDR6_BLK_PT_PIN :
 						 GDDR6_BLK_SYSMEM,
-					0, locked_vas);
+					0, locked_vas, false);
 		}
 	}
 	return gsp_sema_service_guest_read(vgpu, pa, ap, buf, len);
@@ -9928,7 +9972,7 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 					vgpu, lane->guest_userd_pa,
 					vgsp_exact_channels(vgpu) ?
 					GSP_VERBATIM_USERD_SIZE : PAGE_SIZE,
-					GDDR6_BLK_PT_PIN, 0, NULL);
+					GDDR6_BLK_PT_PIN, 0, NULL, false);
 			/*
 			 * The RM cleared the USERD in system memory, and the
 			 * move out of GDDR6 brought back what was there
