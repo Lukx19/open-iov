@@ -2003,7 +2003,7 @@ int gsp_phys_verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
  * has accessed the shadow and dropped the lock.
  */
 static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
-				   size_t len)
+				   size_t len, bool strict)
 {
 	u32 tries;
 	int ret;
@@ -2013,7 +2013,7 @@ static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 		return -ERANGE;
 	for (tries = 0; tries < GSP_VERBATIM_FB_ACCESS_TRIES; tries++) {
 		ret = verbatim_fb_require_sysmem(vgpu, fb_off, len, false, 0,
-						 true);
+						 strict);
 		if (ret)
 			return ret;
 		mutex_lock(&verbatim_gddr6_lock);
@@ -2030,13 +2030,13 @@ static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
  * memory through the vidmem shadow, while no block of the range can move
  * between the shadow and GDDR6.
  */
-int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
-				void *buf, size_t len, bool write)
+static int verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
+			      void *buf, size_t len, bool write, bool strict)
 {
 	u8 *base;
 	int ret;
 
-	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len);
+	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len, strict);
 	if (ret)
 		return ret;
 	base = (u8 *)vgpu->bars[1].vaddr + fb_off;
@@ -2046,6 +2046,24 @@ int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 		memcpy(buf, base, len);
 	mutex_unlock(&verbatim_gddr6_lock);
 	return 0;
+}
+
+int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
+				void *buf, size_t len, bool write)
+{
+	return verbatim_fb_access(vgpu, fb_off, buf, len, write, true);
+}
+
+/*
+ * The same for a CPU access the guest makes through a BAR (a region read or
+ * write): a batch may be waiting for this very write, so the range is moved
+ * out of GDDR6 after the quiesce deadline as before, instead of failing with
+ * -EBUSY. A block whose copy back fails still fails the access.
+ */
+int gsp_phys_verbatim_fb_access_cpu(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    void *buf, size_t len, bool write)
+{
+	return verbatim_fb_access(vgpu, fb_off, buf, len, write, false);
 }
 
 /*
@@ -2066,7 +2084,7 @@ int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,
 		return -EINVAL;
 	if (zero && gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, fb_off, len))
 		return 0;
-	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len);
+	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len, true);
 	if (ret)
 		return ret;
 	base = (u8 *)vgpu->bars[1].vaddr + fb_off;
@@ -3944,11 +3962,14 @@ static int verbatim_guest_walk_va(struct nv_vgpu_device *vgpu,
 						is_gb10b);
 		u64 pte = 0;
 
+		u64 pte_pa = pt + (u64)((va >> 12) & 0x1ffu) * 8ULL;
+
+		/* The small leaf could not be read: no other answer is valid. */
 		if (verbatim_pa_valid(pt, sap) &&
-		    !verbatim_guest_read_locked(vgpu, NULL,
-				pt + (u64)((va >> 12) & 0x1ffu) * 8ULL,
-				(u32)sap, &pte, sizeof(pte), true) &&
-		    (pte & 1ULL)) {
+		    verbatim_guest_read_locked(vgpu, NULL, pte_pa, (u32)sap,
+					       &pte, sizeof(pte), true))
+			return -EIO;
+		if (verbatim_pa_valid(pt, sap) && (pte & 1ULL)) {
 			leaf_ap = verbatim_pte_ap(pte);
 			if (leaf_ap >= 0) {
 				*pa_out = verbatim_entry_addr_ex(pte,
@@ -4413,6 +4434,106 @@ static void verbatim_lane_set_partial(struct gsp_verbatim_lane *lane)
 	lane->burst_partial = true;
 }
 
+/*
+ * Read one guest leaf page table for the VAS sync walk.  Returns 0 when the
+ * table was read, -ENOENT when the PDE names no valid table and -EIO when a
+ * valid table could not be read.  An unread table is not an empty one: the
+ * caller must leave the window alone rather than unmap it.
+ */
+static int verbatim_sync_read_leaf(struct gsp_verbatim_vas *vas, u64 tpa,
+				   int ap, void *buf, size_t len)
+{
+	if (!verbatim_pa_valid(tpa, ap))
+		return -ENOENT;
+	if (verbatim_guest_read_locked(vas->vgpu, vas, tpa, (u32)ap, buf, len,
+				       true))
+		return -EIO;
+	return 0;
+}
+
+/*
+ * Merge the 4 KiB small leaf table named by @small into the sync scratch
+ * eff_pte[].  Returns -EIO when the table could not be read, otherwise 1 when
+ * any entry was valid or sparse and 0 when none was.
+ */
+static int verbatim_sync_merge_small(struct gsp_verbatim_vas *vas, u64 small,
+				     int ap, bool is_v3)
+{
+	struct gsp_verbatim_sync_scratch *sc = vas->scratch;
+	bool any_valid = false;
+	u64 tpa;
+	u32 s;
+	int rd;
+
+	if ((small & 1ULL) || ap < 0)
+		return 0;
+	tpa = verbatim_entry_addr_ex(small, ap == (int)GSP_VERBATIM_AP_FB,
+				     is_v3);
+	rd = verbatim_sync_read_leaf(vas, tpa, ap, sc->pt4k, sizeof(sc->pt4k));
+	if (rd == -ENOENT)
+		return 0;
+	if (rd)
+		return rd;
+	for (s = 0; s < 512u; s++) {
+		u64 pte = sc->pt4k[s];
+
+		if (pte & 1ULL) {
+			sc->eff_pte[s] = pte;
+			any_valid = true;
+		} else if (verbatim_pte_is_sparse(pte, is_v3)) {
+			/* Sparse PTE (VALID=0, VOL/PCF_SPARSE=1). */
+			sc->eff_pte[s] = 0x8ULL;
+			any_valid = true;
+		}
+	}
+	return any_valid;
+}
+
+/*
+ * Merge the 64 KiB big leaf table named by @big into the entries of eff_pte[]
+ * the small table left empty.  Returns as verbatim_sync_merge_small().
+ */
+static int verbatim_sync_merge_big(struct gsp_verbatim_vas *vas, u64 big,
+				   int ap, bool is_v3)
+{
+	struct gsp_verbatim_sync_scratch *sc = vas->scratch;
+	bool any_valid = false;
+	u32 k, j, s;
+	u64 tpa;
+	int rd;
+
+	if (ap < 0)
+		return 0;
+	tpa = verbatim_dual_pde_big_addr_ex(big, ap == (int)GSP_VERBATIM_AP_FB,
+					    is_v3);
+	rd = verbatim_sync_read_leaf(vas, tpa, ap, sc->pt64k,
+				     sizeof(sc->pt64k));
+	if (rd == -ENOENT)
+		return 0;
+	if (rd)
+		return rd;
+	for (k = 0; k < 32u; k++) {
+		u64 bp = sc->pt64k[k];
+		bool valid = bp & 1ULL;
+
+		/* Sparse 64 KiB PTE (VALID=0, VOL/PCF_SPARSE=1). */
+		if (!valid && !verbatim_pte_is_sparse(bp, is_v3))
+			continue;
+		for (j = 0; j < 16u; j++) {
+			s = k * 16u + j;
+			if (sc->eff_pte[s])
+				continue;
+			if (valid)
+				sc->eff_pte[s] =
+					verbatim_synth_4k_pte_ex(bp, j, is_v3);
+			else
+				sc->eff_pte[s] = 0x8ULL;
+			any_valid = true;
+		}
+	}
+	return any_valid;
+}
+
 static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					     bool force_tlb_inval,
 					     bool allow_promote)
@@ -4668,7 +4789,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							((u32)i1 << 8) | i0;
 					u64 big = sc->pd0[i0 * 2u];
 					u64 small = sc->pd0[i0 * 2u + 1u];
-					int sap, bap;
+					int sap, bap, rd;
 					bool any_valid = false;
 					struct gsp_verbatim_win *w;
 					u32 s;
@@ -4818,30 +4939,19 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 					/* Shape A: 4 KiB small leaf table. */
 					sap = verbatim_pde_ap(small);
-					if (!(small & 1ULL) && sap >= 0) {
-						u64 tpa = verbatim_entry_addr_ex(
-							small,
-							sap == (int)GSP_VERBATIM_AP_FB,
-							is_v3);
-
-						if (verbatim_pa_valid(tpa, sap) &&
-						    !verbatim_guest_read_locked(
-							vas->vgpu, vas, tpa,
-							(u32)sap, sc->pt4k,
-							sizeof(sc->pt4k),
-							true)) {
-							for (s = 0; s < 512u; s++) {
-								if (sc->pt4k[s] & 1ULL) {
-									sc->eff_pte[s] = sc->pt4k[s];
-									any_valid = true;
-								} else if (verbatim_pte_is_sparse(sc->pt4k[s], is_v3)) {
-									/* Sparse PTE (VALID=0, VOL/PCF_SPARSE=1). */
-									sc->eff_pte[s] = 0x8ULL;
-									any_valid = true;
-								}
-							}
-						}
+					rd = verbatim_sync_merge_small(vas, small, sap,
+								       is_v3);
+					/*
+					 * An unread leaf is not an empty one:
+					 * skip the window and defer the unmap
+					 * pass.
+					 */
+					if (rd < 0) {
+						read_incomplete = true;
+						continue;
 					}
+					if (rd > 0)
+						any_valid = true;
 
 					/* Shape B: 2 MiB huge leaf in big half. */
 					if (big & 1ULL) {
@@ -4864,47 +4974,16 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					} else {
 						/* Shape C: 64 KiB big leaf table. */
 						bap = verbatim_pde_ap(big);
-						if (bap >= 0) {
-							u64 tpa = verbatim_dual_pde_big_addr_ex(
-								big,
-								bap == (int)GSP_VERBATIM_AP_FB,
-								is_v3);
-
-							if (verbatim_pa_valid(tpa, bap) &&
-							    !verbatim_guest_read_locked(
-								vas->vgpu, vas, tpa,
-								(u32)bap,
-								sc->pt64k,
-								sizeof(sc->pt64k),
-								true)) {
-								u32 k, j;
-
-								for (k = 0; k < 32u; k++) {
-									u64 bp = sc->pt64k[k];
-
-									if (bp & 1ULL) {
-										for (j = 0; j < 16u; j++) {
-											s = k * 16u + j;
-											if (!sc->eff_pte[s]) {
-												sc->eff_pte[s] =
-													verbatim_synth_4k_pte_ex(bp, j, is_v3);
-												any_valid = true;
-											}
-										}
-									} else if (verbatim_pte_is_sparse(bp, is_v3)) {
-										/* Sparse 64 KiB PTE (VALID=0, VOL/PCF_SPARSE=1). */
-										for (j = 0; j < 16u; j++) {
-											s = k * 16u + j;
-											if (!sc->eff_pte[s]) {
-												sc->eff_pte[s] = 0x8ULL;
-												any_valid = true;
-											}
-										}
-									}
-								}
-							}
-						}
+						rd = verbatim_sync_merge_big(vas, big, bap,
+									     is_v3);
 					}
+
+					if (rd < 0) {
+						read_incomplete = true;
+						continue;
+					}
+					if (rd > 0)
+						any_valid = true;
 
 					if (!any_valid) {
 						if (vas->vgpu &&

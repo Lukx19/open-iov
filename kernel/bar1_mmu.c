@@ -1294,29 +1294,30 @@ vm_fault_t nv_vgpu_fault_done(struct nv_vgpu_device *vgpu,
 #define BAR1_FAULT_PIN_TRIES	64
 
 static DEFINE_RATELIMIT_STATE(bar1_fault_rs, 5 * HZ, 10);
+static DEFINE_RATELIMIT_STATE(bar2_access_rs, 5 * HZ, 10);
 
-/* Demotion attempts of one BAR1 fault. */
+/*
+ * Demotion attempts of one BAR1 fault: all of them, and those made while a
+ * block of the page was in GDDR6 (a later translation may name another page).
+ */
 struct bar1_fault_try {
 	int tries;
+	int gddr6_tries;
 	int last_ret;
 };
 
 static bool bar1_fault_may_retry(struct nv_vgpu_device *vgpu, u64 fb_off,
-				 const struct bar1_fault_try *t)
+				 const struct bar1_fault_try *t, bool in_gddr6)
 {
-	bool in_gddr6;
-
-	if (t->tries < BAR1_FAULT_GDDR6_TRIES)
+	if (in_gddr6 && t->gddr6_tries < BAR1_FAULT_GDDR6_TRIES)
 		return true;
-	in_gddr6 = gsp_phys_verbatim_fb_needs_sysmem(vgpu, fb_off, PAGE_SIZE,
-						     false);
 	if (!in_gddr6 && t->tries < BAR1_FAULT_PIN_TRIES)
 		return true;
 	if (__ratelimit(&bar1_fault_rs))
 		nv_vgpu_err(vgpu,
 			    "BAR1 page at video memory 0x%llx not mapped: %s after %d tries (last error %d)\n",
 			    fb_off, in_gddr6 ? "still in GDDR6" : "not pinned",
-			    t->tries, t->last_ret);
+			    in_gddr6 ? t->gddr6_tries : t->tries, t->last_ret);
 	return false;
 }
 
@@ -1329,16 +1330,22 @@ static bool bar1_fault_may_retry(struct nv_vgpu_device *vgpu, u64 fb_off,
 static int bar1_fault_vidmem_ready(struct nv_vgpu_device *vgpu, u64 fb_off,
 				   u64 bar1_epoch, struct bar1_fault_try *t)
 {
+	bool in_gddr6;
+
 	if (!gsp_phys_verbatim_fb_needs_sysmem_epoch(vgpu, fb_off, PAGE_SIZE,
 						     true, bar1_epoch))
 		return 0;
 	up_read(&vgpu->bar1_mmu_sem);
-	if (!bar1_fault_may_retry(vgpu, fb_off, t))
+	in_gddr6 = gsp_phys_verbatim_fb_needs_sysmem(vgpu, fb_off, PAGE_SIZE,
+						     false);
+	if (!bar1_fault_may_retry(vgpu, fb_off, t, in_gddr6))
 		return -EIO;
 	t->last_ret = gsp_phys_verbatim_fb_require_sysmem_epoch(vgpu, fb_off,
 								PAGE_SIZE, true,
 								bar1_epoch);
 	t->tries++;
+	if (in_gddr6)
+		t->gddr6_tries++;
 	return -EAGAIN;
 }
 
@@ -1510,8 +1517,8 @@ int nv_vgpu_bar1_read(struct nv_vgpu_device *vgpu, u64 bar1_off,
 
 	if (!nv_vgpu_bar1_mmu_active(vgpu)) {
 		if (bar1_off + count <= fb_size)
-			return gsp_phys_verbatim_fb_access(vgpu, bar1_off, dst,
-							   count, false);
+			return gsp_phys_verbatim_fb_access_cpu(vgpu, bar1_off,
+							       dst, count, false);
 		return 0;
 	}
 
@@ -1526,9 +1533,10 @@ int nv_vgpu_bar1_read(struct nv_vgpu_device *vgpu, u64 bar1_off,
 			if (tr.pa + chunk >= tr.pa && tr.pa + chunk <= fb_size) {
 				int ret;
 
-				ret = gsp_phys_verbatim_fb_access(vgpu, tr.pa,
-								  (u8 *)dst + done,
-								  chunk, false);
+				ret = gsp_phys_verbatim_fb_access_cpu(vgpu,
+								      tr.pa,
+								      (u8 *)dst + done,
+								      chunk, false);
 				if (ret)
 					return ret;
 			}
@@ -1561,9 +1569,9 @@ int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,
 
 	if (!nv_vgpu_bar1_mmu_active(vgpu)) {
 		if (bar1_off + count <= fb_size)
-			return gsp_phys_verbatim_fb_access(vgpu, bar1_off,
-							   (void *)src, count,
-							   true);
+			return gsp_phys_verbatim_fb_access_cpu(vgpu, bar1_off,
+							       (void *)src,
+							       count, true);
 		return 0;
 	}
 
@@ -1578,9 +1586,10 @@ int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,
 			if (tr.pa + chunk >= tr.pa && tr.pa + chunk <= fb_size) {
 				int ret;
 
-				ret = gsp_phys_verbatim_fb_access(vgpu, tr.pa,
-								  (u8 *)src + done,
-								  chunk, true);
+				ret = gsp_phys_verbatim_fb_access_cpu(vgpu,
+								      tr.pa,
+								      (u8 *)src + done,
+								      chunk, true);
 				if (ret)
 					return ret;
 			}
@@ -1858,14 +1867,14 @@ void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
 	}
 	if (tr.kind == BAR1_TGT_VIDMEM &&
 	    tr.pa + len <= nv_vgpu_fb_emul_size(vgpu) && vgpu->bars[1].vaddr) {
-		int ret = gsp_phys_verbatim_fb_access(vgpu, tr.pa, buf, len,
-						      write);
+		int ret = gsp_phys_verbatim_fb_access_cpu(vgpu, tr.pa, buf,
+							  len, write);
 
 		/* A failed access must not show old memory: all ones. */
 		if (ret) {
 			if (!write)
 				memset(buf, 0xff, len);
-			if (__ratelimit(&bar1_fault_rs))
+			if (__ratelimit(&bar2_access_rs))
 				nv_vgpu_err(vgpu,
 					    "BAR2 %s of video memory 0x%llx failed (%d)\n",
 					    write ? "write" : "read", tr.pa,
