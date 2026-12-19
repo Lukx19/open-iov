@@ -50,7 +50,7 @@ builds and runs them in the guest and removes its temporary directory.
 | `vk_churn` | memory allocated right after a quiet period is usable at once, Vulkan and CUDA | 8 rounds |
 | `gl_tri` | headless desktop GL on the NVIDIA EGL device: shaders, depth test, per-pixel readback | 30 frames |
 | `gl_rate` | tiny-draw frame rate, finished and flushed; last frame's pixels checked | 0.5 s per mode |
-| `vram_scan` | Two-client isolation check (`check`): a child client fills memory and exits, then a new client reads it before writing (no stale pattern) and verifies its own pattern; `fill`, `scan`, `verify` modes for tests between guests; `-m 0` covers all free memory | 256 MiB |
+| `vram_scan` | Two-client isolation check (`check`): a child client fills memory and exits, then a new client takes at least as much and reads it before writing (all zero, no stale pattern) and verifies its own pattern; `fill`, `scan`, `verify` modes for tests between guests; `-m 0` covers all free memory | 256 MiB |
 
 Each program's header comment lists its options, CHECK names and `-B` keys.
 

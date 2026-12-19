@@ -37,6 +37,7 @@
 
 // CUresult values the tests look at.
 #define GT_CUDA_SUCCESS 0
+#define GT_CUDA_ERROR_OUT_OF_MEMORY 2
 #define GT_CUDA_ERROR_NO_DEVICE 100
 
 // CUexternalMemoryHandleType / CUexternalSemaphoreHandleType values.
