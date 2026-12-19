@@ -29,8 +29,9 @@ enum gsp_phys_l2_inval {
 /*
  * 0 when done or not needed (no claimed TU104/GA102); -ETIMEDOUT when the L2
  * did not finish within 10 ms. With @may_back_off, -EAGAIN without polling
- * within 100 ms of a timeout of the same domain; without it the L2 is always
- * polled. May sleep.
+ * within 100 ms of such a caller's timeout of the same domain (only those
+ * timeouts start the backoff); without it the L2 is always polled. May
+ * sleep.
  */
 int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off);
 
