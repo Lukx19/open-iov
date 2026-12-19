@@ -8,9 +8,11 @@
 #   GPU_TEST_PORT   ssh port (default 22)
 #   GPU_TEST_KEY    ssh identity file (optional)
 # Every program becomes one assertion (its exit status; 77 = SKIP). A run
-# without exactly one valid TAP plan (1..N, N from 1 to 9999), with a result
-# missing, repeated, outside the plan or not of the form "ok N - NAME", or
-# whose runner fails without a failed program, is a failure of its own. The nightly lane also
+# without exactly one valid TAP plan (1..N), with a result missing, repeated,
+# outside the plan or not of the form "ok N - NAME" / "not ok N - NAME", with
+# an unterminated last line, or whose runner fails without a failed program,
+# is a failure of its own. N is 1 to 9999 without leading zeros; NAME starts
+# with a character other than a space or "#" and names one program. The nightly lane also
 # collects benchmark numbers into gpu-bench.txt.
 set -euo pipefail
 T_ID=guest-gpu
@@ -41,6 +43,7 @@ reported=0
 failed=0
 malformed=0
 declare -A seen=()
+declare -A names=()
 
 # Returns 0 when $1 is a count from 1 to 9999 without leading zeros, so it
 # cannot overflow and "1" and "01" cannot name the same program twice.
@@ -51,28 +54,53 @@ is_count() {
     return 1
 }
 
-# Records the number of result line $1 ("ok N - NAME" or "not ok N - NAME").
-# Returns 1 for a line without a valid number or a name, or a repeated number.
+# Records result line $1 ("ok N - NAME ..." or "not ok N - NAME ...").
+# Returns 1 for a line without a valid number or name, or a repeated number
+# or name.
 record_result() {
-    local rest=${1#not ok }
+    local rest
     local num
+    local name
 
-    rest=${rest#ok }
+    case "$1" in
+        "not ok "*) rest=${1#not ok } ;;
+        "ok "*) rest=${1#ok } ;;
+        *) return 1 ;;
+    esac
     num=${rest%% *}
     if ! is_count "$num"; then
         return 1
     fi
-    case "${rest#"$num"}" in
-        " - "?*) ;;
+    rest=${rest#"$num"}
+    case "$rest" in
+        " - "[![:space:]#]*) ;;
         *) return 1 ;;
     esac
-    if [ -n "${seen[$num]:-}" ]; then
+    name=${rest#" - "}
+    name=${name%%[[:space:]]*}
+    if [ -n "${seen[$num]:-}" ] || [ -n "${names[$name]:-}" ]; then
         return 1
     fi
     seen[$num]=1
+    names[$name]=1
 }
 
-while IFS= read -r line || [ -n "$line" ]; do
+if [ ! -f "$tap_log" ] || [ ! -r "$tap_log" ]; then
+    t_not_ok "guest GPU tests write a TAP log" "runner exit $rc, no readable $tap_log"
+    t_finish
+    exit $?
+fi
+
+while :; do
+    line=""
+    if ! IFS= read -r line; then
+        if [ -z "$line" ]; then
+            break
+        fi
+        # An unterminated last line is cut-off output, not a result.
+        malformed=$((malformed + 1))
+        break
+    fi
     line=${line%$'\r'}
     case "$line" in
         "1.."*)
@@ -80,7 +108,7 @@ while IFS= read -r line || [ -n "$line" ]; do
             plan=${line#1..}
             continue
             ;;
-        "ok "* | "not ok "*)
+        "ok" | "ok"[[:space:]]* | "not ok" | "not ok"[[:space:]]*)
             if ! record_result "$line"; then
                 malformed=$((malformed + 1))
                 continue
