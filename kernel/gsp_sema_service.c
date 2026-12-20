@@ -1305,6 +1305,12 @@ static struct svc_vas_alias svc_vas_alias_tab[SVC_VAS_ALIAS_MAX];
  * do not grow.
  */
 static u32 svc_vas_owner[SVC_MAX_VASPACES];
+/*
+ * Error-notifier writes in flight (gsp_sema_service_channel_error). Taken
+ * under chan_lock; a channel FREE waits for them before it retires the
+ * channel, so the guest cannot reuse the notifier memory under the write.
+ */
+static atomic_t svc_chan_err_writes = ATOMIC_INIT(0);
 /* The slot's handle is a per-client key (kernel or WDDM VAS), under vas_lock. */
 static bool svc_vas_keyed[SVC_MAX_VASPACES];
 static u32 svc_vas_alias_next;
@@ -4507,6 +4513,24 @@ static void svc_verbatim_purge_enqueue_locked(struct nv_vgpu_device *vgpu,
 	}
 }
 
+/* Take chan_lock with no error-notifier write in flight (100 ms bound). */
+static void svc_chan_lock_no_err_write(unsigned long *flags)
+{
+	unsigned long until = jiffies + msecs_to_jiffies(100);
+
+	for (;;) {
+		spin_lock_irqsave(&svc.chan_lock, *flags);
+		if (!atomic_read(&svc_chan_err_writes))
+			return;
+		if (time_after(jiffies, until)) {
+			pr_warn_ratelimited("sema-svc: channel FREE did not wait for an error-notifier write\n");
+			return;
+		}
+		spin_unlock_irqrestore(&svc.chan_lock, *flags);
+		usleep_range(50, 100);
+	}
+}
+
 void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 					 u32 h_client, u32 h_object)
 {
@@ -4523,7 +4547,7 @@ void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 		return;
 	mutex_lock(&del_lock);
 
-	spin_lock_irqsave(&svc.chan_lock, flags);
+	svc_chan_lock_no_err_write(&flags);
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
 		bool match;
 		u64 old_userd_pa;
@@ -53185,6 +53209,7 @@ int gsp_sema_service_channel_error(struct nv_vgpu_device *vgpu, u32 h_client,
 		ch->notifier_err = true;
 		ch->notifier_err_until = jiffies + SVC_NOTIFIER_ERR_HOLD;
 		ch->notifier_err_put = ch->put_prev;
+		atomic_inc(&svc_chan_err_writes);
 		break;
 	}
 	spin_unlock_irqrestore(&svc.chan_lock, flags);
@@ -53195,7 +53220,32 @@ int gsp_sema_service_channel_error(struct nv_vgpu_device *vgpu, u32 h_client,
 	memcpy(notif + SVC_NOTIFY_INFO16_OFF, &eng, 2);
 	memcpy(notif + SVC_NOTIFY_STATUS_OFF, &status, 2);
 	ret = svc_write_ap(vgpu, pa, as, notif, sizeof(notif));
+	atomic_dec(&svc_chan_err_writes);
 	return ret;
+}
+
+/* True while the channel of this registration generation is registered. */
+bool gsp_sema_service_channel_live(struct nv_vgpu_device *vgpu, u32 h_client,
+				   u32 h_object, u32 gen)
+{
+	unsigned long flags;
+	bool live = false;
+	int i;
+
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
+		const struct svc_channel *ch = &svc.chan[i];
+
+		if (ch->valid && ch->vgpu == vgpu &&
+		    ch->h_object == h_object &&
+		    (!h_client || !ch->h_client || ch->h_client == h_client) &&
+		    (!gen || ch->reg_gen == gen)) {
+			live = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
+	return live;
 }
 /*
  * r80b DDX tracker release author. The r80 DDX push (0xbfef0002, push

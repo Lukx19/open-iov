@@ -13307,6 +13307,12 @@ static void verbatim_tell_guest(struct verbatim_tell *t, const char *why)
 		pr_err("vgsp-verbatim: hc=0x%x hChan=0x%x %s; error notifier written\n",
 		       t->h_client, t->h_channel, why);
 	}
+	/* Freed since: nobody waits, and its handles may be reused. */
+	if (t->gen && !gsp_sema_service_channel_live(t->vgpu, t->h_client,
+						     t->h_channel, t->gen)) {
+		t->ret = 0;
+		return;
+	}
 	ev = gsp_rm_post_channel_event_client_force_alt(t->vgpu, t->h_client,
 							t->h_channel,
 							t->h_alt);
