@@ -2817,8 +2817,10 @@ static int svc_write_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 static int svc_write_ap(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 			void *buf, size_t len)
 {
-	if (aperture == SVC_APERTURE_FB)
-		gsp_phys_verbatim_fb_require_sysmem(vgpu, addr, len, false);
+	/* A block still in GDDR6 is authoritative: do not write the shadow. */
+	if (aperture == SVC_APERTURE_FB &&
+	    gsp_phys_verbatim_fb_require_sysmem(vgpu, addr, len, false))
+		return -EIO;
 	return svc_write_ap_raw(vgpu, addr, aperture, buf, len);
 }
 
@@ -12351,8 +12353,9 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 			/* Zeroed directly in physical host GDDR6. */
 			gddr6_zeroed = true;
 		} else {
-			gsp_phys_verbatim_fb_require_sysmem(vgpu, addr, total,
-							    false);
+			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, addr,
+								total, false))
+				return -EIO;
 			for (o = 0; o + 8 <= total; o += 8)
 				memcpy(base + addr + o, pat, 8);
 			if (o < total)
@@ -12475,9 +12478,14 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 								       run)) {
 					/* Zeroed directly in physical GDDR6. */
 					gddr6_zeroed = true;
+				} else if (gsp_phys_verbatim_fb_require_sysmem(vgpu,
+									       wpa,
+									       run,
+									       false)) {
+					if (done_out)
+						*done_out = (u64)o;
+					return -EIO;
 				} else {
-					gsp_phys_verbatim_fb_require_sysmem(
-						vgpu, wpa, run, false);
 					if (value == 0) {
 						memset(base + wpa, 0, run);
 					} else {
@@ -12526,9 +12534,14 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 				/* Zeroed directly in physical host GDDR6. */
 				gddr6_zeroed = true;
 			} else {
-				gsp_phys_verbatim_fb_require_sysmem(vgpu, wpa,
-								    chunk,
-								    false);
+				if (gsp_phys_verbatim_fb_require_sysmem(vgpu,
+									wpa,
+									chunk,
+									false)) {
+					if (done_out)
+						*done_out = (u64)o;
+					return -EIO;
+				}
 				memcpy(base + wpa, bounce, chunk);
 			}
 		} else if (svc_write(vgpu, wpa, bounce, chunk)) {
@@ -22525,9 +22538,10 @@ static int svc_copy_1d(struct nv_vgpu_device *vgpu, u64 dst, u64 src, size_t tot
 
 				if (!base || pa + chunk > svc_fb_shadow_size(vgpu))
 					SVC_COPY_TRUNC_RET(-EINVAL);
-				gsp_phys_verbatim_fb_require_sysmem(vgpu, pa,
-								    chunk,
-								    false);
+				if (gsp_phys_verbatim_fb_require_sysmem(vgpu, pa,
+									chunk,
+									false))
+					SVC_COPY_TRUNC_RET(-EIO);
 				memcpy(bounce, base + pa, chunk);
 			} else if (svc_read(vgpu, pa, bounce, chunk)) {
 				SVC_COPY_TRUNC_RET(-EIO);
@@ -22538,8 +22552,9 @@ static int svc_copy_1d(struct nv_vgpu_device *vgpu, u64 dst, u64 src, size_t tot
 
 			if (!base || src + o + chunk > size)
 				SVC_COPY_TRUNC_RET(-EINVAL);
-			gsp_phys_verbatim_fb_require_sysmem(vgpu, src + o,
-							    chunk, false);
+			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, src + o,
+								chunk, false))
+				SVC_COPY_TRUNC_RET(-EIO);
 			memcpy(bounce, base + src + o, chunk);
 		} else {
 			if (svc_read(vgpu, src + o, bounce, chunk))
@@ -22662,9 +22677,10 @@ src_page_done:
 
 				if (!base || pa + chunk > svc_fb_shadow_size(vgpu))
 					SVC_COPY_TRUNC_RET(-EINVAL);
-				gsp_phys_verbatim_fb_require_sysmem(vgpu, pa,
-								    chunk,
-								    false);
+				if (gsp_phys_verbatim_fb_require_sysmem(vgpu, pa,
+									chunk,
+									false))
+					SVC_COPY_TRUNC_RET(-EIO);
 				memcpy(base + pa, bounce, chunk);
 			} else if (svc_write(vgpu, pa, bounce, chunk)) {
 				SVC_COPY_TRUNC_RET(-EIO);
@@ -22693,8 +22709,9 @@ src_page_done:
 
 			if (!base || dst + o + chunk > size)
 				SVC_COPY_TRUNC_RET(-EINVAL);
-			gsp_phys_verbatim_fb_require_sysmem(vgpu, dst + o,
-							    chunk, false);
+			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, dst + o,
+								chunk, false))
+				SVC_COPY_TRUNC_RET(-EIO);
 			memcpy(base + dst + o, bounce, chunk);
 			svc_note_pte_dirty(vgpu);
 			if (audit && (!o || o + chunk == total))

@@ -982,8 +982,14 @@ int nv_vgpu_bar_emul_read(struct nv_vgpu_device *vgpu, int bar_idx,
 		u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
 
 		if (fb_off + size <= fb_size) {
-			gsp_phys_verbatim_fb_require_sysmem(vgpu, fb_off,
-							    size, false);
+			/* A block left in GDDR6 must not show old memory. */
+			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, fb_off,
+								size, false)) {
+				memset(val, 0xff, size);
+				pr_err_ratelimited("vgsp: PRAMIN read of video memory 0x%llx failed\n",
+						   fb_off);
+				return 0;
+			}
 			memcpy(val, (u8 *)vgpu->bars[1].vaddr + fb_off, size);
 			return 0;
 		}
@@ -1197,9 +1203,15 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
 
 			if (fb_off + size <= fb_size) {
-				gsp_phys_verbatim_fb_require_sysmem(vgpu, fb_off,
-								    size, false);
-				memcpy((u8 *)vgpu->bars[1].vaddr + fb_off, val, size);
+				if (gsp_phys_verbatim_fb_require_sysmem(vgpu,
+									fb_off,
+									size,
+									false))
+					pr_err_ratelimited("vgsp: PRAMIN write of video memory 0x%llx failed, dropped\n",
+							   fb_off);
+				else
+					memcpy((u8 *)vgpu->bars[1].vaddr +
+					       fb_off, val, size);
 			}
 		}
 		return 0;
@@ -1767,10 +1779,16 @@ retry_fault:
 
 		if (fb_off + PAGE_SIZE >= fb_off &&
 		    fb_off + PAGE_SIZE <= fb_size) {
-			if (retries < 8 &&
-			    gsp_phys_verbatim_fb_needs_sysmem(
-					vgpu, fb_off, PAGE_SIZE, false)) {
+			if (gsp_phys_verbatim_fb_needs_sysmem(vgpu, fb_off,
+							      PAGE_SIZE,
+							      false)) {
 				up_read(&vgpu->pramin_sem);
+				/* Never map the shadow of a block in GDDR6. */
+				if (retries >= 8) {
+					pr_err_ratelimited("vgsp: PRAMIN fault at video memory 0x%llx: still in GDDR6\n",
+							   fb_off);
+					return VM_FAULT_SIGBUS;
+				}
 				gsp_phys_verbatim_fb_require_sysmem(
 					vgpu, fb_off, PAGE_SIZE, false);
 				retries++;
