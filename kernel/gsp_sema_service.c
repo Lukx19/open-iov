@@ -52184,9 +52184,29 @@ static bool svc_opdef_ch_unready(const struct svc_channel *ch)
 	return false;
 }
 
+/* Fail @ch in the guest as the RM does when it removes a channel. */
+static bool svc_fb_unready_fail(struct nv_vgpu_device *vgpu,
+				struct svc_channel *ch, u32 entry_idx,
+				const char *why)
+{
+	bool written = !gsp_sema_service_channel_error(vgpu, ch->h_client,
+							ch->h_object,
+							ch->reg_gen,
+							SVC_RC_REMOVED);
+
+	if (written)
+		gsp_rm_post_channel_event(vgpu, ch->h_object);
+	pr_err("vgsp-sema: FB-UNREADY h=0x%x idx=%u: %s, channel failed in the guest (%s)\n",
+	       ch->h_object, entry_idx, why,
+	       written ? "notifier written" : "notifier write failed");
+	return written;
+}
+
 /*
  * Hold for an entry whose op failed with SVC_FB_UNREADY: always held, the
- * op is retried on every pass, and no expiry delivers its releases.
+ * op is retried on every pass, and no expiry delivers its releases. With
+ * no hold record left, the channel is failed in the guest at once and the
+ * entry is consumed without its op (its releases were not recorded).
  */
 static bool svc_opdef_hold_unready(struct nv_vgpu_device *vgpu,
 				   struct svc_channel *ch, u32 entry_idx)
@@ -52195,24 +52215,22 @@ static bool svc_opdef_hold_unready(struct nv_vgpu_device *vgpu,
 
 	if (!e)
 		e = svc_opdef_alloc(vgpu, ch->h_object, entry_idx);
-	if (e)
-		e->fb_unready = true;
-	/*
-	 * Without the migration engine the block never leaves GDDR6, so the
-	 * op cannot run: fail the channel in the guest once, as the RM does
-	 * when it removes a channel. The releases stay withheld.
-	 */
-	if (e && !e->fb_err && gsp_phys_gddr6_mig_broken()) {
-		e->fb_err = !gsp_sema_service_channel_error(vgpu, ch->h_client,
-							    ch->h_object,
-							    ch->reg_gen,
-							    SVC_RC_REMOVED);
-		if (e->fb_err)
-			gsp_rm_post_channel_event(vgpu, ch->h_object);
-		pr_err("vgsp-sema: FB-UNREADY h=0x%x idx=%u: GDDR6 migration is broken, channel failed in the guest (%s)\n",
-		       ch->h_object, entry_idx,
-		       e->fb_err ? "notifier written" : "notifier write failed");
+	if (!e) {
+		svc_fb_unready_fail(vgpu, ch, entry_idx, "no hold record left");
+		return false;
 	}
+	e->fb_unready = true;
+	/*
+	 * The block never leaves GDDR6 without the migration engine, or while
+	 * a frozen VAS of the guest maps it: the op cannot run. Fail the
+	 * channel in the guest once; the releases stay withheld.
+	 */
+	if (!e->fb_err && gsp_phys_gddr6_mig_broken())
+		e->fb_err = svc_fb_unready_fail(vgpu, ch, entry_idx,
+						"GDDR6 migration is broken");
+	else if (!e->fb_err && READ_ONCE(vgpu->gddr6_slice_unsafe))
+		e->fb_err = svc_fb_unready_fail(vgpu, ch, entry_idx,
+						"a frozen VAS keeps it in GDDR6");
 	svc.opdef_held++;
 	pr_warn_ratelimited("vgsp-sema: FB-UNREADY hold h=0x%x idx=%u (video memory still in GDDR6; op retried, releases withheld)\n",
 			    ch->h_object, entry_idx);
