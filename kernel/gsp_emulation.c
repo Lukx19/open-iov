@@ -236,6 +236,16 @@ static bool gsp_emu_reg_in(u32 offset, const u32 *regs, unsigned int n)
 }
 
 /*
+ * Guest register writes wake the emulation thread only on boards with
+ * VGSP_CAP_PERF_DEFAULTS (the RTX A4000), where this was measured. The
+ * others poll with the sleeps of ecd5a14.
+ */
+static bool gsp_emu_kicks(const struct nv_vgpu_device *vgpu)
+{
+	return vgsp_has_cap(vgpu, VGSP_CAP_PERF_DEFAULTS);
+}
+
+/*
  * Wake the emulation thread for a register write it must answer. Without
  * this the guest waits for the thread's next poll: up to one jiffy (1 ms at
  * HZ=1000) per RPC, TLB invalidate or cache op, and a guest allocation of a
@@ -246,7 +256,7 @@ void gsp_emu_kick(struct nv_vgpu_device *vgpu, u64 offset)
 	struct gsp_emu_context *ctx = READ_ONCE(vgpu->gsp_comm_ctx);
 	u32 off = (u32)offset;
 
-	if (!ctx || ctx->stopping || offset > U32_MAX)
+	if (!ctx || ctx->stopping || offset > U32_MAX || !gsp_emu_kicks(vgpu))
 		return;
 	if (off != GSP_EMU_REG_GSP_QUEUE_HEAD0 &&
 	    !gsp_emu_reg_in(off, gsp_emu_tlb_inv_regs,
@@ -258,13 +268,22 @@ void gsp_emu_kick(struct nv_vgpu_device *vgpu, u64 offset)
 	wake_up_interruptible(&ctx->kick_wq);
 }
 
-/* Sleep up to @us, or less when gsp_emu_kick() reports guest work. */
-static void gsp_emu_idle_wait(struct gsp_emu_context *ctx, unsigned long us)
+/*
+ * Sleep up to @max_us, or less when gsp_emu_kick() reports guest work.
+ * Without kicks, sleep @min_us to @max_us.
+ */
+static void gsp_emu_idle_wait(struct gsp_emu_context *ctx,
+			      unsigned long min_us, unsigned long max_us)
 {
+	if (!gsp_emu_kicks(ctx->vgpu)) {
+		usleep_range(min_us, max_us);
+		return;
+	}
 	wait_event_interruptible_hrtimeout(ctx->kick_wq,
 					   atomic_read(&ctx->kicked) ||
 					   kthread_should_stop(),
-					   ns_to_ktime((u64)us * NSEC_PER_USEC));
+					   ns_to_ktime((u64)max_us *
+						       NSEC_PER_USEC));
 }
 
 /*
@@ -1319,12 +1338,20 @@ static int gsp_emu_thread_fn(void *data)
 				   (vgsp_arch_is_blackwell(ctx->vgpu->arch) ||
 				    vgsp_exact_channels(ctx->vgpu))) {
 				if (ktime_get_ns() - ctx->gb10b_last_rm_ns < 50000000ULL)
-					gsp_emu_idle_wait(ctx, 150);
+					gsp_emu_idle_wait(ctx, 50, 150);
 				else
-					gsp_emu_idle_wait(ctx, 1000);
-			} else {
+					gsp_emu_idle_wait(ctx, 500, 1000);
+			} else if (gsp_emu_kicks(ctx->vgpu)) {
 				/* One jiffy, as before, unless the guest kicks. */
-				gsp_emu_idle_wait(ctx, jiffies_to_usecs(1));
+				gsp_emu_idle_wait(ctx, jiffies_to_usecs(1),
+						  jiffies_to_usecs(1));
+				ctx->poll_count = 0;
+			} else {
+				unsigned long j =
+					usecs_to_jiffies(GSP_EMU_POLL_SLEEP_MAX_US);
+
+				/* Interruptible, so that kthread_stop() wakes it. */
+				schedule_timeout_interruptible(j);
 				ctx->poll_count = 0;
 			}
 		}
