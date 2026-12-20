@@ -68297,6 +68297,33 @@ static inline int gsp_phys_hw_chan_alloc_inject(int ret, u32 h_channel)
 }
 #endif
 
+/*
+ * ALLOC a lane's channel as @h. The handle is recorded when the RM created
+ * the channel, and also when the request went out without an answer from
+ * the RM (no reply, or a reply that could not be read): the channel may
+ * then exist and use the notifier, so the rollback must FREE it and keep
+ * the lane's memory when that fails.
+ */
+static int gsp_phys_hw_chan_alloc(void __iomem *bar0,
+				  struct gsp_phys_hw_lane *out, u32 h,
+				  const struct gsp_phys_rmcall_channel_params *ch,
+				  const char *what, u32 *rpc, u32 *status)
+{
+	u32 sent = boot_stage.rmcall_rpcs;
+	int ret;
+
+	*rpc = 0;
+	*status = 0;
+	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client, out->h_tsg,
+				    h, gsp_phys_rmcall_class_channel(), ch,
+				    sizeof(*ch), false, NULL, what, true, rpc,
+				    status);
+	ret = gsp_phys_hw_chan_alloc_inject(ret, h);
+	if (!ret || (boot_stage.rmcall_rpcs != sent && !*rpc && !*status))
+		out->h_channel = h;
+	return ret;
+}
+
 static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 					       struct gsp_phys_hw_lane *hw)
 {
@@ -68853,27 +68880,13 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	ch.error_notifier_mem.cache_attrib =
 		cpu_to_le32(vgsp_arch_is_blackwell(boot_stage.arch) ? 1u :
 			    GSP_PHYS_RMCALL_CACHE_UNCACHED);
-	rpc = 0;
-	status = 0;
-	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client, out->h_tsg,
-				    hb + 0x0cu, gsp_phys_rmcall_class_channel(),
-				    &ch, sizeof(ch), false, NULL,
-				    vgsp_arch_is_blackwell(boot_stage.arch) ?
+	ret = gsp_phys_hw_chan_alloc(bar0, out, hb + 0x0cu, &ch,
+				     vgsp_arch_is_blackwell(boot_stage.arch) ?
 					"verbatim BLACKWELL_CHANNEL_GPFIFO_B" :
 					"verbatim CHANNEL_GPFIFO_A",
-				    true, &rpc, &status);
-	ret = gsp_phys_hw_chan_alloc_inject(ret, hb + 0x0cu);
-	if (ret) {
-		/*
-		 * Without an answer from the RM the channel may exist and
-		 * use the notifier: free it at teardown, and keep its
-		 * memory when that fails.
-		 */
-		if (ret != -ENOMEM && !rpc && !status)
-			out->h_channel = hb + 0x0cu;
+				     &rpc, &status);
+	if (ret)
 		goto err_rm;
-	}
-	out->h_channel = hb + 0x0cu;
 
 	if (!shared_tsg) {
 		u32 ctx_attr = vgsp_arch_is_blackwell(boot_stage.arch) ?
@@ -70248,27 +70261,13 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	ch.error_notifier_mem.cache_attrib =
 		cpu_to_le32(vgsp_arch_is_blackwell(boot_stage.arch) ? 1u :
 			    GSP_PHYS_RMCALL_CACHE_UNCACHED);
-	rpc = 0;
-	status = 0;
-	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client, out->h_tsg,
-				    hb + 0x0cu, gsp_phys_rmcall_class_channel(),
-				    &ch, sizeof(ch), false, NULL,
-				    vgsp_arch_is_blackwell(boot_stage.arch) ?
+	ret = gsp_phys_hw_chan_alloc(bar0, out, hb + 0x0cu, &ch,
+				     vgsp_arch_is_blackwell(boot_stage.arch) ?
 					"verbatim CE BLACKWELL_CHANNEL_GPFIFO_B" :
 					"verbatim CE CHANNEL_GPFIFO_A",
-				    true, &rpc, &status);
-	ret = gsp_phys_hw_chan_alloc_inject(ret, hb + 0x0cu);
-	if (ret) {
-		/*
-		 * Without an answer from the RM the channel may exist and
-		 * use the notifier: free it at teardown, and keep its
-		 * memory when that fails.
-		 */
-		if (ret != -ENOMEM && !rpc && !status)
-			out->h_channel = hb + 0x0cu;
+				     &rpc, &status);
+	if (ret)
 		goto err_rm;
-	}
-	out->h_channel = hb + 0x0cu;
 
 	/* (6) The guest never supplies a host handle or a raw allocation. */
 	rpc = 0;
