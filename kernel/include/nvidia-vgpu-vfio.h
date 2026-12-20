@@ -86,10 +86,14 @@ enum vgsp_gpu_arch {
  * VGSP_CAP_COHERENT_LADDER: the host lanes' system memory (page directory,
  *	probe pushbuffer, polled semaphore) is mapped coherent (SYS_COH, VOL).
  * VGSP_CAP_PERF_DEFAULTS: the submit path defaults measured on this board
- *	with Linux guests (page table walk skip, no settle window after queries,
- *	async compute in the graphics TSG, GDDR6 from 2 MiB, BINAPI query 7
- *	reply, interrupt view in VGSP_INTR_VIEW=1 builds). Each has a module
- *	parameter that overrides it.
+ *	with Linux guests (no settle window after queries, async compute in
+ *	the graphics TSG, GDDR6 from 2 MiB, BINAPI query 7 reply, interrupt
+ *	view in VGSP_INTR_VIEW=1 builds). Each has a module parameter that
+ *	overrides it. Only these boards also take and forward the card's GR
+ *	non-stall interrupt, skip all-sparse windows in the page table walk,
+ *	wake the emulation thread on guest register kicks and know
+ *	gsp_phys_verb_pte_smart=2; other boards behave as before these
+ *	changes.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)

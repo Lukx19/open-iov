@@ -56,7 +56,7 @@ static const struct mode_case mode_cases[] = {
     {2, true, VERBATIM_PTE_SMART_AUDIT},
     {3, true, VERBATIM_PTE_SMART_OFF},
     {-1, true, VERBATIM_PTE_SMART_OFF},
-    // Other boards, GB10B included: any positive value is 1, as at ecd5a14.
+    // Other boards, GB10B included: any positive value is 1, as before mode 2.
     {0, false, VERBATIM_PTE_SMART_OFF},
     {1, false, VERBATIM_PTE_SMART_SKIP},
     {2, false, VERBATIM_PTE_SMART_SKIP},
@@ -124,7 +124,7 @@ static const struct walk_case walk_cases[] = {
     {"A4000 mode 1, change inside settle", 1, true, STARTED(DIRTY + SETTLE - 1), VERBATIM_PTE_WALK},
     {"A4000 mode 1, settle boundary", 1, true, STARTED(DIRTY + SETTLE), VERBATIM_PTE_WALK_SKIP},
     {"A4000 mode 2, no change announced", 2, true, NO_CHANGE, VERBATIM_PTE_WALK_AUDIT},
-    // Other boards: mode 2 skips like 1, as at ecd5a14.
+    // Other boards: mode 2 skips like 1, as before mode 2 existed.
     {"other mode 0", 0, false, QUIET, VERBATIM_PTE_WALK},
     {"other mode 1", 1, false, QUIET, VERBATIM_PTE_WALK_SKIP},
     {"other mode 2", 2, false, QUIET, VERBATIM_PTE_WALK_SKIP},

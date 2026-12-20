@@ -238,7 +238,7 @@ static bool gsp_emu_reg_in(u32 offset, const u32 *regs, unsigned int n)
 /*
  * Guest register writes wake the emulation thread only on boards with
  * VGSP_CAP_PERF_DEFAULTS (the RTX A4000), where this was measured. The
- * others poll with the sleeps of ecd5a14.
+ * others poll with their earlier fixed sleeps.
  */
 static bool gsp_emu_kicks(const struct nv_vgpu_device *vgpu)
 {
