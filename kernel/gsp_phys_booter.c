@@ -3424,6 +3424,32 @@ static_assert(GSP_PHYS_RMCALL_GR_DATA_BOUNCE_VA0 >=
 } boot_stage;
 
 /*
+ * RM sessions: gsp_phys_rm_gen counts the sessions that reached init-done,
+ * gsp_phys_rm_gone_gen is the last one whose unload was confirmed (GSP-RM
+ * suspended). Memory kept because an RM session may still reach it is
+ * reused only once that session is confirmed gone.
+ */
+static u32 gsp_phys_rm_gen;
+static u32 gsp_phys_rm_gone_gen;
+static void gsp_phys_hw_vas_dead_clear(void);
+
+static bool gsp_phys_rm_session_gone(u32 gen)
+{
+	return gen && gen <= READ_ONCE(gsp_phys_rm_gone_gen);
+}
+
+/* Called on init-done, before boot_stage.rm_init_done is set. */
+static void gsp_phys_rm_session_begin(void)
+{
+	if (boot_stage.rm_init_done)
+		return;
+	/* A dead VAS slot names a handle of a session that is gone. */
+	if (gsp_phys_rm_session_gone(gsp_phys_rm_gen))
+		gsp_phys_hw_vas_dead_clear();
+	WRITE_ONCE(gsp_phys_rm_gen, gsp_phys_rm_gen + 1);
+}
+
+/*
  * Live-session accessor for the P1 fail-open check: the real GSP-RM session
  * is usable only after stage 3e saw the init-done event and before the
  * UNLOADING_GUEST_DRIVER RPC has been published in this claim.
@@ -8081,6 +8107,7 @@ void gsp_phys_boot_rmwait(struct gsp_phys_boot *boot, void __iomem *bar0,
 				if (rec.function ==
 				    GSP_PHYS_MSG_FUNC_GSP_INIT_DONE) {
 					if (rec.rpc_result == 0) {
+						gsp_phys_rm_session_begin();
 						boot_stage.rm_init_done = true;
 						pr_info("vgsp-boot: stage 3e complete: GSP-RM init event 0x%x (rpc_result=0, seqNum=%u) after %u ms (writePtr slot=%u)\n",
 							rec.function,
@@ -9218,6 +9245,9 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 		mailbox = readl(bar0 + GSP_PHYS_GSP_BASE +
 				GSP_PHYS_FALCON_MAILBOX0);
 	}
+	/* GSP-RM shut down: nothing of this session runs any more. */
+	WRITE_ONCE(gsp_phys_rm_gone_gen, gsp_phys_rm_gen);
+	pr_info("vgsp-boot: RM session %u confirmed gone\n", gsp_phys_rm_gen);
 
 	if (boot_stage.is_gb10b || boot_stage.arch == VGSP_ARCH_GA102) {
 		pr_info("vgsp-boot: %s UNLOADING_GUEST_DRIVER done: GSP-RM suspended (MAILBOX0=0x%08x) after %u ms\n",
@@ -66926,6 +66956,14 @@ static int gsp_phys_hw_vas_free_locked(void __iomem *bar0, u32 h,
 	return gsp_phys_hw_vas_free_inject(ret, h);
 }
 
+static void gsp_phys_hw_vas_dead_clear(void)
+{
+	if (!bitmap_empty(hw_vas_dead, GSP_PHYS_HW_VAS_SLOT_MAX))
+		pr_info("vgsp-verbatim: %u dead VAS slots of a confirmed gone RM session back in use\n",
+			bitmap_weight(hw_vas_dead, GSP_PHYS_HW_VAS_SLOT_MAX));
+	bitmap_zero(hw_vas_dead, GSP_PHYS_HW_VAS_SLOT_MAX);
+}
+
 /* True when @vas_slot is out of use because the RM may still hold it. */
 bool gsp_phys_hw_vas_slot_dead(u32 vas_slot)
 {
@@ -69609,7 +69647,8 @@ struct gsp_phys_gddr6_slice {
 	u64 bytes;		/* slice length (2 MiB aligned) */
 	bool used;
 	bool quarantined;	/* not wiped: kept from every guest */
-	bool held;		/* a guest held it at pool teardown */
+	const void *held_by;	/* the guest that held it at pool teardown */
+	u32 rm_gen;		/* RM session that may still reach it */
 };
 
 static DEFINE_MUTEX(gsp_phys_gddr6_lock);
@@ -69834,10 +69873,42 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 				      u32 bytes, bool to_fb, bool zero_src);
 
 /*
- * A new pool runs on a new RM session, after the old one unloaded, so no
- * channel that the old RM did not free can still write a quarantined slice.
- * Wipe each one that no guest held at teardown and give it back; a slice
- * whose wipe fails stays quarantined.
+ * Keep a slice from every guest without a wipe: the RM session running now
+ * may still reach it. Under gsp_phys_gddr6_lock.
+ */
+static void gsp_phys_gddr6_slice_park_locked(struct gsp_phys_gddr6_slice *sl)
+{
+	sl->owner = NULL;
+	sl->quarantined = true;
+	sl->rm_gen = READ_ONCE(gsp_phys_rm_gen);
+}
+
+/*
+ * A guest that held a slice at pool teardown let it go. It stays
+ * quarantined for the session running now, which the guest may have used.
+ */
+static bool gsp_phys_gddr6_slice_unhold_locked(const void *owner)
+{
+	int i;
+
+	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
+		struct gsp_phys_gddr6_slice *sl = &gddr6_pool.slices[i];
+
+		if (!sl->used || sl->held_by != owner)
+			continue;
+		sl->held_by = NULL;
+		gsp_phys_gddr6_slice_park_locked(sl);
+		pr_info("vgsp-gddr6: slice[%d] held since pool teardown released by vgpu=%p, quarantined until RM session %u is gone\n",
+			i, owner, sl->rm_gen);
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Once the RM session that may reach a quarantined slice is confirmed gone,
+ * no channel can write it any more. Wipe each such slice that no guest
+ * holds and give it back; a slice whose wipe fails stays quarantined.
  */
 static void gsp_phys_gddr6_reclaim_locked(void)
 {
@@ -69851,7 +69922,7 @@ static void gsp_phys_gddr6_reclaim_locked(void)
 
 		if (!sl->used || !sl->quarantined || sl->owner)
 			continue;
-		wipe = !sl->held &&
+		wipe = !sl->held_by && gsp_phys_rm_session_gone(sl->rm_gen) &&
 		       sl->off + sl->bytes <= gddr6_pool.total_bytes;
 		while (wipe && done < sl->bytes) {
 			u32 chunk = (u32)min_t(u64, sl->bytes - done,
@@ -70059,6 +70130,7 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 	if (!owner)
 		return;
 	mutex_lock(&gsp_phys_gddr6_lock);
+	gsp_phys_gddr6_slice_unhold_locked(owner);
 	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
 		u64 off, bytes, done = 0;
 
@@ -70085,8 +70157,7 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 			 * allocated for no guest, so that no later tenant
 			 * gets the old data.
 			 */
-			gddr6_pool.slices[i].owner = NULL;
-			gddr6_pool.slices[i].quarantined = true;
+			gsp_phys_gddr6_slice_park_locked(&gddr6_pool.slices[i]);
 			pr_warn("vgsp-gddr6: scrub of slice[%d] [0x%llx..0x%llx) incomplete (%llu MiB done), slice quarantined for vgpu=%p\n",
 				i, gddr6_pool.pma_base + off,
 				gddr6_pool.pma_base + off + bytes, done >> 20,
@@ -70114,12 +70185,12 @@ void gsp_phys_gddr6_slice_quarantine(const void *owner)
 	if (!owner)
 		return;
 	mutex_lock(&gsp_phys_gddr6_lock);
+	gsp_phys_gddr6_slice_unhold_locked(owner);
 	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
 		if (!gddr6_pool.slices[i].used ||
 		    gddr6_pool.slices[i].owner != owner)
 			continue;
-		gddr6_pool.slices[i].owner = NULL;
-		gddr6_pool.slices[i].quarantined = true;
+		gsp_phys_gddr6_slice_park_locked(&gddr6_pool.slices[i]);
 		pr_warn("vgsp-gddr6: slice[%d] [0x%llx..0x%llx) quarantined without a wipe for vgpu=%p: the GPU may still use it\n",
 			i, gddr6_pool.pma_base + gddr6_pool.slices[i].off,
 			gddr6_pool.pma_base + gddr6_pool.slices[i].off +
@@ -70312,17 +70383,17 @@ void gsp_phys_gddr6_pool_teardown(void)
 	WRITE_ONCE(gddr6_pool.ready, false);
 	WRITE_ONCE(gddr6_pool.failed, false);
 	/*
-	 * A range that was never wiped stays out of the next pool until that
-	 * pool wipes it. One a guest still holds stays out for good: the
-	 * guest may still use it.
+	 * A range that was never wiped stays out of later pools until the RM
+	 * session that may reach it is confirmed gone. One a guest still
+	 * holds stays out until that guest lets it go as well.
 	 */
 	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
-		if (gddr6_pool.slices[i].used) {
-			if (gddr6_pool.slices[i].owner)
-				gddr6_pool.slices[i].held = true;
-			gddr6_pool.slices[i].owner = NULL;
-			gddr6_pool.slices[i].quarantined = true;
-		}
+		struct gsp_phys_gddr6_slice *sl = &gddr6_pool.slices[i];
+
+		if (!sl->used || sl->quarantined)
+			continue;
+		sl->held_by = sl->owner;
+		gsp_phys_gddr6_slice_park_locked(sl);
 	}
 
 	if (gddr6_pool.mig_ready &&
