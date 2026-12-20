@@ -58,7 +58,7 @@ sudo apt install ./vgsp-dkms_1.0.5_all.deb
 dkms status vgsp
 ```
 
-DKMS installs the release sources (`VGSP_DEBUG=0`, `VGSP_EXP_HOST_VIDEO=0`) to `/usr/src/vgsp-<version>/`
+DKMS installs the release sources (`VGSP_DEBUG=0`, `VGSP_EXP_HOST_VIDEO=0`, `VGSP_INTR_VIEW=0`) to `/usr/src/vgsp-<version>/`
 and automatically rebuilds `vgsp.ko` across kernel upgrades.
 
 ### Option A2: Out-of-tree DKMS `.rpm` package (Enterprise Linux 10)

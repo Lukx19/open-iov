@@ -82,6 +82,11 @@ Optional experimental host video output (dual-gated, OFF by default):
   rebuild via "sudo dkms install --force vgsp/${VERSION}", and load with
   vgsp_exp_host_video=1. See docs/10-post-1.0/host-video-output-design.md.
 
+Optional interrupt view (OFF by default):
+  Linux guests read the interrupt registers without a trap. To opt in, add
+  VGSP_INTR_VIEW=1 to MAKE[0] in /usr/src/vgsp-${VERSION}/dkms.conf and
+  rebuild as above. Module parameter gsp_intr_view then selects it per load.
+
 Project documentation:
   https://github.com/arthurrasmusson/open-iov
   https://open-iov.org

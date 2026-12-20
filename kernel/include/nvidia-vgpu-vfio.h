@@ -88,7 +88,8 @@ enum vgsp_gpu_arch {
  * VGSP_CAP_PERF_DEFAULTS: the submit path defaults measured on this board
  *	with Linux guests (page table walk skip, no settle window after queries,
  *	async compute in the graphics TSG, GDDR6 from 2 MiB, BINAPI query 7
- *	reply, interrupt view). Each has a module parameter that overrides it.
+ *	reply, interrupt view in VGSP_INTR_VIEW=1 builds). Each has a module
+ *	parameter that overrides it.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)

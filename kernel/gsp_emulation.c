@@ -312,7 +312,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			gsp_emu_shadow_write32(ctx,
 				GSP_EMU_REG_CPU_INTR_TOP_BASE + top_idx * 4u,
 				top_val | (1U << top_bit));
-			if (ctx->vgpu && ctx->vgpu->bar_emul_ctx) {
+			if (ctx->vgpu && nv_vgpu_intr_view_active(ctx->vgpu)) {
 				struct nv_vgpu_bar_emul_ctx *bctx =
 					ctx->vgpu->bar_emul_ctx;
 				unsigned long flags;

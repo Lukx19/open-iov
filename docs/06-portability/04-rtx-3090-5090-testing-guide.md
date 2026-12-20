@@ -143,6 +143,13 @@ A4000-specific host notes:
 * **Single-slot workstation cards often drive the host's monitors.** Move the
   host desktop to an iGPU (or stop the display manager) first: the claim
   unbinds `nvidia` and every display on the A4000 goes dark until `rmmod vgsp`.
+* **Interrupt view is a build option, off by default.** With it, a Linux
+  guest reads the interrupt registers (`BAR0+0xb81000`) without a trap, which
+  cuts the wait for a job. Build with `make -C kernel VGSP_INTR_VIEW=1`. Then
+  `gsp_intr_view` selects it at load: `-1` (default) = on for Linux guests on
+  this board, `0` = off, `1` = on. It needs KVM external write tracking (x86,
+  Linux 6.6+). Default builds and the DKMS packages leave it out, have no
+  `gsp_intr_view` parameter, and keep the page trapped.
 
 mdev profiles: `nvidia-vgpu-ga104-2g` (x6), `-4g` (x3), `-6g` (x2), `-12g` (x1).
 

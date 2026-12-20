@@ -1195,7 +1195,8 @@ static ssize_t nv_vgpu_vfio_dev_write(struct vfio_device *vdev, const char __use
 		ret = nv_vgpu_bar_emul_write(vgpu, 0, (u64)pos, tmp, count);
 		if (ret)
 			return ret;
-		if (((u64)pos & ~0xfffULL) == NV_VGPU_INTR_VIEW_OFFSET) {
+		if (((u64)pos & ~0xfffULL) == NV_VGPU_INTR_VIEW_OFFSET &&
+		    nv_vgpu_intr_view_active(vgpu)) {
 			struct nv_vgpu_bar_emul_ctx *ctx = vgpu->bar_emul_ctx;
 			unsigned long flags;
 
@@ -1295,12 +1296,16 @@ vgsp_dbg_param_desc(vgsp_bar0_trap_all,
  *  - [0x1000..0x2000): NV_PBUS_BAR0_WINDOW (0x1700)
  *  - [0x70000..0x71000): NV_UFLUSH_FB_FLUSH (0x70000 self-clearing)
  *  - [0xb81000..0xb82000): CPU_INTR_LEAF/TOP (W1C/W1S). With an active
- *    intr_view the page is its own area: reads do not trap, KVM write tracking
- *    reports the writes.
+ *    intr_view (VGSP_INTR_VIEW=1 builds) the page is its own area: reads do
+ *    not trap, KVM write tracking reports the writes.
  * [0x700000..0x800000) (PRAMIN) is its own 1 MiB demand-paged VMA backed
  * by vidmem and zapped on every BAR0_WINDOW switch.
  */
+#ifdef CONFIG_VFIO_VGSP_INTR_VIEW
 #define NV_VGPU_BAR0_SPARSE_AREAS	7u
+#else
+#define NV_VGPU_BAR0_SPARSE_AREAS	6u
+#endif
 
 static u32 nv_vgpu_bar0_sparse_areas(const struct nv_vgpu_device *vgpu,
 				     struct vfio_region_sparse_mmap_area *a,

@@ -6,7 +6,6 @@ vgsp-y := \
 	bar_init.o \
 	bar_emulation.o \
 	bar1_mmu.o \
-	intr_view.o \
 	gsp_comm.o \
 	gsp_emulation.o \
 	gsp_rm_emulation.o \
@@ -35,6 +34,16 @@ KDIR ?= /lib/modules/$(KVER)/build
 
 VGSP_DEBUG ?= 0
 VGSP_EXP_HOST_VIDEO ?= 0
+VGSP_INTR_VIEW ?= 0
+
+# Interrupt view (intr_view.c): the guest reads the CPU interrupt registers
+# without a trap, KVM write tracking reports its writes. Off by default:
+# without it the interrupt page stays trapped and <linux/kvm_host.h> is not
+# needed.
+ifeq ($(VGSP_INTR_VIEW),1)
+vgsp-y += intr_view.o
+ccflags-y += -DCONFIG_VFIO_VGSP_INTR_VIEW=1
+endif
 
 ifeq ($(VGSP_EXP_HOST_VIDEO),1)
 vgsp-y += vgsp_host_video.o
@@ -74,7 +83,8 @@ install:
 # Verify release builds (VGSP_DEBUG=0) strip arbitrary guest memory, fault
 # injection, and diagnostic debugfs/module_param attack surfaces.
 # Debug info is stripped first: member names of kernel headers (for example
-# kvm_x86_ops.inject_irq) are not hooks of this module.
+# kvm_x86_ops.inject_irq of <linux/kvm_host.h>, which VGSP_INTR_VIEW=1 builds
+# include) are not hooks of this module.
 elf-audit: vgsp.ko
 	@echo "Auditing vgsp.ko (VGSP_DEBUG=$(VGSP_DEBUG))..."
 	@if [ "$(VGSP_DEBUG)" != "0" ]; then \

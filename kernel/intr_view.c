@@ -16,7 +16,8 @@
  * pending interrupt. For that case an interrupt that is still pending after a
  * write is signalled once more.
  *
- * Without KVM write tracking the page stays trapped.
+ * Built only with VGSP_INTR_VIEW=1. Without KVM write tracking the page
+ * stays trapped.
  */
 
 #include <linux/kernel.h>
