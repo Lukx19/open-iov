@@ -54,6 +54,7 @@
 #include "gsp_phys_booter.h"
 #include "gsp_phys_gpu.h"
 #include "gsp_phys_verbatim.h"
+#include "gsp_pte_smart.h"
 #include "gsp_rm_emulation.h"
 #include "gsp_sema_service.h"
 #include "vgsp_host_video.h"
@@ -88,7 +89,7 @@ static int gsp_phys_verb_pte_smart;
 module_param_named(gsp_phys_verb_pte_smart, gsp_phys_verb_pte_smart,
 		   int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_pte_smart,
-	"Optional event-driven pre-submit PDB mirror skip (0 = always walk with 2M/64K/4K fast-skip; 1 = skip when pte_gen unchanged past settle window; 2 = walk anyway and report each change that 1 would have missed; any other value = 0; default 0: a guest can write page tables without any event, e.g. for NVDEC surfaces)");
+	"Optional event-driven pre-submit PDB mirror skip (0 = always walk with 2M/64K/4K fast-skip; 1 = skip when pte_gen unchanged past settle window; 2 = walk anyway and report each change that 1 would have missed, on boards with VGSP_CAP_PERF_DEFAULTS; there any other value = 0, elsewhere any positive value = 1; default 0: a guest can write page tables without any event, e.g. for NVDEC surfaces)");
 
 static uint gsp_phys_verb_pte_settle_ms = 100u;
 module_param_named(gsp_phys_verb_pte_settle_ms, gsp_phys_verb_pte_settle_ms,
@@ -2538,15 +2539,33 @@ void gsp_phys_verbatim_doorbell_note(struct nv_vgpu_device *vgpu, u32 token)
  * hardware decode program got graphics work through before the walk saw
  * its new page directory entries: FAULT_PDE, then the program hung. Mode 2
  * shows these misses. Since sparse windows are skipped, the walk costs about
- * 20 us per submission.
+ * 20 us per submission. Other boards keep the older meaning of the value:
+ * see verbatim_pte_smart_mode().
  */
 static int verbatim_pte_smart(const struct nv_vgpu_device *vgpu)
 {
-	int mode = READ_ONCE(gsp_phys_verb_pte_smart);
+	return verbatim_pte_smart_mode(READ_ONCE(gsp_phys_verb_pte_smart),
+				       vgsp_has_cap(vgpu,
+						    VGSP_CAP_PERF_DEFAULTS));
+}
 
-	(void)vgpu;
-	/* Anything else, also the former default -1, means 0. */
-	return mode == 1 || mode == 2 ? mode : 0;
+/*
+ * Input of the gsp_pte_smart.h decisions for @vas now: the caller sets
+ * .inval and .since_sync_ns where they apply.
+ */
+static void verbatim_pte_in(struct verbatim_pte_smart_in *in,
+			    const struct gsp_verbatim_vas *vas, int mode)
+{
+	u64 settle_ms = READ_ONCE(gsp_phys_verb_pte_settle_ms);
+
+	memset(in, 0, sizeof(*in));
+	in->mode = mode;
+	in->synced = vas->last_sync_ns != 0;
+	in->synced_gen = vas->synced_pte_gen;
+	in->gen = (u64)atomic64_read(&verbatim_pte_gen);
+	in->last_sync_start_ns = vas->last_sync_start_ns;
+	in->dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
+	in->settle_ns = settle_ms * 1000000ULL;
 }
 
 void gsp_phys_verbatim_note_pte_dirty(void)
@@ -4279,16 +4298,13 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	u32 root_entries, root_ap, i3;
 	u32 pinned_now = 0, pin_errs = 0, dirty_wins = 0, vanished = 0;
 
-	if (is_gb10b && verbatim_pte_smart(vas->vgpu) == 1 &&
-	    !force_tlb_inval && vas->last_sync_ns &&
-	    vas->synced_pte_gen == pte_gen_start) {
-		u64 dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
-		u64 settle_ns = (u64)READ_ONCE(gsp_phys_verb_pte_settle_ms) *
-				1000000ULL;
+	if (is_gb10b) {
+		struct verbatim_pte_smart_in in;
 
-		if (!dirty_ns ||
-		    vas->last_sync_start_ns >= dirty_ns + settle_ns)
-			pte_smart_settled = true;
+		verbatim_pte_in(&in, vas, verbatim_pte_smart(vas->vgpu));
+		in.gen = pte_gen_start;
+		in.inval = force_tlb_inval;
+		pte_smart_settled = verbatim_pte_settled(&in);
 	}
 	u32 win_cap = is_gb10b ? GSP_VERBATIM_WIN_MAX_GB10B :
 		      (READ_ONCE(gsp_phys_verb_full_mirror) ?
@@ -4481,9 +4497,12 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					pd0_all_huge = true;
 					ps = verbatim_pd0_snap_find_locked(
 						vas, pd0_key);
-					if (ps && ps->valid &&
-					    (ps->all_huge_2m || pte_smart_settled) &&
-					    ps->pd0_pa == pd0_pa &&
+					if (ps &&
+					    verbatim_snap_fits(ps->valid,
+							       ps->all_huge_2m,
+							       pte_smart_settled,
+							       ps->pd0_pa,
+							       pd0_pa) &&
 					    verbatim_pt_cache_cmp_locked(
 						vas, pd0_pa, ps->snap,
 						sizeof(ps->snap)) == 0) {
@@ -10470,10 +10489,13 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
  */
 static void verbatim_check_skip_locked(struct gsp_verbatim_vas *vas, int ret)
 {
+	enum verbatim_pte_audit audit = verbatim_pte_audit(ret,
+							   vas->last_changed);
+
 	/* A failed walk proves nothing either way. */
-	if (ret)
+	if (audit == VERBATIM_PTE_AUDIT_NONE)
 		return;
-	if (!vas->last_changed) {
+	if (audit == VERBATIM_PTE_AUDIT_HIT) {
 		atomic64_inc(&verbatim_pte_smart_hits);
 		return;
 	}
@@ -11240,22 +11262,17 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				if (deb_ms &&
 				    delta < (u64)deb_ms * 1000000ULL) {
 					skip_mirror = true;
-				} else if (!vgpu->is_gb10b &&
-					   smart &&
-					   lane->vas->synced_pte_gen ==
-					   (u64)atomic64_read(&verbatim_pte_gen) &&
-					   delta < 100000000ULL) {
-					u64 dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
-					u64 settle_ns = (u64)READ_ONCE(
-						gsp_phys_verb_pte_settle_ms) *
-						1000000ULL;
+				} else if (!vgpu->is_gb10b) {
+					struct verbatim_pte_smart_in in;
+					enum verbatim_pte_walk walk;
 
-					if (!dirty_ns ||
-					    lane->vas->last_sync_start_ns >=
-					    dirty_ns + settle_ns) {
-						check_skip = smart == 2;
-						skip_mirror = !check_skip;
-					}
+					verbatim_pte_in(&in, lane->vas, smart);
+					in.since_sync_ns = delta;
+					walk = verbatim_pte_walk_decide(&in);
+					check_skip =
+						walk == VERBATIM_PTE_WALK_AUDIT;
+					skip_mirror =
+						walk == VERBATIM_PTE_WALK_SKIP;
 				}
 				}
 			}

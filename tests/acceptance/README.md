@@ -36,7 +36,9 @@ always torn down (exact-PID kill, mdev removal, `rmmod vgsp`), unless
 * `t/00-static.sh` - firmware md5, required tooling, TAP/shell/python syntax,
   expectation and performance-threshold sanity.  No hardware.
 * `t/01-build.sh` - `make kernel`, `make userspace`, `make tests`, artifacts,
-  and no private build paths embedded in `vgsp.ko`.
+  no private build paths embedded in `vgsp.ko`, the opt-in builds
+  (`VGSP_EXP_HOST_VIDEO=1`, `VGSP_INTR_VIEW=1`), and the userspace unit
+  tests of kernel helpers in `tests/unit/`.
 * `t/02-host-boot.sh` - the real bring-up: GSP boot/ladder (stage 4), mdev,
   QEMU, debugfs `gsp-phys-state`, guest agent, RTX 2080 Super + stock 570.x,
   guest free memory >= 4 GiB (GART 512 MiB; the 4 GiB GART is banned), and the kernel GSP-emulation unit module
