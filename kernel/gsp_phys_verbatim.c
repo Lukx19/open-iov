@@ -523,7 +523,9 @@ struct gsp_verbatim_cand {
 	/* RTX A4000: promotion failed; the kthread retries it. */
 	bool promote_pending;
 	bool pend_dead;		/* gave up: failing it in guest */
+	bool pend_noted;		/* its error notifier is written */
 	u8 pend_tries;			/* attempts to tell the guest */
+	u32 chan_gen;			/* sema_channel_desc.gen */
 	u32 pend_gr3d;
 	unsigned long pend_since;
 	unsigned long pend_log;
@@ -675,8 +677,11 @@ struct gsp_verbatim_lane {
 	struct gsp_phys_gp_entry *batch_buf; /* GSP_VERBATIM_BATCH_MAX */
 	/* RTX A4000: telling the guest that the lane faulted. */
 	bool fault_told;
+	bool fault_noted;		/* its error notifier is written */
 	u8 fault_tries;
 	unsigned long fault_retry_at;
+	u32 chan_gen;			/* sema_channel_desc.gen */
+	unsigned long hw_wait_since;	/* waiting for a physical slot */
 };
 
 struct gsp_verbatim_exempt_ent {
@@ -7241,6 +7246,7 @@ static bool verbatim_promote_ce_cand_locked(struct gsp_verbatim_cand *cand)
 	lane->internal_flags = cand->internal_flags;
 	lane->process_id = cand->process_id;
 	lane->guest_cid = cand->guest_cid;
+	lane->chan_gen = cand->chan_gen;
 	lane->ch_class = cand->ch_class;
 	/*
 	 * Mirror every child class the guest allocated on this CE channel
@@ -7327,6 +7333,7 @@ static bool verbatim_promote_gr_cand_locked(struct gsp_verbatim_cand *cand,
 	lane->internal_flags = cand->internal_flags;
 	lane->process_id = cand->process_id;
 	lane->guest_cid = cand->guest_cid;
+	lane->chan_gen = cand->chan_gen;
 	lane->ch_class = cand->ch_class;
 	/* Always enable standard GL/Vulkan runlist-0 classes alongside 0xc597/0xc5c0. */
 	lane->child_mask = cand->child_mask | GSP_PHYS_HW_CHILD_GR3D |
@@ -7482,6 +7489,7 @@ bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	uint mode = READ_ONCE(gsp_phys_verbatim_gl);
 	uint ce_mode = READ_ONCE(gsp_phys_verbatim_ce);
 	struct gsp_verbatim_cand *c = NULL;
+	struct gsp_verbatim_lane *lane;
 	bool is_gr_cand, is_ce_cand, direct_promoted = false, wake;
 	u32 i;
 
@@ -7489,8 +7497,10 @@ bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 		return false;
 
 	mutex_lock(&verbatim_lock);
-	if (verbatim_lane_find_locked(desc->vgpu, desc->h_client,
-				      desc->h_object)) {
+	lane = verbatim_lane_find_locked(desc->vgpu, desc->h_client,
+					 desc->h_object);
+	if (lane) {
+		lane->chan_gen = desc->gen;
 		mutex_unlock(&verbatim_lock);
 		return true;
 	}
@@ -7523,6 +7533,7 @@ bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 		c->process_id = desc->process_id;
 		c->guest_cid = desc->cid;
 		c->ch_class = desc->ch_class;
+		c->chan_gen = desc->gen;
 		c->ce_engine_type = is_ce_cand ? desc->raw_engine_type : 9u;
 		c->gpfifo_va = desc->gpfifo_va;
 		c->gpfifo_entries = desc->gpfifo_entries;
@@ -11130,6 +11141,31 @@ static bool verbatim_vas_faulted_busy_locked(const struct gsp_verbatim_vas *vas)
 	return false;
 }
 
+/*
+ * RTX A4000: a promoted lane waits for a physical slot or the tenant quota.
+ * Past the lane watchdog it is faulted, and the fault report fails its
+ * channel in the guest: channels holding every slot might wait for its
+ * work. Caller holds verbatim_lock.
+ */
+static void verbatim_lane_hw_wait_locked(struct gsp_verbatim_lane *lane)
+{
+	u32 tmo_ms = clamp_t(u32, READ_ONCE(gsp_phys_verbatim_timeout_ms),
+			     500u, 1800000u);
+
+	if (!lane->hw_wait_since) {
+		lane->hw_wait_since = jiffies;
+		return;
+	}
+	if (!time_after(jiffies,
+			lane->hw_wait_since + msecs_to_jiffies(tmo_ms)))
+		return;
+	pr_err("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x got no physical slot in %u ms; faulting the lane\n",
+	       lane->slot, lane->h_client, lane->h_channel,
+	       jiffies_to_msecs(jiffies - lane->hw_wait_since));
+	WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
+	lane->hw_wait_since = 0;
+}
+
 /* Mirror the VAS again while a partial burst waits for its pushbuffer. */
 static void verbatim_pb_remirror(struct gsp_verbatim_lane *lane)
 {
@@ -11196,6 +11232,10 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 						    lane->h_channel, wput);
 		}
 		ret = verbatim_lane_ensure_hw_locked(lane);
+		if (ret == -ENOSPC && vgsp_exact_channels(vgpu))
+			verbatim_lane_hw_wait_locked(lane);
+		else if (!ret)
+			lane->hw_wait_since = 0;
 		if (ret) {
 			mutex_unlock(&verbatim_lock);
 			return false;
@@ -12893,27 +12933,49 @@ struct verbatim_tell {
 	u32 h_client;
 	u32 h_channel;
 	u32 h_alt;
+	u32 gen;	/* the channel registration this is for */
+	bool noted;	/* error notifier already written */
 	int ret;
 };
 
 /*
- * Fail one channel in the guest: write its error notifier and post its
- * event. Caller holds verbatim_vgpu_rwsem for read, not verbatim_lock.
+ * Fail one channel in the guest: write its error notifier, once, and post
+ * its event. The generation keeps the write off a channel that reuses the
+ * handles. Caller holds verbatim_vgpu_rwsem for read, not verbatim_lock.
+ * ret is 0 once both are done.
  */
 static void verbatim_tell_guest(struct verbatim_tell *t, const char *why)
 {
 	int ev;
 
-	t->ret = gsp_sema_service_channel_error(t->vgpu, t->h_client,
-						t->h_channel,
-						VERBATIM_RC_REMOVED);
-	if (t->ret)
-		return;
+	if (!t->noted) {
+		t->ret = gsp_sema_service_channel_error(t->vgpu, t->h_client,
+							t->h_channel, t->gen,
+							VERBATIM_RC_REMOVED);
+		if (t->ret)
+			return;
+		t->noted = true;
+		pr_err("vgsp-verbatim: hc=0x%x hChan=0x%x %s; error notifier written\n",
+		       t->h_client, t->h_channel, why);
+	}
 	ev = gsp_rm_post_channel_event_client_force_alt(t->vgpu, t->h_client,
 							t->h_channel,
 							t->h_alt);
-	pr_err("vgsp-verbatim: hc=0x%x hChan=0x%x %s; error notifier written (event %d)\n",
-	       t->h_client, t->h_channel, why, ev);
+	t->ret = ev < 0 ? ev : 0;
+	if (t->ret)
+		pr_warn_ratelimited("vgsp-verbatim: hc=0x%x hChan=0x%x: channel event not posted (%d); retrying\n",
+				    t->h_client, t->h_channel, ev);
+}
+
+/* The guest was not told within the bound. */
+static void verbatim_tell_gave_up(u32 hc, u32 h_chan, bool noted)
+{
+	if (noted)
+		pr_err("vgsp-verbatim: hc=0x%x hChan=0x%x: error notifier written, but its event could not be posted\n",
+		       hc, h_chan);
+	else
+		pr_err("vgsp-verbatim: hc=0x%x hChan=0x%x: could not write its error notifier; its waits may not end\n",
+		       hc, h_chan);
 }
 
 static bool verbatim_promote_expired(const struct gsp_verbatim_cand *c)
@@ -12990,8 +13052,7 @@ static void verbatim_retry_pending_promotes(void)
 		}
 		if (c->pend_tries >= VERBATIM_TELL_TRIES) {
 			c->promote_pending = false;
-			pr_err("vgsp-verbatim: hc=0x%x hChan=0x%x: could not write its error notifier; its waits may not end\n",
-			       hc, h_chan);
+			verbatim_tell_gave_up(hc, h_chan, c->pend_noted);
 			continue;
 		}
 		if (n < VERBATIM_TELL_MAX &&
@@ -13002,6 +13063,8 @@ static void verbatim_retry_pending_promotes(void)
 			tell[n].h_client = hc;
 			tell[n].h_channel = h_chan;
 			tell[n].h_alt = 0;
+			tell[n].gen = c->chan_gen;
+			tell[n].noted = c->pend_noted;
 			n++;
 		}
 	}
@@ -13015,11 +13078,12 @@ static void verbatim_retry_pending_promotes(void)
 	for (i = 0; i < n; i++) {
 		struct gsp_verbatim_cand *c;
 
-		if (tell[i].ret)
-			continue;
 		c = verbatim_cand_find_locked(tell[i].vgpu, tell[i].h_client,
 					      tell[i].h_channel);
-		if (c && c->pend_dead)
+		if (!c || !c->pend_dead || c->chan_gen != tell[i].gen)
+			continue;
+		c->pend_noted |= tell[i].noted;
+		if (!tell[i].ret)
 			c->promote_pending = false;
 	}
 	mutex_unlock(&verbatim_lock);
@@ -13058,8 +13122,8 @@ static void verbatim_tell_faulted_lanes(void)
 		    atomic_read(&l->vgpu->vfio_closing) ||
 		    l->fault_tries >= VERBATIM_TELL_TRIES) {
 			if (l->vgpu && l->fault_tries >= VERBATIM_TELL_TRIES)
-				pr_err("vgsp-verbatim: faulted slot=%u hc=0x%x hChan=0x%x: could not write its error notifier; its waits may not end\n",
-				       l->slot, l->h_client, l->h_channel);
+				verbatim_tell_gave_up(l->h_client, l->h_channel,
+						      l->fault_noted);
 			l->fault_told = true;
 			continue;
 		}
@@ -13071,6 +13135,8 @@ static void verbatim_tell_faulted_lanes(void)
 		tell[n].h_client = l->h_client;
 		tell[n].h_channel = l->h_channel;
 		tell[n].h_alt = l->h_gr3d;
+		tell[n].gen = l->chan_gen;
+		tell[n].noted = l->fault_noted;
 		n++;
 	}
 	mutex_unlock(&verbatim_lock);
@@ -13082,11 +13148,13 @@ static void verbatim_tell_faulted_lanes(void)
 	for (i = 0; i < n; i++) {
 		struct gsp_verbatim_lane *l;
 
-		if (tell[i].ret)
-			continue;
 		l = verbatim_lane_find_locked(tell[i].vgpu, tell[i].h_client,
 					      tell[i].h_channel);
-		if (l && l->state == VERBATIM_LANE_FAULTED)
+		if (!l || l->state != VERBATIM_LANE_FAULTED ||
+		    l->chan_gen != tell[i].gen)
+			continue;
+		l->fault_noted |= tell[i].noted;
+		if (!tell[i].ret)
 			l->fault_told = true;
 	}
 	mutex_unlock(&verbatim_lock);

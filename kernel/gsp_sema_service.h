@@ -58,8 +58,11 @@ struct sema_channel_desc {
 	u64 notifier_cand_pa[4];
 	u32 notifier_cand_size[4];
 	u8 notifier_cand_n;
+	u32 gen;		/* registration generation (never 0) */
 };
 
+/* A new registration generation for sema_channel_desc.gen. */
+u32 gsp_sema_service_channel_gen_next(void);
 void gsp_sema_service_channel_add(const struct sema_channel_desc *desc);
 void gsp_sema_service_channel_del(struct nv_vgpu_device *vgpu, u32 h_object);
 void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
@@ -68,7 +71,7 @@ void gsp_sema_service_scrub_release(struct nv_vgpu_device *vgpu, u32 h_client,
 				    u32 h_object);
 /* Write the channel's error notifier; 0 when written. */
 int gsp_sema_service_channel_error(struct nv_vgpu_device *vgpu, u32 h_client,
-				   u32 h_object, u32 except_type);
+				   u32 h_object, u32 gen, u32 except_type);
 void gsp_sema_service_channel_mark_verbatim(struct nv_vgpu_device *vgpu,
 					    u32 h_client, u32 h_object,
 					    bool verbatim);
