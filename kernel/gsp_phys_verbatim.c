@@ -827,19 +827,36 @@ static int verbatim_gddr6_vgpu_ensure_l2b(struct nv_vgpu_device *vgpu,
 	return 0;
 }
 
+/*
+ * A channel that the RM did not free may still reach @vgpu's GDDR6 slice.
+ * Release then keeps the slice from every later guest instead of wiping and
+ * reusing it.
+ */
+static void verbatim_gddr6_note_unsafe(struct nv_vgpu_device *vgpu,
+				       const char *why)
+{
+	if (!vgpu || READ_ONCE(vgpu->gddr6_slice_unsafe))
+		return;
+	WRITE_ONCE(vgpu->gddr6_slice_unsafe, true);
+	pr_warn("vgsp-gddr6: vgpu=%p: %s; its GDDR6 slice will not be reused\n",
+		vgpu, why);
+}
+
 static void verbatim_gddr6_vgpu_release_l2b(struct nv_vgpu_device *vgpu)
 {
 	u8 *blk;
 	u64 *epoch;
-	bool had_slice;
+	bool had_slice, unsafe;
 
 	if (!vgpu)
 		return;
 	blk = vgpu->gddr6_blk;
 	epoch = vgpu->gddr6_bar1_epoch;
 	had_slice = vgpu->gddr6_slice_valid;
+	unsafe = READ_ONCE(vgpu->gddr6_slice_unsafe);
 
 	WRITE_ONCE(vgpu->gddr6_slice_valid, false);
+	WRITE_ONCE(vgpu->gddr6_slice_unsafe, false);
 	WRITE_ONCE(vgpu->gddr6_blk, NULL);
 	WRITE_ONCE(vgpu->gddr6_bar1_epoch, NULL);
 	vgpu->gddr6_blk_count = 0;
@@ -848,7 +865,9 @@ static void verbatim_gddr6_vgpu_release_l2b(struct nv_vgpu_device *vgpu)
 	atomic_set(&vgpu->gddr6_active_blks, 0);
 	atomic64_set(&vgpu->gddr6_state_gen, 0);
 
-	if (had_slice)
+	if (had_slice && unsafe)
+		gsp_phys_gddr6_slice_quarantine(vgpu);
+	else if (had_slice)
 		gsp_phys_gddr6_slice_free(vgpu);
 	kvfree(blk);
 	kvfree(epoch);
@@ -4390,6 +4409,8 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 	if (vas->hw_stuck) {
 		pr_err("vgsp-verbatim: VAS mirror kept hc=0x%x hVas=0x%x (wins=%u): the GPU may still use it\n",
 		       vas->h_client, vas->h_vaspace, vas->nwins);
+		verbatim_gddr6_note_unsafe(vas->vgpu,
+					   "a channel of its VAS was not freed");
 		gsp_phys_hw_vas_abandon(&vas->hw_vas);
 		hash_init(vas->win_ht);
 		bitmap_zero(vas->gr_va_slots, GSP_VERBATIM_GR_VA_SLOTS);

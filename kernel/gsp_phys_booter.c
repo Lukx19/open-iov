@@ -68193,6 +68193,29 @@ static void gsp_phys_hw_notif_put_locked(void __iomem *bar0,
 		gsp_phys_hw_notif_blk[i].used = U16_MAX; /* do not use it again */
 }
 
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N channel FREEs of a verbatim
+ * lane are reported as failed after the RM freed the channel, so the paths
+ * that keep a stuck lane's memory can be exercised.
+ */
+static unsigned int gsp_phys_hw_chan_free_fail;
+vgsp_dbg_param_named(hw_chan_free_fail, gsp_phys_hw_chan_free_fail, uint,
+		     0644);
+vgsp_dbg_param_desc(hw_chan_free_fail,
+		    "report the next N verbatim channel FREEs as failed");
+
+static bool gsp_phys_hw_chan_free_inject(u32 h_channel)
+{
+	unsigned int left = READ_ONCE(gsp_phys_hw_chan_free_fail);
+
+	if (!left)
+		return false;
+	WRITE_ONCE(gsp_phys_hw_chan_free_fail, left - 1);
+	pr_info("vgsp-verbatim: injected channel FREE failure h=0x%x (%u left)\n",
+		h_channel, left - 1);
+	return true;
+}
+
 static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 					       struct gsp_phys_hw_lane *hw)
 {
@@ -68235,8 +68258,9 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 	 * DMA can hit.
 	 */
 	if (hw->h_channel &&
-	    gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
-					"channel"))
+	    (gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
+					 "channel") ||
+	     gsp_phys_hw_chan_free_inject(hw->h_channel)))
 		hw->stuck = true;
 	if ((!hw->shared_tsg || hw->own_ctxshare) && hw->h_ctxshare)
 		gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_ctxshare,
@@ -70880,6 +70904,33 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 			done >> 20, i, gddr6_pool.pma_base + off,
 			gddr6_pool.pma_base + off + bytes, owner);
 		memset(&gddr6_pool.slices[i], 0, sizeof(gddr6_pool.slices[i]));
+		break;
+	}
+	mutex_unlock(&gsp_phys_gddr6_lock);
+}
+
+/*
+ * Keep @owner's GDDR6 slice from every later guest without wiping it: a
+ * channel that the RM did not free may still reach it, so a wipe could be
+ * overwritten and a later tenant could see the writes.
+ */
+void gsp_phys_gddr6_slice_quarantine(const void *owner)
+{
+	int i;
+
+	if (!owner)
+		return;
+	mutex_lock(&gsp_phys_gddr6_lock);
+	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
+		if (!gddr6_pool.slices[i].used ||
+		    gddr6_pool.slices[i].owner != owner)
+			continue;
+		gddr6_pool.slices[i].owner = NULL;
+		gddr6_pool.slices[i].quarantined = true;
+		pr_warn("vgsp-gddr6: slice[%d] [0x%llx..0x%llx) quarantined without a wipe for vgpu=%p: the GPU may still use it\n",
+			i, gddr6_pool.pma_base + gddr6_pool.slices[i].off,
+			gddr6_pool.pma_base + gddr6_pool.slices[i].off +
+			gddr6_pool.slices[i].bytes, owner);
 		break;
 	}
 	mutex_unlock(&gsp_phys_gddr6_lock);
