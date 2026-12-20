@@ -2381,7 +2381,8 @@ void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
 /*
  * True when no block of [fb_off, fb_off + len) can be promoted: it is pinned
  * in the vidmem shadow, or never tracked. A CPU mapping of the shadow, which
- * a promotion does not unmap, needs this.
+ * a promotion does not unmap, needs this. GDDR6 being off does not count: it
+ * can come on later (backend start, module parameter) without an unmap.
  */
 bool gsp_phys_verbatim_fb_sysmem_pinned(struct nv_vgpu_device *vgpu,
 					u64 fb_off, size_t len)
@@ -2390,7 +2391,7 @@ bool gsp_phys_verbatim_fb_sysmem_pinned(struct nv_vgpu_device *vgpu,
 	u8 *blk;
 	u32 blk_count, b0, b1, b;
 
-	if (!vgpu || !len || !gsp_phys_gddr6_enabled())
+	if (!vgpu || !len)
 		return true;
 	min_off = gsp_phys_gddr6_min_off(vgpu);
 	if (fb_off + len < fb_off || fb_off + len <= min_off)

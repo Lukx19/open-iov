@@ -1786,11 +1786,17 @@ retry_fault:
 			 */
 			if (!gsp_phys_verbatim_fb_sysmem_pinned(vgpu, fb_off,
 								PAGE_SIZE)) {
+				int pin = 0;
+
 				up_read(&vgpu->pramin_sem);
-				if (retries >= 8 ||
-				    gsp_phys_verbatim_fb_pin_sysmem(vgpu,
-								    fb_off,
-								    PAGE_SIZE)) {
+				if (retries < 8)
+					pin = gsp_phys_verbatim_fb_pin_sysmem(vgpu,
+									      fb_off,
+									      PAGE_SIZE);
+				/* No block table yet: fault again later. */
+				if (pin == -ENOMEM)
+					return VM_FAULT_NOPAGE;
+				if (retries >= 8 || pin) {
 					pr_err_ratelimited("vgsp: PRAMIN fault at video memory 0x%llx: cannot pin it in system memory\n",
 							   fb_off);
 					return VM_FAULT_SIGBUS;
