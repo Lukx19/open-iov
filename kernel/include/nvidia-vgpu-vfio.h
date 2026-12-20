@@ -95,6 +95,10 @@ enum vgsp_gpu_arch {
  * VGSP_CAP_DIE_GR: the GR setup takes the GPC count and the TPC count of
  *	SET_SHADER_LOCAL_MEMORY_NON_THROTTLED from this table instead of the
  *	TU104 values (6 GPCs, 24 TPCs).
+ * VGSP_CAP_SHARED_NOTIF: 16 hardware lanes share one video memory block for
+ *	their error notifiers instead of one 64 KiB block each.
+ * VGSP_CAP_FB_ORIGIN_2M: Linux guests are told that an FB region starting at
+ *	address 0 starts at 2 MiB, so address 0 stays free for "not known".
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -104,6 +108,8 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_COHERENT_LADDER	BIT(5)
 #define VGSP_CAP_SCRUB_EXEC		BIT(6)
 #define VGSP_CAP_DIE_GR			BIT(7)
+#define VGSP_CAP_SHARED_NOTIF		BIT(8)
+#define VGSP_CAP_FB_ORIGIN_2M		BIT(9)
 
 struct vgsp_ga10x_variant {
 	u16 pci_device;
@@ -150,7 +156,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.caps = VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS |
 				VGSP_CAP_HW_VIDEO | VGSP_CAP_RUNLIST_TOKEN |
 				VGSP_CAP_LANE_VA_EXT | VGSP_CAP_COHERENT_LADDER |
-				VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR,
+				VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR |
+				VGSP_CAP_SHARED_NOTIF | VGSP_CAP_FB_ORIGIN_2M,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},

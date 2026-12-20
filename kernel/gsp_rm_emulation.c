@@ -11631,7 +11631,8 @@ static u32 gsp_rm_encode_sci_nvkv(struct gsp_emu_context *ctx,
 		 * R620+ puts page directories at the start of the FB. Address 0
 		 * means "not known" in many places here, so keep it free.
 		 */
-		if (!base && !ctx->vgpu->is_wddm_guest && limit > SZ_2M)
+		if (!base && !ctx->vgpu->is_wddm_guest && limit > SZ_2M &&
+		    vgsp_has_cap(ctx->vgpu, VGSP_CAP_FB_ORIGIN_2M))
 			base = SZ_2M;
 		if (r[28])
 			rflags |= BIT(0); /* supportCompressed */

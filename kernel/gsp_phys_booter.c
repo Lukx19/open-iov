@@ -67213,8 +67213,8 @@ static void gsp_phys_hw_lane_free_chunks(struct gsp_phys_hw_lane *hw)
  * Error notifiers of the hardware lanes. The RM rounds an allocation in video
  * memory up to 64 KiB, and only about 16 MiB are left for it next to the
  * guests' memory, so one block for each 4 KiB notifier ran out at about 220
- * channels. On discrete GPUs, 16 lanes share a block. The host does not read
- * these notifiers.
+ * channels. With VGSP_CAP_SHARED_NOTIF, 16 lanes share a block; other boards
+ * keep one allocation per lane. The host does not read these notifiers.
  */
 #define GSP_PHYS_HW_HANDLE_NOTIF_BASE	0xcaf60000u
 #define GSP_PHYS_HW_NOTIF_PER_BLK	16u
@@ -67231,7 +67231,7 @@ static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
 	u32 i, n, free = ARRAY_SIZE(gsp_phys_hw_notif_blk);
 	int ret;
 
-	if (boot_stage.is_gb10b) {
+	if (!gsp_phys_has_cap(VGSP_CAP_SHARED_NOTIF)) {
 		ret = gsp_phys_rmcall_alloc_fb_mem(bar0, h_own,
 						   GSP_PHYS_RMCALL_NOTIFIER_SIZE,
 						   &hw->notif_pa, what);
@@ -67272,10 +67272,10 @@ static void gsp_phys_hw_notif_put_locked(void __iomem *bar0,
 
 	if (!hw->h_fb_notif)
 		return;
+	/* A channel that is still live keeps its notifier. */
+	if (hw->stuck)
+		return;
 	if (i < ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
-		/* A channel that is still live keeps its notifier. */
-		if (hw->stuck)
-			return;
 		gsp_phys_hw_notif_blk[i].used &=
 			~BIT((hw->notif_pa - gsp_phys_hw_notif_blk[i].pa) /
 			     GSP_PHYS_RMCALL_NOTIFIER_SIZE);
