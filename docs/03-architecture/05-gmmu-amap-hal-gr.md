@@ -33,11 +33,32 @@ on silicon; not vendor-guaranteed stable across future architectures):
   guest's Turing VER2 BAR1 `PDB3`, inserts host PFNs (`VIDMEM` shadow / pinned
   `SYSMEM` / shared zero sparse page), and zaps VMAs on `MMU_INVALIDATE`
   coordinated by monotonic `bar1_epoch` against the GDDR6 PMA residency table.
+  A `VIDMEM` page is mapped only when no 64 KiB block of it is in GDDR6 and
+  it is pinned (`BAR1_PIN`) for the current epoch. A failed copy back from
+  GDDR6 is retried 8 times and a pin that races BAR1 invalidates 64 times;
+  then the fault fails (`SIGBUS`; KVM stops the guest with "Bad address")
+  and `BAR1 page at video memory ... not mapped` is logged, instead of
+  mapping a stale shadow page. BAR1 region and BAR2 reads and writes of a
+  range a batch may still use do not move it: each 64 KiB block is accessed
+  where it lives (GDDR6 through the migration copy engine), since a copy back
+  under a running batch could lose the batch's later writes. Other failures
+  return the error; a failed BAR2 read returns all ones (`BAR2 read ...
+  failed`). While a guest page table cannot be read (a failed copy back, a
+  migration TLB invalidate or a guest RAM pin), the VAS sync leaves its
+  windows alone (their pages stay pinned) and tries again on the next sync.
+  A WDDM semaphore release first brings the host mappings up to date; if a
+  table is still unread, the release is written anyway and logged
+  (`writing WDDM release ... while a guest page table is unread`), since a
+  refused or held fence makes the guest reset the GPU. If memory to queue an
+  unpin cannot be allocated, the page stays pinned for good rather than
+  being released before the TLB invalidate.
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
   pages above `gsp_phys_gddr6_min_off` (`32 MiB`) are promoted into real
   physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with L2-cacheable
   `VIDMEM` leaf PTEs (`300.6 GB/s` D2D) and per-64 KiB residency tracking
-  (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). Setting
+  (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). The table covers the first
+  4 GiB of guest video memory (`GSP_GDDR6_BLK_MAX` blocks); memory above it
+  stays in the shadow and is never promoted or pinned. Setting
   `bDisableCompbitBacking = 1` in `MEMSYS_GET_STATIC_CONFIG` routes 3D OpenGL/
   Vulkan surfaces directly into uncompressed physical GDDR6 (`ed723114`).
 

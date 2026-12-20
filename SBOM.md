@@ -75,6 +75,7 @@ The kernel module is **GPL-2.0** (see §8).
 | RM queue / WPR tools | 0.1.0 | BSD-3-Clause | `tools/rmq/**` | `pkg:generic/open-iov-rmq@0.1.0` | RM queue probes, WPR2 reset helper (+ companion kernel module), tracked prebuilt `wpr2_reset` |
 | Ghidra analysis tooling | 0.1.0 | BSD-3-Clause | `tools/ghidra/**` | `pkg:generic/open-iov-ghidra-tools@0.1.0` | Scripts for firmware analysis under Ghidra (Ghidra itself is external, §6) |
 | Guest test agent | 0.1.0 | BSD-3-Clause | `tools/guest_agent/**` | `pkg:generic/open-iov-guest-agent@0.1.0` | Optional guest-side test agent (may use PyTorch) |
+| Guest GPU tests | 0.1.0 | BSD-3-Clause | `tools/gpu-tests/**` (except `third_party/`) | `pkg:generic/open-iov-gpu-tests@0.1.0` | Self-checking guest GPU tests and benchmarks: Vulkan, EGL/GL, CUDA memory isolation, NVENC/NVDEC (`nv_video`); Windows guest set (`windows/`: mingw-w64 cross build, D3D11 and D3D11/Vulkan/CUDA interop, PowerShell runner and guest setup) |
 | VM/module/debug tools | 0.1.0 | BSD-3-Clause | `tools/{vm,module_ops,debug,test}/**` | `pkg:generic/open-iov-tools-misc@0.1.0` | VM harness, module operations, debug and test helpers |
 | GSP firmware analysis artifacts | 570.144W | BSD-3-Clause | `firmware/57X-GSP/570.144/**` | `pkg:generic/open-iov-gsp-analysis@570.144W` | Python analysis scripts, function/prologue maps, RPC handler maps, reports: the project's own work product; no NVIDIA binaries |
 | CUDA userspace driver analysis | 570.144 | BSD-3-Clause | `userspace/cuda/**` | `pkg:generic/open-iov-cuda-analysis@570.144` | Documentation, decompilation tooling wrappers, Ghidra scripts and annotation tables for `libcuda.so.570.144` |
@@ -107,10 +108,18 @@ Hashes are SHA-256.
 | NVIDIA vGPU/VFIO interface headers | NVIDIA (public headers) | MIT | `kernel/include/nv-vgpu-vfio-interface.h` | `83908a89a7f6df2631d24bb2518bbb5643c4f1fb270300d20b76a04a0af735b6` |
 | NVIDIA vGPU/VFIO interface headers | NVIDIA (public headers) | MIT | `kernel/include/nvstatus.h` | `e8267172a1f7a56420d612c6734b3554b9ff6a3d33fdda21b1371ff4ce4b8675` |
 | NVIDIA vGPU/VFIO interface headers | NVIDIA (public headers) | MIT | `kernel/include/nvtypes.h` | `e647e23504fe4b6cc2337836b2155c49918ed174bd9a3d806125e7c12e894f2a` |
+| nv-codec-headers 12.1.14.0 (NVENC/NVDEC API and run-time loader) | <https://git.videolan.org/?p=ffmpeg/nv-codec-headers.git> | MIT | `tools/gpu-tests/third_party/nv-codec-headers/include/ffnvcodec/nvEncodeAPI.h` | `dbdaa8bcbc2b9325bd24bc68b36170a8432411518040e8d4c8421608cf217425` |
+| nv-codec-headers 12.1.14.0 (NVENC/NVDEC API and run-time loader) | <https://git.videolan.org/?p=ffmpeg/nv-codec-headers.git> | MIT | `tools/gpu-tests/third_party/nv-codec-headers/include/ffnvcodec/dynlink_cuviddec.h` | `583811de4cfb34468bc39070c0db6c67e832e48c9a4496208b4cf1a7d013aedc` |
+| nv-codec-headers 12.1.14.0 (NVENC/NVDEC API and run-time loader) | <https://git.videolan.org/?p=ffmpeg/nv-codec-headers.git> | MIT | `tools/gpu-tests/third_party/nv-codec-headers/include/ffnvcodec/dynlink_nvcuvid.h` | `59790155910c3556720107385607154205983ad35c5395fcd1cb01af6673a803` |
+| nv-codec-headers 12.1.14.0 (NVENC/NVDEC API and run-time loader) | <https://git.videolan.org/?p=ffmpeg/nv-codec-headers.git> | MIT | `tools/gpu-tests/third_party/nv-codec-headers/include/ffnvcodec/dynlink_cuda.h` | `2c74cf9b0ace0503ca18d2c43645d6cb1ec0dd7ea7163f7880bba5141586f275` |
+| nv-codec-headers 12.1.14.0 (NVENC/NVDEC API and run-time loader) | <https://git.videolan.org/?p=ffmpeg/nv-codec-headers.git> | MIT | `tools/gpu-tests/third_party/nv-codec-headers/include/ffnvcodec/dynlink_loader.h` | `307713c9e46ab1d3fcb9c456dde8da2967a11003d951cd0efdf1329678ff0934` |
 | GPL-2.0 license text | FSF | License text (not software) | `userspace/LICENSE` | - |
 
 No NVIDIA source code, firmware image or binary driver is bundled: only
 independently written code and public MIT-licensed interface headers.
+The nv-codec-headers files are unmodified (copyright NVIDIA Corporation
+2010-2023 and Timo Rothenpieler 2016); their license text and provenance are
+in `tools/gpu-tests/third_party/nv-codec-headers/{LICENSE,README.md}`.
 
 ## 5. Archived documentation and media (third-party provenance)
 
@@ -153,7 +162,9 @@ the project develops and tests against; see `config/versions/*.yaml` and
 | NVIDIA host distribution driver | 570.211.01 | NVIDIA proprietary EULA | Host GPU management (tested configuration) |
 | NVIDIA open-gpu-kernel-modules | tag 610.57.04 | MIT / GPL-2.0 dual | Cloned at a pinned tag by `install.sh` for build glue; **not committed** |
 | NVIDIA CUDA toolkit | 12.4 | NVIDIA proprietary EULA | Building `tools/cuda-ab` and running CUDA workloads |
+| NVIDIA Windows guest driver (`nvlddmkm.sys`, `nvcuda.dll`, `nvEncodeAPI64.dll`, `nvcuvid.dll`) | 572.83 (tested) | NVIDIA proprietary EULA | Windows guest GPU tests (`tools/gpu-tests/windows/`); opened at run time, not linked |
 | Ubuntu guest OS | 24.04 LTS | Various (GPL and others) | Guest environment |
+| Windows guest OS (optional) | Windows 10 22H2 / Windows 11, x64 | Microsoft license | Windows guest GPU tests; provides `d3d11.dll`, `dxgi.dll`, `d3dcompiler_47.dll` |
 
 ### Build, test and analysis tooling
 
@@ -164,6 +175,8 @@ the project develops and tests against; see `config/versions/*.yaml` and
 | OpenSSL (`libssl-dev`), libelf | distribution | Apache-2.0, LGPL-2.1/GPL | Build dependencies |
 | Python 3 | ≥ 3.10 | PSF-2.0 | All analysis and diagnostic tooling |
 | PyTorch | distribution version (optional) | BSD-3-Clause | Optional guest test agent (`tools/guest_agent/`) |
+| mingw-w64 (GCC, binutils, runtime headers, winpthreads) | distribution (tested GCC 13, binutils 2.41.90, mingw-w64 11.0.1) | GPL-3.0 (tools); ZPL-2.1 / MIT / public domain (runtime, statically linked into the `.exe` files) | Cross-compiling `tools/gpu-tests/windows/` on Linux (optional) |
+| Vulkan headers (`libvulkan-dev`) | distribution (tested 1.3.275) | Apache-2.0 OR MIT | Building the Vulkan tests in `tools/gpu-tests/` |
 | GDB (+ Python bindings) | distribution | GPL-3.0 | Guest/host debugging and one-shot samplers |
 | Ghidra | 11.x | Apache-2.0 | Firmware and CUDA userspace decompilation |
 | OpenJDK | 21 | GPL-2.0 with Classpath Exception | Runs Ghidra |
@@ -178,6 +191,7 @@ pkg:generic/open-iov@0.1.0
 ├── contains  libiov / libvgpu              ── depends on ── tomlc99, cargs
 ├── contains  example_vgpu, userspace tests, kernel tests
 ├── contains  tools (guest-diag, cuda-ab, rmq, ghidra, guest_agent, vm/module/debug/test)
+│             ├── gpu-tests    ── contains ── nv-codec-headers (MIT); optional ── mingw-w64 (Windows set)
 │             ├── cuda-ab      ── needs ── NVIDIA CUDA toolkit 12.4
 │             ├── ghidra tools ── needs ── Ghidra + OpenJDK
 │             └── guest_agent  ── optional ── PyTorch
@@ -199,7 +213,7 @@ The machine-readable document encodes these relationships in the CycloneDX
 |---|---|---|
 | BSD-3-Clause | Project code outside `kernel/` (`userspace/`, `tools/`, `scripts/`, `config/`, `docs/`, examples, tests, CI) | Permitted, with copyright notice |
 | GPL-2.0 | `kernel/**` (kernel module) and in-kernel tests | Permitted under GPL-2.0 terms |
-| MIT | tomlc99, cargs, NVIDIA public interface headers | Permitted, with notice |
+| MIT | tomlc99, cargs, NVIDIA public interface headers, nv-codec-headers | Permitted, with notice |
 | NVIDIA proprietary | Guest driver, host driver, GSP firmware, CUDA toolkit | **Not redistributed by this project**; governed by NVIDIA's EULA. Users obtain them directly from NVIDIA/public distribution channels |
 | Various / NOASSERTION | Archived third-party media in `wiki/` (§5) | Governed by originating projects; remove if terms cannot be met |
 
@@ -235,7 +249,7 @@ Notes:
 * To reproduce the inventory: all paths above are relative to the repository
   root; `git ls-files` enumerates the tracked payload.
 * Vulnerability management: components with known ecosystems (tomlc99, cargs,
-  NVIDIA headers, Linux kernel, Python, Ghidra) can be matched by purl/CPE by
+  NVIDIA headers, nv-codec-headers, Linux kernel, Python, Ghidra) can be matched by purl/CPE by
   standard SBOM tooling. The project itself carries no bundled libraries with
   third-party transitive dependencies.
 
@@ -244,3 +258,4 @@ Notes:
 | Date (UTC) | Version | Change |
 |---|---|---|
 | 2026-10-02 | 1 | Initial complete SBOM replacing the 2023 wiki survey page. Inventory audited against the tracked tree; tracked binaries hashed; external/optional dependencies enumerated; NTIA checklist added. |
+| 2026-12-19 | 2 | Added the guest GPU tests (`tools/gpu-tests`, first-party), the bundled nv-codec-headers 12.1.14.0 (MIT) with file hashes, and the Windows guest test dependencies (NVIDIA Windows driver, Windows guest, mingw-w64, Vulkan headers). |

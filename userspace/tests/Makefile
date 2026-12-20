@@ -14,7 +14,7 @@ all: $(TARGET) $(REGR_TARGET)
 $(TARGET): $(SRC)
 	$(CC) $(CFLAGS) -o $(TARGET) $(SRC) $(LDFLAGS)
 
-$(REGR_TARGET): $(REGR_SRC)
+$(REGR_TARGET): $(REGR_SRC) ../../kernel/gsp_rm_tu104.h
 	$(CC) $(CFLAGS) -o $(REGR_TARGET) $(REGR_SRC) $(LDFLAGS)
 
 clean:

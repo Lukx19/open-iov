@@ -10,6 +10,7 @@ tools/
 ├── debug/                # Debugging and diagnostic tools
 ├── gr-regs/              # Read-only GR/FECS/SKED register sampler + ground truth
 ├── test/                 # Test runners and validation scripts
+├── gpu-tests/            # Guest GPU tests and benchmarks (Vulkan, CUDA, EGL/GL)
 ├── vm/                   # VM/QEMU management for vGPU testing
 ├── firmware/             # GSP firmware management
 └── monitoring/           # Real-time monitoring utilities
@@ -76,6 +77,16 @@ Creates an mdev device and verifies basic functionality.
 
 ### `test/benchmark_vgpu.sh`
 Runs performance benchmarks on vGPU.
+
+### `gpu-tests/run.sh`
+Builds and runs the guest GPU tests (pure C: Vulkan semaphores, submit
+latency, uploads, mapped memory, cross-device sharing, the frame streaming
+chain, Vulkan-CUDA interop, EGL/GL draw, GPU memory patterns). Each program
+prints `CHECK name PASS|FAIL` lines and exits 0/1 (77 = SKIP); benchmark
+numbers are written only with `-B FILE` (`run.sh --bench FILE`). Runs inside
+a guest, on a bare-metal reference host, or from the host with
+`--guest user@host --port N`. See [`gpu-tests/README.md`](gpu-tests/README.md)
+and the `gpu` acceptance lane.
 
 ## VM Management
 

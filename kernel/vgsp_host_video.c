@@ -2941,16 +2941,32 @@ static struct pci_ops vgsp_host_pci_ops = {
  */
 
 #ifdef CONFIG_X86
-static void vgsp_host_flush_tlb_cpu(void *unused)
+struct vgsp_host_tlb_range {
+	unsigned long start;
+	unsigned long end;
+};
+
+/*
+ * Drop this CPU's translations of the patched pages. __flush_tlb_all() is
+ * exported only to KVM on current kernels and flush_tlb_kernel_range() not
+ * at all, so modpost refuses both. INVLPG also drops global entries, and the
+ * IPI runs on the kernel's own address space, so it covers every CPU's copy
+ * of these vmalloc PTEs on any kernel version.
+ */
+static void vgsp_host_flush_tlb_cpu(void *arg)
 {
-	(void)unused;
-	__flush_tlb_all();
+	const struct vgsp_host_tlb_range *r = arg;
+	unsigned long va;
+
+	for (va = r->start; va < r->end; va += PAGE_SIZE)
+		asm volatile("invlpg (%0)" : : "r" (va) : "memory");
 }
 
 static bool vgsp_host_patch_pdisp_ptes(struct vgsp_host_video_dev *hdev,
 				       bool to_phys)
 {
 	struct nv_vgpu_bar_emul_ctx *bctx = hdev->vgpu ? hdev->vgpu->bar_emul_ctx : NULL;
+	struct vgsp_host_tlb_range range;
 	unsigned long p, p_start, p_end;
 
 	if (!hdev->hybrid_bar0 || !bctx || !bctx->bar0_shadow)
@@ -2984,7 +3000,9 @@ static bool vgsp_host_patch_pdisp_ptes(struct vgsp_host_video_dev *hdev,
 		set_pte(ptep, new_pte);
 	}
 
-	on_each_cpu(vgsp_host_flush_tlb_cpu, NULL, 1);
+	range.start = (unsigned long)hdev->hybrid_bar0 + (p_start << PAGE_SHIFT);
+	range.end = (unsigned long)hdev->hybrid_bar0 + (p_end << PAGE_SHIFT);
+	on_each_cpu(vgsp_host_flush_tlb_cpu, &range, 1);
 	return true;
 }
 #endif
@@ -5151,6 +5169,9 @@ static int vgsp_host_init_vgpu_client(struct vgsp_host_video_dev *hdev,
 	vgpu->host_priv = hdev;
 	vgpu->pdev = pci_dev_get(phys_pdev);
 	vgpu->arch = gsp_phys_gpu_arch();
+	/* Die data of the claimed board, as an mdev on it would get. */
+	vgpu->ga10x = (vgpu->arch == VGSP_ARCH_GA102) ?
+		      vgsp_ga10x_variant(phys_pdev->device) : NULL;
 	vgpu->is_gb10b = (vgpu->arch == VGSP_ARCH_GB10B);
 	vgpu->fb_emul_size = (u64)clamp_t(unsigned int, vgsp_exp_host_vram_mb,
 					  512U, 8192U) << 20;
@@ -5159,6 +5180,7 @@ static int vgsp_host_init_vgpu_client(struct vgsp_host_video_dev *hdev,
 	vgpu->nonstall_vec_gr0 = U32_MAX;
 	vgpu->nonstall_vec_ce_any = U32_MAX;
 	mutex_init(&vgpu->lock);
+	spin_lock_init(&vgpu->trigger_lock);
 	init_rwsem(&vgpu->vfio_io_rwsem);
 	init_waitqueue_head(&vgpu->vfio_dev_close_wait);
 	atomic_set(&vgpu->vfio_closing, 0);

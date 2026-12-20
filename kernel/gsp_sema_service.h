@@ -40,6 +40,8 @@ struct sema_channel_desc {
 	u32 ch_class;		/* allocated channel class (0xc46f / 0xc36f) */
 	u32 cid;		/* RM channel id (the doorbell token vector) */
 	u32 h_vaspace;		/* r835: VAS handle the channel was allocated in */
+	bool device_vas;	/* GA10x: h_vaspace is the device default VAS key */
+	bool lane_tracked;	/* the lane gate tracks it (a lane or a candidate) */
 	u64 gpfifo_va;
 	u32 gpfifo_entries;
 	u64 userd_pa;		/* NvA06FControl: GPGet @0x88, GPPut @0x8c */
@@ -62,6 +64,8 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc);
 void gsp_sema_service_channel_del(struct nv_vgpu_device *vgpu, u32 h_object);
 void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 					 u32 h_client, u32 h_object);
+void gsp_sema_service_scrub_release(struct nv_vgpu_device *vgpu, u32 h_client,
+				    u32 h_object);
 void gsp_sema_service_channel_mark_verbatim(struct nv_vgpu_device *vgpu,
 					    u32 h_client, u32 h_object,
 					    bool verbatim);
@@ -155,10 +159,21 @@ struct sema_vaspace_desc {
 	 * registration must never be downgraded by a later unverified one.
 	 */
 	bool verified;
+	/*
+	 * RM client that registered the directory; 0 = unknown. Handles are
+	 * per client in RM, so two clients can name different VA spaces with
+	 * the same handle (UVM's internal 0xcaf00005 and an object of the same
+	 * handle in a desktop client). A free from one client must not drop
+	 * the directory another client registered.
+	 */
+	u32 h_client;
 };
 
 void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc);
 void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace);
+/* As above, but only drops a directory h_client registered (or of unknown owner). */
+void gsp_sema_service_vaspace_del_client(struct nv_vgpu_device *vgpu,
+					 u32 h_client, u32 h_vaspace);
 bool gsp_sema_service_vaspace_known_vgpu(struct nv_vgpu_device *vgpu,
 					 u32 h_vaspace);
 /*
@@ -185,6 +200,10 @@ void gsp_sema_service_gl_attach(u32 h_object, u32 subch);
  */
 bool gsp_sema_service_vaspace_alias(struct nv_vgpu_device *vgpu, u32 h_dst,
 				    u32 h_src);
+/* As above, naming the RM client that owns each handle (0 = unknown). */
+bool gsp_sema_service_vaspace_alias_client(struct nv_vgpu_device *vgpu,
+					   u32 h_dst_client, u32 h_dst,
+					   u32 h_src_client, u32 h_src);
 
 /*
  * r820: a driver-declared kernel-buffer translation from an
@@ -222,10 +241,10 @@ int gsp_sema_service_ctx_promote_get(u32 engine, u32 buffer_id, u64 *pa,
  * other clients' VAs in the walker's first-success order).
  */
 void gsp_sema_service_vaspace_candidate_add(struct nv_vgpu_device *vgpu,
-					    u32 h_vaspace, u64 pdb,
-					    u32 entries, bool vidmem);
+					    u32 h_client, u32 h_vaspace,
+					    u64 pdb, u32 entries, bool vidmem);
 bool gsp_sema_service_vaspace_pdb_for_va(struct nv_vgpu_device *vgpu,
-					 u32 h_vaspace, u64 va,
+					 u32 h_client, u32 h_vaspace, u64 va,
 					 u64 *pdb_out, u32 *entries_out,
 					 bool *vidmem_out);
 /*

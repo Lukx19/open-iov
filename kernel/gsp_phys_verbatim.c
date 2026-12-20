@@ -69,6 +69,11 @@ module_param_named(gsp_phys_verbatim_gl, gsp_phys_verbatim_gl, uint, 0644);
 MODULE_PARM_DESC(gsp_phys_verbatim_gl,
 	"M0.1: enable verbatim replay of qualifying guest GR0 channels on USER host lanes (0 = off [default], 1 = TSG-parented 3D clients, 2 = also Device-parented GR0)");
 
+static bool gsp_phys_verbatim_video;
+module_param_named(gsp_phys_verbatim_video, gsp_phys_verbatim_video, bool, 0444);
+MODULE_PARM_DESC(gsp_phys_verbatim_video,
+		 "Experimental NVENC0 and NVDEC0 user channels on boards with VGSP_CAP_HW_VIDEO (Linux and Windows guests); needs gsp_phys_verbatim_gl and gsp_phys_verbatim_ce (default off)");
+
 uint gsp_phys_verbatim_ce = 1u;
 module_param_named(gsp_phys_verbatim_ce, gsp_phys_verbatim_ce, uint, 0644);
 MODULE_PARM_DESC(gsp_phys_verbatim_ce,
@@ -251,16 +256,20 @@ vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_WIN_MAX_GB10B	65536u	/* up to 128 GiB mapped VA/VAS (GB10B) */
 #define GSP_VERBATIM_PDB_MAX_ENTRIES	256u	/* bounded guest PDB walk */
 #define GSP_VERBATIM_MAX_VAS		63u	/* slots 0..62 (slot 63 = GDDR6 mig) */
+#define GSP_VERBATIM_MAX_VAS_RECORDS	255u	/* guest VASes; most never need a slot */
 #define GSP_VERBATIM_MAX_VAS_ALIASES	512u	/* DUP_OBJECT / WDDM VAS alias pairs */
 #define GSP_VERBATIM_HW_GR_MAX		128u	/* global GR0 HW RM slots 0..127 */
-#define GSP_VERBATIM_HW_CE_MAX		63u	/* slots 0..62 (slot 63 = GDDR6 mig) */
+/* the last copy slot is the GDDR6 migration lane */
+#define GSP_VERBATIM_HW_CE_MAX		GSP_PHYS_GDDR6_MIG_CE_SLOT
 #define GSP_VERBATIM_GR_VA_SLOTS	128u	/* per-VAS GR0 VA slices 0..127 (0..27 @4GiB, 28..127 @1008GiB) */
-#define GSP_VERBATIM_CE_VA_SLOTS	32u	/* per-VAS CE  VA slices 0..31 */
+/* per-VAS copy and video VA slices, see gsp_phys_hw_ce_va_slots() */
+#define GSP_VERBATIM_CE_VA_SLOTS	192u
 #define GSP_VERBATIM_HW_SLOT_NONE	(~0u)
 #define GSP_VERBATIM_MAX_GR_LANES	128u	/* logical GR0 lanes (lazy HW) */
-#define GSP_VERBATIM_MAX_CE_LANES	128u	/* logical CE  lanes (lazy HW) */
+#define GSP_VERBATIM_MAX_CE_LANES	192u	/* logical CE  lanes (lazy HW) */
 #define GSP_VERBATIM_MAX_LANES		(GSP_VERBATIM_MAX_GR_LANES + GSP_VERBATIM_MAX_CE_LANES)
 #define GSP_VERBATIM_MAX_CANDS		512u	/* tracked pre-promotion channels */
+#define GSP_VERBATIM_UNMAP_HOLD_MS	10u	/* wait for sibling lanes before an unmap */
 #define GSP_VERBATIM_RING_ENT		4096u	/* 8-page (32 KiB) host ring */
 #define GSP_VERBATIM_BATCH_MAX		4094u	/* leaves 1 tail + 1 full slot */
 #define GSP_VERBATIM_USERD_RELATCH_MS	3000u	/* bounded no-advance re-latch */
@@ -277,7 +286,7 @@ vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_RSVD_PDE_LO	2048u
 #define GSP_VERBATIM_RSVD_PDE_HI	2303u
 #define GSP_VERBATIM_RSVD_EXT_VA_LO	0x000000fc00000000ULL /* 1008 GiB */
-#define GSP_VERBATIM_RSVD_EXT_VA_HI	0x000000fc64000000ULL /* +100 x 16 MiB (1009.5625 GiB) */
+#define GSP_VERBATIM_RSVD_EXT_VA_HI	gsp_phys_hw_va_ext_end()
 #define GSP_VERBATIM_RSVD_EXT_PDE_LO	((u32)(GSP_VERBATIM_RSVD_EXT_VA_LO >> 21))
 #define GSP_VERBATIM_RSVD_EXT_PDE_HI	((u32)((GSP_VERBATIM_RSVD_EXT_VA_HI >> 21) - 1u))
 #define GSP_VERBATIM_CUDA_POOL_VA_LO	0x200000000ULL    /* 8 GiB */
@@ -304,6 +313,7 @@ enum gsp_gddr6_blk_state {
 };
 
 #define GSP_VERBATIM_USERD_GPGET_OFF	0x88u
+#define GSP_VERBATIM_USERD_SIZE		0x200u
 #define GSP_VERBATIM_USERD_GPPUT_OFF	0x8cu
 #define GSP_VERBATIM_USERD_SCAN_LIM	0x20000000ULL     /* 512 MiB */
 
@@ -423,6 +433,8 @@ struct gsp_verbatim_sync_scratch {
 	u64 pt4k[512];
 	u64 pt64k[32];
 	u64 eff_pte[512];
+	u32 want_blk[512];	/* blocks checked for running users */
+	u32 want_n;		/* U32_MAX: all of them */
 	u32 ops_cap;
 	struct gsp_phys_hw_pde2_op *new_ops;
 	struct gsp_verbatim_win **new_wins;
@@ -447,6 +459,10 @@ struct gsp_verbatim_vas {
 	u32 lane_refs;
 	atomic_t inflight_lanes;
 	bool unmap_deferred;
+	bool sync_incomplete;	/* the last sync left a guest table unread */
+	bool unmap_force;	/* this sync applies unmaps with lanes in flight */
+	u64 unmap_hold_ns;	/* start of a submission hold for unmap_deferred */
+	bool hw_stuck;		/* a channel was not freed: keep all pages */
 	DECLARE_BITMAP(gr_va_slots, GSP_VERBATIM_GR_VA_SLOTS);
 	DECLARE_BITMAP(ce_va_slots, GSP_VERBATIM_CE_VA_SLOTS);
 	struct gsp_phys_hw_vas hw_vas;
@@ -461,6 +477,8 @@ struct gsp_verbatim_vas {
 	struct page *pt_cache_last_pg;
 	bool has_z_kind;
 	bool promote_pending;
+	bool promote_busy;	/* scratch: its lanes may use the blocks (L1) */
+	u64 promote_retry_ns;	/* GA10x: no promotion attempt before this */
 	u32 sync_gen;
 	u64 sync_count;
 	u64 last_sync_ns;
@@ -530,7 +548,7 @@ struct gsp_verbatim_lane {
 	enum gsp_verbatim_lane_state state;
 	u32 slot;			/* 0..63 = GR0, 64..127 = async CE */
 	u32 hw_slot;			/* global host RM slot or NONE */
-	u32 va_slot;			/* per-VAS VA slice (0..27 GR0 / 0..31 CE) or NONE */
+	u32 va_slot;			/* per-VAS VA slice (0..127 GR0 / 0..191 CE) or NONE */
 	bool is_ce;
 	bool lazy_on_kick;		/* defer HW build until wire GP_PUT != 0 */
 
@@ -570,6 +588,9 @@ struct gsp_verbatim_lane {
 	u32 userd_initial_put;
 	u32 userd_last_put;
 	bool userd_put_advanced;
+	u32 userd_recycled_put;		/* logged GP_PUT + 1 of a cleared USERD */
+	u32 userd_get;			/* GP_GET that the guest's USERD holds */
+	bool userd_lost;		/* the guest cleared or reused the USERD */
 	unsigned long userd_last_adv_at;
 	u64 userd_latched_pokes;
 	u32 userd_relatch_count;
@@ -592,6 +613,7 @@ struct gsp_verbatim_lane {
 	u32 host_get_cached;
 	u32 tail_seq;
 	bool burst_active;
+	bool burst_partial;	/* parts of the burst are on the hardware */
 	u32 burst_target_put;
 	u32 burst_cursor;
 	unsigned long burst_since;
@@ -811,7 +833,8 @@ static void verbatim_gddr6_vgpu_release_l2b(struct nv_vgpu_device *vgpu)
  * (safe while verbatim_lock is held because the physical GPU updates the
  * semaphore via DMA independently of verbatim_lock).
  */
-static void verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
+/* Returns false when a batch was still running at the deadline. */
+static bool verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
 {
 	/*
 	 * On Windows WDDM, a GR0 lane (e.g. KMD slot=2 or a user GR0 channel)
@@ -869,11 +892,11 @@ static void verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
 			}
 		}
 		if (!any_busy)
-			return;
+			return true;
 		if (ktime_after(ktime_get(), deadline)) {
 			if (!fast_quiesce)
 				pr_warn_ratelimited("vgsp-gddr6: quiesce_gpu timed out waiting for inflight batch\n");
-			return;
+			return false;
 		}
 		cpu_relax();
 	}
@@ -891,11 +914,15 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 	u64 pte_low = (READ_ONCE(gsp_phys_verbatim_pte_mode) == 2u) ?
 		      0x5ULL : 0xdULL;
 	struct gsp_verbatim_win *w;
+	const u8 *blk;
+	u32 blk_count;
 	u32 bkt, s;
 	bool vas_dirty = false;
 
 	if (!vas || !vas->vgpu || !vas->hw_vas.active)
 		return;
+	blk = READ_ONCE(vas->vgpu->gddr6_blk);
+	blk_count = READ_ONCE(vas->vgpu->gddr6_blk_count);
 
 	hash_for_each(vas->win_ht, bkt, w, node) {
 		bool win_dirty = false;
@@ -903,12 +930,17 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 		for (s = 0; s < 512u; s++) {
 			u64 g_pa, hpa = 0, e;
 			struct page *pg = NULL;
-			u32 kind;
+			u32 kind, b;
 
 			if (w->pinned_ap[s] != GSP_VERBATIM_AP_GDDR6)
 				continue;
 			g_pa = w->pinned_pa[s];
 			if (g_pa < lo || g_pa >= hi)
+				continue;
+			/* A block whose demotion failed stays in GDDR6. */
+			b = (u32)(g_pa >> GSP_GDDR6_BLK_SHIFT);
+			if (blk && b < blk_count &&
+			    READ_ONCE(blk[b]) == GDDR6_BLK_GDDR6)
 				continue;
 			if (gsp_sema_fb_shadow_page_vgpu(vas->vgpu, g_pa,
 							 &hpa, &pg) ||
@@ -1135,26 +1167,57 @@ static void verbatim_fb_flip_ptes_to_sysmem_locked(
 }
 
 /*
- * Pull any GDDR6 blocks in [b0..b1] back to bars[1].vaddr under L2b
- * (verbatim_gddr6_lock) and set their state to >= min_state. Returns true if
- * at least one block was demoted from GDDR6. Safe under L1, L2, or unlocked.
+ * Fault injection (VGSP_DEBUG builds): the next N runs of blocks to copy back
+ * from GDDR6 fail without copying.
  */
-static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
-					u32 b0, u32 b1, u8 min_state,
-					u64 bar1_epoch)
+static unsigned int gsp_phys_gddr6_demote_fail;
+vgsp_dbg_param_named(gddr6_demote_fail, gsp_phys_gddr6_demote_fail, uint,
+		     0644);
+vgsp_dbg_param_desc(gddr6_demote_fail,
+		    "fail the next N copies back from GDDR6");
+
+static int verbatim_fb_copy_back(struct nv_vgpu_device *vgpu, u64 roff,
+				 u32 rlen)
 {
-	u32 b, run_start = 0, run_cnt = 0;
+	unsigned int left = READ_ONCE(gsp_phys_gddr6_demote_fail);
+
+	if (left) {
+		WRITE_ONCE(gsp_phys_gddr6_demote_fail, left - 1);
+		pr_info("vgsp-gddr6: injected copy back failure off=0x%llx len=0x%x (%u left)\n",
+			roff, rlen, left - 1);
+		return -EIO;
+	}
+	return gsp_phys_gddr6_copy_from_fb(vgpu->gddr6_slice_off,
+					   vgpu->gddr6_slice_bytes, roff,
+					   (u8 *)vgpu->bars[1].vaddr + roff,
+					   rlen);
+}
+
+/*
+ * Pull any GDDR6 blocks in [b0..b1] back to bars[1].vaddr under L2b
+ * (verbatim_gddr6_lock) and set their state to >= min_state. *@demoted says
+ * whether at least one block left GDDR6. A run whose copy back fails stays
+ * in GDDR6, where its data is: its state and the active count do not change,
+ * and the error is returned. Safe under L1, L2, or unlocked.
+ */
+static int verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
+				       u32 b0, u32 b1, u8 min_state,
+				       u64 bar1_epoch, bool *demoted)
+{
+	u32 b, k, run_start = 0, run_cnt = 0;
 	u8 *blk;
 	u64 *epoch;
 	bool any_gddr6 = false;
+	int ret = 0;
 
+	*demoted = false;
 	mutex_lock(&verbatim_gddr6_lock);
 	blk = vgpu->gddr6_blk;
 	epoch = vgpu->gddr6_bar1_epoch;
 	if (!blk || !epoch) {
 		if (min_state == GDDR6_BLK_SYSMEM) {
 			mutex_unlock(&verbatim_gddr6_lock);
-			return false;
+			return 0;
 		}
 		/* Allocate per-vGPU table for BAR1/PT pin tracking before first promote. */
 		u32 cnt = (u32)min_t(u64,
@@ -1163,7 +1226,7 @@ static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 				     GSP_GDDR6_BLK_MAX);
 		if (!cnt) {
 			mutex_unlock(&verbatim_gddr6_lock);
-			return false;
+			return 0;
 		}
 		blk = kvcalloc(cnt, sizeof(*blk), GFP_KERNEL);
 		epoch = kvcalloc(cnt, sizeof(*epoch), GFP_KERNEL);
@@ -1171,7 +1234,7 @@ static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 			kvfree(blk);
 			kvfree(epoch);
 			mutex_unlock(&verbatim_gddr6_lock);
-			return false;
+			return -ENOMEM;
 		}
 		vgpu->gddr6_blk_count = cnt;
 		/* Publish preceding stores before advancing shared index/flag */
@@ -1181,7 +1244,7 @@ static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 	}
 	if (b0 >= vgpu->gddr6_blk_count) {
 		mutex_unlock(&verbatim_gddr6_lock);
-		return false;
+		return 0;
 	}
 	if (b1 >= vgpu->gddr6_blk_count)
 		b1 = vgpu->gddr6_blk_count - 1u;
@@ -1192,6 +1255,8 @@ static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 			break;
 		}
 	}
+	if (any_gddr6 && !vgpu->gddr6_slice_valid)
+		ret = -ENODEV;	/* nothing to copy back from */
 	if (any_gddr6 && vgpu->gddr6_slice_valid) {
 		for (b = b0; b <= b1 + 1u; b++) {
 			bool is_fb = (b <= b1) && (blk[b] == GDDR6_BLK_GDDR6);
@@ -1205,23 +1270,23 @@ static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 				u32 rlen = run_cnt << GSP_GDDR6_BLK_SHIFT;
 				int rc;
 
-				rc = gsp_phys_gddr6_copy_from_fb(
-					vgpu->gddr6_slice_off,
-					vgpu->gddr6_slice_bytes,
-					roff, (u8 *)vgpu->bars[1].vaddr + roff,
-					rlen);
-				if (rc)
-					pr_warn_ratelimited("vgsp-gddr6: demote copy_from_fb off=0x%llx len=0x%x rc=%d\n",
+				rc = verbatim_fb_copy_back(vgpu, roff, rlen);
+				if (rc) {
+					pr_warn_ratelimited("vgsp-gddr6: demote copy_from_fb off=0x%llx len=0x%x rc=%d, blocks stay in GDDR6\n",
 							    roff, rlen, rc);
-				atomic_sub((int)run_cnt,
-					   &vgpu->gddr6_active_blks);
-				atomic64_add(run_cnt, &verbatim_gddr6_demotes);
+					if (!ret)
+						ret = rc;
+				} else {
+					for (k = run_start; k < b; k++)
+						WRITE_ONCE(blk[k], min_state);
+					atomic_sub((int)run_cnt,
+						   &vgpu->gddr6_active_blks);
+					atomic64_add(run_cnt,
+						     &verbatim_gddr6_demotes);
+					*demoted = true;
+				}
 				run_cnt = 0;
 			}
-		}
-		for (b = b0; b <= b1; b++) {
-			if (blk[b] == GDDR6_BLK_GDDR6)
-				WRITE_ONCE(blk[b], min_state);
 		}
 		/* Publish preceding stores before advancing shared index/flag */
 		smp_wmb();
@@ -1230,6 +1295,8 @@ static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 	}
 	if (min_state != GDDR6_BLK_SYSMEM) {
 		for (b = b0; b <= b1; b++) {
+			if (blk[b] == GDDR6_BLK_GDDR6)
+				continue;	/* its demotion failed */
 			if (blk[b] < min_state)
 				WRITE_ONCE(blk[b], min_state);
 			if (min_state == GDDR6_BLK_BAR1_PIN &&
@@ -1238,7 +1305,105 @@ static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 		}
 	}
 	mutex_unlock(&verbatim_gddr6_lock);
-	return any_gddr6;
+	return ret;
+}
+
+#define GSP_VERBATIM_PROMOTE_WAIT_US	2000u
+#define GSP_VERBATIM_DEMOTE_WAIT_US	(500u * USEC_PER_MSEC)
+
+/*
+ * True if the GPU may still run work of @lane. The first parts of a long
+ * burst have no semaphore of their own, so they count until the burst ends.
+ */
+static bool verbatim_lane_running_locked(const struct gsp_verbatim_lane *lane)
+{
+	if (lane->state != VERBATIM_LANE_READY || !lane->vas)
+		return false;
+	if (lane->burst_active && lane->burst_cursor != lane->guest_get)
+		return true;
+	return lane->inflight &&
+	       (lane->pipe_cnt || !lane->hw.c[GSP_PHYS_HW_C_SEM].va ||
+		READ_ONCE(*(u32 *)lane->hw.c[GSP_PHYS_HW_C_SEM].va) !=
+		lane->inflight_seq);
+}
+
+/* Set promote_busy of each VAS of @vgpu that has a running lane. */
+static void verbatim_fb_mark_running_locked(struct nv_vgpu_device *vgpu)
+{
+	struct gsp_verbatim_vas *v;
+	u32 i;
+
+	list_for_each_entry(v, &verbatim_vas_list, list)
+		v->promote_busy = false;
+	for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++)
+		if (verbatim_lanes[i].vgpu == vgpu &&
+		    verbatim_lane_running_locked(&verbatim_lanes[i]))
+			verbatim_lanes[i].vas->promote_busy = true;
+}
+
+/* Wait up to @us for the batches of every VAS marked promote_busy. */
+static bool verbatim_fb_wait_users_locked(u32 us)
+{
+	ktime_t deadline = ktime_add_us(ktime_get(), us);
+	u32 i;
+
+	for (;;) {
+		bool busy = false;
+
+		for (i = 0; i < GSP_VERBATIM_MAX_LANES && !busy; i++) {
+			struct gsp_verbatim_lane *lane = &verbatim_lanes[i];
+
+			busy = verbatim_lane_running_locked(lane) &&
+			       lane->vas->promote_busy;
+		}
+		if (!busy)
+			return true;
+		if (ktime_after(ktime_get(), deadline))
+			return false;
+		cpu_relax();
+	}
+}
+
+/* True if @vas maps a block of [b0..b1] that lives in GDDR6. */
+static bool verbatim_fb_vas_maps_gddr6_locked(struct gsp_verbatim_vas *vas,
+					      u32 b0, u32 b1)
+{
+	struct gsp_verbatim_win *w;
+	u32 bkt, s;
+
+	hash_for_each(vas->win_ht, bkt, w, node) {
+		for (s = 0; s < 512u; s++) {
+			u32 b = (u32)(w->pinned_pa[s] >> GSP_GDDR6_BLK_SHIFT);
+
+			if (w->pinned_ap[s] == GSP_VERBATIM_AP_GDDR6 &&
+			    b >= b0 && b <= b1)
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Exact channels: wait up to @us for the batches that can reach the GDDR6 blocks
+ * [b0..b1], not for every lane. Returns false if they are still running.
+ * Caller holds verbatim_lock and no mirror_lock.
+ */
+static bool verbatim_fb_quiesce_range_locked(struct nv_vgpu_device *vgpu,
+					     u32 b0, u32 b1, u32 us)
+{
+	struct gsp_verbatim_vas *v;
+	bool any = false;
+
+	verbatim_fb_mark_running_locked(vgpu);
+	list_for_each_entry(v, &verbatim_vas_list, list) {
+		if (!v->promote_busy)
+			continue;
+		mutex_lock(&v->mirror_lock);
+		v->promote_busy = verbatim_fb_vas_maps_gddr6_locked(v, b0, b1);
+		mutex_unlock(&v->mirror_lock);
+		any |= v->promote_busy;
+	}
+	return !any || verbatim_fb_wait_users_locked(us);
 }
 
 /*
@@ -1248,28 +1413,58 @@ static bool verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
  * - When @locked_vas != NULL: caller holds L2 (locked_vas->mirror_lock), NOT
  *   necessarily L1 (e.g. MMU_INVALIDATE path); only L2b -> L3 are taken.
  */
-static void verbatim_fb_ensure_sysmem_locked(
-		struct nv_vgpu_device *vgpu, u64 fb_off, size_t len,
-		u8 min_state, u64 bar1_epoch,
-		struct gsp_verbatim_vas *locked_vas)
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N strict demotions find the
+ * GPU still using their blocks.
+ */
+static unsigned int gsp_phys_gddr6_busy_fail;
+vgsp_dbg_param_named(gddr6_busy_fail, gsp_phys_gddr6_busy_fail, uint, 0644);
+vgsp_dbg_param_desc(gddr6_busy_fail,
+		    "report the next N strict demotions as still in use");
+
+static bool verbatim_fb_busy_inject(u32 b0, u32 b1)
+{
+	unsigned int left = READ_ONCE(gsp_phys_gddr6_busy_fail);
+
+	if (!left)
+		return false;
+	WRITE_ONCE(gsp_phys_gddr6_busy_fail, left - 1);
+	pr_info("vgsp-gddr6: injected busy demotion blks [%u..%u] (%u left)\n",
+		b0, b1, left - 1);
+	return true;
+}
+
+/*
+ * Returns 0, or an error when a block of the range could not leave GDDR6
+ * (it stays there, authoritative) or the range is invalid. With @strict, a
+ * range that a batch may still use is not moved at all and -EBUSY is
+ * returned; without it the demotion goes ahead after the wait, as callers
+ * that cannot handle a failure expect.
+ */
+static int verbatim_fb_ensure_sysmem_locked(struct nv_vgpu_device *vgpu,
+					    u64 fb_off, size_t len,
+					    u8 min_state, u64 bar1_epoch,
+					    struct gsp_verbatim_vas *locked_vas,
+					    bool strict)
 {
 	u64 min_off = gsp_phys_gddr6_min_off();
 	u64 end;
 	u32 b0, b1;
 	bool demoted;
+	int ret;
 
 	if (!vgpu || !vgpu->bars[1].vaddr || !len)
-		return;
+		return -EINVAL;
 	if (fb_off + len < fb_off || fb_off + len > nv_vgpu_fb_emul_size(vgpu))
-		return;
+		return -ERANGE;
 	if (fb_off + len <= min_off)
-		return;
+		return 0;
 
 	end = fb_off + len - 1ULL;
 	b0 = (u32)(max_t(u64, fb_off, min_off) >> GSP_GDDR6_BLK_SHIFT);
 	b1 = (u32)(end >> GSP_GDDR6_BLK_SHIFT);
 	if (b0 >= GSP_GDDR6_BLK_MAX)
-		return;
+		return 0;
 	if (b1 >= GSP_GDDR6_BLK_MAX)
 		b1 = GSP_GDDR6_BLK_MAX - 1u;
 
@@ -1281,7 +1476,9 @@ static void verbatim_fb_ensure_sysmem_locked(
 	if (!locked_vas) {
 		u8 *blk = READ_ONCE(vgpu->gddr6_blk);
 		u32 blk_count = READ_ONCE(vgpu->gddr6_blk_count);
+		u32 wait_us = GSP_VERBATIM_DEMOTE_WAIT_US;
 		bool need_quiesce = false;
+		bool idle = true;
 
 		if (blk && blk_count) {
 			u32 b, lim = min_t(u32, b1, blk_count - 1u);
@@ -1293,12 +1490,25 @@ static void verbatim_fb_ensure_sysmem_locked(
 				}
 			}
 		}
-		if (need_quiesce)
-			verbatim_fb_quiesce_gpu_locked(vgpu);
+		if (need_quiesce && !vgsp_exact_channels(vgpu))
+			idle = verbatim_fb_quiesce_gpu_locked(vgpu);
+		else if (need_quiesce)
+			idle = verbatim_fb_quiesce_range_locked(vgpu, b0, b1,
+								wait_us);
+		if (strict && need_quiesce && verbatim_fb_busy_inject(b0, b1))
+			idle = false;
+		if (!idle && strict) {
+			pr_info_ratelimited("vgsp-gddr6: blks [%u..%u] still in use; not demoted\n",
+					    b0, b1);
+			return -EBUSY;
+		}
+		if (!idle && vgsp_exact_channels(vgpu))
+			pr_warn_ratelimited("vgsp-gddr6: demote blks [%u..%u] while a batch still uses them\n",
+					    b0, b1);
 	}
 
-	demoted = verbatim_fb_pull_blocks_l2b(vgpu, b0, b1, min_state,
-					      bar1_epoch);
+	ret = verbatim_fb_pull_blocks_l2b(vgpu, b0, b1, min_state,
+					  bar1_epoch, &demoted);
 	if (demoted) {
 		if (locked_vas)
 			verbatim_fb_flip_one_vas_locked(locked_vas, b0, b1);
@@ -1313,25 +1523,141 @@ static void verbatim_fb_ensure_sysmem_locked(
 				atomic_read(&vgpu->gddr6_active_blks));
 		}
 	}
+	return ret;
+}
+
+#define GSP_VERBATIM_PROMOTE_RETRY_NS	(50ULL * NSEC_PER_MSEC)
+
+/* Collect the blocks of @eff_pte that are still in sysmem. */
+static u32 verbatim_fb_promote_list(const u64 *eff_pte, const u8 *blk,
+				    u32 blk_count, u32 *want)
+{
+	u32 s, n = 0;
+
+	for (s = 0; s < 512u; s++) {
+		u64 e = eff_pte[s];
+		u32 b = (u32)(((e >> 8) & 0x01ffffffULL) >>
+			      (GSP_GDDR6_BLK_SHIFT - 12));
+
+		if (!(e & 1ULL) || ((e >> 1) & 3u) != 0u || b >= blk_count ||
+		    READ_ONCE(blk[b]) != GDDR6_BLK_SYSMEM ||
+		    (n && want[n - 1] == b))
+			continue;
+		want[n++] = b;
+	}
+	return n;
+}
+
+/*
+ * A block that became movable after the users of the others were checked may
+ * have users of its own: leave it for the next attempt.
+ */
+static bool verbatim_fb_blk_checked(const struct gsp_verbatim_vas *vas, u32 b)
+{
+	u32 n = vas->scratch->want_n, k;
+
+	if (n == U32_MAX)
+		return true;
+	for (k = 0; k < n; k++)
+		if (vas->scratch->want_blk[k] == b)
+			return true;
+	return false;
+}
+
+/* True if @vas has a host mapping of a block in @want. */
+static bool verbatim_fb_vas_maps_locked(struct gsp_verbatim_vas *vas,
+					const u32 *want, u32 n)
+{
+	struct gsp_verbatim_win *w;
+	u32 lo = U32_MAX, hi = 0, bkt, s, k;
+
+	for (k = 0; k < n; k++) {
+		lo = min(lo, want[k]);
+		hi = max(hi, want[k]);
+	}
+	hash_for_each(vas->win_ht, bkt, w, node) {
+		for (s = 0; s < 512u; s++) {
+			u32 b;
+
+			if (w->pinned_ap[s] != GSP_VERBATIM_AP_FB)
+				continue;
+			b = (u32)(w->pinned_pa[s] >> GSP_GDDR6_BLK_SHIFT);
+			if (b < lo || b > hi)
+				continue;
+			for (k = 0; k < n; k++)
+				if (want[k] == b)
+					return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Exact channels: wait for the batches that may use the blocks of @eff_pte. A batch can
+ * reach them only through a mapping in its own VAS, so the other lanes do not
+ * matter. One may be parked on a semaphore that another lane releases, and
+ * that lane needs verbatim_lock to be submitted: do not wait long. Returns
+ * false if the blocks are still in use; they must stay in sysmem then.
+ * Caller holds verbatim_lock and @vas->mirror_lock.
+ */
+static bool verbatim_fb_quiesce_users_locked(struct gsp_verbatim_vas *vas,
+					     const u64 *eff_pte)
+{
+	struct nv_vgpu_device *vgpu = vas->vgpu;
+	const u8 *blk = READ_ONCE(vgpu->gddr6_blk);
+	u32 blk_count = READ_ONCE(vgpu->gddr6_blk_count);
+	struct gsp_verbatim_vas *v;
+	u32 *want = vas->scratch->want_blk;
+	bool any = false;
+	u32 n;
+
+	/* Without a residency table, any running lane may use the blocks. */
+	n = blk && blk_count ?
+	    verbatim_fb_promote_list(eff_pte, blk, blk_count, want) : 0;
+	vas->scratch->want_n = blk && blk_count ? n : U32_MAX;
+	verbatim_fb_mark_running_locked(vgpu);
+	list_for_each_entry(v, &verbatim_vas_list, list) {
+		if (!v->promote_busy)
+			continue;
+		if (!blk || !blk_count) {
+			v->promote_busy = true;
+		} else if (v == vas) {
+			v->promote_busy =
+				verbatim_fb_vas_maps_locked(v, want, n);
+		} else if (mutex_trylock(&v->mirror_lock)) {
+			v->promote_busy =
+				verbatim_fb_vas_maps_locked(v, want, n);
+			mutex_unlock(&v->mirror_lock);
+		} else {
+			v->promote_busy = true;
+		}
+		any |= v->promote_busy;
+	}
+	if (!any)
+		return true;
+
+	return verbatim_fb_wait_users_locked(GSP_VERBATIM_PROMOTE_WAIT_US);
 }
 
 /*
  * Batch-promote contiguous SYSMEM blocks overlapping an array of 512 effective
  * guest PTEs into this vGPU's isolated physical host GDDR6 slice. Caller holds
- * verbatim_lock + vas->mirror_lock.
+ * verbatim_lock + vas->mirror_lock. Returns true if the blocks are in use and
+ * the caller has to try again later.
  */
-static void verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
+static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 					      const u64 *eff_pte,
 					      bool allow_promote)
 {
 	struct nv_vgpu_device *vgpu = vas->vgpu;
 	u64 min_off, max_off, fb_size;
 	u32 run_b = 0, run_cnt = 0, promoted = 0;
+	bool only_checked = false, skipped = false;
 	u8 *blk;
 	u32 blk_count, s;
 
 	if (!gsp_phys_gddr6_enabled() || !vgpu || !vgpu->bars[1].vaddr)
-		return;
+		return false;
 	fb_size = nv_vgpu_fb_emul_size(vgpu);
 	min_off = gsp_phys_gddr6_min_off();
 	/*
@@ -1346,7 +1672,7 @@ static void verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 	max_off = (vgpu->is_wddm_guest && fb_size > 0x10000000ULL) ?
 		  (fb_size - 0x08000000ULL) : fb_size;
 	if (max_off <= min_off)
-		return;
+		return false;
 
 	/*
 	 * On Windows WDDM, the KMD system VAS (hVas=0xff000870) maps all KMD
@@ -1382,11 +1708,11 @@ static void verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 			}
 		}
 		mutex_unlock(&verbatim_gddr6_lock);
-		return;
+		return false;
 	}
 
 	if (!allow_promote)
-		return;
+		return false;
 
 	/*
 	 * Quiesce active physical GPU batches BEFORE taking verbatim_gddr6_lock
@@ -1419,14 +1745,25 @@ static void verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 			}
 		}
 		if (!need_promote)
-			return;
-		verbatim_fb_quiesce_gpu_locked(vgpu);
+			return false;
+		if (vgsp_exact_channels(vgpu)) {
+			if (ktime_get_ns() < vas->promote_retry_ns)
+				return true;
+			if (!verbatim_fb_quiesce_users_locked(vas, eff_pte)) {
+				vas->promote_retry_ns = ktime_get_ns() +
+					GSP_VERBATIM_PROMOTE_RETRY_NS;
+				return true;
+			}
+			only_checked = true;
+		} else {
+			verbatim_fb_quiesce_gpu_locked(vgpu);
+		}
 	}
 
 	mutex_lock(&verbatim_gddr6_lock);
 	if (verbatim_gddr6_vgpu_ensure_l2b(vgpu, fb_size)) {
 		mutex_unlock(&verbatim_gddr6_lock);
-		return;
+		return false;
 	}
 	blk = vgpu->gddr6_blk;
 	blk_count = vgpu->gddr6_blk_count;
@@ -1446,6 +1783,10 @@ static void verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 			goto flush_run;
 		if (blk[b] != GDDR6_BLK_SYSMEM)
 			goto flush_run;
+		if (only_checked && !verbatim_fb_blk_checked(vas, b)) {
+			skipped = true;
+			goto flush_run;
+		}
 
 		if (!run_cnt) {
 			run_b = b;
@@ -1530,6 +1871,7 @@ flush_run:
 		gsp_phys_verbatim_note_pte_dirty();
 	}
 	mutex_unlock(&verbatim_gddr6_lock);
+	return skipped;
 }
 
 bool gsp_phys_verbatim_fb_needs_sysmem_epoch(struct nv_vgpu_device *vgpu,
@@ -1547,6 +1889,14 @@ bool gsp_phys_verbatim_fb_needs_sysmem_epoch(struct nv_vgpu_device *vgpu,
 	if (fb_off + len < fb_off || fb_off + len <= min_off)
 		return false;
 	if (!pin_bar1 && !atomic_read(&vgpu->gddr6_active_blks))
+		return false;
+	/*
+	 * Blocks past GSP_GDDR6_BLK_MAX are not tracked and never promoted:
+	 * they are always in the shadow and take no pin (the demotion returns
+	 * at once for them), also before the block table exists.
+	 */
+	if ((max_t(u64, fb_off, min_off) >> GSP_GDDR6_BLK_SHIFT) >=
+	    GSP_GDDR6_BLK_MAX)
 		return false;
 
 	blk = READ_ONCE(vgpu->gddr6_blk);
@@ -1585,26 +1935,205 @@ bool gsp_phys_verbatim_fb_needs_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 						       pin_bar1, 0);
 }
 
-void gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
-					       u64 fb_off, size_t len,
-					       bool pin_bar1, u64 bar1_epoch)
+/*
+ * Exact channels: let the batches that use the GDDR6 blocks of [fb_off, fb_off+len)
+ * finish before a demotion. One may be parked on a semaphore that another lane
+ * releases, and that lane needs verbatim_lock: drop it between the attempts.
+ */
+static void verbatim_fb_wait_unused(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    size_t len)
 {
-	if (!gsp_phys_verbatim_fb_needs_sysmem_epoch(vgpu, fb_off, len,
-						     pin_bar1, bar1_epoch))
-		return;
-	mutex_lock(&verbatim_lock);
-	verbatim_fb_ensure_sysmem_locked(vgpu, fb_off, len,
-					 pin_bar1 ? GDDR6_BLK_BAR1_PIN :
-						    GDDR6_BLK_SYSMEM,
-					 bar1_epoch, NULL);
-	mutex_unlock(&verbatim_lock);
+	ktime_t deadline = ktime_add_us(ktime_get(),
+					GSP_VERBATIM_DEMOTE_WAIT_US);
+	u32 b0 = (u32)(fb_off >> GSP_GDDR6_BLK_SHIFT);
+	u32 b1 = (u32)((fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
+	bool idle;
+
+	while (gsp_phys_verbatim_fb_needs_sysmem(vgpu, fb_off, len, false)) {
+		mutex_lock(&verbatim_lock);
+		idle = verbatim_fb_quiesce_range_locked(vgpu, b0, b1, 50u);
+		mutex_unlock(&verbatim_lock);
+		if (idle || ktime_after(ktime_get(), deadline))
+			return;
+		usleep_range(50, 100);
+	}
 }
 
-void gsp_phys_verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
-					 u64 fb_off, size_t len, bool pin_bar1)
+static int verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
+				      u64 fb_off, size_t len, bool pin_bar1,
+				      u64 bar1_epoch, bool strict)
 {
-	gsp_phys_verbatim_fb_require_sysmem_epoch(vgpu, fb_off, len,
-						  pin_bar1, 0);
+	int ret;
+
+	if (!gsp_phys_verbatim_fb_needs_sysmem_epoch(vgpu, fb_off, len,
+						     pin_bar1, bar1_epoch))
+		return 0;
+	if (vgsp_exact_channels(vgpu))
+		verbatim_fb_wait_unused(vgpu, fb_off, len);
+	mutex_lock(&verbatim_lock);
+	ret = verbatim_fb_ensure_sysmem_locked(vgpu, fb_off, len,
+					       pin_bar1 ? GDDR6_BLK_BAR1_PIN :
+							  GDDR6_BLK_SYSMEM,
+					       bar1_epoch, NULL, strict);
+	mutex_unlock(&verbatim_lock);
+	return ret;
+}
+
+int gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
+					      u64 fb_off, size_t len,
+					      bool pin_bar1, u64 bar1_epoch)
+{
+	return verbatim_fb_require_sysmem(vgpu, fb_off, len, pin_bar1,
+					  bar1_epoch, false);
+}
+
+int gsp_phys_verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
+					u64 fb_off, size_t len, bool pin_bar1)
+{
+	return gsp_phys_verbatim_fb_require_sysmem_epoch(vgpu, fb_off, len,
+							 pin_bar1, 0);
+}
+
+/* Attempts to get a range out of GDDR6 and keep it there for one access. */
+#define GSP_VERBATIM_FB_ACCESS_TRIES	3u
+
+/*
+ * Move [fb_off, fb_off + len) of the guest's video memory to the vidmem
+ * shadow and return with verbatim_gddr6_lock held, so that no block of the
+ * range can be promoted (which copies the shadow to GDDR6) until the caller
+ * has accessed the shadow and dropped the lock.
+ */
+static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
+				   size_t len)
+{
+	u32 tries;
+	int ret;
+
+	if (!vgpu || !vgpu->bars[1].vaddr || !len ||
+	    fb_off + len < fb_off || fb_off + len > nv_vgpu_fb_emul_size(vgpu))
+		return -ERANGE;
+	for (tries = 0; tries < GSP_VERBATIM_FB_ACCESS_TRIES; tries++) {
+		ret = verbatim_fb_require_sysmem(vgpu, fb_off, len, false, 0,
+						 true);
+		if (ret)
+			return ret;
+		mutex_lock(&verbatim_gddr6_lock);
+		if (!gsp_phys_verbatim_fb_needs_sysmem(vgpu, fb_off, len,
+						       false))
+			return 0;
+		mutex_unlock(&verbatim_gddr6_lock);
+	}
+	return -EBUSY;
+}
+
+/*
+ * Access @len bytes at @fb_off where each 64 KiB block lives, without moving
+ * any: blocks in GDDR6 through the migration copy engine, the others in the
+ * vidmem shadow, with verbatim_gddr6_lock held so no block moves meanwhile.
+ * For a range a batch may still use: copying it back could lose GPU writes
+ * made after the copy, and failing would lose the CPU access.
+ */
+static int verbatim_fb_access_in_place(struct nv_vgpu_device *vgpu, u64 fb_off,
+				       void *buf, size_t len, bool write)
+{
+	u64 end = fb_off + len;
+	u64 off = fb_off;
+	int ret = 0;
+
+	mutex_lock(&verbatim_gddr6_lock);
+	while (off < end) {
+		u64 blk_end = min(end, round_down(off, GSP_GDDR6_BLK_SIZE) +
+				       GSP_GDDR6_BLK_SIZE);
+		u32 n = (u32)(blk_end - off);
+		u8 *p = (u8 *)buf + (off - fb_off);
+		u8 *shadow = (u8 *)vgpu->bars[1].vaddr + off;
+
+		if (!gsp_phys_verbatim_fb_needs_sysmem(vgpu, off, n, false)) {
+			if (write)
+				memcpy(shadow, p, n);
+			else
+				memcpy(p, shadow, n);
+		} else if (write) {
+			ret = gsp_phys_gddr6_copy_to_fb(vgpu->gddr6_slice_off,
+							vgpu->gddr6_slice_bytes,
+							off, p, n);
+		} else {
+			ret = gsp_phys_gddr6_copy_from_fb(vgpu->gddr6_slice_off,
+							  vgpu->gddr6_slice_bytes,
+							  off, p, n);
+		}
+		if (ret)
+			break;
+		off = blk_end;
+	}
+	mutex_unlock(&verbatim_gddr6_lock);
+	return ret;
+}
+
+/*
+ * Read (@write false) or write @len bytes at @fb_off of the guest's video
+ * memory through the vidmem shadow, while no block of the range can move
+ * between the shadow and GDDR6. A range a batch may still use is accessed
+ * in place instead (verbatim_fb_access_in_place()).
+ */
+int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
+				void *buf, size_t len, bool write)
+{
+	u8 *base;
+	int ret;
+
+	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len);
+	if (ret == -EBUSY) {
+		/*
+		 * A failed in-place access is still "busy" to the caller: the
+		 * memory is where it was, so retrying the same aperture later
+		 * is right (the scrub would otherwise try the other one).
+		 */
+		if (verbatim_fb_access_in_place(vgpu, fb_off, buf, len, write))
+			return -EBUSY;
+		return 0;
+	}
+	if (ret)
+		return ret;
+	base = (u8 *)vgpu->bars[1].vaddr + fb_off;
+	if (write)
+		memcpy(base, buf, len);
+	else
+		memcpy(buf, base, len);
+	mutex_unlock(&verbatim_gddr6_lock);
+	return 0;
+}
+
+/*
+ * Fill @len bytes at @fb_off of the guest's video memory with @pat repeated
+ * (@pat_len divides every offset the fill starts at). A zero fill of memory
+ * that lives in GDDR6 runs on the GPU; anything else is written to the
+ * vidmem shadow while no block of the range can be promoted.
+ */
+int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,
+			      size_t len, const u8 *pat, size_t pat_len)
+{
+	bool zero = !memchr_inv(pat, 0, pat_len);
+	size_t o;
+	u8 *base;
+	int ret;
+
+	if (!pat_len)
+		return -EINVAL;
+	if (zero && gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, fb_off, len))
+		return 0;
+	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len);
+	if (ret)
+		return ret;
+	base = (u8 *)vgpu->bars[1].vaddr + fb_off;
+	if (zero) {
+		memset(base, 0, len);
+	} else {
+		for (o = 0; o < len; o += pat_len)
+			memcpy(base + o, pat, min(len - o, pat_len));
+	}
+	mutex_unlock(&verbatim_gddr6_lock);
+	return 0;
 }
 
 #ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
@@ -1661,6 +2190,28 @@ void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
 }
 #endif
 
+/*
+ * Exact channels: a USERD lives in system memory. Move its whole block there before
+ * the RM clears it: a later move would bring back old data for every USERD in
+ * the block, also for those of channels that have not started yet.
+ */
+void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
+				 u32 userd_as)
+{
+	if (!vgpu || !userd_pa || userd_as != GSP_VERBATIM_AP_FB ||
+	    !vgsp_exact_channels(vgpu) || !gsp_phys_gddr6_enabled())
+		return;
+	if (gsp_phys_verbatim_fb_needs_sysmem(vgpu, userd_pa,
+					      GSP_VERBATIM_USERD_SIZE, false))
+		verbatim_fb_wait_unused(vgpu, userd_pa,
+					GSP_VERBATIM_USERD_SIZE);
+	mutex_lock(&verbatim_lock);
+	verbatim_fb_ensure_sysmem_locked(vgpu, userd_pa,
+					 GSP_VERBATIM_USERD_SIZE,
+					 GDDR6_BLK_PT_PIN, 0, NULL, false);
+	mutex_unlock(&verbatim_lock);
+}
+
 bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 					u64 fb_off, size_t len)
 {
@@ -1691,7 +2242,14 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 			return false;
 	}
 
+	if (vgsp_exact_channels(vgpu))
+		verbatim_fb_wait_unused(vgpu, fb_off, len);
 	mutex_lock(&verbatim_lock);
+	if (vgsp_exact_channels(vgpu) &&
+	    !verbatim_fb_quiesce_range_locked(vgpu, b0, b1, 0)) {
+		mutex_unlock(&verbatim_lock);
+		return false;
+	}
 	mutex_lock(&verbatim_gddr6_lock);
 	blk = vgpu->gddr6_blk;
 	if (!blk || !vgpu->gddr6_slice_valid || b1 >= vgpu->gddr6_blk_count)
@@ -1700,7 +2258,8 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 		if (blk[b] != GDDR6_BLK_GDDR6)
 			goto out_unlock;
 	}
-	verbatim_fb_quiesce_gpu_locked(vgpu);
+	if (!vgsp_exact_channels(vgpu))
+		verbatim_fb_quiesce_gpu_locked(vgpu);
 	if (!gsp_phys_gddr6_zero_fb(vgpu->gddr6_slice_off,
 				    vgpu->gddr6_slice_bytes, fb_off,
 				    (u32)len)) {
@@ -1753,6 +2312,23 @@ void gsp_phys_verbatim_fb_unpin_bar1_before(struct nv_vgpu_device *vgpu,
 static int verbatim_pt_cache_read_locked(struct gsp_verbatim_vas *vas,
 					 u64 pa, void *buf, size_t len);
 
+/*
+ * Move a guest page-table range out of GDDR6 (and pin it with @pin_pt) before
+ * it is read through the shadow. Returns true when a block of it is still
+ * in GDDR6 after a failed copy back: its shadow is old and must not be read.
+ */
+static bool verbatim_guest_read_demote(struct nv_vgpu_device *vgpu,
+				       struct gsp_verbatim_vas *locked_vas,
+				       u64 pa, size_t len, bool pin_pt)
+{
+	u8 state = pin_pt ? GDDR6_BLK_PT_PIN : GDDR6_BLK_SYSMEM;
+
+	if (!verbatim_fb_ensure_sysmem_locked(vgpu, pa, len, state, 0,
+					      locked_vas, false))
+		return false;
+	return gsp_phys_verbatim_fb_needs_sysmem(vgpu, pa, len, false);
+}
+
 static int verbatim_guest_read_locked(struct nv_vgpu_device *vgpu,
 				      struct gsp_verbatim_vas *locked_vas,
 				      u64 pa, u32 ap, void *buf, size_t len,
@@ -1789,12 +2365,10 @@ static int verbatim_guest_read_locked(struct nv_vgpu_device *vgpu,
 					}
 				}
 			}
-			if (need)
-				verbatim_fb_ensure_sysmem_locked(
-					vgpu, pa, len,
-					pin_pt ? GDDR6_BLK_PT_PIN :
-						 GDDR6_BLK_SYSMEM,
-					0, locked_vas);
+			if (need &&
+			    verbatim_guest_read_demote(vgpu, locked_vas, pa,
+						       len, pin_pt))
+				return -EIO;
 		}
 	}
 	return gsp_sema_service_guest_read(vgpu, pa, ap, buf, len);
@@ -3347,6 +3921,12 @@ static bool verbatim_gb10b_prepare_huge_change_locked(struct gsp_verbatim_vas *v
 	return false;
 }
 
+/*
+ * Translates a guest VA through the guest page tables. Returns 0 with the
+ * leaf, -ENOENT when the tables map nothing there and -EIO when a valid table
+ * on the path could not be read (no answer is known; callers must not take
+ * another VAS's translation for it).
+ */
 static int verbatim_guest_walk_va(struct nv_vgpu_device *vgpu,
 				  u64 pdb_pa, u32 pdb_entries, bool pdb_vidmem,
 				  u64 va, u64 *pa_out, u32 *ap_out)
@@ -3394,10 +3974,11 @@ static int verbatim_guest_walk_va(struct nv_vgpu_device *vgpu,
 			}
 			idx = (u32)((va >> shift) & ((1u << bits) - 1u));
 		}
+		/* An unread directory is not an empty one. */
 		if (verbatim_guest_read_locked(vgpu, NULL,
 					       table + (u64)idx * 8ULL,
 					       tap, &e, sizeof(e), true))
-			return -ENOENT;
+			return -EIO;
 		if (e & 1ULL)
 			return -ENOENT;
 		eap = verbatim_pde_ap(e);
@@ -3414,7 +3995,7 @@ static int verbatim_guest_walk_va(struct nv_vgpu_device *vgpu,
 	if (verbatim_guest_read_locked(vgpu, NULL,
 				       table + (u64)((va >> 21) & 0xffu) * 16ULL,
 				       tap, dual, sizeof(dual), true))
-		return -ENOENT;
+		return -EIO;
 	big = dual[0];
 	small = dual[1];
 
@@ -3426,11 +4007,14 @@ static int verbatim_guest_walk_va(struct nv_vgpu_device *vgpu,
 						is_gb10b);
 		u64 pte = 0;
 
+		u64 pte_pa = pt + (u64)((va >> 12) & 0x1ffu) * 8ULL;
+
+		/* The small leaf could not be read: no other answer is valid. */
 		if (verbatim_pa_valid(pt, sap) &&
-		    !verbatim_guest_read_locked(vgpu, NULL,
-				pt + (u64)((va >> 12) & 0x1ffu) * 8ULL,
-				(u32)sap, &pte, sizeof(pte), true) &&
-		    (pte & 1ULL)) {
+		    verbatim_guest_read_locked(vgpu, NULL, pte_pa, (u32)sap,
+					       &pte, sizeof(pte), true))
+			return -EIO;
+		if (verbatim_pa_valid(pt, sap) && (pte & 1ULL)) {
 			leaf_ap = verbatim_pte_ap(pte);
 			if (leaf_ap >= 0) {
 				*pa_out = verbatim_entry_addr_ex(pte,
@@ -3463,12 +4047,15 @@ static int verbatim_guest_walk_va(struct nv_vgpu_device *vgpu,
 						       bap == (int)GSP_VERBATIM_AP_FB,
 						       is_gb10b);
 		u64 pte = 0;
+		u64 pte_pa;
 
-		if (verbatim_pa_valid(pt, bap) &&
-		    !verbatim_guest_read_locked(vgpu, NULL,
-				pt + (u64)((va >> 16) & 0x1fu) * 8ULL,
-				(u32)bap, &pte, sizeof(pte), true) &&
-		    (pte & 1ULL)) {
+		if (!verbatim_pa_valid(pt, bap))
+			return -ENOENT;
+		pte_pa = pt + (u64)((va >> 16) & 0x1fu) * 8ULL;
+		if (verbatim_guest_read_locked(vgpu, NULL, pte_pa, (u32)bap,
+					       &pte, sizeof(pte), true))
+			return -EIO;
+		if (pte & 1ULL) {
 			leaf_ap = verbatim_pte_ap(pte);
 			if (leaf_ap >= 0) {
 				*pa_out = verbatim_entry_addr_ex(pte,
@@ -3540,25 +4127,17 @@ static void verbatim_unpin_push(struct gsp_verbatim_vas *vas,
 			vec->cap = new_cap;
 		} else {
 			/*
-			 * Under extreme allocation pressure, invalidate host TLB
-			 * now so accumulated pages can be safely released and
-			 * their buffer reused.
+			 * The live page table may still name this page until
+			 * the new PTE is committed and the TLB invalidated
+			 * (phase 3), so nothing may be released here. Keep
+			 * the page pinned for good instead: a leaked pin under
+			 * allocation pressure, never a page the GPU can still
+			 * reach after it was freed. Queued pages wait for the
+			 * checked invalidate as usual.
 			 */
-			if (vas->hw_vas.active && vas->hw_vas.h_vas)
-				gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
-			verbatim_unpin_flush(vas->vgpu, vec);
-			if (vec->cap == 0) {
-				if (ap)
-					verbatim_page_own_del(vas->vgpu,
-							      page_base, ap);
-				if (vas->vgpu && vas->vgpu->is_gb10b)
-					verbatim_gb10b_unmap_and_unpin(vas->vgpu,
-								       page_base,
-								       dma, pg);
-				else
-					put_page(pg);
-				return;
-			}
+			pr_err_ratelimited("vgsp-verbatim: no memory to queue an unpin; page 0x%llx stays pinned\n",
+					   page_base);
+			return;
 		}
 	}
 	vec->items[vec->n].pg = pg;
@@ -3717,6 +4296,15 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 				gsp_phys_gddr6_enabled();
 #endif
 
+	if (vas->hw_stuck) {
+		pr_err("vgsp-verbatim: VAS mirror kept hc=0x%x hVas=0x%x (wins=%u): the GPU may still use it\n",
+		       vas->h_client, vas->h_vaspace, vas->nwins);
+		gsp_phys_hw_vas_abandon(&vas->hw_vas);
+		hash_init(vas->win_ht);
+		bitmap_zero(vas->gr_va_slots, GSP_VERBATIM_GR_VA_SLOTS);
+		bitmap_zero(vas->ce_va_slots, GSP_VERBATIM_CE_VA_SLOTS);
+		vas->hw_stuck = false;
+	}
 	if (vas->hw_vas.active) {
 		u32 vslot = vas->hw_vas.vas_slot;
 
@@ -3849,9 +4437,13 @@ static u32 verbatim_sanitize_kind(u32 kind)
 static inline void verbatim_lane_set_inflight(struct gsp_verbatim_lane *lane,
 					      bool v)
 {
-	if (lane->inflight == v)
+	bool busy = lane->inflight || lane->burst_partial;
+
+	lane->burst_partial = false;
+	if (lane->inflight != v)
+		WRITE_ONCE(lane->inflight, v);
+	if (busy == v)
 		return;
-	WRITE_ONCE(lane->inflight, v);
 	if (lane->vas) {
 		if (v) {
 			atomic_inc(&lane->vas->inflight_lanes);
@@ -3867,6 +4459,132 @@ static inline void verbatim_lane_set_inflight(struct gsp_verbatim_lane *lane,
 	}
 }
 
+/*
+ * Exact channels: the next part of a burst goes to the hardware. Until the tail, it
+ * has no semaphore of its own. Count the lane as in flight from the check of
+ * the mappings on, so that an unmap cannot come between the check and the
+ * doorbell. verbatim_lane_set_inflight() ends it.
+ */
+static void verbatim_lane_set_partial(struct gsp_verbatim_lane *lane)
+{
+	if (!vgsp_exact_channels(lane->vgpu) || lane->burst_partial)
+		return;
+	if (!lane->inflight && lane->vas)
+		atomic_inc(&lane->vas->inflight_lanes);
+	lane->burst_partial = true;
+}
+
+/*
+ * A sync left a guest table unread (under mirror_lock): the host mapping may be
+ * stale. Keep the VAS due for the next sync: no current generation matches
+ * synced_pte_gen, so no generation shortcut (PTE-smart, sync_all_vas) skips it.
+ */
+static void verbatim_sync_note_unread(struct gsp_verbatim_vas *vas)
+{
+	vas->sync_incomplete = true;
+	vas->synced_pte_gen = (u64)atomic64_read(&verbatim_pte_gen) - 1;
+}
+
+/*
+ * Read one guest leaf page table for the VAS sync walk.  Returns 0 when the
+ * table was read, -ENOENT when the PDE names no valid table and -EIO when a
+ * valid table could not be read.  An unread table is not an empty one: the
+ * caller must leave the window alone rather than unmap it.
+ */
+static int verbatim_sync_read_leaf(struct gsp_verbatim_vas *vas, u64 tpa,
+				   int ap, void *buf, size_t len)
+{
+	if (!verbatim_pa_valid(tpa, ap))
+		return -ENOENT;
+	if (verbatim_guest_read_locked(vas->vgpu, vas, tpa, (u32)ap, buf, len,
+				       true))
+		return -EIO;
+	return 0;
+}
+
+/*
+ * Merge the 4 KiB small leaf table named by @small into the sync scratch
+ * eff_pte[].  Returns -EIO when the table could not be read, otherwise 1 when
+ * any entry was valid or sparse and 0 when none was.
+ */
+static int verbatim_sync_merge_small(struct gsp_verbatim_vas *vas, u64 small,
+				     int ap, bool is_v3)
+{
+	struct gsp_verbatim_sync_scratch *sc = vas->scratch;
+	bool any_valid = false;
+	u64 tpa;
+	u32 s;
+	int rd;
+
+	if ((small & 1ULL) || ap < 0)
+		return 0;
+	tpa = verbatim_entry_addr_ex(small, ap == (int)GSP_VERBATIM_AP_FB,
+				     is_v3);
+	rd = verbatim_sync_read_leaf(vas, tpa, ap, sc->pt4k, sizeof(sc->pt4k));
+	if (rd == -ENOENT)
+		return 0;
+	if (rd)
+		return rd;
+	for (s = 0; s < 512u; s++) {
+		u64 pte = sc->pt4k[s];
+
+		if (pte & 1ULL) {
+			sc->eff_pte[s] = pte;
+			any_valid = true;
+		} else if (verbatim_pte_is_sparse(pte, is_v3)) {
+			/* Sparse PTE (VALID=0, VOL/PCF_SPARSE=1). */
+			sc->eff_pte[s] = 0x8ULL;
+			any_valid = true;
+		}
+	}
+	return any_valid;
+}
+
+/*
+ * Merge the 64 KiB big leaf table named by @big into the entries of eff_pte[]
+ * the small table left empty.  Returns as verbatim_sync_merge_small().
+ */
+static int verbatim_sync_merge_big(struct gsp_verbatim_vas *vas, u64 big,
+				   int ap, bool is_v3)
+{
+	struct gsp_verbatim_sync_scratch *sc = vas->scratch;
+	bool any_valid = false;
+	u32 k, j, s;
+	u64 tpa;
+	int rd;
+
+	if (ap < 0)
+		return 0;
+	tpa = verbatim_dual_pde_big_addr_ex(big, ap == (int)GSP_VERBATIM_AP_FB,
+					    is_v3);
+	rd = verbatim_sync_read_leaf(vas, tpa, ap, sc->pt64k,
+				     sizeof(sc->pt64k));
+	if (rd == -ENOENT)
+		return 0;
+	if (rd)
+		return rd;
+	for (k = 0; k < 32u; k++) {
+		u64 bp = sc->pt64k[k];
+		bool valid = bp & 1ULL;
+
+		/* Sparse 64 KiB PTE (VALID=0, VOL/PCF_SPARSE=1). */
+		if (!valid && !verbatim_pte_is_sparse(bp, is_v3))
+			continue;
+		for (j = 0; j < 16u; j++) {
+			s = k * 16u + j;
+			if (sc->eff_pte[s])
+				continue;
+			if (valid)
+				sc->eff_pte[s] =
+					verbatim_synth_4k_pte_ex(bp, j, is_v3);
+			else
+				sc->eff_pte[s] = 0x8ULL;
+			any_valid = true;
+		}
+	}
+	return any_valid;
+}
+
 static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					     bool force_tlb_inval,
 					     bool allow_promote)
@@ -3877,11 +4595,13 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	struct gsp_verbatim_unpin_vec unpins = { };
 	u32 n_new_ops = 0;
 	bool need_tlb_inval = force_tlb_inval;
-	bool defer_unmap = (atomic_read(&vas->inflight_lanes) > 0);
+	bool lanes_busy = (atomic_read(&vas->inflight_lanes) > 0);
+	bool defer_unmap = lanes_busy && !vas->unmap_force;
 	bool read_incomplete = false;
 	u64 sync_start_ns = ktime_get_ns();
 	u64 pte_gen_start = (u64)atomic64_read(&verbatim_pte_gen);
 	bool pte_smart_settled = false;
+	bool promote_later;
 	u64 pte_low = (READ_ONCE(gsp_phys_verbatim_pte_mode) == 2u) ?
 		      0x5ULL : 0xdULL;
 	u32 root_entries, root_ap, i3;
@@ -3927,9 +4647,12 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		hash_for_each(vas->win_ht, pbkt, pw, node) {
 			if (!pw->promote_pending)
 				continue;
-			pw->promote_pending = false;
-			verbatim_fb_prepromote_win_locked(vas, pw->guest_pte,
-							  true);
+			pw->promote_pending =
+				verbatim_fb_prepromote_win_locked(vas,
+								  pw->guest_pte,
+								  true);
+			if (pw->promote_pending)
+				vas->promote_pending = true;
 		}
 	}
 	if (!is_gb10b)
@@ -3983,8 +4706,10 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	} else {
 		if (verbatim_guest_read_locked(vas->vgpu, vas, vas->guest_pdb_pa,
 					       root_ap, sc->pd3,
-					       (size_t)root_entries * 8, true))
+					       (size_t)root_entries * 8, true)) {
+			verbatim_sync_note_unread(vas);
 			return -ENOENT;
+		}
 		{
 			u32 r;
 
@@ -4117,7 +4842,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							((u32)i1 << 8) | i0;
 					u64 big = sc->pd0[i0 * 2u];
 					u64 small = sc->pd0[i0 * 2u + 1u];
-					int sap, bap;
+					int sap, bap, rd;
 					bool any_valid = false;
 					struct gsp_verbatim_win *w;
 					u32 s;
@@ -4267,30 +4992,19 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 					/* Shape A: 4 KiB small leaf table. */
 					sap = verbatim_pde_ap(small);
-					if (!(small & 1ULL) && sap >= 0) {
-						u64 tpa = verbatim_entry_addr_ex(
-							small,
-							sap == (int)GSP_VERBATIM_AP_FB,
-							is_v3);
-
-						if (verbatim_pa_valid(tpa, sap) &&
-						    !verbatim_guest_read_locked(
-							vas->vgpu, vas, tpa,
-							(u32)sap, sc->pt4k,
-							sizeof(sc->pt4k),
-							true)) {
-							for (s = 0; s < 512u; s++) {
-								if (sc->pt4k[s] & 1ULL) {
-									sc->eff_pte[s] = sc->pt4k[s];
-									any_valid = true;
-								} else if (verbatim_pte_is_sparse(sc->pt4k[s], is_v3)) {
-									/* Sparse PTE (VALID=0, VOL/PCF_SPARSE=1). */
-									sc->eff_pte[s] = 0x8ULL;
-									any_valid = true;
-								}
-							}
-						}
+					rd = verbatim_sync_merge_small(vas, small, sap,
+								       is_v3);
+					/*
+					 * An unread leaf is not an empty one:
+					 * skip the window and defer the unmap
+					 * pass.
+					 */
+					if (rd < 0) {
+						read_incomplete = true;
+						continue;
 					}
+					if (rd > 0)
+						any_valid = true;
 
 					/* Shape B: 2 MiB huge leaf in big half. */
 					if (big & 1ULL) {
@@ -4313,47 +5027,16 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					} else {
 						/* Shape C: 64 KiB big leaf table. */
 						bap = verbatim_pde_ap(big);
-						if (bap >= 0) {
-							u64 tpa = verbatim_dual_pde_big_addr_ex(
-								big,
-								bap == (int)GSP_VERBATIM_AP_FB,
-								is_v3);
-
-							if (verbatim_pa_valid(tpa, bap) &&
-							    !verbatim_guest_read_locked(
-								vas->vgpu, vas, tpa,
-								(u32)bap,
-								sc->pt64k,
-								sizeof(sc->pt64k),
-								true)) {
-								u32 k, j;
-
-								for (k = 0; k < 32u; k++) {
-									u64 bp = sc->pt64k[k];
-
-									if (bp & 1ULL) {
-										for (j = 0; j < 16u; j++) {
-											s = k * 16u + j;
-											if (!sc->eff_pte[s]) {
-												sc->eff_pte[s] =
-													verbatim_synth_4k_pte_ex(bp, j, is_v3);
-												any_valid = true;
-											}
-										}
-									} else if (verbatim_pte_is_sparse(bp, is_v3)) {
-										/* Sparse 64 KiB PTE (VALID=0, VOL/PCF_SPARSE=1). */
-										for (j = 0; j < 16u; j++) {
-											s = k * 16u + j;
-											if (!sc->eff_pte[s]) {
-												sc->eff_pte[s] = 0x8ULL;
-												any_valid = true;
-											}
-										}
-									}
-								}
-							}
-						}
+						rd = verbatim_sync_merge_big(vas, big, bap,
+									     is_v3);
 					}
+
+					if (rd < 0) {
+						read_incomplete = true;
+						continue;
+					}
+					if (rd > 0)
+						any_valid = true;
 
 					if (!any_valid) {
 						if (vas->vgpu &&
@@ -4515,10 +5198,11 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					 * before installing leaf PTEs (Turing only; GB10B
 					 * is 0FB coherent unified memory).
 					 */
-					if (!is_gb10b)
-						verbatim_fb_prepromote_win_locked(
-							vas, sc->eff_pte,
-							allow_promote);
+					promote_later = !is_gb10b &&
+						(verbatim_fb_prepromote_win_locked(vas,
+										   sc->eff_pte,
+										   allow_promote) ||
+						 !allow_promote);
 
 					if (is_gb10b && w->gb10b_batch_pinned &&
 					    verbatim_gb10b_convert_batch_pins_to_4k_locked(
@@ -4903,7 +5587,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						w->pinned_ap[s] = (gap == 0u) ?
 							(u8)GSP_VERBATIM_AP_FB :
 							(u8)GSP_VERBATIM_AP_SYS;
-						if (!is_gb10b && !allow_promote &&
+						if (promote_later &&
 						    gap == 0u &&
 						    gsp_phys_gddr6_enabled() &&
 						    g_pa >= gsp_phys_gddr6_min_off() &&
@@ -5115,7 +5799,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	}
 
 	/* ---- Phase 2: Commit new windows & invalidate host TLB ---- */
-	if (n_new_ops > 0 && defer_unmap)
+	if (n_new_ops > 0 && lanes_busy)
 		need_tlb_inval = true;
 	if (n_new_ops > 0 || need_tlb_inval) {
 		u32 i;
@@ -5131,9 +5815,16 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 	/* ---- Phase 3: Deferred unpin strictly AFTER 0x80180c returns ---- */
 	if (unpins.n) {
+		int irc = 0;
+
 		if (ret && vas->hw_vas.active)
-			gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
-		verbatim_unpin_flush(vas->vgpu, &unpins);
+			irc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+		/* Never unpin pages the GPU may still cache. */
+		if (irc)
+			pr_err("vgsp-verbatim: TLB invalidate failed (%d), %u unmapped pages are kept\n",
+			       irc, unpins.n);
+		else
+			verbatim_unpin_flush(vas->vgpu, &unpins);
 	}
 	verbatim_unpin_free(&unpins);
 
@@ -5145,10 +5836,16 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		verbatim_fb_reconcile_one_vas_locked(vas);
 
 	vas->sync_count++;
+	if (read_incomplete) {
+		verbatim_sync_note_unread(vas);
+	} else {
+		vas->sync_incomplete = false;
+		if (!ret)
+			vas->synced_pte_gen = pte_gen_start;
+	}
 	if (!ret) {
 		vas->last_sync_start_ns = sync_start_ns;
 		vas->last_sync_ns = ktime_get_ns();
-		vas->synced_pte_gen = pte_gen_start;
 	}
 	vas->last_root_entries = root_entries;
 	vas->last_added = n_new_ops;
@@ -5192,7 +5889,8 @@ static void verbatim_vas_rebase_if_stale(struct gsp_verbatim_lane *lane)
 	if (!vas || !lane->guest_gpfifo_va ||
 	    !READ_ONCE(gsp_phys_verb_full_mirror))
 		return;
-	if (!gsp_sema_service_vaspace_pdb_for_va(lane->vgpu, vas->h_vaspace,
+	if (!gsp_sema_service_vaspace_pdb_for_va(lane->vgpu, vas->h_client,
+						 vas->h_vaspace,
 						 lane->guest_gpfifo_va,
 						 &pdb, &entries, &vidmem))
 		return;
@@ -5398,6 +6096,28 @@ static u32 verbatim_vgpu_vas_count_locked(struct nv_vgpu_device *vgpu)
 	return cnt;
 }
 
+/* With several guests, none may take all of the host's address spaces. */
+static bool verbatim_vas_slot_quota_ok_locked(struct nv_vgpu_device *vgpu)
+{
+	struct gsp_verbatim_vas *vas;
+	u32 nv, quota, used = 0;
+
+	if (!READ_ONCE(gsp_phys_verbatim_tenant_quota))
+		return true;
+	nv = verbatim_active_vgpu_count_locked(vgpu);
+	if (nv <= 1u)
+		return true;
+	list_for_each_entry(vas, &verbatim_vas_list, list)
+		if (vas->vgpu == vgpu && vas->hw_vas.active)
+			used++;
+	quota = max_t(u32, 4u, GSP_VERBATIM_MAX_VAS / nv);
+	if (used < quota)
+		return true;
+	pr_warn_ratelimited("vgsp-verbatim: tenant VAS slot quota reached (%u/%u across %u vGPUs)\n",
+			    used, quota, nv);
+	return false;
+}
+
 static struct gsp_verbatim_vas *
 verbatim_vas_upsert_locked(struct nv_vgpu_device *vgpu, u32 h_client,
 			   u32 h_vaspace, u64 pdb_pa, u32 num_entries,
@@ -5413,20 +6133,21 @@ verbatim_vas_upsert_locked(struct nv_vgpu_device *vgpu, u32 h_client,
 		vas->last_sync_ns = 0;
 		return vas;
 	}
-	if (verbatim_vas_count >= GSP_VERBATIM_MAX_VAS) {
+	if (verbatim_vas_count >= GSP_VERBATIM_MAX_VAS_RECORDS) {
 		pr_warn_once("vgsp-verbatim: tracked guest VAS table full (%u)\n",
-			     GSP_VERBATIM_MAX_VAS);
+			     GSP_VERBATIM_MAX_VAS_RECORDS);
 		return NULL;
 	}
 	if (READ_ONCE(gsp_phys_verbatim_tenant_quota)) {
 		u32 nv = verbatim_active_vgpu_count_locked(vgpu);
 
 		if (nv > 1u) {
-			u32 quota = max_t(u32, 4u, GSP_VERBATIM_MAX_VAS / nv);
+			u32 quota = GSP_VERBATIM_MAX_VAS_RECORDS / nv;
 
 			if (verbatim_vgpu_vas_count_locked(vgpu) >= quota) {
 				pr_warn_ratelimited("vgsp-verbatim: tenant VAS quota reached (%u/%u across %u vGPUs) for hc=0x%x hVas=0x%x\n",
-						    quota, GSP_VERBATIM_MAX_VAS,
+						    quota,
+						    GSP_VERBATIM_MAX_VAS_RECORDS,
 						    nv, h_client, h_vaspace);
 				return NULL;
 			}
@@ -5626,10 +6347,75 @@ static int verbatim_lane_userd_write32(struct gsp_verbatim_lane *lane,
 					    &val, sizeof(val));
 }
 
+/*
+ * Exact channels: true if the guest has cleared or reused the USERD. GP_GET is
+ * written only by this lane, so another value there is not ours. GP_PUT says
+ * nothing: the guest follows its own semaphores and can fill the ring again
+ * before GP_GET is written.
+ */
+static bool verbatim_lane_userd_lost_locked(struct gsp_verbatim_lane *lane)
+{
+	u32 get = 0;
+
+	if (verbatim_lane_userd_read32(lane, lane->guest_userd_pa,
+				       lane->guest_userd_as,
+				       GSP_VERBATIM_USERD_GPGET_OFF, &get))
+		return true;	/* not readable now: try again later */
+	if (get != lane->userd_get)
+		lane->userd_lost = true;
+	return lane->userd_lost;
+}
+
+/*
+ * Tell the guest that the entries up to @get are done. With exact channels, do
+ * not write to a USERD that is no longer ours.
+ */
+static void verbatim_lane_publish_get_locked(struct gsp_verbatim_lane *lane,
+					     u32 get)
+{
+	if (vgsp_exact_channels(lane->vgpu) &&
+	    verbatim_lane_userd_lost_locked(lane))
+		return;
+	if (!verbatim_lane_userd_write32(lane, lane->guest_userd_pa,
+					 lane->guest_userd_as,
+					 GSP_VERBATIM_USERD_GPGET_OFF, get))
+		lane->userd_get = get;
+	dma_wmb();
+}
+
+/*
+ * The guest clears USERD when it frees a channel. A cleared GP_PUT looks like
+ * a ring wrap to 0, and the old entries up to the end of the ring would run
+ * again on memory that the guest has already unmapped.
+ */
+static bool verbatim_lane_userd_recycled_locked(struct gsp_verbatim_lane *lane,
+						u32 guest_put)
+{
+	if (!vgsp_exact_channels(lane->vgpu) || !lane->batches_submitted ||
+	    !lane->guest_userd_latched || lane->inflight || lane->burst_active)
+		return false;
+	/* A failed write is retried here. */
+	if (!lane->userd_lost && lane->userd_get != lane->guest_get)
+		verbatim_lane_publish_get_locked(lane, lane->guest_get);
+	if (guest_put == lane->guest_get)
+		return false;
+	if (!lane->userd_lost && lane->userd_get == lane->guest_get &&
+	    !verbatim_lane_userd_lost_locked(lane))
+		return false;
+	if (lane->userd_recycled_put != guest_put + 1u) {
+		lane->userd_recycled_put = guest_put + 1u;
+		pr_info("vgsp-verbatim: USERD cleared slot=%u hc=0x%x hChan=0x%x get=%u/%u put=%u, ignored\n",
+			lane->slot, lane->h_client, lane->h_channel,
+			lane->userd_get, lane->guest_get, guest_put);
+	}
+	return true;
+}
+
 static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 {
 	struct gsp_verbatim_vas *vas;
 	u32 slot = lane->slot;
+	bool stuck = false;
 
 	if (lane->state == VERBATIM_LANE_FREE)
 		return;
@@ -5674,12 +6460,12 @@ static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 	 */
 	if (lane->hw_slot != GSP_VERBATIM_HW_SLOT_NONE) {
 		if (lane->is_ce) {
-			gsp_phys_hw_ce_lane_destroy(&lane->hw);
-			if (lane->hw_slot < GSP_VERBATIM_HW_CE_MAX)
+			stuck = gsp_phys_hw_ce_lane_destroy(&lane->hw);
+			if (!stuck && lane->hw_slot < GSP_VERBATIM_HW_CE_MAX)
 				clear_bit(lane->hw_slot, verbatim_ce_hw_slots);
 		} else {
-			gsp_phys_hw_lane_destroy(&lane->hw);
-			if (lane->hw_slot < GSP_VERBATIM_HW_GR_MAX)
+			stuck = gsp_phys_hw_lane_destroy(&lane->hw);
+			if (!stuck && lane->hw_slot < GSP_VERBATIM_HW_GR_MAX)
 				clear_bit(lane->hw_slot, verbatim_gr_hw_slots);
 		}
 		lane->hw_slot = GSP_VERBATIM_HW_SLOT_NONE;
@@ -5689,7 +6475,9 @@ static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 	lane->vas = NULL;
 	if (vas) {
 		mutex_lock(&vas->mirror_lock);
-		if (lane->va_slot != GSP_VERBATIM_HW_SLOT_NONE) {
+		if (stuck)
+			vas->hw_stuck = true;
+		else if (lane->va_slot != GSP_VERBATIM_HW_SLOT_NONE) {
 			if (lane->is_ce && lane->va_slot < GSP_VERBATIM_CE_VA_SLOTS)
 				clear_bit(lane->va_slot, vas->ce_va_slots);
 			else if (!lane->is_ce &&
@@ -6018,19 +6806,54 @@ static bool verbatim_vas_has_gr_lane_locked(struct nv_vgpu_device *vgpu,
 	return false;
 }
 
+/*
+ * Clients that wait on an engine rather than a channel (CUDA copy streams,
+ * NVENC, NVDEC) register a non-stall event on the subdevice. Only the
+ * engine's interrupt wakes those; without it they sleep until they time out.
+ */
+static bool verbatim_guest_wants_nonstall(const struct nv_vgpu_device *vgpu)
+{
+	return vgpu->is_gb10b || vgpu->is_wddm_guest ||
+	       vgsp_exact_channels(vgpu);
+}
+
+static bool verbatim_video_allowed(const struct nv_vgpu_device *vgpu)
+{
+	return gsp_phys_verbatim_video &&
+	       vgsp_has_cap(vgpu, VGSP_CAP_HW_VIDEO);
+}
+
+/* The allocation parameters are optional. Only instance 0 exists here. */
+static bool verbatim_video_params_valid(const void *params, u32 size)
+{
+	const u8 *p = params;
+
+	if (!size)
+		return true;
+	return p && size == 12 && get_unaligned_le32(p) == size &&
+	       get_unaligned_le32(p + 8) == 0;
+}
+
 static bool verbatim_promote_ce_cand_locked(struct gsp_verbatim_cand *cand)
 {
 	struct gsp_verbatim_lane *lane = NULL;
-	u32 i, ce_eng;
+	u32 i, ce_eng, video;
 
 	if (!cand || !cand->used || !cand->is_ce || !cand->ce_ready)
 		return false;
 
 	ce_eng = cand->ce_engine_type ? cand->ce_engine_type :
 					cand->raw_engine_type;
-	if (ce_eng < 9u ||
-	    ce_eng > (cand->vgpu && vgsp_arch_is_blackwell(cand->vgpu->arch) ? 18u : 13u))
+	video = gsp_phys_hw_video_child(ce_eng);
+	if (video) {
+		if (!verbatim_video_allowed(cand->vgpu) ||
+		    cand->raw_engine_type != ce_eng ||
+		    cand->child_mask != video)
+			return false;
+	} else if (ce_eng < 9u ||
+		   ce_eng > (cand->vgpu && vgsp_arch_is_blackwell(cand->vgpu->arch) ? 18u : 13u)) {
 		return false;
+	}
 
 	for (i = GSP_VERBATIM_MAX_GR_LANES; i < GSP_VERBATIM_MAX_LANES; i++) {
 		if (verbatim_lanes[i].state == VERBATIM_LANE_FREE) {
@@ -6071,7 +6894,8 @@ static bool verbatim_promote_ce_cand_locked(struct gsp_verbatim_cand *cand)
 	 * (normally only 0xc5b5) plus the CE class itself. The lane build's
 	 * gsp_phys_verb_ce_objs knob decides whether the extras are allocated.
 	 */
-	lane->child_mask = cand->child_mask | GSP_PHYS_HW_CHILD_CE;
+	lane->child_mask = video ? video :
+				   cand->child_mask | GSP_PHYS_HW_CHILD_CE;
 	lane->ce_engine_type = ce_eng;
 	lane->guest_gpfifo_va = cand->gpfifo_va;
 	lane->guest_gpfifo_entries = cand->gpfifo_entries;
@@ -6216,23 +7040,25 @@ static bool verbatim_promote_gr_cand_locked(struct gsp_verbatim_cand *cand,
 	return true;
 }
 
-void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
+/*
+ * The lane admission gate: true when the channel may become a GR0 or async
+ * (copy / video) candidate.
+ */
+static bool verbatim_cand_kind(const struct sema_channel_desc *desc,
+			       uint mode, uint ce_mode, bool *is_gr, bool *is_ce)
 {
-	uint mode = READ_ONCE(gsp_phys_verbatim_gl);
-	uint ce_mode = READ_ONCE(gsp_phys_verbatim_ce);
 	uint pid_filter = READ_ONCE(gsp_phys_verbatim_pid);
-	struct gsp_verbatim_cand *c = NULL;
-	bool is_gr_cand, is_ce_cand, direct_promoted = false;
-	u32 i;
 
+	*is_gr = false;
+	*is_ce = false;
 	if (!mode || !desc || !desc->vgpu || !desc->h_object)
-		return;
+		return false;
 
 	/* Deterministic M0/M1 GR0 & user async-CE candidate gate. */
 	if (!verbatim_is_ch_class(desc->ch_class))
-		return;
+		return false;
 	if (!desc->gpfifo_va || desc->gpfifo_entries < 4u)
-		return;
+		return false;
 	/*
 	 * On Linux, exclude kernel-privileged RM channels (internal_flags==2).
 	 * On Windows WDDM, nvlddmkm.sys allocates all DWM/D3D11/DXGI/OpenGL/
@@ -6240,11 +7066,11 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	 * lazy_on_kick=true so idle WDDM channels consume zero HW slots).
 	 */
 	if (!desc->vgpu->is_wddm_guest && (desc->internal_flags & 0x3u) == 2u)
-		return;
+		return false;
 	if (desc->internal_flags & 0x80u) /* exclude UVM_OWNED */
-		return;
+		return false;
 	if (pid_filter && desc->process_id != pid_filter)
-		return;
+		return false;
 	/*
 	 * CUDA user compute channel pool lives in [0x200000000, 0x300000000)
 	 * with UVM_OWNED=0. When gsp_phys_verbatim_cuda == 0, leave both GR0
@@ -6255,9 +7081,9 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	if (!READ_ONCE(gsp_phys_verbatim_cuda) &&
 	    desc->gpfifo_va >= GSP_VERBATIM_CUDA_POOL_VA_LO &&
 	    desc->gpfifo_va < GSP_VERBATIM_CUDA_POOL_VA_HI)
-		return;
+		return false;
 
-	is_gr_cand = (desc->raw_engine_type == 1u) &&
+	*is_gr = (desc->raw_engine_type == 1u) &&
 		     (mode != 1u || (desc->h_tsg && desc->h_ctxshare));
 	/*
 	 * Windows WDDM VidMm paging CE channels (KMD VAS 0xff000870) emit
@@ -6270,7 +7096,7 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	 * eng=10 COPY1 initial-data block-linear/3D texture upload queue and
 	 * eng=12 COPY3 async-CE queue) onto real physical CE lanes.
 	 */
-	is_ce_cand = (ce_mode != 0u) &&
+	*is_ce = (ce_mode != 0u) &&
 		     desc->h_vaspace != 0u &&
 		     ((!desc->vgpu->is_wddm_guest &&
 		       desc->raw_engine_type >= 9u &&
@@ -6284,14 +7110,30 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 			(desc->raw_engine_type >= 12u &&
 			 desc->raw_engine_type <= 13u &&
 			 desc->gpfifo_entries >= 16384u))));
-	if (!is_gr_cand && !is_ce_cand)
-		return;
+	/* Video shares the async slot pool, never the copy engine object. */
+	if (ce_mode && desc->h_vaspace && verbatim_video_allowed(desc->vgpu) &&
+	    desc->ch_class == GSP_VERBATIM_CLASS_CH_AMPERE &&
+	    gsp_phys_hw_video_child(desc->raw_engine_type))
+		*is_ce = true;
+	return *is_gr || *is_ce;
+}
+
+bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
+{
+	uint mode = READ_ONCE(gsp_phys_verbatim_gl);
+	uint ce_mode = READ_ONCE(gsp_phys_verbatim_ce);
+	struct gsp_verbatim_cand *c = NULL;
+	bool is_gr_cand, is_ce_cand, direct_promoted = false;
+	u32 i;
+
+	if (!verbatim_cand_kind(desc, mode, ce_mode, &is_gr_cand, &is_ce_cand))
+		return false;
 
 	mutex_lock(&verbatim_lock);
 	if (verbatim_lane_find_locked(desc->vgpu, desc->h_client,
 				      desc->h_object)) {
 		mutex_unlock(&verbatim_lock);
-		return;
+		return true;
 	}
 	c = verbatim_cand_find_locked(desc->vgpu, desc->h_client,
 				      desc->h_object);
@@ -6362,8 +7204,19 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 						"mode2 chan-alloc direct promote; lazy HW build queued");
 			} else if (is_ce_cand &&
 				   (desc->vgpu->is_wddm_guest ||
+				    desc->device_vas ||
 				    (mode == 2u && !desc->h_tsg &&
 				     !desc->h_ctxshare && vas_has_gr))) {
+				/*
+				 * A device default VAS has no GR0 lane to wait
+				 * for, and its clients may never allocate an
+				 * engine object.
+				 */
+				u32 video =
+					gsp_phys_hw_video_child(desc->raw_engine_type);
+
+				if (video)
+					c->child_mask = video;
 				c->ce_ready = true;
 				direct_promoted =
 					verbatim_promote_ce_cand_locked(c);
@@ -6383,14 +7236,23 @@ void gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 			desc->process_id, desc->internal_flags,
 			desc->gpfifo_va, desc->gpfifo_entries,
 			desc->userd_pa, desc->userd_as);
+	if (!c)
+		pr_warn_ratelimited("vgsp-verbatim: no free candidate slot for hChan=0x%x; the software service keeps it\n",
+				    desc->h_object);
+	return c;
 }
 
 static u32 verbatim_child_bit(u32 class_id)
 {
 	switch (class_id) {
+	case GSP_PHYS_CLASS_NVENC_AMP:
+		return GSP_PHYS_HW_CHILD_NVENC;
+	case GSP_PHYS_CLASS_NVDEC_AMP:
+		return GSP_PHYS_HW_CHILD_NVDEC;
 	case GSP_VERBATIM_CLASS_2D:
 		return GSP_PHYS_HW_CHILD_2D;
 	case GSP_VERBATIM_CLASS_CE:
+	case GSP_VERBATIM_CLASS_CE_AMP:
 	case GSP_VERBATIM_CLASS_CE_BW_A:
 	case GSP_VERBATIM_CLASS_CE_BW_B:
 		return GSP_PHYS_HW_CHILD_CE;
@@ -6398,9 +7260,11 @@ static u32 verbatim_child_bit(u32 class_id)
 	case GSP_VERBATIM_CLASS_I2M_BW:
 		return GSP_PHYS_HW_CHILD_I2M;
 	case GSP_VERBATIM_CLASS_GR3D:
+	case GSP_VERBATIM_CLASS_GR3D_AMP:
 	case GSP_VERBATIM_CLASS_GR3D_BW:
 		return GSP_PHYS_HW_CHILD_GR3D;
 	case GSP_VERBATIM_CLASS_COMPUTE:
+	case GSP_VERBATIM_CLASS_COMPUTE_AMP:
 	case GSP_VERBATIM_CLASS_COMPUTE_BW:
 		return GSP_PHYS_HW_CHILD_COMPUTE;
 	default:
@@ -6415,6 +7279,7 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 {
 	uint mode = READ_ONCE(gsp_phys_verbatim_gl);
 	u32 bit = verbatim_child_bit(class_id);
+	u32 video = bit & (GSP_PHYS_HW_CHILD_NVENC | GSP_PHYS_HW_CHILD_NVDEC);
 	u32 ce_eng = 0;
 	u32 max_ce_eng = (vgpu && vgsp_arch_is_blackwell(vgpu->arch)) ? 18u : 13u;
 	struct gsp_verbatim_lane *lane;
@@ -6422,6 +7287,11 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 	bool promoted = false;
 
 	if (!mode || !vgpu || !h_parent || !bit)
+		return false;
+
+	if (video &&
+	    (!verbatim_video_allowed(vgpu) ||
+	     !verbatim_video_params_valid(params, params_size)))
 		return false;
 
 	if (verbatim_is_ce_class(class_id) && params && params_size >= 8u)
@@ -6432,6 +7302,8 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 	/* Already promoted lane? Record late child classes and GR3D handle. */
 	lane = verbatim_lane_find_locked(vgpu, h_client, h_parent);
 	if (lane) {
+		if (gsp_phys_hw_video_child(lane->raw_engine_type) != video)
+			goto out_unlock;
 		lane->child_mask |= bit;
 		if (verbatim_is_gr3d_class(class_id) && h_object)
 			lane->h_gr3d = h_object;
@@ -6446,6 +7318,16 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 	cand = verbatim_cand_find_locked(vgpu, h_client, h_parent);
 	if (!cand)
 		goto out_unlock;
+
+	if (gsp_phys_hw_video_child(cand->raw_engine_type) != video)
+		goto out_unlock;
+	if (video) {
+		cand->child_mask = bit;
+		cand->ce_ready = true;
+		if (verbatim_vas_has_gr_lane_locked(vgpu, h_client, cand->h_vaspace))
+			promoted = verbatim_promote_ce_cand_locked(cand);
+		goto out_unlock;
+	}
 
 	cand->child_mask |= bit;
 	if (cand->is_ce && ce_eng >= 9u && ce_eng <= max_ce_eng)
@@ -6535,6 +7417,15 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 
 	if (!vgpu || (!h_root && !h_obj_old))
 		return;
+
+	/*
+	 * GA10x CeUtils record first: it waits for a running scrub pass, and
+	 * no pass may take the USERD cleared below for a ring wrap. Not under
+	 * verbatim_lock, which a scrub pass takes under svc_scrub_lock. Only
+	 * the channel's alloc creates a record, and the guest cannot reuse the
+	 * handle before this FREE is answered.
+	 */
+	gsp_sema_service_scrub_release(vgpu, h_root, h_obj_old);
 
 	/*
 	 * Channel removal clears FB USERD. Serialize it with tick() through
@@ -6715,21 +7606,24 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
  * writes fresh valid PDEs/PTEs without issuing MMU_INVALIDATE (Turing does not
  * cache negative entries), so an already-submitted physical GPU lane waiting
  * on the paging fence would otherwise wake and fault before hostVas mirrors
- * the new PDE/PTE.
+ * the new PDE/PTE. Returns -EAGAIN when a guest table could not be read, so a
+ * host mapping may still be stale; the release path logs that and still
+ * writes the fence (holding it makes the guest reset the GPU).
  *
  * Lock order: briefly takes L1 (verbatim_lock) to collect & refcount VASes,
  * drops L1, then syncs each VAS under L2 (vas->mirror_lock). Must NOT be
  * called with verbatim_lock or mirror_lock held.
  */
-void gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
+int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 {
 	struct gsp_verbatim_vas *matched[GSP_VERBATIM_MAX_VAS];
 	struct gsp_verbatim_vas *vas;
 	u64 pte_gen;
 	u32 n = 0, i;
+	int ret = 0;
 
 	if (!vgpu || !atomic_read(&verbatim_active_lanes))
-		return;
+		return 0;
 
 	pte_gen = (u64)atomic64_read(&verbatim_pte_gen);
 
@@ -6739,7 +7633,8 @@ void gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 		    !vas->lane_refs)
 			continue;
 		if (READ_ONCE(vas->synced_pte_gen) == pte_gen &&
-		    !atomic_read(&vas->inflight_lanes))
+		    !atomic_read(&vas->inflight_lanes) &&
+		    !READ_ONCE(vas->sync_incomplete))
 			continue;
 		if (n < ARRAY_SIZE(matched)) {
 			kref_get(&vas->ref);
@@ -6752,13 +7647,17 @@ void gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 		vas = matched[i];
 		mutex_lock(&vas->mirror_lock);
 		if (!vas->dead && vas->hw_vas.active &&
-		    (vas->synced_pte_gen != pte_gen ||
-		     atomic_read(&vas->inflight_lanes) > 0))
+		    (vas->synced_pte_gen != pte_gen || vas->sync_incomplete ||
+		     atomic_read(&vas->inflight_lanes) > 0)) {
 			(void)gsp_phys_verbatim_sync_vas_locked(vas, false,
 								false);
+			if (vas->sync_incomplete)
+				ret = -EAGAIN;
+		}
 		mutex_unlock(&vas->mirror_lock);
 		kref_put(&vas->ref, verbatim_vas_release);
 	}
+	return ret;
 }
 
 /*
@@ -7274,7 +8173,8 @@ static int verbatim_read_batch_tail(struct gsp_verbatim_lane *lane,
  * Only the exact pure shape is matched: LEVEL=MAIN, SYNC=0, four dwords,
  * both headers identical and both payloads a cache-maintenance operation.
  * Anything else (larger pushes, subroutine segments, sync entries) is left
- * untouched.
+ * untouched. *ops collects BIT(operation) of every write, so the caller can
+ * do the L2 invalidates the dropped entry asked for on the physical GPU.
  */
 #define GSP_VERBATIM_MEMOP_D_HDR	0x2001c00du /* INC(1) subch6 m=0x34 */
 
@@ -7294,7 +8194,7 @@ static bool verbatim_memop_d_inval_word(u32 v)
 
 static bool verbatim_entry_is_memop_d_inval(struct gsp_verbatim_lane *lane,
 					    const struct gsp_phys_gp_entry *e,
-					    u32 *out0, u32 *out1)
+					    u32 *out0, u32 *out1, u32 *ops)
 {
 	u32 len_dw = (e->e1 >> 10) & 0x1fffffu;
 	u64 pb_va;
@@ -7323,7 +8223,47 @@ static bool verbatim_entry_is_memop_d_inval(struct gsp_verbatim_lane *lane,
 		*out0 = w[0];
 	if (out1)
 		*out1 = w[1];
+	if (ops) {
+		for (i = 0; i < len_dw; i += 2u)
+			*ops |= BIT(w[i + 1u] >> 27);
+	}
 	return true;
+}
+
+/*
+ * The guest's vGPU host would service a dropped MEM_OP_D entry's L2
+ * invalidates; do them on the physical GPU before the batch is kicked.
+ * Every CPU write the guest made before it published GP_PUT is visible after
+ * this, which is what the in-stream invalidate guaranteed. L2_FLUSH_DIRTY
+ * and the other operations stay dropped as before: a flush must follow the
+ * GPU work ahead of it in the stream, which a host-side flush here cannot.
+ */
+
+/*
+ * The dropped entry cannot wait in the stream (it would park the PBDMA), and
+ * this runs under verbatim_lock, so the invalidate is polled once (no
+ * backoff: a batch needs it) and not retried. A failure is an error: the
+ * batch is not held for it and may read stale lines.
+ */
+static void verbatim_l2_invalidate(const struct gsp_verbatim_lane *lane,
+				   enum gsp_phys_l2_inval what)
+{
+	int ret = gsp_phys_gpu_l2_invalidate(what, false);
+
+	if (ret)
+		pr_err_ratelimited("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x L2 %s invalidate failed (%d); the batch is not held for it\n",
+				   lane->slot, lane->h_client, lane->h_channel,
+				   what == GSP_PHYS_L2_INVAL_PEERMEM ?
+				   "peermem" : "sysmem", ret);
+}
+
+static void verbatim_memop_d_do_invalidates(const struct gsp_verbatim_lane *lane,
+					    u32 ops)
+{
+	if (ops & BIT(0x0eu))	/* NVC46F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE */
+		verbatim_l2_invalidate(lane, GSP_PHYS_L2_INVAL_SYSMEM);
+	if (ops & BIT(0x0du))	/* NVC46F_MEM_OP_D_OPERATION_L2_PEERMEM_INVALIDATE */
+		verbatim_l2_invalidate(lane, GSP_PHYS_L2_INVAL_PEERMEM);
 }
 
 /*
@@ -9169,6 +10109,7 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 	/* Step 1: Try wire-declared USERD offset/aperture first. */
 	if (lane->guest_userd_wire_pa) {
 		u32 wp = 0, wg = 0;
+		bool restore;
 		/*
 		 * Only CUDA channel-pool channels (gpfifo in [8 GiB, 12 GiB))
 		 * have an authoritative BAR1-direct wire USERD that can safely
@@ -9209,11 +10150,34 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			upgraded = lane->ring_frontier_active;
 			lane->guest_userd_pa = lane->guest_userd_wire_pa;
 			lane->guest_userd_as = lane->guest_userd_wire_as;
+			restore = vgsp_exact_channels(vgpu) &&
+				  lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
+				  gsp_phys_verbatim_fb_needs_sysmem(vgpu,
+								    lane->guest_userd_pa,
+								    GSP_VERBATIM_USERD_SIZE, false);
 			if (lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
 			    gsp_phys_gddr6_enabled())
 				verbatim_fb_ensure_sysmem_locked(
-					vgpu, lane->guest_userd_pa, PAGE_SIZE,
-					GDDR6_BLK_PT_PIN, 0, NULL);
+					vgpu, lane->guest_userd_pa,
+					vgsp_exact_channels(vgpu) ?
+					GSP_VERBATIM_USERD_SIZE : PAGE_SIZE,
+					GDDR6_BLK_PT_PIN, 0, NULL, false);
+			/*
+			 * The RM cleared the USERD in system memory, and the
+			 * move out of GDDR6 brought back what was there
+			 * before. The CPU cannot have written it since: that
+			 * needs the same move first.
+			 */
+			if (restore) {
+				verbatim_lane_userd_write32(lane,
+							    lane->guest_userd_pa,
+					lane->guest_userd_as,
+					GSP_VERBATIM_USERD_GPPUT_OFF, wp);
+				verbatim_lane_userd_write32(lane,
+							    lane->guest_userd_pa,
+					lane->guest_userd_as,
+					GSP_VERBATIM_USERD_GPGET_OFF, wg);
+			}
 			/* Publish preceding stores before advancing shared index/flag */
 			smp_wmb();
 			WRITE_ONCE(lane->guest_userd_latched, true);
@@ -9230,6 +10194,13 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 					sizeof(lane->guest_get));
 				dma_wmb();
 			}
+			if (verbatim_lane_userd_read32(lane,
+						       lane->guest_userd_pa,
+					lane->guest_userd_as,
+					GSP_VERBATIM_USERD_GPGET_OFF,
+					&lane->userd_get))
+				lane->userd_get = wg;
+			lane->userd_lost = false;
 			lane->userd_initial_put = wp;
 			lane->userd_last_put = wp;
 			lane->userd_put_advanced = upgraded;
@@ -9253,6 +10224,19 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			lane->userd_scan_tries++;
 			return false;
 		}
+	}
+	/*
+	 * A Linux guest always declares its USERD: with many clients the scan
+	 * found another client's USERD and this channel never ran again.
+	 */
+	if (vgsp_exact_channels(vgpu)) {
+		if (!lane->guest_userd_wire_pa && !lane->userd_scan_tries)
+			pr_warn("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x has no USERD, not started\n",
+				lane->slot, lane->h_client, lane->h_channel);
+		lane->userd_scan_at = jiffies;
+		lane->userd_scan_pokes = pokes_now;
+		lane->userd_scan_tries++;
+		return false;
 	}
 
 	/*
@@ -9379,6 +10363,7 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 			bool vidmem = false;
 
 			if (gsp_sema_service_vaspace_pdb_for_va(lane->vgpu,
+								lane->h_client,
 								lane->h_vaspace,
 								lane->guest_gpfifo_va,
 								&pdb, &entries,
@@ -9411,15 +10396,20 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 			struct gsp_verbatim_vas *kmd_v =
 				verbatim_vas_find_direct_locked(
 					lane->vgpu, 0, 0xff000870u);
-			bool mapped = vas && vas->guest_pdb_pa &&
-				      verbatim_guest_walk_va(
-					      lane->vgpu, vas->guest_pdb_pa,
-					      vas->guest_pdb_entries,
-					      vas->guest_pdb_vidmem,
-					      lane->guest_gpfifo_va,
-					      &chk_pa, &chk_ap) == 0;
+			int wrc = -ENOENT;
+			bool mapped;
 
-			if (!mapped && kmd_v && kmd_v != vas &&
+			if (vas && vas->guest_pdb_pa)
+				wrc = verbatim_guest_walk_va(lane->vgpu,
+							     vas->guest_pdb_pa,
+							     vas->guest_pdb_entries,
+							     vas->guest_pdb_vidmem,
+							     lane->guest_gpfifo_va,
+							     &chk_pa, &chk_ap);
+			mapped = !wrc;
+
+			/* An unread table is not a miss: do not switch VAS. */
+			if (!mapped && wrc != -EIO && kmd_v && kmd_v != vas &&
 			    kmd_v->guest_pdb_pa &&
 			    verbatim_guest_walk_va(
 				    lane->vgpu, kmd_v->guest_pdb_pa,
@@ -9506,7 +10496,7 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 
 	mutex_lock(&vas->mirror_lock);
 	if (lane->va_slot == GSP_VERBATIM_HW_SLOT_NONE) {
-		u32 va_max = lane->is_ce ? GSP_VERBATIM_CE_VA_SLOTS :
+		u32 va_max = lane->is_ce ? gsp_phys_hw_ce_va_slots() :
 					   GSP_VERBATIM_GR_VA_SLOTS;
 		unsigned long *vbm = lane->is_ce ? vas->ce_va_slots :
 						   vas->gr_va_slots;
@@ -9532,6 +10522,9 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		u32 vslot = find_first_zero_bit(verbatim_vas_slots,
 						GSP_VERBATIM_MAX_VAS);
 
+		if (vslot < GSP_VERBATIM_MAX_VAS &&
+		    !verbatim_vas_slot_quota_ok_locked(lane->vgpu))
+			vslot = GSP_VERBATIM_MAX_VAS;
 		if (vslot >= GSP_VERBATIM_MAX_VAS) {
 			if (lane->is_ce && lane->va_slot < GSP_VERBATIM_CE_VA_SLOTS)
 				clear_bit(lane->va_slot, vas->ce_va_slots);
@@ -9627,6 +10620,12 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 				     lane->raw_engine_type,
 		       lane->h_client, lane->h_channel, ret);
 		mutex_lock(&vas->mirror_lock);
+		if (lane->hw.stuck) {
+			/* RM may still run it: keep both slots taken. */
+			vas->hw_stuck = true;
+			lane->va_slot = GSP_VERBATIM_HW_SLOT_NONE;
+			lane->hw_slot = GSP_VERBATIM_HW_SLOT_NONE;
+		}
 		if (lane->va_slot != GSP_VERBATIM_HW_SLOT_NONE) {
 			if (lane->is_ce && lane->va_slot < GSP_VERBATIM_CE_VA_SLOTS)
 				clear_bit(lane->va_slot, vas->ce_va_slots);
@@ -9826,6 +10825,10 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			mutex_unlock(&verbatim_lock);
 			return lane->inflight || lane->burst_active;
 		}
+		if (verbatim_lane_userd_recycled_locked(lane, guest_put)) {
+			mutex_unlock(&verbatim_lock);
+			return false;
+		}
 
 		/*
 		 * Track live GP_PUT advancement; if an initial BAR1 latch stays
@@ -9844,7 +10847,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		} else if (!lane->inflight && !lane->burst_active &&
 			   !(vgpu->is_wddm_guest &&
 			     lane->guest_userd_as == GSP_VERBATIM_AP_SYS) &&
-			   !(nv_vgpu_bar1_mmu_active(vgpu) &&
+			   !((nv_vgpu_bar1_mmu_active(vgpu) ||
+			      vgsp_exact_channels(vgpu)) &&
 			     lane->guest_userd_pa == lane->guest_userd_wire_pa) &&
 			   guest_put == lane->guest_get &&
 			   !lane->userd_put_advanced &&
@@ -9904,7 +10908,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				}
 			}
 		}
-	} else if (verbatim_lane_is_mode2_dev_gr(lane)) {
+	} else if (verbatim_lane_is_mode2_dev_gr(lane) &&
+		   !vgsp_exact_channels(vgpu)) {
 		/*
 		 * Fix B: zero-stall ring-frontier fallback for mode=2
 		 * Device-parented GR0 channels while real USERD has not
@@ -10017,12 +11022,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			now_ns = ktime_get_ns();
 			WRITE_ONCE(lane->last_activity_ns, now_ns);
 			if (lane->guest_userd_latched) {
-				verbatim_lane_userd_write32(lane,
-					lane->guest_userd_pa,
-					lane->guest_userd_as,
-					GSP_VERBATIM_USERD_GPGET_OFF,
-					gget);
-				dma_wmb();
+				verbatim_lane_publish_get_locked(lane, gget);
 			}
 			if (lane->is_ce) {
 				gsp_sema_service_verbatim_ce_witness(vgpu,
@@ -10031,7 +11031,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				verbatim_ce_coverage_post_locked(lane);
 			}
 
-			if (vgpu->is_gb10b || vgpu->is_wddm_guest) {
+			if (verbatim_guest_wants_nonstall(vgpu)) {
 				do_nonstall_irq = true;
 				nonstall_is_ce = lane->is_ce;
 				nonstall_ce_eng = lane->ce_engine_type;
@@ -10327,7 +11327,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			 * globally per vGPU to <=1 IRQ per 5 ms (never floods
 			 * guest vCPU 0 when many streams are inflight at once).
 			 */
-			if (vgpu->is_gb10b || vgpu->is_wddm_guest) {
+			if (verbatim_guest_wants_nonstall(vgpu)) {
 				u64 mid_ns = ktime_get_ns();
 
 				if (mid_ns - lane->last_mid_irq_ns >= 5000000ULL &&
@@ -10376,6 +11376,12 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				lane->vas &&
 				!READ_ONCE(lane->vas->unmap_deferred));
 
+	/* The USERD may have been cleared while the last batch ran. */
+	if (can_sub && verbatim_lane_userd_recycled_locked(lane, guest_put)) {
+		mutex_unlock(&verbatim_lock);
+		goto post_unlock;
+	}
+
 	if (can_sub &&
 	    (lane->burst_active || guest_put != cur_sub)) {
 		u32 entries = lane->guest_gpfifo_entries;
@@ -10393,10 +11399,12 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		u32 ring_cap = min_t(u32, GSP_VERBATIM_BATCH_MAX,
 				     lane->hw.gp_fifo_entries - 2u);
 		u32 rem, n = 0, n_orig, chunk_end, i, seq = 0;
+		u32 memop_inval_ops = 0;	/* invalidates of dropped entries */
 		u32 tail_seq_now = 0, scan_left = 0;
 		int scan_err = 0;
 		bool append_tail = false, tail_decided = false, scan_ok = false;
 		bool want_tail_log = false;
+		bool was_partial = false;
 		u64 perf_start_ns = ktime_get_ns();
 		u64 perf_first_ns = 0, perf_last_ns = 0;
 
@@ -10411,7 +11419,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			    lane->batches_submitted > 0 &&
 			    lane->vas->nwins > 0 && lane->vas->last_sync_ns &&
 			    !READ_ONCE(lane->vas->unmap_deferred) &&
-			    !READ_ONCE(lane->vas->promote_pending)) {
+			    (!READ_ONCE(lane->vas->promote_pending) ||
+			     perf_start_ns < lane->vas->promote_retry_ns)) {
 				bool inv_pending = false;
 
 				if (vgpu->gsp_comm_ctx) {
@@ -10454,9 +11463,26 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			}
 			if (!skip_mirror) {
 				verbatim_vas_rebase_if_stale(lane);
+				/*
+				 * The lane in flight may wait for a semaphore
+				 * of the batch we hold back. The guest has
+				 * unmapped the page for good when its PTE is
+				 * still clear after the hold: apply it now, as
+				 * the GPU would.
+				 */
+				lane->vas->unmap_force =
+					vgsp_exact_channels(vgpu) &&
+					lane->vas->unmap_hold_ns &&
+					ktime_get_ns() - lane->vas->unmap_hold_ns >
+					GSP_VERBATIM_UNMAP_HOLD_MS * 1000000ULL;
 				ret = verbatim_full_mirror_locked(lane->vas,
 								  "pre-submit",
 								  lane);
+				lane->vas->unmap_force = false;
+				if (ret || !READ_ONCE(lane->vas->unmap_deferred))
+					lane->vas->unmap_hold_ns = 0;
+				else if (!lane->vas->unmap_hold_ns)
+					lane->vas->unmap_hold_ns = ktime_get_ns();
 			} else {
 				if (!vgpu->is_gb10b)
 					verbatim_fb_reconcile_one_vas_locked(
@@ -10591,12 +11617,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				lane->guest_submitted = gget;
 				lane->burst_cursor = gget;
 				if (lane->guest_userd_latched) {
-					verbatim_lane_userd_write32(lane,
-						lane->guest_userd_pa,
-						lane->guest_userd_as,
-						GSP_VERBATIM_USERD_GPGET_OFF,
-						gget);
-					dma_wmb();
+					verbatim_lane_publish_get_locked(lane,
+									 gget);
 				}
 				do_drain = true;
 				do_wake_event = true;
@@ -10605,6 +11627,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				wake_gr3d = lane->h_gr3d;
 			}
 			WRITE_ONCE(lane->burst_active, false);
+			if (lane->burst_partial)
+				verbatim_lane_set_inflight(lane, false);
 			mutex_unlock(&verbatim_lock);
 			goto post_unlock;
 		} else if (rem <= ring_cap && hfree >= rem + 1u) {
@@ -10650,6 +11674,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				       fi.valid ? fi.err : "none");
 				WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 				WRITE_ONCE(lane->burst_active, false);
+				if (lane->burst_partial)
+					verbatim_lane_set_inflight(lane, false);
 				lane->ring_frontier_active = false;
 				lane->ce_cov_pending = false;
 				do_wake_event = true;
@@ -10671,7 +11697,9 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			pr_warn_ratelimited("vgsp-verbatim: guest ring read failed slot=%u cur=%u rem=%u ret=%d\n",
 					    lane->slot, lane->burst_cursor,
 					    rem, ret);
-			WRITE_ONCE(lane->burst_active, false);
+			/* Never run the first parts of a burst again. */
+			if (!lane->burst_partial)
+				WRITE_ONCE(lane->burst_active, false);
 			mutex_unlock(&verbatim_lock);
 			goto post_unlock;
 		}
@@ -10769,17 +11797,18 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		if (n && (READ_ONCE(gsp_phys_verbatim_grwd) &
 			  GSP_VERBATIM_GRWD_DROP_MEMOP_D) && !lane->is_ce) {
 			u32 src, dst = 0;
+			u32 dropped_ops = 0;
 
 			for (src = 0; src < n; src++) {
 				u32 m0 = 0, m1 = 0;
 
 				if (verbatim_entry_is_memop_d_inval(lane,
 						&lane->batch_buf[src],
-						&m0, &m1)) {
+						&m0, &m1, &dropped_ops)) {
 					if (lane->grwd_drop_log <
 					    GSP_VERBATIM_DBG1_CAP) {
 						lane->grwd_drop_log++;
-						pr_info("vgsp-verbatim: GRWD-MEMOP-DROP slot=%u hc=0x%x hChan=0x%x idx=%u e0=%08x e1=%08x m0=%08x m1=%08x (subch-6 L2 invalidate entry not replayed)\n",
+						pr_info("vgsp-verbatim: GRWD-MEMOP-DROP slot=%u hc=0x%x hChan=0x%x idx=%u e0=%08x e1=%08x m0=%08x m1=%08x (subch-6 L2 invalidate entry matched)\n",
 							lane->slot,
 							lane->h_client,
 							lane->h_channel,
@@ -10798,6 +11827,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			}
 			if (dst) {
 				n = dst;
+				/* Done right before the submit, not on deferral. */
+				memop_inval_ops = dropped_ops;
 			} else {
 				pr_warn_ratelimited("vgsp-verbatim: GRWD-MEMOP-DROP slot=%u all %u entries matched; keeping batch\n",
 						    lane->slot, n_orig);
@@ -10833,6 +11864,9 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 					       e0, e1);
 					WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 					WRITE_ONCE(lane->burst_active, false);
+					if (lane->burst_partial)
+						verbatim_lane_set_inflight(lane,
+									   false);
 					lane->ring_frontier_active = false;
 					lane->ce_cov_pending = false;
 					do_wake_event = true;
@@ -10916,6 +11950,9 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 					break;
 				}
 			}
+			was_partial = lane->burst_partial;
+			if (!miss_va)
+				verbatim_lane_set_partial(lane);
 			mutex_unlock(&lane->vas->mirror_lock);
 
 			if (miss_va) {
@@ -10929,8 +11966,18 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 							    lane->h_client,
 							    lane->h_channel,
 							    miss_va);
-					WRITE_ONCE(lane->burst_active, false);
 					lane->vas->last_sync_ns = 0;
+					if (!lane->burst_partial) {
+						WRITE_ONCE(lane->burst_active,
+							   false);
+					} else {
+						/* No new burst: sync here. */
+						mutex_lock(&lane->vas->mirror_lock);
+						verbatim_full_mirror_locked(lane->vas,
+									    "burst",
+									    lane);
+						mutex_unlock(&lane->vas->mirror_lock);
+					}
 					mutex_unlock(&verbatim_lock);
 					usleep_range(500, 1000);
 					goto post_unlock;
@@ -10939,6 +11986,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 						    miss_va, lane->slot);
 			}
 			lane->pb_wait_since = 0;
+			verbatim_lane_set_partial(lane);
 		}
 
 		chunk_end = (lane->burst_cursor + n_orig) % entries;
@@ -11119,6 +12167,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			if (patched)
 				submit_ents = patched;
 
+			verbatim_memop_d_do_invalidates(lane, memop_inval_ops);
 			perf_first_ns = ktime_get_ns();
 			if (submit_n == 0 && !append_tail)
 				ret = 0;
@@ -11133,6 +12182,9 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			kvfree(wddm_stripped);
 		}
 		if (ret) {
+			/* This part is not on the hardware. */
+			if (lane->burst_partial && !was_partial)
+				verbatim_lane_set_inflight(lane, false);
 			lane->ce_cov_pending = false;
 			pr_warn_ratelimited("vgsp-verbatim: ring_submit failed slot=%u ret=%d\n",
 					    lane->slot, ret);
@@ -11265,6 +12317,10 @@ post_unlock:
 
 		if (!nonstall_is_ce) {
 			vec = READ_ONCE(vgpu->nonstall_vec_gr0);
+		} else if (nonstall_ce_eng == GSP_PHYS_ENGINE_NVENC0) {
+			vec = READ_ONCE(vgpu->nonstall_vec_nvenc0);
+		} else if (nonstall_ce_eng == GSP_PHYS_ENGINE_NVDEC0) {
+			vec = READ_ONCE(vgpu->nonstall_vec_nvdec0);
 		} else {
 			u32 ce_idx = (nonstall_ce_eng >= 9u) ?
 				     (nonstall_ce_eng - 9u) : 0u;
@@ -11719,19 +12775,12 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 	}
 }
 
-void gsp_phys_verbatim_vgpu_cleanup(struct nv_vgpu_device *vgpu)
+/* Tear down every lane and unpin every page of this guest. */
+static void verbatim_vgpu_drop_locked(struct nv_vgpu_device *vgpu)
 {
 	struct gsp_verbatim_vas *vas, *vtmp;
 	u32 i;
 
-	if (!vgpu)
-		return;
-	if (!atomic_read(&verbatim_state_refs) &&
-	    !READ_ONCE(vgpu->gddr6_blk) && !READ_ONCE(vgpu->gddr6_slice_valid))
-		return;
-
-	down_write(&verbatim_vgpu_rwsem);
-	mutex_lock(&verbatim_lock);
 	for (i = 0; i < GSP_VERBATIM_MAX_CANDS; i++) {
 		if (verbatim_cands[i].used && verbatim_cands[i].vgpu == vgpu) {
 			verbatim_cand_exempt_clear(i);
@@ -11760,6 +12809,34 @@ void gsp_phys_verbatim_vgpu_cleanup(struct nv_vgpu_device *vgpu)
 			memset(&verbatim_vas_aliases[i], 0,
 			       sizeof(verbatim_vas_aliases[i]));
 	}
+}
+
+/*
+ * Stop the hardware from using this guest's pages. The framebuffer slice,
+ * whose scrub is slow, is left to gsp_phys_verbatim_vgpu_cleanup().
+ */
+void gsp_phys_verbatim_vgpu_stop(struct nv_vgpu_device *vgpu)
+{
+	if (!vgpu || !atomic_read(&verbatim_state_refs))
+		return;
+	down_write(&verbatim_vgpu_rwsem);
+	mutex_lock(&verbatim_lock);
+	verbatim_vgpu_drop_locked(vgpu);
+	mutex_unlock(&verbatim_lock);
+	up_write(&verbatim_vgpu_rwsem);
+}
+
+void gsp_phys_verbatim_vgpu_cleanup(struct nv_vgpu_device *vgpu)
+{
+	if (!vgpu)
+		return;
+	if (!atomic_read(&verbatim_state_refs) &&
+	    !READ_ONCE(vgpu->gddr6_blk) && !READ_ONCE(vgpu->gddr6_slice_valid))
+		return;
+
+	down_write(&verbatim_vgpu_rwsem);
+	mutex_lock(&verbatim_lock);
+	verbatim_vgpu_drop_locked(vgpu);
 	/* Release ONLY this tenant's GDDR6 slice (with CE zero-scrub) & tables. */
 	mutex_lock(&verbatim_gddr6_lock);
 	verbatim_gddr6_vgpu_release_l2b(vgpu);
