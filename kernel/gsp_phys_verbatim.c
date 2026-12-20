@@ -10904,6 +10904,9 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		}
 		ret = gsp_phys_hw_vas_create(vslot, &vas->hw_vas);
 		if (ret) {
+			/* The RM may still hold that slot: never pick it again. */
+			if (gsp_phys_hw_vas_slot_dead(vslot))
+				set_bit(vslot, verbatim_vas_slots);
 			verbatim_scratch_free(vas);
 			if (lane->is_ce && lane->va_slot < GSP_VERBATIM_CE_VA_SLOTS)
 				clear_bit(lane->va_slot, vas->ce_va_slots);

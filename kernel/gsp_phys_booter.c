@@ -67272,6 +67272,12 @@ struct gsp_phys_hw_v3_page {
 };
 
 static struct gsp_phys_hw_vas *hw_vas_slots[GSP_PHYS_HW_VAS_SLOT_MAX];
+/*
+ * Slots whose VAS or root the RM may still hold (a FREE failed or could not
+ * be sent): their handles and page tables are not used again. Under
+ * gsp_phys_rm_lock.
+ */
+static DECLARE_BITMAP(hw_vas_dead, GSP_PHYS_HW_VAS_SLOT_MAX);
 
 static struct gsp_phys_hw_vas *gsp_phys_hw_vas_find_locked(u32 h_vas)
 {
@@ -67667,6 +67673,75 @@ static void gsp_phys_bw_parse_kgr_ctxbufs(const __le32 *w)
 	gb10b_gctx.sizes_from_kgr = true;
 }
 
+#if VGSP_DEBUG
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N DMA_SET_PAGE_DIRECTORY
+ * calls of a host VAS, and the next N FREEs of a host VAS or its root, are
+ * reported as failed after the RM did them, so the paths that keep a VAS
+ * the RM may still hold can be exercised.
+ */
+static unsigned int gsp_phys_hw_vas_pdb_fail;
+vgsp_dbg_param_named(hw_vas_pdb_fail, gsp_phys_hw_vas_pdb_fail, uint, 0644);
+vgsp_dbg_param_desc(hw_vas_pdb_fail,
+		    "report the next N host VAS page-directory sets as failed");
+
+static unsigned int gsp_phys_hw_vas_free_fail;
+vgsp_dbg_param_named(hw_vas_free_fail, gsp_phys_hw_vas_free_fail, uint, 0644);
+vgsp_dbg_param_desc(hw_vas_free_fail,
+		    "report the next N host VAS or root FREEs as failed");
+
+static int gsp_phys_hw_vas_inject(unsigned int *knob, int ret, u32 h,
+				  const char *what)
+{
+	unsigned int left = READ_ONCE(*knob);
+
+	if (ret || !left)
+		return ret;
+	WRITE_ONCE(*knob, left - 1);
+	pr_info("vgsp-verbatim: injected %s failure h=0x%x (%u left)\n",
+		what, h, left - 1);
+	return -ETIMEDOUT;
+}
+
+static int gsp_phys_hw_vas_pdb_inject(int ret, u32 h)
+{
+	return gsp_phys_hw_vas_inject(&gsp_phys_hw_vas_pdb_fail, ret, h,
+				      "VAS page-directory");
+}
+
+static int gsp_phys_hw_vas_free_inject(int ret, u32 h)
+{
+	return gsp_phys_hw_vas_inject(&gsp_phys_hw_vas_free_fail, ret, h,
+				      "VAS FREE");
+}
+#else
+static inline int gsp_phys_hw_vas_pdb_inject(int ret, u32 h)
+{
+	return ret;
+}
+
+static inline int gsp_phys_hw_vas_free_inject(int ret, u32 h)
+{
+	return ret;
+}
+#endif
+
+static int gsp_phys_hw_vas_free_locked(void __iomem *bar0, u32 h,
+				       const char *what)
+{
+	int ret = gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
+					      h, what);
+
+	return gsp_phys_hw_vas_free_inject(ret, h);
+}
+
+/* True when @vas_slot is out of use because the RM may still hold it. */
+bool gsp_phys_hw_vas_slot_dead(u32 vas_slot)
+{
+	return vas_slot < GSP_PHYS_HW_VAS_SLOT_MAX &&
+	       test_bit(vas_slot, hw_vas_dead);
+}
+
 int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 {
 	struct gsp_phys_rmcall_vas_params vas_p;
@@ -67674,6 +67749,7 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 	void __iomem *bar0;
 	u32 rpc = 0, status = 0;
 	u32 h_vas, h_root;
+	bool keep = false;
 	int ret;
 
 	if (!out || vas_slot >= GSP_PHYS_HW_VAS_SLOT_MAX)
@@ -67683,6 +67759,8 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 
 	if (!gsp_phys_hw_verbatim_ready())
 		return -EAGAIN;
+	if (gsp_phys_hw_vas_slot_dead(vas_slot))
+		return -EBUSY;
 
 	ret = gsp_phys_hw_pt_alloc(&out->root);
 	if (ret)
@@ -67788,6 +67866,7 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 				      &pdb, sizeof(pdb), 16, NULL, 0, &rpc,
 				      &status,
 				      "verbatim DMA_SET_PAGE_DIRECTORY");
+	ret = gsp_phys_hw_vas_pdb_inject(ret, h_vas);
 	if (ret)
 		goto err_free_vas;
 
@@ -67800,16 +67879,23 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 	return 0;
 
 err_free_vas:
-	gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
-				    out->h_vas, "verbatim VAS rollback");
-	out->h_vas = 0;
+	/* The RM may have taken the root as the VAS page directory. */
+	if (gsp_phys_hw_vas_free_locked(bar0, out->h_vas,
+					"verbatim VAS rollback"))
+		keep = true;
 err_free_root:
-	gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
-				    out->h_root_mem, "verbatim root rollback");
-	out->h_root_mem = 0;
+	if (gsp_phys_hw_vas_free_locked(bar0, out->h_root_mem,
+					"verbatim root rollback"))
+		keep = true;
+	if (keep)
+		set_bit(vas_slot, hw_vas_dead);
 err_unlock:
 	mutex_unlock(&gsp_phys_rm_lock);
-	gsp_phys_hw_pt_free(&out->root);
+	if (keep)
+		pr_err("vgsp-verbatim: VAS slot %u rollback not freed, its root is kept and the slot is not reused\n",
+		       vas_slot);
+	else
+		gsp_phys_hw_pt_free(&out->root);
 	memset(out, 0, sizeof(*out));
 	return ret;
 }
@@ -67821,13 +67907,16 @@ void gsp_phys_hw_vas_abandon(struct gsp_phys_hw_vas *vas)
 	if (vas->vas_slot < GSP_PHYS_HW_VAS_SLOT_MAX &&
 	    hw_vas_slots[vas->vas_slot] == vas)
 		hw_vas_slots[vas->vas_slot] = NULL;
+	if (vas->active && vas->vas_slot < GSP_PHYS_HW_VAS_SLOT_MAX)
+		set_bit(vas->vas_slot, hw_vas_dead);
 	mutex_unlock(&gsp_phys_rm_lock);
 	memset(vas, 0, sizeof(*vas));
 }
 
 /*
- * Returns -EIO when the RM did not free the VAS or its root: its page
- * tables are then kept, as the RM may still use them.
+ * Returns -EIO when the RM did not free the VAS or its root, or when it
+ * cannot be asked to: its page tables are then kept, as the RM may still
+ * use them, and its slot is not reused.
  */
 int gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas)
 {
@@ -67846,18 +67935,19 @@ int gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas)
 	bar0 = gsp_phys_gpu_bar0();
 	if (bar0 && gsp_phys_boot_rm_ready() && !boot_stage.rm_unload_submitted) {
 		if (vas->h_vas &&
-		    gsp_phys_rmcall_free_locked(bar0,
-						boot_stage.rmcall_device,
-						vas->h_vas, "verbatim VAS"))
+		    gsp_phys_hw_vas_free_locked(bar0, vas->h_vas,
+						"verbatim VAS"))
 			ret = -EIO;
 		if (vas->h_root_mem &&
-		    gsp_phys_rmcall_free_locked(bar0,
-						boot_stage.rmcall_device,
-						vas->h_root_mem,
+		    gsp_phys_hw_vas_free_locked(bar0, vas->h_root_mem,
 						"verbatim VAS root mem"))
 			ret = -EIO;
 		gsp_phys_status_drain_quiet_locked();
+	} else if (vas->h_vas || vas->h_root_mem) {
+		ret = -EIO; /* nothing can free them now */
 	}
+	if (ret && vas->vas_slot < GSP_PHYS_HW_VAS_SLOT_MAX)
+		set_bit(vas->vas_slot, hw_vas_dead);
 	mutex_unlock(&gsp_phys_rm_lock);
 
 	if (ret) {
@@ -70663,6 +70753,23 @@ int gsp_phys_gddr6_fb_pa(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 	return 0;
 }
 
+/*
+ * Free the migration VAS and what it maps. When the RM did not free the VAS
+ * all of it is kept, and the VAS slot is not used again.
+ */
+static void gsp_phys_gddr6_mig_release_locked(void)
+{
+	if (gsp_phys_hw_vas_destroy(&gddr6_pool.mig_vas)) {
+		pr_err("vgsp-gddr6: migration VAS not freed, its page tables and buffers are kept\n");
+		return;
+	}
+	gsp_phys_hw_pt_free(&gddr6_pool.mig_fb_pt);
+	gsp_phys_hw_pt_free(&gddr6_pool.mig_sys_pt);
+	gsp_phys_hw_pt_free(&gddr6_pool.mig_pb);
+	gsp_phys_hw_pages_free(&gddr6_pool.mig_bounce,
+			       GSP_PHYS_GDDR6_BOUNCE_PAGES);
+}
+
 static int gsp_phys_gddr6_mig_init_locked(void)
 {
 	struct gsp_phys_hw_lane_cfg cfg;
@@ -70689,13 +70796,13 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 		goto err_vas;
 	ret = gsp_phys_hw_pt_alloc(&gddr6_pool.mig_pb);
 	if (ret)
-		goto err_bounce;
+		goto err_vas;
 	ret = gsp_phys_hw_pt_alloc(&gddr6_pool.mig_sys_pt);
 	if (ret)
-		goto err_pb;
+		goto err_vas;
 	ret = gsp_phys_hw_pt_alloc(&gddr6_pool.mig_fb_pt);
 	if (ret)
-		goto err_syspt;
+		goto err_vas;
 
 	sys_ptes = kvzalloc(512u * sizeof(*sys_ptes), GFP_KERNEL);
 	fb_ptes = kvzalloc(512u * sizeof(*fb_ptes), GFP_KERNEL);
@@ -70733,10 +70840,8 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 					  true);
 	kvfree(sys_ptes);
 	kvfree(fb_ptes);
-	sys_ptes = NULL;
-	fb_ptes = NULL;
 	if (ret)
-		goto err_fbpt;
+		goto err_vas;
 
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.lane_slot = GSP_PHYS_GDDR6_MIG_CE_SLOT;
@@ -70768,7 +70873,7 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 		return ret;
 	}
 	if (ret)
-		goto err_fbpt;
+		goto err_vas;
 
 	gddr6_pool.mig_fb_win_base = ~0ULL;
 	gddr6_pool.mig_host_put = 0u;
@@ -70780,17 +70885,9 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 err_ptes:
 	kvfree(sys_ptes);
 	kvfree(fb_ptes);
-err_fbpt:
-	gsp_phys_hw_pt_free(&gddr6_pool.mig_fb_pt);
-err_syspt:
-	gsp_phys_hw_pt_free(&gddr6_pool.mig_sys_pt);
-err_pb:
-	gsp_phys_hw_pt_free(&gddr6_pool.mig_pb);
-err_bounce:
-	gsp_phys_hw_pages_free(&gddr6_pool.mig_bounce,
-			       GSP_PHYS_GDDR6_BOUNCE_PAGES);
 err_vas:
-	gsp_phys_hw_vas_destroy(&gddr6_pool.mig_vas);
+	/* The VAS goes first: its page tables stay while the RM holds it. */
+	gsp_phys_gddr6_mig_release_locked();
 	return ret;
 }
 
@@ -71255,12 +71352,7 @@ void gsp_phys_gddr6_pool_teardown(void)
 		gddr6_pool.mig_ready = false;
 		gddr6_pool.mig_ce.stuck = true;
 	} else if (gddr6_pool.mig_ready) {
-		gsp_phys_hw_vas_destroy(&gddr6_pool.mig_vas);
-		gsp_phys_hw_pt_free(&gddr6_pool.mig_fb_pt);
-		gsp_phys_hw_pt_free(&gddr6_pool.mig_sys_pt);
-		gsp_phys_hw_pt_free(&gddr6_pool.mig_pb);
-		gsp_phys_hw_pages_free(&gddr6_pool.mig_bounce,
-				       GSP_PHYS_GDDR6_BOUNCE_PAGES);
+		gsp_phys_gddr6_mig_release_locked();
 		gddr6_pool.mig_ready = false;
 		gddr6_pool.mig_fb_win_base = ~0ULL;
 		pr_info("vgsp-gddr6: PMA arena torn down (to_fb=%llu/%lluB from_fb=%llu/%lluB zero=%llu/%lluB tlb_inval=%llu)\n",
