@@ -67331,27 +67331,38 @@ static struct {
 static u32 gsp_phys_hw_notif_gen;	/* bumped for each new RM session */
 
 /*
- * A new RM session does not know the old session's notifier handles. A
- * block that a lane of the old session still holds is never handed out
- * again, and such a lane does not give its slot back (see put).
+ * A new RM session does not know the old session's notifier handles, and
+ * their memory went with the old session or its client: a block index kept
+ * out of use would not keep that memory, it would only lose capacity. All
+ * blocks are allocated afresh, and a lane of the old session does not give
+ * its slot back (see put).
  */
 static void gsp_phys_hw_notif_pool_reset(void)
 {
-	u32 i, kept = 0;
+	u32 i, held = 0, retired = 0;
 
 	gsp_phys_hw_notif_gen++;
 	for (i = 0; i < ARRAY_SIZE(gsp_phys_hw_notif_blk); i++) {
-		if (gsp_phys_hw_notif_blk[i].used) {
-			if (gsp_phys_hw_notif_blk[i].used != U16_MAX)
-				kept++;
-			gsp_phys_hw_notif_blk[i].used = U16_MAX;
-		} else {
-			gsp_phys_hw_notif_blk[i].pa = 0;
-		}
+		if (gsp_phys_hw_notif_blk[i].used == U16_MAX)
+			retired++;
+		else
+			held += hweight16(gsp_phys_hw_notif_blk[i].used);
+		gsp_phys_hw_notif_blk[i].used = 0;
+		gsp_phys_hw_notif_blk[i].pa = 0;
 	}
-	if (kept)
-		pr_warn("vgsp-verbatim: %u notifier blocks of the previous RM session stay out of use\n",
-			kept);
+	if (held || retired)
+		pr_info("vgsp-verbatim: notifier pool reset for a new RM session (%u slots still held, %u retired blocks back in use)\n",
+			held, retired);
+}
+
+static u32 gsp_phys_hw_notif_retired(void)
+{
+	u32 i, n = 0;
+
+	for (i = 0; i < ARRAY_SIZE(gsp_phys_hw_notif_blk); i++)
+		if (gsp_phys_hw_notif_blk[i].used == U16_MAX)
+			n++;
+	return n;
 }
 
 static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
@@ -67379,8 +67390,11 @@ static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
 	}
 	if (i == ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
 		i = free;
-		if (i == ARRAY_SIZE(gsp_phys_hw_notif_blk))
+		if (i == ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
+			pr_warn_ratelimited("vgsp-verbatim: no notifier slot left (%u blocks retired)\n",
+					    gsp_phys_hw_notif_retired());
 			return -ENOSPC;
+		}
 		ret = gsp_phys_rmcall_alloc_fb_mem(bar0,
 						   GSP_PHYS_HW_HANDLE_NOTIF_BASE + i,
 				GSP_PHYS_HW_NOTIF_PER_BLK *
@@ -67420,8 +67434,13 @@ static void gsp_phys_hw_notif_put_locked(void __iomem *bar0,
 	}
 	if (gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
 					hw->h_fb_notif, "fb_notif") &&
-	    i < ARRAY_SIZE(gsp_phys_hw_notif_blk))
-		gsp_phys_hw_notif_blk[i].used = U16_MAX; /* do not use it again */
+	    i < ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
+		/* Not used again in this RM session. */
+		gsp_phys_hw_notif_blk[i].used = U16_MAX;
+		pr_warn("vgsp-verbatim: notifier block %u not freed, retired (%u of %zu retired)\n",
+			i, gsp_phys_hw_notif_retired(),
+			ARRAY_SIZE(gsp_phys_hw_notif_blk));
+	}
 }
 
 #if VGSP_DEBUG
