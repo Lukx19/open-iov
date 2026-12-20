@@ -1056,6 +1056,7 @@ u64 gsp_phys_gddr6_min_off(void);
 int gsp_phys_gddr6_slice_alloc(const void *owner, u64 bytes,
 			       u64 *out_slice_off, u64 *out_slice_bytes);
 void gsp_phys_gddr6_slice_free(const void *owner);
+void gsp_phys_gddr6_slice_quarantine(const void *owner);
 int gsp_phys_gddr6_fb_pa(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 			 u64 *out_host_fb_pa);
 int gsp_phys_gddr6_copy_to_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
