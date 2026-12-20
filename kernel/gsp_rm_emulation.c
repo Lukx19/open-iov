@@ -4446,59 +4446,6 @@ static inline u32 gsp_rm_vas_key(struct nv_vgpu_device *vgpu, u32 h_client,
 	return h_object;
 }
 
-static bool gsp_rm_kern_vas_foreign(const struct gsp_rm_emu *rm, u32 h_client,
-				    u32 key);
-
-/*
- * One record per client and kernel VAS handle (0xb or 0xc) it registered.
- * A record is never evicted: it protects a live client's key. When the
- * table is full, the new client is not recorded and probes like before.
- */
-static void gsp_rm_kern_vas_note(struct gsp_rm_emu *rm, u32 h_client,
-				 u32 h_vas)
-{
-	struct gsp_rm_kern_vas *e = NULL, *vacant = NULL;
-	u32 i;
-
-	if (!h_client)
-		return;
-	for (i = 0; i < ARRAY_SIZE(rm->kern_vas); i++) {
-		if (rm->kern_vas[i].h_client == h_client &&
-		    rm->kern_vas[i].h_vas == h_vas)
-			e = &rm->kern_vas[i];
-		else if (!rm->kern_vas[i].h_client && !vacant)
-			vacant = &rm->kern_vas[i];
-	}
-	/* Needs a guest that uses both 0xb and 0xc; no driver does. */
-	if (gsp_rm_kern_vas_foreign(rm, h_client, h_client ^ h_vas))
-		pr_warn_ratelimited("vgsp-rm: kernel VAS key 0x%x of client 0x%x is also another client's\n",
-				    h_client ^ h_vas, h_client);
-	if (!e)
-		e = vacant;
-	if (!e) {
-		pr_warn_ratelimited("vgsp-rm: kernel VAS table full, client 0x%x VAS 0x%x not recorded\n",
-				    h_client, h_vas);
-		return;
-	}
-	e->h_client = h_client;
-	e->h_vas = h_vas;
-	e->seq = ++rm->kern_vas_seq;
-}
-
-/* The handle the client registered last, 0 if none. */
-static u32 gsp_rm_kern_vas_lookup(const struct gsp_rm_emu *rm, u32 h_client)
-{
-	u32 i, h_vas = 0, seq = 0;
-
-	for (i = 0; h_client && i < ARRAY_SIZE(rm->kern_vas); i++)
-		if (rm->kern_vas[i].h_client == h_client &&
-		    (!h_vas || (s32)(rm->kern_vas[i].seq - seq) > 0)) {
-			h_vas = rm->kern_vas[i].h_vas;
-			seq = rm->kern_vas[i].seq;
-		}
-	return h_vas;
-}
-
 /*
  * True if a client other than h_client registered the VAS that has this
  * key. The keys of 0xb and 0xc overlap across clients: (h ^ 0xb) is
@@ -4507,14 +4454,45 @@ static u32 gsp_rm_kern_vas_lookup(const struct gsp_rm_emu *rm, u32 h_client)
 static bool gsp_rm_kern_vas_foreign(const struct gsp_rm_emu *rm, u32 h_client,
 				    u32 key)
 {
-	u32 i;
+	return gsp_rm_kern_vas_tab_foreign(rm->kern_vas,
+					   ARRAY_SIZE(rm->kern_vas), h_client,
+					   key);
+}
 
-	for (i = 0; i < ARRAY_SIZE(rm->kern_vas); i++)
-		if (rm->kern_vas[i].h_client &&
-		    rm->kern_vas[i].h_client != h_client &&
-		    (rm->kern_vas[i].h_client ^ rm->kern_vas[i].h_vas) == key)
-			return true;
-	return false;
+/*
+ * One record per client and kernel VAS handle (0xb or 0xc) it registered.
+ * Returns false when the directory must not be registered: its key belongs
+ * to another client, or the table has no record left to protect it. Either
+ * would leave a key that two clients can resolve; no driver is known to do
+ * this, so the client's copies then fail instead of reaching another
+ * client's page tables.
+ */
+static bool gsp_rm_kern_vas_note(struct gsp_rm_emu *rm,
+				 struct nv_vgpu_device *vgpu, u32 h_client,
+				 u32 h_vas)
+{
+	enum gsp_rm_kern_vas_rc rc;
+
+	if (!h_client)
+		return true;
+	rc = gsp_rm_kern_vas_tab_note(rm->kern_vas, ARRAY_SIZE(rm->kern_vas),
+				      &rm->kern_vas_seq, h_client, h_vas);
+	if (rc == GSP_RM_KERN_VAS_COLLISION)
+		nv_vgpu_err(vgpu,
+			    "vgsp-rm: kernel VAS 0x%x of client 0x%x not registered: key 0x%x is another client's",
+			    h_vas, h_client, h_client ^ h_vas);
+	else if (rc == GSP_RM_KERN_VAS_FULL)
+		nv_vgpu_err(vgpu,
+			    "vgsp-rm: kernel VAS 0x%x of client 0x%x not registered: table full (%u clients)",
+			    h_vas, h_client, GSP_RM_KERN_VAS_MAX);
+	return rc == GSP_RM_KERN_VAS_OK;
+}
+
+/* The handle the client registered last, 0 if none. */
+static u32 gsp_rm_kern_vas_lookup(const struct gsp_rm_emu *rm, u32 h_client)
+{
+	return gsp_rm_kern_vas_tab_lookup(rm->kern_vas,
+					  ARRAY_SIZE(rm->kern_vas), h_client);
 }
 
 /*
@@ -4525,13 +4503,10 @@ static bool gsp_rm_kern_vas_foreign(const struct gsp_rm_emu *rm, u32 h_client,
 static void gsp_rm_kern_vas_retire(struct gsp_rm_emu *rm,
 				   struct nv_vgpu_device *vgpu, u32 h_client)
 {
-	u32 i;
-
 	if (!h_client)
 		return;
-	for (i = 0; i < ARRAY_SIZE(rm->kern_vas); i++)
-		if (rm->kern_vas[i].h_client == h_client)
-			memset(&rm->kern_vas[i], 0, sizeof(rm->kern_vas[i]));
+	gsp_rm_kern_vas_tab_retire(rm->kern_vas, ARRAY_SIZE(rm->kern_vas),
+				   h_client);
 	if (!gsp_rm_kern_vas_foreign(rm, h_client, h_client ^ 0xbu))
 		gsp_sema_service_vaspace_del_client(vgpu, h_client,
 						    h_client ^ 0xbu);
@@ -4633,6 +4608,35 @@ static void gsp_rm_dev_vas_retire(struct gsp_emu_context *ctx, u32 h_client,
 		}
 		memset(d, 0, sizeof(*d));
 	}
+}
+
+/*
+ * Register a kernel or WDDM VAS whose root directory COPY_SERVER_PDES just
+ * copied (rm->pt.levels[0]).
+ */
+static void gsp_rm_root_vas_register(struct gsp_emu_context *ctx,
+				     u32 h_client, u32 h_object, bool vidmem)
+{
+	struct gsp_rm_emu *rm = ctx->rm_emu;
+	struct sema_vaspace_desc vdesc;
+
+	memset(&vdesc, 0, sizeof(vdesc));
+	vdesc.vgpu = ctx->vgpu;
+	vdesc.h_vaspace = gsp_rm_vas_key(ctx->vgpu, h_client, h_object);
+	vdesc.keyed = vdesc.h_vaspace != h_object;
+	vdesc.h_client = h_client;
+	vdesc.pdb = rm->pt.levels[0].phys;
+	vdesc.num_entries = (u32)(rm->pt.levels[0].size / 8);
+	vdesc.b_vidmem = vidmem;
+	vdesc.verified = true;
+	if (!gsp_sema_service_vaspace_add(&vdesc))
+		return;
+	gsp_phys_verbatim_vas_note(ctx->vgpu, h_client, vdesc.h_vaspace,
+				   vdesc.pdb, vdesc.num_entries, vidmem);
+	nv_vgpu_info(ctx->vgpu,
+		     "vgsp-rm: kernel/WDDM VAS 0x%x (key=0x%x) registered pdb=0x%llx entries=%u (%s)",
+		     h_object, vdesc.h_vaspace, vdesc.pdb, vdesc.num_entries,
+		     vidmem ? "vidmem" : "sysmem");
 }
 
 static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
@@ -4772,31 +4776,13 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 			 * that too: if the content scan misses its ring, the
 			 * guest spins in UVM_REGISTER_GPU.
 			 */
-			struct sema_vaspace_desc vdesc;
-
 			if (h_object == 0xff000870u || h_object == 0xff000850u)
 				ctx->vgpu->is_wddm_guest = true;
-			if (h_object == 0xbu || h_object == 0xcu)
-				gsp_rm_kern_vas_note(rm, h_client, h_object);
-			memset(&vdesc, 0, sizeof(vdesc));
-			vdesc.vgpu = ctx->vgpu;
-			vdesc.h_vaspace = gsp_rm_vas_key(ctx->vgpu, h_client,
-							 h_object);
-			vdesc.h_client = h_client;
-			vdesc.pdb = rm->pt.levels[0].phys;
-			vdesc.num_entries = (u32)(rm->pt.levels[0].size / 8);
-			vdesc.b_vidmem = vidmem;
-			vdesc.verified = true;
-			gsp_sema_service_vaspace_add(&vdesc);
-			gsp_phys_verbatim_vas_note(ctx->vgpu, h_client,
-						   vdesc.h_vaspace,
-						   vdesc.pdb, vdesc.num_entries,
-						   vidmem);
-			nv_vgpu_info(ctx->vgpu,
-				     "vgsp-rm: kernel/WDDM VAS 0x%x (key=0x%x) registered pdb=0x%llx entries=%u (%s)",
-				     h_object, vdesc.h_vaspace, vdesc.pdb,
-				     vdesc.num_entries,
-				     vidmem ? "vidmem" : "sysmem");
+			if ((h_object != 0xbu && h_object != 0xcu) ||
+			    gsp_rm_kern_vas_note(rm, ctx->vgpu, h_client,
+						 h_object))
+				gsp_rm_root_vas_register(ctx, h_client,
+							 h_object, vidmem);
 		} else if (ctx->vgpu->is_wddm_guest) {
 			/*
 			 * Partial non-root level copy (pageShift != 47): ignore
@@ -11165,22 +11151,28 @@ static void gsp_rm_handle_set_page_directory(struct gsp_emu_context *ctx,
 
 	if (phys && num_entries) {
 		u32 vas_key = gsp_rm_vas_key(ctx->vgpu, h_client, h_vas);
+		bool reg = true;
 
 		if (h_vas == 0xbu || h_vas == 0xcu)
-			gsp_rm_kern_vas_note(ctx->rm_emu, h_client, h_vas);
+			reg = gsp_rm_kern_vas_note(ctx->rm_emu, ctx->vgpu,
+						   h_client, h_vas);
 
 		memset(&desc, 0, sizeof(desc));
 		desc.vgpu = ctx->vgpu;
 		desc.h_vaspace = vas_key;
+		desc.keyed = vas_key != h_vas;
 		desc.h_client = h_client;
 		desc.pdb = phys;
 		desc.num_entries = num_entries;
 		desc.b_vidmem = (flags & 0x3) == 0;
 		/* CONT.400: RM's own SET_PAGE_DIRECTORY is authoritative. */
 		desc.verified = true;
-		gsp_sema_service_vaspace_add(&desc);
-		gsp_phys_verbatim_vas_note(ctx->vgpu, h_client, vas_key, phys,
-					   num_entries, desc.b_vidmem);
+		if (reg)
+			reg = gsp_sema_service_vaspace_add(&desc);
+		if (reg)
+			gsp_phys_verbatim_vas_note(ctx->vgpu, h_client, vas_key,
+						   phys, num_entries,
+						   desc.b_vidmem);
 
 		/*
 		 * Show the first entries of the directory: they are the ground
