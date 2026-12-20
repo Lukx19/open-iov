@@ -71098,6 +71098,21 @@ err_vas:
 static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 				      u32 bytes, bool to_fb, bool zero_src);
 
+/* True if [off, off + len) of the pool overlaps a slice in use or kept. */
+static bool gsp_phys_gddr6_slice_at_locked(u64 off, u64 len)
+{
+	int i;
+
+	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
+		const struct gsp_phys_gddr6_slice *sl = &gddr6_pool.slices[i];
+
+		if (sl->used && off < sl->off + sl->bytes &&
+		    sl->off < off + len)
+			return true;
+	}
+	return false;
+}
+
 /*
  * Keep a slice from every guest without a wipe: the RM session running now
  * may still reach it. Under gsp_phys_gddr6_lock.
@@ -71221,6 +71236,10 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 	rb = kzalloc(GSP_PHYS_PAGE_SIZE, GFP_KERNEL);
 	if (!pat || !rb) {
 		ret = -ENOMEM;
+	} else if (gsp_phys_gddr6_slice_at_locked(gsp_phys_gddr6_min_off(NULL),
+						  GSP_PHYS_PAGE_SIZE)) {
+		/* Its page is in a slice kept from an earlier pool. */
+		pr_warn("vgsp-gddr6: self-test skipped: its page lies in a kept slice\n");
 	} else {
 		u64 test_off = gsp_phys_gddr6_min_off(NULL);
 
