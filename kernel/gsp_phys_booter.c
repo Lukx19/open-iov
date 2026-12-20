@@ -69689,6 +69689,12 @@ bool gsp_phys_gddr6_enabled(void)
 	       gsp_phys_hw_verbatim_ready();
 }
 
+/* A migration copy did not finish: no block leaves GDDR6 any more. */
+bool gsp_phys_gddr6_mig_broken(void)
+{
+	return READ_ONCE(gddr6_pool.mig_broken);
+}
+
 u64 gsp_phys_gddr6_min_off(void)
 {
 	u64 v = READ_ONCE(gsp_phys_gddr6_min_off_param);
