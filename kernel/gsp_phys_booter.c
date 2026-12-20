@@ -67825,14 +67825,19 @@ void gsp_phys_hw_vas_abandon(struct gsp_phys_hw_vas *vas)
 	memset(vas, 0, sizeof(*vas));
 }
 
-void gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas)
+/*
+ * Returns -EIO when the RM did not free the VAS or its root: its page
+ * tables are then kept, as the RM may still use them.
+ */
+int gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas)
 {
 	void __iomem *bar0;
+	int ret = 0;
 
 	if (!vas)
-		return;
+		return 0;
 	if (!vas->active && !vas->h_vas && !vas->h_root_mem && !vas->root.va)
-		return;
+		return 0;
 
 	mutex_lock(&gsp_phys_rm_lock);
 	if (vas->vas_slot < GSP_PHYS_HW_VAS_SLOT_MAX &&
@@ -67840,23 +67845,30 @@ void gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas)
 		hw_vas_slots[vas->vas_slot] = NULL;
 	bar0 = gsp_phys_gpu_bar0();
 	if (bar0 && gsp_phys_boot_rm_ready() && !boot_stage.rm_unload_submitted) {
-		if (vas->h_vas)
-			gsp_phys_rmcall_free_locked(bar0,
-						    boot_stage.rmcall_device,
-						    vas->h_vas,
-						    "verbatim VAS");
-		if (vas->h_root_mem)
-			gsp_phys_rmcall_free_locked(bar0,
-						    boot_stage.rmcall_device,
-						    vas->h_root_mem,
-						    "verbatim VAS root mem");
+		if (vas->h_vas &&
+		    gsp_phys_rmcall_free_locked(bar0,
+						boot_stage.rmcall_device,
+						vas->h_vas, "verbatim VAS"))
+			ret = -EIO;
+		if (vas->h_root_mem &&
+		    gsp_phys_rmcall_free_locked(bar0,
+						boot_stage.rmcall_device,
+						vas->h_root_mem,
+						"verbatim VAS root mem"))
+			ret = -EIO;
 		gsp_phys_status_drain_quiet_locked();
 	}
 	mutex_unlock(&gsp_phys_rm_lock);
 
-	gsp_phys_hw_v3_free_all(vas);
-	gsp_phys_hw_pt_free(&vas->root);
+	if (ret) {
+		pr_err("vgsp-verbatim: VAS h=0x%x not freed, its page tables are kept\n",
+		       vas->h_vas);
+	} else {
+		gsp_phys_hw_v3_free_all(vas);
+		gsp_phys_hw_pt_free(&vas->root);
+	}
 	memset(vas, 0, sizeof(*vas));
+	return ret;
 }
 
 static struct gsp_phys_rmcall_mem_desc
