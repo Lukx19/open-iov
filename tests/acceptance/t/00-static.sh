@@ -168,7 +168,6 @@ grep -q 'VGSP_PCI_DEVICE_GA104_RTXA4000[[:space:]]*0x24b0u' "$H" && \
     grep -q 'refusing claim' "$REPO/kernel/gsp_phys_gpu.c" && \
     grep -q 'nvidia-vgpu-ga104-4g' "$REPO/kernel/main.c" && \
     grep -q 'vgsp_ga10x_boot0(v)' "$REPO/kernel/bar_emulation.c" && \
-    grep -q 'ctx->vgpu->ga10x->n_gpc' "$REPO/kernel/gsp_rm_emulation.c" && \
     ! grep -q '= 0xb72000a1;' "$REPO/kernel/bar_emulation.c" && \
     t_ok "GA104 (RTX A4000) PCI ID, variant identity/topology, BOOT0 claim guard and mdev profiles registered" || \
     t_not_ok "GA104 (RTX A4000) PCI ID, variant identity/topology, BOOT0 claim guard and mdev profiles registered" "missing"

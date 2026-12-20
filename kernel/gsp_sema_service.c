@@ -75334,7 +75334,6 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		 * block either way.
 		 */
 		bool rel_sema = s->registered && !s->submitted;
-		bool from_ring = false;
 		u32 rel_prev = s->fin_release;
 		u32 idle = 0xffffffffu;
 		u32 sema = rel_sema ? idle : s->consumed;
@@ -75374,14 +75373,9 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 				fin = svc_scrub_fin_next(s, cur);
 				/* The executor counts the slots it ran. */
 				if (!s->submitted &&
-				    !vgsp_has_cap(vgpu, VGSP_CAP_SCRUB_EXEC)) {
-					u32 ring;
-
-					ring = svc_scrub_fin_next_ring(vgpu, s,
-								       fin);
-					from_ring = ring != fin;
-					fin = ring;
-				}
+				    !vgsp_has_cap(vgpu, VGSP_CAP_SCRUB_EXEC))
+					fin = svc_scrub_fin_next_ring(vgpu, s,
+								      fin);
 			} else {
 				fin = idle;	/* legacy A/B */
 			}
@@ -75390,13 +75384,6 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 		ret = svc_scrub_publish(vgpu, s, sema, fin);
 		if (ret) {
 			s->fin_release = rel_prev;
-			/*
-			 * A ring count is not kept for a retry: the guest can
-			 * reset its scrubber and clear the ring meanwhile.
-			 * The ring is counted again from its content.
-			 */
-			if (from_ring)
-				svc_scrub_ring_reset(s);
 			svc_scrub_publish_failed(s, "release pair", ret);
 			return;
 		}
