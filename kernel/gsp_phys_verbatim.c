@@ -4877,6 +4877,7 @@ static bool verbatim_partial_burst_expired(const struct gsp_verbatim_lane *lane)
 	       time_after(jiffies, lane->burst_since + msecs_to_jiffies(tmo_ms));
 }
 
+#if VGSP_DEBUG
 /*
  * Fault injection (VGSP_DEBUG builds): the next N guest ring reads of RTX
  * A4000 lanes in the middle of a burst fail.
@@ -4897,6 +4898,13 @@ static int verbatim_ring_read_inject(const struct gsp_verbatim_lane *lane)
 			    lane->slot, left - 1);
 	return -EIO;
 }
+#else
+static inline int
+verbatim_ring_read_inject(const struct gsp_verbatim_lane *lane)
+{
+	return 0;
+}
+#endif
 
 /*
  * True if the host VAS maps the pushbuffer of a GPFIFO entry at @va,
@@ -4926,6 +4934,7 @@ static bool verbatim_pb_mapped_locked(struct gsp_verbatim_vas *vas, u64 va,
 	return true;
 }
 
+#if VGSP_DEBUG
 /*
  * Fault injection (VGSP_DEBUG builds): the next N pushbuffer checks of RTX
  * A4000 lanes find a page that is not mapped.
@@ -4946,6 +4955,13 @@ static bool verbatim_pb_miss_inject(const struct gsp_verbatim_lane *lane)
 			    lane->slot, left - 1);
 	return true;
 }
+#else
+static inline bool
+verbatim_pb_miss_inject(const struct gsp_verbatim_lane *lane)
+{
+	return false;
+}
+#endif
 
 static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					     bool force_tlb_inval,
@@ -7236,6 +7252,7 @@ static bool verbatim_video_params_valid(const void *params, u32 size)
  */
 static bool verbatim_promote_waiting;
 
+#if VGSP_DEBUG
 /*
  * Fault injection (VGSP_DEBUG builds): the next N lane promotions of RTX
  * A4000 candidates fail as if every lane were taken.
@@ -7256,6 +7273,13 @@ static bool verbatim_promote_inject(const struct gsp_verbatim_cand *cand)
 			    cand->h_client, cand->h_channel, left - 1);
 	return true;
 }
+#else
+static inline bool
+verbatim_promote_inject(const struct gsp_verbatim_cand *cand)
+{
+	return false;
+}
+#endif
 
 /*
  * On the RTX A4000 a tracked candidate is exempt from the software service
