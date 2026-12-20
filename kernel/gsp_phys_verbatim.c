@@ -12723,8 +12723,8 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 					if (h_vas)
 						irc = gsp_phys_hw_tlb_invalidate(h_vas);
 					if (irc)
-						pr_err("vgsp-verbatim: dma_unmap TLB invalidate failed (%d), releasing a batch window\n",
-						       irc);
+						pr_err_ratelimited("vgsp-verbatim: dma_unmap TLB invalidate failed (%d), releasing a batch window\n",
+								   irc);
 					data_unpinned +=
 						verbatim_gb10b_unmap_4k_batch_pinned(
 							vgpu, w, iova, end);
@@ -12775,13 +12775,13 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 			/*
 			 * VFIO requires the pins to be gone before this
 			 * callback returns, so release them even if the
-			 * invalidate failed. dma_unmap_page() removes the
-			 * SMMU mapping, so a stale GPU TLB entry faults at
-			 * the SMMU instead of reaching the freed page.
+			 * invalidate failed. With a strict SMMU,
+			 * dma_unmap_page() has removed the mapping; in lazy
+			 * mode a stale GPU TLB entry may still reach the page.
 			 */
 			if (irc)
-				pr_err("vgsp-verbatim: dma_unmap TLB invalidate failed (%d), releasing %u pages\n",
-				       irc, unpins.n);
+				pr_err_ratelimited("vgsp-verbatim: dma_unmap TLB invalidate failed (%d), releasing %u pages\n",
+						   irc, unpins.n);
 			data_unpinned += unpins.n;
 			verbatim_unpin_flush(vgpu, &unpins);
 		}
