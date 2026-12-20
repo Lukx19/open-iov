@@ -847,6 +847,22 @@ static void verbatim_gddr6_note_unsafe(struct nv_vgpu_device *vgpu,
 		vgpu, why);
 }
 
+/*
+ * A channel of @vas was not freed and may still use every page and PTE of
+ * the mirror. Freeze the mirror: no PTE is replaced and no page unpinned
+ * until the VAS is abandoned with its last lane. Caller holds mirror_lock.
+ */
+static void verbatim_vas_mark_stuck_locked(struct gsp_verbatim_vas *vas)
+{
+	if (vas->hw_stuck)
+		return;
+	vas->hw_stuck = true;
+	pr_err("vgsp-verbatim: VAS mirror frozen hc=0x%x hVas=0x%x: a channel was not freed\n",
+	       vas->h_client, vas->h_vaspace);
+	verbatim_gddr6_note_unsafe(vas->vgpu,
+				   "a channel of its VAS was not freed");
+}
+
 static void verbatim_gddr6_vgpu_release_l2b(struct nv_vgpu_device *vgpu)
 {
 	u8 *blk;
@@ -970,7 +986,7 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 	u32 bkt, s;
 	bool vas_dirty = false;
 
-	if (!vas || !vas->vgpu || !vas->hw_vas.active)
+	if (!vas || !vas->vgpu || !vas->hw_vas.active || vas->hw_stuck)
 		return;
 	blk = READ_ONCE(vas->vgpu->gddr6_blk);
 	blk_count = READ_ONCE(vas->vgpu->gddr6_blk_count);
@@ -1047,7 +1063,8 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	u32 blk_cnt, bkt, s, n_put = 0;
 	bool slice_ok, vas_dirty = false;
 
-	if (!vas || !vas->vgpu || vas->vgpu->is_gb10b || !vas->hw_vas.active)
+	if (!vas || !vas->vgpu || vas->vgpu->is_gb10b ||
+	    !vas->hw_vas.active || vas->hw_stuck)
 		return;
 	vgpu = vas->vgpu;
 	if (!gsp_phys_gddr6_enabled())
@@ -4809,6 +4826,9 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	u32 root_entries, root_ap, i3;
 	u32 pinned_now = 0, pin_errs = 0, dirty_wins = 0, vanished = 0;
 
+	/* Frozen: a channel that was not freed may use what is mapped. */
+	if (vas->hw_stuck)
+		return -EIO;
 	if (is_gb10b && verbatim_pte_smart(vas->vgpu) == 1 &&
 	    !force_tlb_inval && vas->last_sync_ns &&
 	    vas->synced_pte_gen == pte_gen_start) {
@@ -6709,7 +6729,7 @@ static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 	if (vas) {
 		mutex_lock(&vas->mirror_lock);
 		if (stuck)
-			vas->hw_stuck = true;
+			verbatim_vas_mark_stuck_locked(vas);
 		else if (lane->va_slot != GSP_VERBATIM_HW_SLOT_NONE) {
 			if (lane->is_ce && lane->va_slot < GSP_VERBATIM_CE_VA_SLOTS)
 				clear_bit(lane->va_slot, vas->ce_va_slots);
@@ -11006,7 +11026,7 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		mutex_lock(&vas->mirror_lock);
 		/* RM may still run it, or it is still live: keep its slots. */
 		if (lane->hw.stuck || ret == -EUCLEAN) {
-			vas->hw_stuck = true;
+			verbatim_vas_mark_stuck_locked(vas);
 			lane->va_slot = GSP_VERBATIM_HW_SLOT_NONE;
 			lane->hw_slot = GSP_VERBATIM_HW_SLOT_NONE;
 		}
