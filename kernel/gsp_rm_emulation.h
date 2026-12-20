@@ -22,6 +22,7 @@
 #include <linux/types.h>
 
 #include "nvidia-vgpu-vfio.h"
+#include "gsp_rm_kern_vas.h"
 
 struct gsp_emu_context;
 
@@ -189,11 +190,7 @@ struct gsp_rm_emu {
 		bool	vidmem;
 	} dev_vas[64];
 	/* Kernel CeUtils clients and the VAS handle each registered (0xb/0xc). */
-	struct gsp_rm_kern_vas {
-		u32	h_client;
-		u32	h_vas;
-		u32	seq;		/* newest registration wins a lookup */
-	} kern_vas[32];
+	struct gsp_rm_kern_vas kern_vas[GSP_RM_KERN_VAS_MAX];
 	u32	kern_vas_seq;
 
 	unsigned long	last_parse_retry;	/* jiffies of last on_booter_done retry */
