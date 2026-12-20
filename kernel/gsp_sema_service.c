@@ -53007,6 +53007,54 @@ static void svc_gr_fault_synth(struct nv_vgpu_device *vgpu, u32 h_object)
 		h_object, eng, pa, status, info32);
 	gsp_rm_post_channel_event(vgpu, h_object);
 }
+
+/*
+ * Fail a channel the way the RM does when it removes one: write its error
+ * notifier (info32 = exceptType, info16 = engine, status 0xffff), which
+ * ends the client's waits with an error. h_client must match. Returns 0
+ * when written, -ENOENT when the channel or its notifier is not known, or
+ * the write error.
+ */
+int gsp_sema_service_channel_error(struct nv_vgpu_device *vgpu, u32 h_client,
+				   u32 h_object, u32 except_type)
+{
+	u8 notif[SVC_NOTIFY_SIZE] = {0};
+	u16 status = SVC_NOTIFY_ERROR_STATUS;
+	unsigned long flags;
+	u64 pa = 0;
+	u32 as = 0;
+	u16 eng = 0;
+	int i, ret;
+
+	if (!vgpu || !h_object)
+		return -ENOENT;
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
+		struct svc_channel *ch = &svc.chan[i];
+
+		if (!ch->valid || ch->vgpu != vgpu ||
+		    ch->h_object != h_object ||
+		    (h_client && ch->h_client && ch->h_client != h_client) ||
+		    !ch->notifier_pa)
+			continue;
+		pa = ch->notifier_pa;
+		as = ch->notifier_as;
+		eng = (u16)ch->engine_type;
+		ch->notifier_err = true;
+		ch->notifier_err_until = jiffies + SVC_NOTIFIER_ERR_HOLD;
+		ch->notifier_err_put = ch->put_prev;
+		break;
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
+	if (!pa)
+		return -ENOENT;
+
+	memcpy(notif + SVC_NOTIFY_INFO32_OFF, &except_type, 4);
+	memcpy(notif + SVC_NOTIFY_INFO16_OFF, &eng, 2);
+	memcpy(notif + SVC_NOTIFY_STATUS_OFF, &status, 2);
+	ret = svc_write_ap(vgpu, pa, as, notif, sizeof(notif));
+	return ret;
+}
 /*
  * r80b DDX tracker release author. The r80 DDX push (0xbfef0002, push
  * 0x1203c0000) is classified early-untrusted for GL window admission, but
@@ -75842,6 +75890,10 @@ static int svc_thread(void *arg)
 	while (!kthread_should_stop() && !svc.stop) {
 		bool pumped = false;
 		bool any_verb_busy = false;
+
+		/* No gsp-verbatim thread: retry its promotions here. */
+		if (!gsp_phys_verbatim_thread_running())
+			gsp_phys_verbatim_service_pending();
 
 		/*
 		 * ISSUE-0002: a session-end flush runs here, on the only

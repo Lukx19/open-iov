@@ -94,6 +94,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			    u32 h_channel);
 bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu);
 void gsp_phys_verbatim_doorbell_note(struct nv_vgpu_device *vgpu, u32 token);
+/* Retry failed promotions and report faulted lanes (RTX A4000). */
+void gsp_phys_verbatim_service_pending(void);
 
 /* Teardown hooks (mdev close/remove before BAR cleanup, and physical release). */
 void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
