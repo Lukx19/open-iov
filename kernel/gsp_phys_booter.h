@@ -1067,6 +1067,7 @@ void gsp_phys_hw_fe_sem_read(u32 *addr_hi, u32 *addr_lo, u32 *payload,
 #define GSP_PHYS_GDDR6_MIG_CE_SLOT	191u
 
 bool gsp_phys_gddr6_enabled(void);
+bool gsp_phys_gddr6_mig_broken(void);
 struct nv_vgpu_device;
 u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu);
 int gsp_phys_gddr6_slice_alloc(const void *owner, u64 bytes,

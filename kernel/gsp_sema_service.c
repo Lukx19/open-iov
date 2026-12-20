@@ -4440,6 +4440,7 @@ static u32 svc_inline_recs_log;	/* C10: inline-recs digest witness */
 static u32 svc_gr_await_log __maybe_unused;	/* r351: launch-held-for-trust witness */
 static u32 svc_gr_retry_log;	/* r351: retry-forward/proceed witness */
 static bool svc_hold_bypass(void);	/* r563: stall self-heal forward decl */
+static bool svc_opdef_ch_unready(const struct svc_channel *ch);
 
 /*
  * r551: releases DELIVERED by the opdef hold-expiry paths (flush/sweep) are
@@ -49949,6 +49950,12 @@ static bool svc_fake_release(struct nv_vgpu_device *vgpu, struct svc_channel *ch
 
 	if (!ch->engine_type || !ch->expected_sem_payload)
 		return false;
+	/* An op on video memory still in GDDR6 has not run: no release. */
+	if (svc_opdef_ch_unready(ch)) {
+		pr_warn_ratelimited("sema-chan: h=0x%x: no fake release while an op waits for video memory in GDDR6\n",
+				    ch->h_object);
+		return false;
+	}
 
 	pool_va = ch->last_rel_va;
 	if (!pool_va) {
@@ -51866,6 +51873,7 @@ struct svc_opdef_ent {
 	unsigned long since;
 	u8	n;
 	bool	fb_unready;	/* an op failed with SVC_FB_UNREADY: no expiry */
+	bool	fb_err;		/* ... and the channel was failed in the guest */
 	struct svc_fwd_rel rel[SVC_FWD_REL_MAX];
 };
 
@@ -52100,7 +52108,12 @@ static void svc_opdef_finish_ch(struct svc_channel *ch, u32 idx)
 		if (!e->active || e->h_object != ch->h_object ||
 		    e->vgpu != ch->vgpu || e->entry_idx != idx)
 			continue;
-		if (e->n) {
+		if (e->n && e->fb_unready) {
+			/* The op never ran: its releases are never delivered. */
+			svc.opdef_drop_lost += e->n;
+			pr_warn_ratelimited("sema-opdef: FB-UNREADY h=0x%x entry=%u consumed without its op; %u release(s) dropped\n",
+					    ch->h_object, idx, e->n);
+		} else if (e->n) {
 			svc_fwd_rel_apply_all(e->vgpu, ch, e->rel, e->n);
 			svc.opdef_delivered_late++;
 			if (svc_opdef_log < 64) {
@@ -52195,6 +52208,24 @@ static bool svc_opdef_release(struct nv_vgpu_device *vgpu,
 	return false;
 }
 
+/* exceptType of a channel the RM removed (ROBUST_CHANNEL_PREEMPTIVE_REMOVAL). */
+#define SVC_RC_REMOVED	45u
+
+/* True if an entry of @ch holds an op that failed with SVC_FB_UNREADY. */
+static bool svc_opdef_ch_unready(const struct svc_channel *ch)
+{
+	int i;
+
+	for (i = 0; i < SVC_OPDEF_SLOTS; i++) {
+		const struct svc_opdef_ent *e = &svc_opdef[i];
+
+		if (e->active && e->fb_unready && e->vgpu == ch->vgpu &&
+		    e->h_object == ch->h_object)
+			return true;
+	}
+	return false;
+}
+
 /*
  * Hold for an entry whose op failed with SVC_FB_UNREADY: always held, the
  * op is retried on every pass, and no expiry delivers its releases.
@@ -52208,6 +52239,21 @@ static bool svc_opdef_hold_unready(struct nv_vgpu_device *vgpu,
 		e = svc_opdef_alloc(vgpu, ch->h_object, entry_idx);
 	if (e)
 		e->fb_unready = true;
+	/*
+	 * Without the migration engine the block never leaves GDDR6, so the
+	 * op cannot run: fail the channel in the guest once, as the RM does
+	 * when it removes a channel. The releases stay withheld.
+	 */
+	if (e && !e->fb_err && gsp_phys_gddr6_mig_broken()) {
+		e->fb_err = !gsp_sema_service_channel_error(vgpu, ch->h_client,
+							    ch->h_object,
+							    SVC_RC_REMOVED);
+		if (e->fb_err)
+			gsp_rm_post_channel_event(vgpu, ch->h_object);
+		pr_err("vgsp-sema: FB-UNREADY h=0x%x idx=%u: GDDR6 migration is broken, channel failed in the guest (%s)\n",
+		       ch->h_object, entry_idx,
+		       e->fb_err ? "notifier written" : "notifier write failed");
+	}
 	svc.opdef_held++;
 	pr_warn_ratelimited("vgsp-sema: FB-UNREADY hold h=0x%x idx=%u (video memory still in GDDR6; op retried, releases withheld)\n",
 			    ch->h_object, entry_idx);
@@ -69538,6 +69584,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 		 * when it still lags, mark the slot consumed and move on.
 		 */
 		if (!vgpu->is_wddm_guest && ch->engine_type && ch->defer_since && ch->entry_want &&
+		    !svc_opdef_ch_unready(ch) &&
 		    time_after_eq(jiffies, ch->defer_since +
 				  msecs_to_jiffies(svc_ce_grace_ms_eff(ch)))) {
 			if (!svc_entry_want_reached(vgpu, ch)) {
