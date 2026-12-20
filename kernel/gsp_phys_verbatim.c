@@ -860,13 +860,51 @@ static void verbatim_gddr6_note_unsafe(struct nv_vgpu_device *vgpu,
  */
 static void verbatim_vas_mark_stuck_locked(struct gsp_verbatim_vas *vas)
 {
+	struct nv_vgpu_device *vgpu = vas->vgpu;
+	struct gsp_verbatim_win *w;
+	u32 bkt, s, pinned = 0;
+
 	if (vas->hw_stuck)
 		return;
 	vas->hw_stuck = true;
 	pr_err("vgsp-verbatim: VAS mirror frozen hc=0x%x hVas=0x%x: a channel was not freed\n",
 	       vas->h_client, vas->h_vaspace);
-	verbatim_gddr6_note_unsafe(vas->vgpu,
-				   "a channel of its VAS was not freed");
+	verbatim_gddr6_note_unsafe(vgpu, "a channel of its VAS was not freed");
+	if (!vgpu || vgpu->is_gb10b || !gsp_phys_gddr6_enabled())
+		return;
+
+	/*
+	 * Video memory the mirror maps in the shadow stays there: pin its
+	 * blocks so that no other VAS promotes them to GDDR6 behind the stuck
+	 * channel. Blocks it maps in GDDR6 stay in GDDR6 (see
+	 * verbatim_fb_frozen_maps_locked()).
+	 */
+	mutex_lock(&verbatim_gddr6_lock);
+	verbatim_gddr6_vgpu_ensure_l2b(vgpu, nv_vgpu_fb_emul_size(vgpu));
+	if (vgpu->gddr6_blk) {
+		hash_for_each(vas->win_ht, bkt, w, node) {
+			for (s = 0; s < 512u; s++) {
+				u32 b = (u32)(w->pinned_pa[s] >>
+					      GSP_GDDR6_BLK_SHIFT);
+
+				if (w->pinned_ap[s] != GSP_VERBATIM_AP_FB ||
+				    b >= vgpu->gddr6_blk_count ||
+				    vgpu->gddr6_blk[b] == GDDR6_BLK_GDDR6 ||
+				    vgpu->gddr6_blk[b] == GDDR6_BLK_PT_PIN)
+					continue;
+				WRITE_ONCE(vgpu->gddr6_blk[b],
+					   GDDR6_BLK_PT_PIN);
+				pinned++;
+			}
+		}
+	} else {
+		pr_err("vgsp-gddr6: vgpu=%p: no block table, the frozen VAS's video memory is not pinned\n",
+		       vgpu);
+	}
+	mutex_unlock(&verbatim_gddr6_lock);
+	if (pinned)
+		pr_info("vgsp-gddr6: vgpu=%p: %u blocks a frozen VAS maps pinned in system memory\n",
+			vgpu, pinned);
 }
 
 static void verbatim_gddr6_vgpu_release_l2b(struct nv_vgpu_device *vgpu)
@@ -1463,6 +1501,49 @@ static bool verbatim_fb_vas_maps_gddr6_locked(struct gsp_verbatim_vas *vas,
 }
 
 /*
+ * True if a frozen VAS of @vgpu (a channel on it was not freed) maps a GDDR6
+ * block of [b0..b1]: its PTEs are not rewritten, so the block must stay in
+ * GDDR6. Caller holds verbatim_lock, and @locked_vas's mirror_lock when it is
+ * not NULL: no other mirror can be walked then, so any other frozen VAS of
+ * @vgpu counts as mapping the range.
+ */
+static bool verbatim_fb_frozen_maps_locked(struct nv_vgpu_device *vgpu,
+					   u32 b0, u32 b1,
+					   struct gsp_verbatim_vas *locked_vas)
+{
+	const u8 *blk = READ_ONCE(vgpu->gddr6_blk);
+	u32 blk_count = READ_ONCE(vgpu->gddr6_blk_count);
+	struct gsp_verbatim_vas *vas;
+	bool hit = false;
+	u32 b;
+
+	/* Only a block in GDDR6 moves, and only then a mirror is walked. */
+	for (b = b0; blk && b <= b1 && b < blk_count; b++)
+		if (READ_ONCE(blk[b]) == GDDR6_BLK_GDDR6)
+			break;
+	if (!blk || b > b1 || b >= blk_count)
+		return false;
+
+	list_for_each_entry(vas, &verbatim_vas_list, list) {
+		if (vas->vgpu != vgpu || !READ_ONCE(vas->hw_stuck))
+			continue;
+		if (vas == locked_vas) {
+			hit = verbatim_fb_vas_maps_gddr6_locked(vas, b0, b1);
+		} else if (locked_vas) {
+			hit = true;
+		} else {
+			mutex_lock(&vas->mirror_lock);
+			hit = vas->hw_stuck &&
+			      verbatim_fb_vas_maps_gddr6_locked(vas, b0, b1);
+			mutex_unlock(&vas->mirror_lock);
+		}
+		if (hit)
+			break;
+	}
+	return hit;
+}
+
+/*
  * Exact channels: wait up to @us for the batches that can reach the GDDR6 blocks
  * [b0..b1], not for every lane. Returns false if they are still running.
  * Caller holds verbatim_lock and no mirror_lock.
@@ -1546,6 +1627,11 @@ static int verbatim_fb_ensure_sysmem_locked(struct nv_vgpu_device *vgpu,
 		return 0;
 	if (b1 >= GSP_GDDR6_BLK_MAX)
 		b1 = GSP_GDDR6_BLK_MAX - 1u;
+	if (verbatim_fb_frozen_maps_locked(vgpu, b0, b1, locked_vas)) {
+		pr_warn_ratelimited("vgsp-gddr6: blks [%u..%u] mapped by a frozen VAS stay in GDDR6\n",
+				    b0, b1);
+		return -EBUSY;
+	}
 
 	/*
 	 * Quiesce GPU batches only when called with L1 (top-level demote) AND
