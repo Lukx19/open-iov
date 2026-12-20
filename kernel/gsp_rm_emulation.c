@@ -4449,22 +4449,25 @@ static bool gsp_rm_kern_vas_foreign(const struct gsp_rm_emu *rm, u32 h_client,
 					   key);
 }
 
+/* RM status codes for a directory that was not registered. */
+#define GSPRM_NV_ERR_INSUFFICIENT_RESOURCES	0x1au
+#define GSPRM_NV_ERR_STATE_IN_USE		0x63u
+
 /*
  * One record per client and kernel VAS handle (0xb or 0xc) it registered.
- * Returns false when the directory must not be registered: its key belongs
- * to another client, or the table has no record left to protect it. Either
- * would leave a key that two clients can resolve; no driver is known to do
- * this, so the client's copies then fail instead of reaching another
- * client's page tables.
+ * Returns an RM status, nonzero when the directory must not be registered:
+ * its key belongs to another client (STATE_IN_USE), or the table has no
+ * record left to protect it (INSUFFICIENT_RESOURCES). Either would leave a
+ * key that two clients can resolve; no driver is known to do this.
  */
-static bool gsp_rm_kern_vas_note(struct gsp_rm_emu *rm,
-				 struct nv_vgpu_device *vgpu, u32 h_client,
-				 u32 h_vas)
+static u32 gsp_rm_kern_vas_note(struct gsp_rm_emu *rm,
+				struct nv_vgpu_device *vgpu, u32 h_client,
+				u32 h_vas)
 {
 	enum gsp_rm_kern_vas_rc rc;
 
 	if (!h_client)
-		return true;
+		return 0;
 	rc = gsp_rm_kern_vas_tab_note(rm->kern_vas, ARRAY_SIZE(rm->kern_vas),
 				      &rm->kern_vas_seq, h_client, h_vas);
 	if (rc == GSP_RM_KERN_VAS_COLLISION)
@@ -4475,7 +4478,11 @@ static bool gsp_rm_kern_vas_note(struct gsp_rm_emu *rm,
 		nv_vgpu_err(vgpu,
 			    "vgsp-rm: kernel VAS 0x%x of client 0x%x not registered: table full (%u clients)",
 			    h_vas, h_client, GSP_RM_KERN_VAS_MAX);
-	return rc == GSP_RM_KERN_VAS_OK;
+	if (rc == GSP_RM_KERN_VAS_COLLISION)
+		return GSPRM_NV_ERR_STATE_IN_USE;
+	if (rc == GSP_RM_KERN_VAS_FULL)
+		return GSPRM_NV_ERR_INSUFFICIENT_RESOURCES;
+	return 0;
 }
 
 /* The handle the client registered last, 0 if none. */
@@ -4602,10 +4609,11 @@ static void gsp_rm_dev_vas_retire(struct gsp_emu_context *ctx, u32 h_client,
 
 /*
  * Register a kernel or WDDM VAS whose root directory COPY_SERVER_PDES just
- * copied (rm->pt.levels[0]).
+ * copied (rm->pt.levels[0]). Returns an RM status, nonzero if another
+ * client owns its key.
  */
-static void gsp_rm_root_vas_register(struct gsp_emu_context *ctx,
-				     u32 h_client, u32 h_object, bool vidmem)
+static u32 gsp_rm_root_vas_register(struct gsp_emu_context *ctx,
+				    u32 h_client, u32 h_object, bool vidmem)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
 	struct sema_vaspace_desc vdesc;
@@ -4620,25 +4628,27 @@ static void gsp_rm_root_vas_register(struct gsp_emu_context *ctx,
 	vdesc.b_vidmem = vidmem;
 	vdesc.verified = true;
 	if (!gsp_sema_service_vaspace_add(&vdesc))
-		return;
+		return GSPRM_NV_ERR_STATE_IN_USE;
 	gsp_phys_verbatim_vas_note(ctx->vgpu, h_client, vdesc.h_vaspace,
 				   vdesc.pdb, vdesc.num_entries, vidmem);
 	nv_vgpu_info(ctx->vgpu,
 		     "vgsp-rm: kernel/WDDM VAS 0x%x (key=0x%x) registered pdb=0x%llx entries=%u (%s)",
 		     h_object, vdesc.h_vaspace, vdesc.pdb, vdesc.num_entries,
 		     vidmem ? "vidmem" : "sysmem");
+	return 0;
 }
 
-static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
-					   u32 h_client, u32 h_object,
-					   const u8 *params, u32 params_size)
+/* Returns an RM status, nonzero if the root directory was not registered. */
+static u32 gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
+					  u32 h_client, u32 h_object,
+					  const u8 *params, u32 params_size)
 {
 	struct gsp_rm_emu *rm = ctx->rm_emu;
 	u64 va_lo = 0, va_hi = 0, page_size = 0;
-	u32 num_levels = 0, i;
+	u32 num_levels = 0, i, st = 0;
 
 	if (params_size < GSPRM_COPY_PDES_LEVELS_OFF)
-		return;
+		return 0;
 
 	memcpy(&page_size, params + 8, 8);
 	memcpy(&va_lo, params + 16, 8);
@@ -4649,7 +4659,7 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 	/* A short list would mix its levels with those of the last one. */
 	if (GSPRM_COPY_PDES_LEVELS_OFF +
 	    num_levels * GSPRM_COPY_PDES_LEVEL_SIZE > params_size)
-		return;
+		return 0;
 
 	rm->pt.va_lo = va_lo;
 	rm->pt.va_hi = va_hi;
@@ -4768,11 +4778,12 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 			 */
 			if (h_object == 0xff000870u || h_object == 0xff000850u)
 				ctx->vgpu->is_wddm_guest = true;
-			if ((h_object != 0xbu && h_object != 0xcu) ||
-			    gsp_rm_kern_vas_note(rm, ctx->vgpu, h_client,
-						 h_object))
-				gsp_rm_root_vas_register(ctx, h_client,
-							 h_object, vidmem);
+			if (h_object == 0xbu || h_object == 0xcu)
+				st = gsp_rm_kern_vas_note(rm, ctx->vgpu,
+							  h_client, h_object);
+			if (!st)
+				st = gsp_rm_root_vas_register(ctx, h_client,
+							      h_object, vidmem);
 		} else if (ctx->vgpu->is_wddm_guest) {
 			/*
 			 * Partial non-root level copy (pageShift != 47): ignore
@@ -4794,6 +4805,7 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 				     vidmem ? "vidmem" : "sysmem");
 		}
 	}
+	return st;
 }
 
 static bool gsp_rm_alloc_interesting(u32 class_id);
@@ -5412,6 +5424,29 @@ static void gsp_rm_note_notifier_candidates(struct gsp_rm_emu *rm,
 	}
 }
 
+/*
+ * RTX A4000: a channel that names a kernel (0xb/0xc) or WDDM VAS is bound to
+ * the key of that VAS. If another client registered the key, leave the
+ * channel without a VAS (false) rather than let it walk that client's page
+ * tables.
+ */
+static bool gsp_rm_chan_key_owned(struct gsp_emu_context *ctx, u32 h_client,
+				  u32 h_object, struct sema_channel_desc *desc)
+{
+	u32 key = desc->h_vaspace;
+
+	if (!vgsp_exact_guest(ctx->vgpu) || !h_client || !key)
+		return true;
+	if (!gsp_rm_kern_vas_foreign(ctx->rm_emu, h_client, key) &&
+	    gsp_sema_service_vaspace_owner_ok(ctx->vgpu, key, h_client))
+		return true;
+	nv_vgpu_err(ctx->vgpu,
+		    "vgsp-rm: channel 0x%x of client 0x%x not bound: VAS key 0x%x is another client's",
+		    h_object, h_client, key);
+	desc->h_vaspace = 0;
+	return false;
+}
+
 static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 				    u32 h_parent,
 				    u32 h_object, u32 class_id,
@@ -5419,6 +5454,7 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 {
 	struct sema_channel_desc desc;
 	u64 userd_wire_base = 0;
+	bool unbound = false;
 
 	/*
 	 * eng40: a (re-)registration gives this channel a fresh engine
@@ -5580,6 +5616,8 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 		if (desc.h_vaspace == 0xff000850u ||
 		    (!desc.h_vaspace && h_client))
 			desc.h_vaspace = h_client ^ 0xff000850u;
+		if (!gsp_rm_chan_key_owned(ctx, h_client, h_object, &desc))
+			unbound = true;
 	} else if (!desc.h_vaspace && h_client) {
 		/*
 		 * Kernel CeUtils channels (hObject=0x2) pass hVASpace=0 to
@@ -5608,12 +5646,14 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 	} else if (h_client &&
 		   (desc.h_vaspace == 0xbu || desc.h_vaspace == 0xcu)) {
 		desc.h_vaspace = h_client ^ desc.h_vaspace;
+		if (!gsp_rm_chan_key_owned(ctx, h_client, h_object, &desc))
+			unbound = true;
 	}
 	/*
 	 * GA10x: copy and video channels may live in their device's default VAS.
 	 * The kernel's CeUtils channels, libnvidia-encode and libnvcuvid do this.
 	 */
-	if (!desc.h_vaspace && !desc.h_tsg &&
+	if (!desc.h_vaspace && !desc.h_tsg && !unbound &&
 	    ((desc.raw_engine_type >= 9u && desc.raw_engine_type <= 13u) ||
 	     gsp_phys_hw_video_child(desc.raw_engine_type))) {
 		struct gsp_rm_dev_vas *d =
@@ -9354,13 +9394,20 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			reply + ctrl_hdr, &out_params_size);
 		break;
 
-	case 0x90f10106: /* NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES */
-		gsp_rm_handle_copy_server_pdes(ctx, req.hClient, req.hObject,
-					       req_data + ctrl_hdr,
-					       req.paramsSize);
-		out_status = 0;
+	case 0x90f10106: { /* NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES */
+		u32 st = gsp_rm_handle_copy_server_pdes(ctx, req.hClient,
+							req.hObject,
+							req_data + ctrl_hdr,
+							req.paramsSize);
+
+		/*
+		 * RTX A4000: a VAS whose directory was not registered must
+		 * fail in the guest, not run on another client's tables.
+		 */
+		out_status = vgsp_exact_guest(ctx->vgpu) ? st : 0;
 		out_params_size = 0;
 		break;
+	}
 
 	case 0x2080121bu: /* NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER */
 	{
@@ -9643,9 +9690,10 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case 0x00801813u: /* NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY */
 		if (req.paramsSize >= 20) {
 			const u8 *pp = req_data + ctrl_hdr;
+			bool exact = vgsp_exact_guest(ctx->vgpu);
 			struct sema_vaspace_desc vdesc;
 			u64 phys = 0;
-			u32 nent = 0, fl = 0, hvas = 0, vas_key;
+			u32 nent = 0, fl = 0, hvas = 0, vas_key, st = 0;
 			bool vidmem;
 
 			memcpy(&phys, pp + 0, 8);
@@ -9660,18 +9708,42 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 				     "vgsp-rm: DMA_SET_PAGE_DIRECTORY hc=0x%x hVas=0x%x key=0x%x pdb=0x%llx entries=%u flags=0x%x (%s)",
 				     req.hClient, hvas, vas_key, phys, nent, fl,
 				     vidmem ? "vidmem" : "sysmem");
-			if (phys && nent && vas_key) {
+			/*
+			 * RTX A4000: name the owner and check the kernel VAS
+			 * record like SET_PAGE_DIRECTORY, so this control
+			 * cannot replace another client's directory either.
+			 */
+			if (exact && phys && nent &&
+			    (hvas == 0xbu || hvas == 0xcu))
+				st = gsp_rm_kern_vas_note(ctx->rm_emu,
+							  ctx->vgpu,
+							  req.hClient, hvas);
+			if (phys && nent && vas_key && !st) {
 				memset(&vdesc, 0, sizeof(vdesc));
 				vdesc.vgpu = ctx->vgpu;
 				vdesc.h_vaspace = vas_key;
+				if (exact) {
+					vdesc.h_client = req.hClient;
+					vdesc.keyed = vas_key != hvas;
+				}
 				vdesc.pdb = phys;
 				vdesc.num_entries = nent;
 				vdesc.b_vidmem = vidmem;
 				vdesc.verified = true;
-				gsp_sema_service_vaspace_add(&vdesc);
-				gsp_phys_verbatim_vas_note(ctx->vgpu,
-							   req.hClient, vas_key,
-							   phys, nent, vidmem);
+				if (gsp_sema_service_vaspace_add(&vdesc) ||
+				    !exact)
+					gsp_phys_verbatim_vas_note(ctx->vgpu,
+								   req.hClient,
+								   vas_key,
+								   phys, nent,
+								   vidmem);
+				else
+					st = GSPRM_NV_ERR_STATE_IN_USE;
+			}
+			if (exact && st) {
+				out_status = st;
+				out_params_size = 0;
+				break;
 			}
 		}
 		if (req.paramsSize && ctrl_hdr + req.paramsSize <= reply_data_len)
@@ -10943,6 +11015,7 @@ static void gsp_rm_handle_set_page_directory(struct gsp_emu_context *ctx,
 	u64 phys = 0;
 	u32 h_client = 0;
 	u32 num_entries = 0, flags = 0, h_vas = 0, ch_id = 0, subdev = 0, pasid = 0;
+	u32 st = 0;
 
 	/*
 	 * Wire layout: a 16-byte message header (hClient, hObject, ...)
@@ -10985,11 +11058,10 @@ static void gsp_rm_handle_set_page_directory(struct gsp_emu_context *ctx,
 
 	if (phys && num_entries) {
 		u32 vas_key = gsp_rm_vas_key(ctx->vgpu, h_client, h_vas);
-		bool reg = true;
 
 		if (h_vas == 0xbu || h_vas == 0xcu)
-			reg = gsp_rm_kern_vas_note(ctx->rm_emu, ctx->vgpu,
-						   h_client, h_vas);
+			st = gsp_rm_kern_vas_note(ctx->rm_emu, ctx->vgpu,
+						  h_client, h_vas);
 
 		memset(&desc, 0, sizeof(desc));
 		desc.vgpu = ctx->vgpu;
@@ -11001,9 +11073,9 @@ static void gsp_rm_handle_set_page_directory(struct gsp_emu_context *ctx,
 		desc.b_vidmem = (flags & 0x3) == 0;
 		/* CONT.400: RM's own SET_PAGE_DIRECTORY is authoritative. */
 		desc.verified = true;
-		if (reg)
-			reg = gsp_sema_service_vaspace_add(&desc);
-		if (reg)
+		if (!st && !gsp_sema_service_vaspace_add(&desc))
+			st = GSPRM_NV_ERR_STATE_IN_USE;
+		if (!st)
 			gsp_phys_verbatim_vas_note(ctx->vgpu, h_client, vas_key,
 						   phys, num_entries,
 						   desc.b_vidmem);
@@ -11046,7 +11118,13 @@ static void gsp_rm_handle_set_page_directory(struct gsp_emu_context *ctx,
 		}
 	}
 
-	if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_SET_PAGE_DIRECTORY, sequence, 0,
+	/*
+	 * RTX A4000: fail the call when the directory was not registered, so
+	 * the guest does not use a VAS that no walk can resolve.
+	 */
+	if (!vgsp_exact_guest(ctx->vgpu))
+		st = 0;
+	if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_SET_PAGE_DIRECTORY, sequence, st,
 			NULL, 0))
 		nv_vgpu_err(ctx->vgpu, "vgsp-rm: SET_PAGE_DIRECTORY reply send failed");
 }
