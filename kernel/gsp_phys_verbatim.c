@@ -540,6 +540,11 @@ struct gsp_verbatim_cand {
 	u32 gpfifo_entries;
 	u64 userd_wire_pa;
 	u32 userd_wire_as;
+	/* RTX A4000: promotion failed; the kthread retries it. */
+	bool promote_pending;
+	u32 pend_gr3d;
+	unsigned long pend_since;
+	unsigned long pend_log;
 };
 
 enum gsp_verbatim_lane_state {
@@ -4716,6 +4721,90 @@ static int verbatim_sync_merge_big(struct gsp_verbatim_vas *vas, u64 big,
 	return any_valid;
 }
 
+/*
+ * RTX A4000: a burst whose first parts are on the hardware cannot be
+ * started again, so a step that keeps failing for it (ring read, submit)
+ * is retried only up to the lane watchdog. True when that time is over.
+ */
+static bool verbatim_partial_burst_expired(const struct gsp_verbatim_lane *lane)
+{
+	u32 tmo_ms = clamp_t(u32, READ_ONCE(gsp_phys_verbatim_timeout_ms),
+			     500u, 1800000u);
+
+	return lane->burst_partial &&
+	       time_after(jiffies, lane->burst_since + msecs_to_jiffies(tmo_ms));
+}
+
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N guest ring reads of RTX
+ * A4000 lanes in the middle of a burst fail.
+ */
+static unsigned int gsp_phys_verb_ring_read_fail;
+vgsp_dbg_param_named(ring_read_fail, gsp_phys_verb_ring_read_fail, uint, 0644);
+vgsp_dbg_param_desc(ring_read_fail,
+		    "fail the next N guest ring reads in the middle of a burst");
+
+static int verbatim_ring_read_inject(const struct gsp_verbatim_lane *lane)
+{
+	unsigned int left = READ_ONCE(gsp_phys_verb_ring_read_fail);
+
+	if (!left || !lane->burst_partial)
+		return 0;
+	WRITE_ONCE(gsp_phys_verb_ring_read_fail, left - 1);
+	pr_info_ratelimited("vgsp-verbatim: injected ring read failure slot=%u (%u left)\n",
+			    lane->slot, left - 1);
+	return -EIO;
+}
+
+/*
+ * True if the host VAS maps the pushbuffer of a GPFIFO entry at @va,
+ * @len_dw words long. With @whole every page of it is checked (RTX A4000),
+ * otherwise only its first page. Sets *@miss_va to the first page that is
+ * not mapped. Caller holds vas->mirror_lock.
+ */
+static bool verbatim_pb_mapped_locked(struct gsp_verbatim_vas *vas, u64 va,
+				      u32 len_dw, bool whole, u64 *miss_va)
+{
+	u64 end = whole ? va + (u64)len_dw * 4u : va + 1u;
+	struct gsp_verbatim_win *pw = NULL;
+	u32 pde = ~0u;
+	u64 pg;
+
+	for (pg = va & ~0xfffULL; pg < end; pg += 0x1000ULL) {
+		if ((u32)(pg >> 21) != pde) {
+			pde = (u32)(pg >> 21);
+			pw = verbatim_vas_find_win(vas, pde);
+		}
+		if (!pw || !pw->installed ||
+		    !(le64_to_cpu(pw->host_pte[(pg >> 12) & 0x1ffu]) & 1ULL)) {
+			*miss_va = pg > va ? pg : va;
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N pushbuffer checks of RTX
+ * A4000 lanes find a page that is not mapped.
+ */
+static unsigned int gsp_phys_verb_pb_miss_fail;
+vgsp_dbg_param_named(pb_miss_fail, gsp_phys_verb_pb_miss_fail, uint, 0644);
+vgsp_dbg_param_desc(pb_miss_fail,
+		    "report the next N pushbuffer checks as not mapped");
+
+static bool verbatim_pb_miss_inject(const struct gsp_verbatim_lane *lane)
+{
+	unsigned int left = READ_ONCE(gsp_phys_verb_pb_miss_fail);
+
+	if (!left)
+		return false;
+	WRITE_ONCE(gsp_phys_verb_pb_miss_fail, left - 1);
+	pr_info_ratelimited("vgsp-verbatim: injected unmapped pushbuffer slot=%u (%u left)\n",
+			    lane->slot, left - 1);
+	return true;
+}
+
 static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					     bool force_tlb_inval,
 					     bool allow_promote)
@@ -7027,6 +7116,55 @@ static bool verbatim_video_params_valid(const void *params, u32 size)
 	       get_unaligned_le32(p + 8) == 0;
 }
 
+/*
+ * Set when an RTX A4000 candidate could not be promoted; cleared by the
+ * kthread once no candidate is waiting. Under verbatim_lock.
+ */
+static bool verbatim_promote_waiting;
+
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N lane promotions of RTX
+ * A4000 candidates fail as if every lane were taken.
+ */
+static unsigned int gsp_phys_verb_promote_fail;
+vgsp_dbg_param_named(promote_fail, gsp_phys_verb_promote_fail, uint, 0644);
+vgsp_dbg_param_desc(promote_fail,
+		    "fail the next N RTX A4000 lane promotions (no free lane)");
+
+static bool verbatim_promote_inject(const struct gsp_verbatim_cand *cand)
+{
+	unsigned int left = READ_ONCE(gsp_phys_verb_promote_fail);
+
+	if (!left || !vgsp_exact_channels(cand->vgpu))
+		return false;
+	WRITE_ONCE(gsp_phys_verb_promote_fail, left - 1);
+	pr_info_ratelimited("vgsp-verbatim: injected promotion failure hc=0x%x hChan=0x%x (%u left)\n",
+			    cand->h_client, cand->h_channel, left - 1);
+	return true;
+}
+
+/*
+ * On the RTX A4000 a tracked candidate is exempt from the software service
+ * for good, so a promotion that fails for want of a lane or memory would
+ * leave its work unrun. Mark it for the kthread to retry. Caller holds
+ * verbatim_lock.
+ */
+static void verbatim_promote_failed_locked(struct gsp_verbatim_cand *cand,
+					   u32 h_gr3d)
+{
+	if (!vgsp_exact_channels(cand->vgpu))
+		return;
+	if (!cand->promote_pending) {
+		cand->promote_pending = true;
+		cand->pend_since = jiffies;
+		cand->pend_log = jiffies;
+		pr_warn("vgsp-verbatim: promotion of hc=0x%x hChan=0x%x failed; retrying until a lane frees\n",
+			cand->h_client, cand->h_channel);
+	}
+	cand->pend_gr3d = h_gr3d;
+	verbatim_promote_waiting = true;
+}
+
 static bool verbatim_promote_ce_cand_locked(struct gsp_verbatim_cand *cand)
 {
 	struct gsp_verbatim_lane *lane = NULL;
@@ -7049,22 +7187,28 @@ static bool verbatim_promote_ce_cand_locked(struct gsp_verbatim_cand *cand)
 	}
 
 	for (i = GSP_VERBATIM_MAX_GR_LANES; i < GSP_VERBATIM_MAX_LANES; i++) {
+		if (verbatim_promote_inject(cand))
+			break;
 		if (verbatim_lanes[i].state == VERBATIM_LANE_FREE) {
 			lane = &verbatim_lanes[i];
 			break;
 		}
 	}
 	if (!lane) {
-		pr_warn("vgsp-verbatim: max CE lanes (%u) reached; skipping CE promotion for hc=0x%x hChan=0x%x eng=%u\n",
-			GSP_VERBATIM_MAX_CE_LANES, cand->h_client,
-			cand->h_channel, ce_eng);
+		if (!cand->promote_pending)
+			pr_warn("vgsp-verbatim: max CE lanes (%u) reached; skipping CE promotion for hc=0x%x hChan=0x%x eng=%u\n",
+				GSP_VERBATIM_MAX_CE_LANES, cand->h_client,
+				cand->h_channel, ce_eng);
+		verbatim_promote_failed_locked(cand, 0);
 		return false;
 	}
 
 	lane->batch_buf = kvcalloc(GSP_VERBATIM_BATCH_MAX,
 				   sizeof(*lane->batch_buf), GFP_KERNEL);
-	if (!lane->batch_buf)
+	if (!lane->batch_buf) {
+		verbatim_promote_failed_locked(cand, 0);
 		return false;
+	}
 
 	lane->slot = i;
 	lane->hw_slot = GSP_VERBATIM_HW_SLOT_NONE;
@@ -7128,22 +7272,28 @@ static bool verbatim_promote_gr_cand_locked(struct gsp_verbatim_cand *cand,
 	max_lanes = clamp_t(u32, READ_ONCE(gsp_phys_verbatim_max_lanes),
 			    1u, GSP_VERBATIM_MAX_GR_LANES);
 	for (i = 0; i < max_lanes; i++) {
+		if (verbatim_promote_inject(cand))
+			break;
 		if (verbatim_lanes[i].state == VERBATIM_LANE_FREE) {
 			lane = &verbatim_lanes[i];
 			break;
 		}
 	}
 	if (!lane) {
-		pr_warn("vgsp-verbatim: max_lanes=%u reached; skipping promotion for hc=0x%x hChan=0x%x pid=%u\n",
-			max_lanes, cand->h_client, cand->h_channel,
-			cand->process_id);
+		if (!cand->promote_pending)
+			pr_warn("vgsp-verbatim: max_lanes=%u reached; skipping promotion for hc=0x%x hChan=0x%x pid=%u\n",
+				max_lanes, cand->h_client, cand->h_channel,
+				cand->process_id);
+		verbatim_promote_failed_locked(cand, h_gr3d);
 		return false;
 	}
 
 	lane->batch_buf = kvcalloc(GSP_VERBATIM_BATCH_MAX,
 				   sizeof(*lane->batch_buf), GFP_KERNEL);
-	if (!lane->batch_buf)
+	if (!lane->batch_buf) {
+		verbatim_promote_failed_locked(cand, h_gr3d);
 		return false;
+	}
 
 	lane->slot = i;
 	lane->hw_slot = GSP_VERBATIM_HW_SLOT_NONE;
@@ -7319,7 +7469,7 @@ bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 	uint mode = READ_ONCE(gsp_phys_verbatim_gl);
 	uint ce_mode = READ_ONCE(gsp_phys_verbatim_ce);
 	struct gsp_verbatim_cand *c = NULL;
-	bool is_gr_cand, is_ce_cand, direct_promoted = false;
+	bool is_gr_cand, is_ce_cand, direct_promoted = false, wake;
 	u32 i;
 
 	if (!verbatim_cand_kind(desc, mode, ce_mode, &is_gr_cand, &is_ce_cand))
@@ -7421,9 +7571,10 @@ bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 			}
 		}
 	}
+	wake = direct_promoted || verbatim_promote_waiting;
 	mutex_unlock(&verbatim_lock);
 
-	if (direct_promoted)
+	if (wake)
 		verbatim_thread_ensure();
 
 	if (c && !direct_promoted && READ_ONCE(gsp_phys_verbatim_debug) >= 1u)
@@ -7488,7 +7639,7 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 	u32 max_ce_eng = (vgpu && vgsp_arch_is_blackwell(vgpu->arch)) ? 18u : 13u;
 	struct gsp_verbatim_lane *lane;
 	struct gsp_verbatim_cand *cand;
-	bool promoted = false;
+	bool promoted = false, wake;
 
 	if (!mode || !vgpu || !h_parent || !bit)
 		return false;
@@ -7607,8 +7758,9 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 						   "lazy HW build queued");
 
 out_unlock:
+	wake = promoted || verbatim_promote_waiting;
 	mutex_unlock(&verbatim_lock);
-	if (promoted)
+	if (wake)
 		verbatim_thread_ensure();
 	return promoted;
 }
@@ -11120,6 +11272,19 @@ static bool verbatim_can_skip_mirror_locked(struct nv_vgpu_device *vgpu,
 	return !(*check_skip_out);
 }
 
+/* Mirror the VAS again while a partial burst waits for its pushbuffer. */
+static void verbatim_pb_remirror(struct gsp_verbatim_lane *lane)
+{
+	int ret;
+
+	mutex_lock(&lane->vas->mirror_lock);
+	ret = verbatim_full_mirror_locked(lane->vas, "burst", lane);
+	mutex_unlock(&lane->vas->mirror_lock);
+	if (ret)
+		pr_warn_ratelimited("vgsp-verbatim: remirror for slot=%u failed (%d); still deferring\n",
+				    lane->slot, ret);
+}
+
 static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 					u32 h_client, u32 h_channel,
 					u32 slot_hint)
@@ -11689,7 +11854,13 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 					}
 				}
 				WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
-				verbatim_lane_set_inflight(lane, false);
+				/*
+				 * RTX A4000: the stalled batch may still run;
+				 * it stays in flight until the channel is
+				 * freed.
+				 */
+				if (!vgsp_exact_channels(lane->vgpu))
+					verbatim_lane_set_inflight(lane, false);
 				WRITE_ONCE(lane->burst_active, false);
 				lane->ring_frontier_active = false;
 				lane->ce_cov_pending = false;
@@ -11951,7 +12122,9 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				       lane->burst_target_put, tmo_ms);
 				WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 				WRITE_ONCE(lane->burst_active, false);
-				verbatim_lane_set_inflight(lane, false);
+				/* RTX A4000: earlier parts stay in flight. */
+				if (!vgsp_exact_channels(lane->vgpu))
+					verbatim_lane_set_inflight(lane, false);
 				WRITE_ONCE(lane->tail_deferred, false);
 				lane->ring_frontier_active = false;
 				lane->ce_cov_pending = false;
@@ -12035,8 +12208,11 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				       fi.valid ? fi.err : "none");
 				WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 				WRITE_ONCE(lane->burst_active, false);
-				if (lane->burst_partial)
-					verbatim_lane_set_inflight(lane, false);
+				/*
+				 * The parts of the burst on the hardware
+				 * (RTX A4000) stay in flight until the
+				 * channel is freed.
+				 */
 				lane->ring_frontier_active = false;
 				lane->ce_cov_pending = false;
 				do_wake_event = true;
@@ -12052,15 +12228,31 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			goto post_unlock;
 		}
 
-		ret = verbatim_read_guest_ring(lane, lane->burst_cursor, n,
-					       lane->batch_buf);
+		ret = verbatim_ring_read_inject(lane);
+		if (!ret)
+			ret = verbatim_read_guest_ring(lane, lane->burst_cursor,
+						       n, lane->batch_buf);
 		if (ret) {
 			pr_warn_ratelimited("vgsp-verbatim: guest ring read failed slot=%u cur=%u rem=%u ret=%d\n",
 					    lane->slot, lane->burst_cursor,
 					    rem, ret);
 			/* Never run the first parts of a burst again. */
-			if (!lane->burst_partial)
+			if (!lane->burst_partial) {
 				WRITE_ONCE(lane->burst_active, false);
+			} else if (verbatim_partial_burst_expired(lane)) {
+				/* The parts on the hardware stay in flight. */
+				pr_err("vgsp-verbatim: guest ring read failed slot=%u hc=0x%x hChan=0x%x cur=%u for the lane watchdog; cannot run the rest of the burst, faulting the lane\n",
+				       lane->slot, lane->h_client,
+				       lane->h_channel, lane->burst_cursor);
+				WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
+				WRITE_ONCE(lane->burst_active, false);
+				lane->ring_frontier_active = false;
+				lane->ce_cov_pending = false;
+				do_wake_event = true;
+				wake_client = lane->h_client;
+				wake_chan = lane->h_channel;
+				wake_gr3d = lane->h_gr3d;
+			}
 			mutex_unlock(&verbatim_lock);
 			goto post_unlock;
 		}
@@ -12225,9 +12417,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 					       e0, e1);
 					WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 					WRITE_ONCE(lane->burst_active, false);
-					if (lane->burst_partial)
-						verbatim_lane_set_inflight(lane,
-									   false);
+					/* Parts on the hardware stay in flight. */
 					lane->ring_frontier_active = false;
 					lane->ce_cov_pending = false;
 					do_wake_event = true;
@@ -12279,44 +12469,51 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 
 		/*
 		 * Pre-submit pushbuffer-VA readiness gate: verify every
-		 * non-empty GPFIFO entry's pushbuffer start page is already
-		 * valid in the mirrored host VAS before ringing the physical
-		 * GPU doorbell. During fast CUDA context creation the guest
-		 * driver can kick a freshly created sibling channel milliseconds
-		 * before its UVM CE writes the pushbuffer's guest PDE/PTE into
-		 * bars[1]; deferring briefly (bounded 2 s) lets UVM CE land the
-		 * PTE cleanly and prevents FAULT_PDE on the physical GPU.
+		 * non-empty GPFIFO entry's pushbuffer start page (on the RTX
+		 * A4000 every page of it) is already valid in the mirrored
+		 * host VAS before ringing the physical GPU doorbell. During
+		 * fast CUDA context creation the guest driver can kick a
+		 * freshly created sibling channel milliseconds before its UVM
+		 * CE writes the pushbuffer's guest PDE/PTE into bars[1];
+		 * deferring briefly (bounded 10 s) lets UVM CE land the PTE
+		 * cleanly and prevents FAULT_PDE on the physical GPU.
 		 */
 		{
+			bool whole = vgsp_exact_channels(vgpu);
+			bool miss = false;
 			u64 miss_va = 0;
 
 			mutex_lock(&lane->vas->mirror_lock);
-			for (i = 0; i < n; i++) {
+			for (i = 0; i < n && !miss; i++) {
 				u32 e0 = lane->batch_buf[i].e0;
 				u32 e1 = lane->batch_buf[i].e1;
 				u32 len_dw = (e1 >> 10) & 0x1fffffu;
 				u64 pb_va;
-				struct gsp_verbatim_win *pw;
 
 				if (!len_dw)
 					continue;
 				pb_va = ((u64)(e1 & 0xffu) << 32) |
 					(u64)(e0 & ~3u);
-				pw = verbatim_vas_find_win(lane->vas,
-							   (u32)(pb_va >> 21));
-				if (!pw || !pw->installed ||
-				    !(le64_to_cpu(pw->host_pte[(pb_va >> 12) & 0x1ffu]) &
-				      1ULL)) {
-					miss_va = pb_va;
-					break;
-				}
+				miss = !verbatim_pb_mapped_locked(lane->vas, pb_va,
+								  len_dw, whole,
+								  &miss_va);
+			}
+			/*
+			 * Other GPUs keep the old check, which took a miss at
+			 * VA 0 for no miss.
+			 */
+			if (miss && !whole && !miss_va)
+				miss = false;
+			if (!miss && whole && verbatim_pb_miss_inject(lane)) {
+				miss = true;
+				miss_va = 0;
 			}
 			was_partial = lane->burst_partial;
-			if (!miss_va)
+			if (!miss)
 				verbatim_lane_set_partial(lane);
 			mutex_unlock(&lane->vas->mirror_lock);
 
-			if (miss_va) {
+			if (miss) {
 				if (!lane->pb_wait_since)
 					lane->pb_wait_since = jiffies;
 				if (time_before(jiffies,
@@ -12333,14 +12530,35 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 							   false);
 					} else {
 						/* No new burst: sync here. */
-						mutex_lock(&lane->vas->mirror_lock);
-						verbatim_full_mirror_locked(lane->vas,
-									    "burst",
-									    lane);
-						mutex_unlock(&lane->vas->mirror_lock);
+						verbatim_pb_remirror(lane);
 					}
 					mutex_unlock(&verbatim_lock);
 					usleep_range(500, 1000);
+					goto post_unlock;
+				}
+				/*
+				 * RTX A4000: never submit a batch whose
+				 * pushbuffer the host VAS does not map; the
+				 * GPU would fault on it. Fault the lane
+				 * instead. Its earlier batches stay counted
+				 * in flight until the channel is freed.
+				 */
+				if (whole) {
+					pr_err("vgsp-verbatim: PB VA 0x%llx still unmapped on slot=%u hc=0x%x hChan=0x%x after 10000 ms; cannot run the batch, faulting the lane\n",
+					       miss_va, lane->slot,
+					       lane->h_client,
+					       lane->h_channel);
+					WRITE_ONCE(lane->state,
+						   VERBATIM_LANE_FAULTED);
+					WRITE_ONCE(lane->burst_active, false);
+					lane->pb_wait_since = 0;
+					lane->ring_frontier_active = false;
+					lane->ce_cov_pending = false;
+					do_wake_event = true;
+					wake_client = lane->h_client;
+					wake_chan = lane->h_channel;
+					wake_gr3d = lane->h_gr3d;
+					mutex_unlock(&verbatim_lock);
 					goto post_unlock;
 				}
 				pr_warn_ratelimited("vgsp-verbatim: PB VA 0x%llx still unmapped on slot=%u after 10000 ms; submitting anyway\n",
@@ -12549,6 +12767,19 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			lane->ce_cov_pending = false;
 			pr_warn_ratelimited("vgsp-verbatim: ring_submit failed slot=%u ret=%d\n",
 					    lane->slot, ret);
+			if (verbatim_partial_burst_expired(lane)) {
+				/* The parts on the hardware stay in flight. */
+				pr_err("vgsp-verbatim: ring_submit failed slot=%u hc=0x%x hChan=0x%x for the lane watchdog; cannot run the rest of the burst, faulting the lane\n",
+				       lane->slot, lane->h_client,
+				       lane->h_channel);
+				WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
+				WRITE_ONCE(lane->burst_active, false);
+				lane->ring_frontier_active = false;
+				do_wake_event = true;
+				wake_client = lane->h_client;
+				wake_chan = lane->h_channel;
+				wake_gr3d = lane->h_gr3d;
+			}
 			mutex_unlock(&verbatim_lock);
 			goto post_unlock;
 		}
@@ -12791,9 +13022,60 @@ bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
  * ============================================================
  */
 
+/*
+ * Retry the RTX A4000 promotions that failed for want of a lane or memory.
+ * Their channels are exempt from the software service, so until a lane is
+ * free their work cannot run; say so once a minute.
+ */
+static void verbatim_retry_pending_promotes(void)
+{
+	bool waiting = false;
+	u32 i;
+
+	down_read(&verbatim_vgpu_rwsem);
+	mutex_lock(&verbatim_lock);
+	for (i = 0; i < GSP_VERBATIM_MAX_CANDS; i++) {
+		struct gsp_verbatim_cand *c = &verbatim_cands[i];
+		struct nv_vgpu_device *v = c->vgpu;
+		unsigned long since = c->pend_since;
+		u32 hc = c->h_client, h_chan = c->h_channel;
+		bool ok;
+
+		if (!c->used || !c->promote_pending)
+			continue;
+		if (!v || atomic_read(&v->vfio_closing) ||
+		    atomic_read(&v->vfio_dev_open_count) <= 0) {
+			waiting = true;
+			continue;
+		}
+		if (c->is_ce)
+			ok = verbatim_promote_ce_cand_locked(c);
+		else
+			ok = verbatim_promote_gr_cand_locked(c, c->pend_gr3d,
+							     "retried promotion");
+		if (ok) {
+			pr_info("vgsp-verbatim: promotion of hc=0x%x hChan=0x%x succeeded after %u ms\n",
+				hc, h_chan,
+				jiffies_to_msecs(jiffies - since));
+			continue;
+		}
+		waiting = true;
+		if (time_after(jiffies, c->pend_log + 60 * HZ)) {
+			c->pend_log = jiffies;
+			pr_err("vgsp-verbatim: hc=0x%x hChan=0x%x has had no lane for %u s; its work cannot run until a lane frees\n",
+			       hc, h_chan,
+			       jiffies_to_msecs(jiffies - since) / 1000u);
+		}
+	}
+	verbatim_promote_waiting = waiting;
+	mutex_unlock(&verbatim_lock);
+	up_read(&verbatim_vgpu_rwsem);
+}
+
 static int verbatim_kthread_fn(void *data)
 {
 	struct nv_vgpu_device *vgpus[32];
+	unsigned long retry_at = jiffies;
 	u64 spin_until_ns = 0;
 	u32 rr_start = 0;
 
@@ -12804,6 +13086,12 @@ static int verbatim_kthread_fn(void *data)
 		u32 i, g, n_vgpus = 0;
 		bool pumped = false, any_inflight = false, any_busy = false;
 		s64 last_pokes;
+
+		if (READ_ONCE(verbatim_promote_waiting) &&
+		    time_after_eq(jiffies, retry_at)) {
+			retry_at = jiffies + msecs_to_jiffies(10);
+			verbatim_retry_pending_promotes();
+		}
 
 		if (!atomic_read(&verbatim_active_lanes)) {
 			wait_event_interruptible_timeout(
