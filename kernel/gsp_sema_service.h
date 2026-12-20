@@ -167,9 +167,17 @@ struct sema_vaspace_desc {
 	 * the directory another client registered.
 	 */
 	u32 h_client;
+	/*
+	 * h_vaspace is the client's handle mixed with its client
+	 * (gsp_rm_vas_key()): it names one client's VA space only. Another
+	 * client's different directory under the same key is a collision of
+	 * the mix and is not registered.
+	 */
+	bool keyed;
 };
 
-void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc);
+/* False if the directory was not registered (a keyed collision). */
+bool gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc);
 void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace);
 /* As above, but only drops a directory h_client registered (or of unknown owner). */
 void gsp_sema_service_vaspace_del_client(struct nv_vgpu_device *vgpu,

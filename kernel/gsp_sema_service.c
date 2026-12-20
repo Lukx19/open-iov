@@ -5307,7 +5307,7 @@ static void svc_lat_flush_vgpu_locked(struct nv_vgpu_device *vgpu)
 	}
 }
 
-void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
+bool gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 {
 	struct nv_vgpu_device *vgpu;
 	struct svc_vaspace *vs = NULL;
@@ -5315,7 +5315,7 @@ void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 	int i;
 
 	if (!desc || !desc->pdb || !desc->num_entries)
-		return;
+		return false;
 	vgpu = desc->vgpu ? desc->vgpu : READ_ONCE(svc_cur_vgpu);
 
 	spin_lock_irqsave(&svc.vas_lock, flags);
@@ -5328,6 +5328,25 @@ void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 		}
 		if (!vs && !svc.vas[i].valid)
 			vs = &svc.vas[i];
+	}
+	/*
+	 * A keyed handle names one client's VA space. The same key with
+	 * another client's different directory is a collision of the key
+	 * mix: keep the first owner's directory and refuse the second, so
+	 * neither client's channels walk the other's page tables.
+	 */
+	if (vs && vs->valid && desc->keyed && desc->h_client &&
+	    vs->h_vaspace == desc->h_vaspace &&
+	    svc_vas_owner[vs - svc.vas] &&
+	    svc_vas_owner[vs - svc.vas] != desc->h_client &&
+	    vs->pdb != desc->pdb) {
+		u32 owner = svc_vas_owner[vs - svc.vas];
+
+		spin_unlock_irqrestore(&svc.vas_lock, flags);
+		pr_err_ratelimited("sema-svc: VA space key 0x%x of client 0x%x not registered: client 0x%x owns it (pdb 0x%llx, new 0x%llx)\n",
+				   desc->h_vaspace, desc->h_client, owner,
+				   vs->pdb, desc->pdb);
+		return false;
 	}
 	/*
 	 * r459: the table is 8 slots and the guest driver does not always
@@ -5445,7 +5464,7 @@ void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 		if (vs->valid && vs->verified && !desc->verified) {
 			vs->stamp = jiffies;
 			spin_unlock_irqrestore(&svc.vas_lock, flags);
-			return;
+			return true;
 		}
 		if (vs->valid && vs->h_vaspace == desc->h_vaspace &&
 		    desc->b_vidmem && vs->pdb && vs->pdb != desc->pdb) {
@@ -5567,6 +5586,7 @@ void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 		if (np < ARRAY_SIZE(pending))
 			break;
 	}
+	return !!vs;
 }
 
 void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace)

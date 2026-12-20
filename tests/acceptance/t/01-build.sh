@@ -89,6 +89,14 @@ if cc -std=gnu11 -Wall -Wextra -Werror -I "$REPO/kernel" \
 else
     t_not_ok "unit: scrub channel method header decoding" "see $ut_log"
 fi
+ut_log=$(log_file unit-kern-vas)
+if cc -std=gnu11 -Wall -Wextra -Werror -I "$REPO/kernel" \
+        -o "$ut_out/kern_vas_test" "$REPO/tests/unit/kern_vas_test.c" >"$ut_log" 2>&1 &&
+        "$ut_out/kern_vas_test" >>"$ut_log" 2>&1; then
+    t_ok "unit: kernel VAS records (full table, collisions, FREE order, reuse)"
+else
+    t_not_ok "unit: kernel VAS records (full table, collisions, FREE order, reuse)" "see $ut_log"
+fi
 if have_cmd clang-format; then
     if clang-format --style="file:$REPO/tools/.clang-format" --dry-run --Werror \
             "$REPO"/tests/unit/*.c >"$(log_file format-unit)" 2>&1; then
