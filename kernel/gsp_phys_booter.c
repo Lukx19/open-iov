@@ -66450,16 +66450,20 @@ static inline bool gsp_phys_rmcall_free_echo_inject(void)
 }
 #endif
 
-/* The RM echoes the FREE parameters: the reply must name this object. */
-static bool gsp_phys_rmcall_free_echo_ok(const struct gsp_phys_rx_record *rec,
-					 u32 h_parent, u32 h_object)
+/*
+ * True if a FREE reply is for another object. Nothing guarantees that the
+ * RM echoes the parameters, so only an echoed hObjectOld that is set and
+ * differs from @h_object counts: zeros, a short reply or this object's
+ * handle are taken as this FREE's reply, as before.
+ */
+static bool gsp_phys_rmcall_free_foreign(const struct gsp_phys_rx_record *rec,
+					 u32 h_object)
 {
+	u32 echoed = gsp_phys_rmcall_reply_u32(rec, 8);
+
 	if (gsp_phys_rmcall_free_echo_inject())
-		return false;
-	return rec->payload_len >= sizeof(struct gsp_phys_hw_free_req) &&
-	       gsp_phys_rmcall_reply_u32(rec, 0) == boot_stage.rmcall_client &&
-	       gsp_phys_rmcall_reply_u32(rec, 4) == h_parent &&
-	       gsp_phys_rmcall_reply_u32(rec, 8) == h_object;
+		return true;
+	return echoed && echoed != h_object;
 }
 
 static int gsp_phys_rmcall_free_locked(void __iomem *bar0, u32 h_parent,
@@ -66469,6 +66473,7 @@ static int gsp_phys_rmcall_free_locked(void __iomem *bar0, u32 h_parent,
 	struct gsp_phys_rx_record rec;
 	struct gsp_phys_status_queue sq;
 	u32 rpc_result = 0, status = 0, tries = 0;
+	bool got;
 	int ret;
 
 	if (!h_object || !bar0 || !boot_stage.rmcall_client)
@@ -66484,14 +66489,14 @@ static int gsp_phys_rmcall_free_locked(void __iomem *bar0, u32 h_parent,
 				  &rpc_result);
 	/*
 	 * Replies are matched by function only, so a late reply of an earlier
-	 * FREE that timed out can come first. This FREE's own reply follows;
-	 * without it the FREE is unresolved.
+	 * FREE that timed out can come first, with any status or length. Such
+	 * a reply is skipped and this FREE's own reply, which follows, is
+	 * taken; without it the FREE is unresolved.
 	 */
-	while (!ret && !gsp_phys_rmcall_free_echo_ok(&rec, h_parent,
-						     h_object)) {
-		pr_warn("vgsp-verbatim: FREE %s h=0x%x got the reply for h=0x%x parent=0x%x\n",
-			what, h_object, gsp_phys_rmcall_reply_u32(&rec, 8),
-			gsp_phys_rmcall_reply_u32(&rec, 4));
+	got = !ret || rec.buf;
+	while (got && gsp_phys_rmcall_free_foreign(&rec, h_object)) {
+		pr_warn("vgsp-verbatim: FREE %s h=0x%x got the reply for h=0x%x\n",
+			what, h_object, gsp_phys_rmcall_reply_u32(&rec, 8));
 		gsp_phys_rx_record_free(&rec);
 		if (++tries > GSP_PHYS_RMCALL_FREE_REPLY_TRIES) {
 			ret = -EIO;
@@ -66501,7 +66506,9 @@ static int gsp_phys_rmcall_free_locked(void __iomem *bar0, u32 h_parent,
 		ret = gsp_phys_status_wait(&sq, GSP_PHYS_HW_FUNC_FREE, false,
 					   0, GSP_PHYS_RMCALL_TIMEOUT_MS,
 					   &rec);
-		if (!ret && rec.rpc_result)
+		got = !ret;
+		/* The checks gsp_phys_rmcall_rpc() made on the first reply. */
+		if (!ret && (rec.rpc_result || rec.payload_len < sizeof(req)))
 			ret = -EIO;
 	}
 	if (!ret)
