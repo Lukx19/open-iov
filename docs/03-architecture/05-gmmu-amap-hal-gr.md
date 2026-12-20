@@ -51,7 +51,11 @@ on silicon; not vendor-guaranteed stable across future architectures):
   (`writing WDDM release ... while a guest page table is unread`), since a
   refused or held fence makes the guest reset the GPU. If memory to queue an
   unpin cannot be allocated, the page stays pinned for good rather than
-  being released before the TLB invalidate.
+  being released before the TLB invalidate. The GB10B DMA-unmap callback
+  is the exception: VFIO requires its pins to be released before it
+  returns, so after a failed invalidate it logs `dma_unmap TLB invalidate
+  failed` and still releases them; `dma_unmap_page()` has already removed
+  the SMMU mapping, so a stale GPU TLB entry faults at the SMMU.
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
   pages above `gsp_phys_gddr6_min_off` (`32 MiB`) are promoted into real
   physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with L2-cacheable
