@@ -70673,6 +70673,7 @@ struct gsp_phys_gddr6_slice {
 	u64 bytes;		/* slice length (2 MiB aligned) */
 	bool used;
 	bool quarantined;	/* not wiped: kept from every guest */
+	bool held;		/* a guest held it at pool teardown */
 };
 
 static DEFINE_MUTEX(gsp_phys_gddr6_lock);
@@ -70946,6 +70947,47 @@ err_vas:
 static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 				      u32 bytes, bool to_fb, bool zero_src);
 
+/*
+ * A new pool runs on a new RM session, after the old one unloaded, so no
+ * channel that the old RM did not free can still write a quarantined slice.
+ * Wipe each one that no guest held at teardown and give it back; a slice
+ * whose wipe fails stays quarantined.
+ */
+static void gsp_phys_gddr6_reclaim_locked(void)
+{
+	u64 freed = 0, kept = 0;
+	int i;
+
+	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
+		struct gsp_phys_gddr6_slice *sl = &gddr6_pool.slices[i];
+		u64 done = 0;
+		bool wipe;
+
+		if (!sl->used || !sl->quarantined || sl->owner)
+			continue;
+		wipe = !sl->held &&
+		       sl->off + sl->bytes <= gddr6_pool.total_bytes;
+		while (wipe && done < sl->bytes) {
+			u32 chunk = (u32)min_t(u64, sl->bytes - done,
+					       16ULL << 20);
+
+			if (gsp_phys_gddr6_xfer_locked(sl->off + done, NULL,
+						       chunk, true, true))
+				break;
+			done += chunk;
+		}
+		if (wipe && done == sl->bytes) {
+			freed += sl->bytes;
+			memset(sl, 0, sizeof(*sl));
+		} else {
+			kept += sl->bytes;
+		}
+	}
+	if (freed || kept)
+		pr_info("vgsp-gddr6: quarantined slices of the previous pool: %llu MiB wiped and freed, %llu MiB still quarantined\n",
+			freed >> 20, kept >> 20);
+}
+
 static int gsp_phys_gddr6_pool_ensure_locked(void)
 {
 	u64 pma_base = GSP_PHYS_GDDR6_PMA_LOW_GUARD;
@@ -71037,6 +71079,7 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 		gddr6_pool.pma_base, gddr6_pool.pma_base + gddr6_pool.total_bytes,
 		gddr6_pool.total_bytes >> 20, rsvd_start,
 		gddr6_pool.mig_ce.token);
+	gsp_phys_gddr6_reclaim_locked();
 	return 0;
 }
 
@@ -71420,11 +71463,14 @@ void gsp_phys_gddr6_pool_teardown(void)
 	WRITE_ONCE(gddr6_pool.ready, false);
 	WRITE_ONCE(gddr6_pool.failed, false);
 	/*
-	 * A range that was never wiped, including one a guest still holds,
-	 * stays out of the next pool too.
+	 * A range that was never wiped stays out of the next pool until that
+	 * pool wipes it. One a guest still holds stays out for good: the
+	 * guest may still use it.
 	 */
 	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
 		if (gddr6_pool.slices[i].used) {
+			if (gddr6_pool.slices[i].owner)
+				gddr6_pool.slices[i].held = true;
 			gddr6_pool.slices[i].owner = NULL;
 			gddr6_pool.slices[i].quarantined = true;
 		}
