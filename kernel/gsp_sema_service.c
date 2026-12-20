@@ -5442,7 +5442,8 @@ bool gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 	    vs->h_vaspace == desc->h_vaspace &&
 	    svc_vas_owner[vs - svc.vas] &&
 	    svc_vas_owner[vs - svc.vas] != desc->h_client &&
-	    vs->pdb != desc->pdb) {
+	    (vs->pdb != desc->pdb ||
+	     vs->ap != (desc->b_vidmem ? SVC_APERTURE_FB : SVC_APERTURE_SYS))) {
 		u32 owner = svc_vas_owner[vs - svc.vas];
 
 		spin_unlock_irqrestore(&svc.vas_lock, flags);
@@ -5590,8 +5591,11 @@ bool gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 		    vs->h_vaspace != desc->h_vaspace) {
 			bool same = vs->valid &&
 				    vs->h_vaspace == desc->h_vaspace;
+			u32 owner = svc_vas_owner[vs - svc.vas];
 
-			svc_vas_owner[vs - svc.vas] = desc->h_client;
+			/* Another client never takes over a keyed record. */
+			if (!same || !svc_vas_keyed[vs - svc.vas] || !owner)
+				svc_vas_owner[vs - svc.vas] = desc->h_client;
 			/* A key stays a key while the slot keeps its handle. */
 			svc_vas_keyed[vs - svc.vas] = desc->keyed ||
 				(same && svc_vas_keyed[vs - svc.vas]);
