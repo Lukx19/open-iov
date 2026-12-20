@@ -66,6 +66,9 @@ void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 					 u32 h_client, u32 h_object);
 void gsp_sema_service_scrub_release(struct nv_vgpu_device *vgpu, u32 h_client,
 				    u32 h_object);
+/* Write the channel's error notifier; 0 when written. */
+int gsp_sema_service_channel_error(struct nv_vgpu_device *vgpu, u32 h_client,
+				   u32 h_object, u32 except_type);
 void gsp_sema_service_channel_mark_verbatim(struct nv_vgpu_device *vgpu,
 					    u32 h_client, u32 h_object,
 					    bool verbatim);
