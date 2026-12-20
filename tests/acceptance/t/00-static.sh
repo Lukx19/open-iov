@@ -208,6 +208,17 @@ grep -q '^VGSP_EXP_HOST_VIDEO ?= 0$' "$REPO/kernel/Makefile" && \
     t_ok "Experimental host video output is dual-gated OFF by default (compile + runtime)" || \
     t_not_ok "Experimental host video output is dual-gated OFF by default (compile + runtime)" "default gate mismatch"
 
+# Interrupt view: built only with VGSP_INTR_VIEW=1, header stubs otherwise.
+iv_name="Interrupt view is a build switch, OFF by default, with stubs"
+if grep -q '^VGSP_INTR_VIEW ?= 0$' "$REPO/kernel/Makefile" &&
+    grep -q 'config VFIO_VGSP_INTR_VIEW' "$REPO/kernel/Kconfig" &&
+    ! grep -qE '^[[:space:]]+intr_view\.o' "$REPO/kernel/Makefile" &&
+    grep -q 'static inline bool nv_vgpu_intr_view_active' "$REPO/kernel/include/bar_emulation.h"; then
+    t_ok "$iv_name"
+else
+    t_not_ok "$iv_name" "default gate mismatch"
+fi
+
 [ -f "$REPO/kernel/vgsp_host_video.c" ] && [ -f "$REPO/kernel/include/vgsp_host_video.h" ] && \
     grep -q 'vgsp_host_iova_to_hpa' "$REPO/kernel/vgsp_host_video.c" && \
     grep -q 'nv_vgpu_bar1_resolve_page_atomic' "$REPO/kernel/bar1_mmu.c" && \

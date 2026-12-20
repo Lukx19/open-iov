@@ -55,8 +55,24 @@ else
     t_not_ok "make VGSP_EXP_HOST_VIDEO=1 W=1 succeeds with 0 warnings and exposes vgsp_exp_host_video" "see $exp_log"
 fi
 
+# Interrupt view opt-in build (VGSP_INTR_VIEW=1) must compile cleanly with
+# W=1 and expose gsp_intr_view.
+iv_name="make VGSP_INTR_VIEW=1 W=1 succeeds with 0 warnings and exposes gsp_intr_view"
+iv_log=$(log_file "build-kernel-intr-view")
+if ( cd "$REPO/kernel" && make clean && timeout -k 10 900 make -j"$(nproc)" VGSP_INTR_VIEW=1 VGSP_DEBUG=0 W=1 ) >"$iv_log" 2>&1; then
+    iv_warns=$(grep -iE 'warning:|error:' "$iv_log" | grep -vE 'compiler differs' || true)
+    if [ -z "$iv_warns" ] && modinfo "$REPO/kernel/vgsp.ko" 2>/dev/null | grep -q 'gsp_intr_view'; then
+        t_ok "$iv_name"
+    else
+        t_not_ok "$iv_name" "see $iv_log"
+    fi
+else
+    t_not_ok "$iv_name" "see $iv_log"
+fi
+
 # Clean default build (VGSP_EXP_HOST_VIDEO=0) must succeed and compile out all
-# experimental host video symbols and module parameters completely.
+# experimental host video symbols and module parameters completely. The
+# interrupt view (VGSP_INTR_VIEW=0) is compiled out too.
 restore_log=$(log_file "build-kernel-restore-base")
 if ( cd "$REPO/kernel" && make clean && timeout -k 10 900 make -j"$(nproc)" VGSP_DEBUG=0 ) >"$restore_log" 2>&1; then
     t_ok "clean default build (VGSP_EXP_HOST_VIDEO=0) succeeds"
@@ -68,6 +84,12 @@ if modinfo "$REPO/kernel/vgsp.ko" 2>/dev/null | grep -q 'vgsp_exp_host_video'; t
     t_not_ok "baseline vgsp.ko omits vgsp_exp_host_video parameter" "parameter leaked into default build"
 else
     t_ok "baseline vgsp.ko omits vgsp_exp_host_video parameter"
+fi
+
+if modinfo "$REPO/kernel/vgsp.ko" 2>/dev/null | grep -q 'gsp_intr_view'; then
+    t_not_ok "baseline vgsp.ko omits gsp_intr_view parameter" "parameter leaked into default build"
+else
+    t_ok "baseline vgsp.ko omits gsp_intr_view parameter"
 fi
 
 t_finish
