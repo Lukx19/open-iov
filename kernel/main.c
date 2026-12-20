@@ -214,6 +214,9 @@ struct mdev_driver nv_vgpu_mdev_driver = {
 	.show_description = nv_vgpu_show_description,
 	.driver = {
 		.name = "nvidia-vgpu-vfio-mdev",
+		/* VFIO pins the owner while a guest has the device open. */
+		.owner = THIS_MODULE,
+		.mod_name = KBUILD_MODNAME,
 	},
 };
 

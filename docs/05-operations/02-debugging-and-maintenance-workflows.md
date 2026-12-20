@@ -388,6 +388,7 @@ ordering; the quickstart and tool chooser are in the
 | Guest: RPC processed but driver still waits | MSI-X never delivered | `SET_IRQS wired` line; `irqs[0].trigger` non-NULL |
 | Guest agent dead, QEMU alive | guest kernel wedge | gdbstub vCPU sampling (§3.7) |
 | `rmmod vgsp` hangs | leaked kthread / open fds | `ps -e \| grep gsp_emu`; mdevs still present? |
+| `rmmod vgsp`: module is in use | a guest still has its vGPU open | stop the guest's QEMU first; `lsmod` shows the count |
 | Guest Code 43 / probe fail (Windows) | config space / MSI-X details | config read/write logs |
 | `pr_warn_ratelimited(... not supported in emulation mode)` | guest used a BAR_TRAP/MIGRATE RPC | expected fail-fast; wire a real handler if hot |
 
