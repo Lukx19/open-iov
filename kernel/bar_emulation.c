@@ -2,6 +2,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/ktime.h>
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/vmalloc.h>
 #include <linux/pci.h>
@@ -1748,6 +1749,9 @@ static void nv_vgpu_pramin_vma_close(struct vm_area_struct *vma)
 		mmdrop(drop_mm);
 }
 
+/* Attempts, 20 ms apart, to allocate what a PRAMIN page pin needs. */
+#define PRAMIN_PIN_OOM_TRIES	50
+
 static vm_fault_t nv_vgpu_pramin_vma_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -1758,7 +1762,7 @@ static vm_fault_t nv_vgpu_pramin_vma_fault(struct vm_fault *vmf)
 	u64 pramin_off;
 	unsigned long pfn;
 	vm_fault_t ret;
-	int retries = 0;
+	int retries = 0, oom_tries = 0;
 
 	if (!vgpu)
 		return VM_FAULT_SIGBUS;
@@ -1793,9 +1797,12 @@ retry_fault:
 					pin = gsp_phys_verbatim_fb_pin_sysmem(vgpu,
 									      fb_off,
 									      PAGE_SIZE);
-				/* No block table yet: fault again later. */
-				if (pin == -ENOMEM)
-					return VM_FAULT_NOPAGE;
+				/* No memory for the block table: retry for 1 s. */
+				if (pin == -ENOMEM &&
+				    oom_tries++ < PRAMIN_PIN_OOM_TRIES) {
+					msleep(20);
+					goto retry_fault;
+				}
 				if (retries >= 8 || pin) {
 					pr_err_ratelimited("vgsp: PRAMIN fault at video memory 0x%llx: cannot pin it in system memory\n",
 							   fb_off);
