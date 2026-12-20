@@ -89,6 +89,15 @@ if cc -std=gnu11 -Wall -Wextra -Werror -I "$REPO/kernel" \
 else
     t_not_ok "unit: scrub channel method header decoding" "see $ut_log"
 fi
+ut_log=$(log_file unit-board-caps)
+if "$REPO/tests/unit/lane-bounds.sh" "$REPO" >"$ut_out/lane_bounds.h" 2>"$ut_log" &&
+        cc -std=gnu11 -Wall -Wextra -Werror -I "$REPO/kernel/include" -I "$ut_out" \
+        -o "$ut_out/board_caps_test" "$REPO/tests/unit/board_caps_test.c" >>"$ut_log" 2>&1 &&
+        "$ut_out/board_caps_test" >>"$ut_log" 2>&1; then
+    t_ok "unit: board capabilities, VRAM budgets and lane limits"
+else
+    t_not_ok "unit: board capabilities, VRAM budgets and lane limits" "see $ut_log"
+fi
 if have_cmd clang-format; then
     if clang-format --style="file:$REPO/tools/.clang-format" --dry-run --Werror \
             "$REPO"/tests/unit/*.c >"$(log_file format-unit)" 2>&1; then
