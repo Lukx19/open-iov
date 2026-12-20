@@ -4286,6 +4286,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 {
 	const bool is_gb10b = vas->vgpu && vas->vgpu->is_gb10b;
 	const bool is_v3 = vas->vgpu && vgsp_arch_is_blackwell(vas->vgpu->arch);
+	/* Skip all-sparse windows: measured on the RTX A4000 only. */
+	const bool skip_sparse = vgsp_has_cap(vas->vgpu, VGSP_CAP_PERF_DEFAULTS);
 	struct gsp_verbatim_sync_scratch *sc = vas->scratch;
 	struct gsp_verbatim_unpin_vec unpins = { };
 	u32 n_new_ops = 0;
@@ -4574,7 +4576,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							verbatim_pde_ap(big) < 0;
 
 					/* No leaf table: the window is 2 MiB of sparse pages. */
-					bool all_sparse = !is_gb10b &&
+					bool all_sparse = skip_sparse &&
 						!((big | small) & 1ULL) &&
 						verbatim_pde_ap(small) < 0 &&
 						((big & 0xfULL) == 0x8ULL ||
