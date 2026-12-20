@@ -1303,6 +1303,8 @@ static struct svc_vas_alias svc_vas_alias_tab[SVC_VAS_ALIAS_MAX];
  * do not grow.
  */
 static u32 svc_vas_owner[SVC_MAX_VASPACES];
+/* The slot's handle is a per-client key (kernel or WDDM VAS), under vas_lock. */
+static bool svc_vas_keyed[SVC_MAX_VASPACES];
 static u32 svc_vas_alias_next;
 
 struct svc_lat {
@@ -3292,6 +3294,30 @@ bool gsp_sema_service_vaspace_known_vgpu(struct nv_vgpu_device *vgpu,
 		}
 	spin_unlock_irqrestore(&svc.vas_lock, flags);
 	return found;
+}
+
+/*
+ * False if a keyed VA space with this key is registered on the vGPU by a
+ * client other than h_client.
+ */
+bool gsp_sema_service_vaspace_owner_ok(struct nv_vgpu_device *vgpu,
+				       u32 h_vaspace, u32 h_client)
+{
+	unsigned long flags;
+	bool ok = true;
+	int i;
+
+	spin_lock_irqsave(&svc.vas_lock, flags);
+	for (i = 0; i < SVC_MAX_VASPACES; i++)
+		if (svc.vas[i].valid && svc.vas[i].h_vaspace == h_vaspace &&
+		    svc_vgpu_match(svc.vas[i].vgpu, vgpu) &&
+		    svc_vas_keyed[i] &&
+		    !svc_vas_owner_ok(svc_vas_owner[i], h_client)) {
+			ok = false;
+			break;
+		}
+	spin_unlock_irqrestore(&svc.vas_lock, flags);
+	return ok;
 }
 
 /*
@@ -5540,8 +5566,10 @@ bool gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 		}
 		/* A re-registration that does not name its client keeps the owner. */
 		if (desc->h_client || !vs->valid ||
-		    vs->h_vaspace != desc->h_vaspace)
+		    vs->h_vaspace != desc->h_vaspace) {
 			svc_vas_owner[vs - svc.vas] = desc->h_client;
+			svc_vas_keyed[vs - svc.vas] = desc->keyed;
+		}
 		vs->vgpu = vgpu;
 		vs->valid = true;
 		vs->verified = desc->verified;
@@ -9621,9 +9649,12 @@ static void svc_pool_firstrel_note(u32 h, u64 va, u64 pa, u32 cur)
 
 static bool svc_walk_vas_by_handle(struct nv_vgpu_device *vgpu, u32 h_vas,
 				   u64 va, u64 *pa, int *ap);
+static bool svc_walk_vas_owned(struct nv_vgpu_device *vgpu, u32 h_vas,
+			       u32 h_client, u64 va, u64 *pa, int *ap);
 
 /* Find a live channel and the VAS it was registered with. */
-static bool svc_chan_live_vas(struct nv_vgpu_device *vgpu, u32 h, u32 *h_vas)
+static bool svc_chan_live_vas(struct nv_vgpu_device *vgpu, u32 h, u32 *h_vas,
+			      u32 *h_client)
 {
 	unsigned long flags;
 	bool live = false;
@@ -9634,6 +9665,8 @@ static bool svc_chan_live_vas(struct nv_vgpu_device *vgpu, u32 h, u32 *h_vas)
 		if (svc.chan[i].valid && svc.chan[i].h_object == h &&
 		    svc.chan[i].vgpu == vgpu) {
 			*h_vas = svc.chan[i].h_vaspace;
+			if (h_client)
+				*h_client = svc.chan[i].h_client;
 			live = true;
 			break;
 		}
@@ -9671,11 +9704,11 @@ static int svc_pool_pa_resolve(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	 * another client's memory.
 	 */
 	if (vgsp_exact_channels(vgpu)) {
-		u32 h_vas = READ_ONCE(svc_cur_vas);
+		u32 h_vas = READ_ONCE(svc_cur_vas), hc = 0;
 
-		if (h && !svc_chan_live_vas(vgpu, h, &h_vas))
+		if (h && !svc_chan_live_vas(vgpu, h, &h_vas, &hc))
 			return -ENOENT;
-		if (!svc_walk_vas_by_handle(vgpu, h_vas, page, &wpa, &wap) ||
+		if (!svc_walk_vas_owned(vgpu, h_vas, hc, page, &wpa, &wap) ||
 		    !wpa || svc_ap_of(wap) != SVC_APERTURE_SYS)
 			return -ENOENT;
 		if (src)
@@ -30499,10 +30532,10 @@ static bool svc_notify2d_write(struct nv_vgpu_device *vgpu,
 	} else if (ch->h_vaspace) {
 		u64 wpage = 0;
 
-		if (svc_walk_vas_by_handle(vgpu, ch->h_vaspace,
-					   ch->notify2d_va &
-					   ~(u64)(SEMA_PAGE_SIZE - 1),
-					   &wpage, &ap)) {
+		if (svc_walk_vas_owned(vgpu, ch->h_vaspace, ch->h_client,
+				       ch->notify2d_va &
+				       ~(u64)(SEMA_PAGE_SIZE - 1),
+				       &wpage, &ap)) {
 			pa = wpage | (ch->notify2d_va & (SEMA_PAGE_SIZE - 1));
 			auth_pa = true;
 		}
@@ -35901,7 +35934,7 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 		    vgsp_exact_channels(vgpu)) {
 			u32 h_vas;
 
-			if (!svc_chan_live_vas(vgpu, p->h, &h_vas) ||
+			if (!svc_chan_live_vas(vgpu, p->h, &h_vas, NULL) ||
 			    (p->vas && p->vas != h_vas)) {
 				*p = svc_pending[--svc_pending_n];
 				continue;
@@ -37404,20 +37437,30 @@ static void svc_zrw_reset(u64 page_va)
  * map answered with a zero page from a different VAS while the channel's
  * own VAS mapped the real method stream). Returns true on a walk hit.
  */
-static bool svc_walk_vas_by_handle(struct nv_vgpu_device *vgpu, u32 h_vas,
-				   u64 va, u64 *pa, int *ap)
+static bool svc_walk_vas_owned(struct nv_vgpu_device *vgpu, u32 h_vas,
+			       u32 h_client, u64 va, u64 *pa, int *ap)
 {
 	struct svc_vaspace local[SVC_LOCAL_VASPACES];
+	bool exact = vgsp_exact_guest(vgpu);
 	unsigned long flags;
 	int i, n = 0;
 
 	if (!h_vas)
 		return false;
 	spin_lock_irqsave(&svc.vas_lock, flags);
-	for (i = 0; i < SVC_MAX_VASPACES && n < SVC_LOCAL_VASPACES; i++)
-		if (svc.vas[i].valid && svc.vas[i].h_vaspace == h_vas &&
-		    svc_vgpu_match(svc.vas[i].vgpu, vgpu))
-			local[n++] = svc.vas[i];
+	for (i = 0; i < SVC_MAX_VASPACES && n < SVC_LOCAL_VASPACES; i++) {
+		if (!svc.vas[i].valid || svc.vas[i].h_vaspace != h_vas ||
+		    !svc_vgpu_match(svc.vas[i].vgpu, vgpu))
+			continue;
+		/*
+		 * RTX A4000: a key names one client's VA space; another
+		 * client's channel must never walk it.
+		 */
+		if (exact && svc_vas_keyed[i] &&
+		    !svc_vas_owner_ok(svc_vas_owner[i], h_client))
+			continue;
+		local[n++] = svc.vas[i];
+	}
 	spin_unlock_irqrestore(&svc.vas_lock, flags);
 
 	for (i = 0; i < n; i++) {
@@ -37438,6 +37481,13 @@ static bool svc_walk_vas_by_handle(struct nv_vgpu_device *vgpu, u32 h_vas,
 			return true;
 	}
 	return false;
+}
+
+/* The walk above for a caller that does not know the channel's client. */
+static bool svc_walk_vas_by_handle(struct nv_vgpu_device *vgpu, u32 h_vas,
+				   u64 va, u64 *pa, int *ap)
+{
+	return svc_walk_vas_owned(vgpu, h_vas, 0, va, pa, ap);
 }
 
 static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
@@ -37525,8 +37575,9 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 			int vap = SVC_APERTURE_SYS;
 			u64 in_page = va & (SEMA_PAGE_SIZE - 1);
 
-			if (svc_walk_vas_by_handle(vgpu, ch->h_vaspace,
-						   page_va, &vpa, &vap) &&
+			if (svc_walk_vas_owned(vgpu, ch->h_vaspace,
+					       ch->h_client, page_va, &vpa,
+					       &vap) &&
 			    (vpa || vap == SVC_APERTURE_FB) &&
 			    !svc_read_ap(vgpu, vpa + in_page, vap, p,
 					 chunk) &&
@@ -39233,7 +39284,8 @@ static int svc_ddx_tracker_try(struct nv_vgpu_device *vgpu,
 
 	page = va & ~(u64)(SEMA_PAGE_SIZE - 1);
 	if (!ch->h_vaspace ||
-	    svc_walk_vas_by_handle(vgpu, ch->h_vaspace, page, &wpa, &wap) ||
+	    svc_walk_vas_owned(vgpu, ch->h_vaspace, ch->h_client, page,
+			       &wpa, &wap) ||
 	    !wpa) {
 		/*
 		 * The X DDX's nvPush channel can register without a VAS
@@ -39545,7 +39597,8 @@ static void svc_ddx_get_mirror(struct nv_vgpu_device *vgpu,
 	    ch->h_object != 0x1000013u)
 		return;
 	if (ch->h_vaspace &&
-	    svc_walk_vas_by_handle(vgpu, ch->h_vaspace, page, &pa, &ap)) {
+	    svc_walk_vas_owned(vgpu, ch->h_vaspace, ch->h_client, page,
+			       &pa, &ap)) {
 		pa = 0;
 		ap = SVC_APERTURE_SYS;
 	}
@@ -40331,7 +40384,8 @@ static bool svc_ddx_walk_page(struct nv_vgpu_device *vgpu,
 
 	if (!gsp_sema_ddx_pageid || !ch->h_vaspace)
 		return false;
-	if (!svc_walk_vas_by_handle(vgpu, ch->h_vaspace, page, &wpa, &wap) ||
+	if (!svc_walk_vas_owned(vgpu, ch->h_vaspace, ch->h_client, page,
+				&wpa, &wap) ||
 	    !wpa)
 		return false;
 	if (svc_read_ap(vgpu, wpa + (va & (SEMA_PAGE_SIZE - 1)),
@@ -40520,7 +40574,8 @@ static void svc_ddx_wedge_repair(struct nv_vgpu_device *vgpu,
 	if ((u64)((pay >> 18) & 0x3fffu) * 2u >= (u64)gp_put)
 		return;
 	if (!ch->h_vaspace ||
-	    svc_walk_vas_by_handle(vgpu, ch->h_vaspace, page, &wpa, &wap) ||
+	    svc_walk_vas_owned(vgpu, ch->h_vaspace, ch->h_client, page,
+			       &wpa, &wap) ||
 	    !wpa) {
 		wpa = 0;
 		wap = SVC_APERTURE_SYS;
@@ -68116,9 +68171,9 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 			int vap = SVC_APERTURE_SYS;
 
 			if (ch->h_vaspace &&
-			    !svc_walk_vas_by_handle(vgpu, ch->h_vaspace,
-						    ch->gpfifo_va, &vpa,
-						    &vap) && vpa) {
+			    !svc_walk_vas_owned(vgpu, ch->h_vaspace,
+						ch->h_client, ch->gpfifo_va,
+						&vpa, &vap) && vpa) {
 				ring_pa = vpa & ~(u64)(SEMA_PAGE_SIZE - 1);
 				ring_ap = vap;
 				rrc = 0;

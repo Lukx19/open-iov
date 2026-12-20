@@ -184,6 +184,9 @@ void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace);
 /* As above, but only drops a directory h_client registered (or of unknown owner). */
 void gsp_sema_service_vaspace_del_client(struct nv_vgpu_device *vgpu,
 					 u32 h_client, u32 h_vaspace);
+/* False if another client registered the keyed VA space with this key. */
+bool gsp_sema_service_vaspace_owner_ok(struct nv_vgpu_device *vgpu,
+				       u32 h_vaspace, u32 h_client);
 bool gsp_sema_service_vaspace_known_vgpu(struct nv_vgpu_device *vgpu,
 					 u32 h_vaspace);
 /*
