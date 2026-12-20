@@ -4280,6 +4280,17 @@ static void verbatim_lane_set_partial(struct gsp_verbatim_lane *lane)
 	lane->burst_partial = true;
 }
 
+/* The walk found window @w unchanged: it stays mapped. */
+static void verbatim_win_seen(struct gsp_verbatim_vas *vas,
+			      struct gsp_verbatim_win *w)
+{
+	if (!w->live) {
+		w->live = true;
+		vas->live_wins++;
+	}
+	w->gen = vas->sync_gen;
+}
+
 static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					     bool force_tlb_inval,
 					     bool allow_promote)
@@ -4585,11 +4596,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					w = verbatim_vas_find_win(vas, pde_index);
 					if (all_sparse && w && w->installed &&
 					    w->fast_shape == 5u) {
-						if (!w->live) {
-							w->live = true;
-							vas->live_wins++;
-						}
-						w->gen = vas->sync_gen;
+						verbatim_win_seen(vas, w);
 						win_seen++;
 						continue;
 					}

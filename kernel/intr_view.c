@@ -287,7 +287,7 @@ void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu, struct kvm *kvm)
 	    (intr_view_param < 0 && !vgsp_perf_defaults(vgpu)))
 		return;
 
-	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	v = kzalloc_obj(*v, GFP_KERNEL);
 	if (!v)
 		return;
 	v->page = (void *)get_zeroed_page(GFP_KERNEL);
