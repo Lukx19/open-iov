@@ -12700,6 +12700,8 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 
 			if (w->gb10b_batch_pinned) {
 				bool hit = false;
+				u32 h_vas = 0;
+				int irc = 0;
 
 				for (s = 0; s < 512u; s++) {
 					if (!w->pinned[s] ||
@@ -12716,10 +12718,13 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 						memcpy(w->pt.va, w->host_pte,
 						       sizeof(w->host_pte));
 					dma_wmb();
-					if (vas->hw_vas.active &&
-					    vas->hw_vas.h_vas)
-						gsp_phys_hw_tlb_invalidate(
-							vas->hw_vas.h_vas);
+					if (vas->hw_vas.active)
+						h_vas = vas->hw_vas.h_vas;
+					if (h_vas)
+						irc = gsp_phys_hw_tlb_invalidate(h_vas);
+					if (irc)
+						pr_err("vgsp-verbatim: dma_unmap TLB invalidate failed (%d), releasing a batch window\n",
+						       irc);
 					data_unpinned +=
 						verbatim_gb10b_unmap_4k_batch_pinned(
 							vgpu, w, iova, end);
@@ -12767,14 +12772,18 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 			if (vas->hw_vas.active && vas->hw_vas.h_vas)
 				irc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
 			vas->last_sync_ns = 0;
-			/* Never unpin pages the GPU may still cache. */
-			if (irc) {
-				pr_err("vgsp-verbatim: dma_unmap TLB invalidate failed (%d), %u pages stay pinned\n",
+			/*
+			 * VFIO requires the pins to be gone before this
+			 * callback returns, so release them even if the
+			 * invalidate failed. dma_unmap_page() removes the
+			 * SMMU mapping, so a stale GPU TLB entry faults at
+			 * the SMMU instead of reaching the freed page.
+			 */
+			if (irc)
+				pr_err("vgsp-verbatim: dma_unmap TLB invalidate failed (%d), releasing %u pages\n",
 				       irc, unpins.n);
-			} else {
-				data_unpinned += unpins.n;
-				verbatim_unpin_flush(vgpu, &unpins);
-			}
+			data_unpinned += unpins.n;
+			verbatim_unpin_flush(vgpu, &unpins);
 		}
 		verbatim_unpin_free(&unpins);
 		mutex_unlock(&vas->mirror_lock);
