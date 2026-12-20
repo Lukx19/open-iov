@@ -70852,6 +70852,12 @@ bool gsp_phys_gddr6_enabled(void)
 	       gsp_phys_hw_verbatim_ready();
 }
 
+/* A migration copy did not finish: no block leaves GDDR6 any more. */
+bool gsp_phys_gddr6_mig_broken(void)
+{
+	return READ_ONCE(gddr6_pool.mig_broken);
+}
+
 /*
  * Small programs get their memory from the first 32 MiB, so their buffers and
  * render targets stay behind PCIe while that range is excluded. For Linux
