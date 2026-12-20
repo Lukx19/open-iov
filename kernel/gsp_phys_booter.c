@@ -68239,6 +68239,7 @@ static void gsp_phys_hw_notif_put_locked(void __iomem *bar0,
 		gsp_phys_hw_notif_blk[i].used = U16_MAX; /* do not use it again */
 }
 
+#if VGSP_DEBUG
 /*
  * Fault injection (VGSP_DEBUG builds): the next N channel FREEs of a verbatim
  * lane are reported as failed after the RM freed the channel, so the paths
@@ -68284,6 +68285,17 @@ static int gsp_phys_hw_chan_alloc_inject(int ret, u32 h_channel)
 		h_channel, left - 1);
 	return -ETIMEDOUT;
 }
+#else
+static inline bool gsp_phys_hw_chan_free_inject(u32 h_channel)
+{
+	return false;
+}
+
+static inline int gsp_phys_hw_chan_alloc_inject(int ret, u32 h_channel)
+{
+	return ret;
+}
+#endif
 
 static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 					       struct gsp_phys_hw_lane *hw)
