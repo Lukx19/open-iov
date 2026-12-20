@@ -542,6 +542,8 @@ struct gsp_verbatim_cand {
 	u32 userd_wire_as;
 	/* RTX A4000: promotion failed; the kthread retries it. */
 	bool promote_pending;
+	bool pend_dead;		/* gave up: failing it in guest */
+	u8 pend_tries;			/* attempts to tell the guest */
 	u32 pend_gr3d;
 	unsigned long pend_since;
 	unsigned long pend_log;
@@ -696,6 +698,10 @@ struct gsp_verbatim_lane {
 	unsigned long pb_wait_since;	/* bounded wait for unmapped PB VA */
 	unsigned long open_pb_wait_since; /* bounded wait for open WDDM method */
 	struct gsp_phys_gp_entry *batch_buf; /* GSP_VERBATIM_BATCH_MAX */
+	/* RTX A4000: telling the guest that the lane faulted. */
+	bool fault_told;
+	u8 fault_tries;
+	unsigned long fault_retry_at;
 };
 
 struct gsp_verbatim_exempt_ent {
@@ -11345,6 +11351,25 @@ static bool verbatim_can_skip_mirror_locked(struct nv_vgpu_device *vgpu,
 	return !(*check_skip_out);
 }
 
+/*
+ * A faulted lane on this VAS still counts batches in flight: it was not
+ * stopped, so the GPU may still run them until the channel is freed. A
+ * forced unmap must not go under it. Caller holds verbatim_lock.
+ */
+static bool verbatim_vas_faulted_busy_locked(const struct gsp_verbatim_vas *vas)
+{
+	u32 i;
+
+	for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++) {
+		const struct gsp_verbatim_lane *l = &verbatim_lanes[i];
+
+		if (l->vas == vas && l->state == VERBATIM_LANE_FAULTED &&
+		    (l->inflight || l->burst_partial))
+			return true;
+	}
+	return false;
+}
+
 /* Mirror the VAS again while a partial burst waits for its pushbuffer. */
 static void verbatim_pb_remirror(struct gsp_verbatim_lane *lane)
 {
@@ -12078,6 +12103,9 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 					lane->vas->unmap_hold_ns &&
 					ktime_get_ns() - lane->vas->unmap_hold_ns >
 					GSP_VERBATIM_UNMAP_HOLD_MS * 1000000ULL;
+				if (lane->vas->unmap_force &&
+				    verbatim_vas_faulted_busy_locked(lane->vas))
+					lane->vas->unmap_force = false;
 				ret = verbatim_full_mirror_locked(lane->vas,
 								  "pre-submit",
 								  lane);
@@ -13095,15 +13123,78 @@ bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
  * ============================================================
  */
 
+/* ROBUST_CHANNEL_PREEMPTIVE_REMOVAL: the RM took the channel away. */
+#define VERBATIM_RC_REMOVED	45u
+#define VERBATIM_TELL_MAX	8u
+#define VERBATIM_TELL_TRIES	50u	/* 100 ms apart */
+
+struct verbatim_tell {
+	struct nv_vgpu_device *vgpu;
+	u32 h_client;
+	u32 h_channel;
+	u32 h_alt;
+	int ret;
+};
+
+/*
+ * Fail one channel in the guest: write its error notifier and post its
+ * event. Caller holds verbatim_vgpu_rwsem for read, not verbatim_lock.
+ */
+static void verbatim_tell_guest(struct verbatim_tell *t, const char *why)
+{
+	int ev;
+
+	t->ret = gsp_sema_service_channel_error(t->vgpu, t->h_client,
+						t->h_channel,
+						VERBATIM_RC_REMOVED);
+	if (t->ret)
+		return;
+	ev = gsp_rm_post_channel_event_client_force_alt(t->vgpu, t->h_client,
+							t->h_channel,
+							t->h_alt);
+	pr_err("vgsp-verbatim: hc=0x%x hChan=0x%x %s; error notifier written (event %d)\n",
+	       t->h_client, t->h_channel, why, ev);
+}
+
+static bool verbatim_promote_expired(const struct gsp_verbatim_cand *c)
+{
+	u32 tmo_ms = clamp_t(u32, READ_ONCE(gsp_phys_verbatim_timeout_ms),
+			     500u, 1800000u);
+
+	return time_after(jiffies, c->pend_since + msecs_to_jiffies(tmo_ms));
+}
+
+static bool verbatim_promote_retry_locked(struct gsp_verbatim_cand *c)
+{
+	if (c->is_ce)
+		return verbatim_promote_ce_cand_locked(c);
+	return verbatim_promote_gr_cand_locked(c, c->pend_gr3d,
+					       "retried promotion");
+}
+
+/* Once a minute while a candidate waits for a lane. */
+static void verbatim_promote_wait_log(struct gsp_verbatim_cand *c)
+{
+	if (!time_after(jiffies, c->pend_log + 60 * HZ))
+		return;
+	c->pend_log = jiffies;
+	pr_err("vgsp-verbatim: hc=0x%x hChan=0x%x has had no lane for %u s; its work cannot run until a lane frees\n",
+	       c->h_client, c->h_channel,
+	       jiffies_to_msecs(jiffies - c->pend_since) / 1000u);
+}
+
 /*
  * Retry the RTX A4000 promotions that failed for want of a lane or memory.
  * Their channels are exempt from the software service, so until a lane is
- * free their work cannot run; say so once a minute.
+ * free their work cannot run. Past the lane watchdog the channel is failed
+ * in the guest instead: resident channels might hold every lane while they
+ * wait for its work.
  */
 static void verbatim_retry_pending_promotes(void)
 {
+	struct verbatim_tell tell[VERBATIM_TELL_MAX];
 	bool waiting = false;
-	u32 i;
+	u32 i, n = 0;
 
 	down_read(&verbatim_vgpu_rwsem);
 	mutex_lock(&verbatim_lock);
@@ -13116,39 +13207,156 @@ static void verbatim_retry_pending_promotes(void)
 
 		if (!c->used || !c->promote_pending)
 			continue;
-		if (!v || atomic_read(&v->vfio_closing) ||
-		    atomic_read(&v->vfio_dev_open_count) <= 0) {
-			waiting = true;
-			continue;
-		}
-		if (c->is_ce)
-			ok = verbatim_promote_ce_cand_locked(c);
-		else
-			ok = verbatim_promote_gr_cand_locked(c, c->pend_gr3d,
-							     "retried promotion");
-		if (ok) {
-			pr_info("vgsp-verbatim: promotion of hc=0x%x hChan=0x%x succeeded after %u ms\n",
-				hc, h_chan,
-				jiffies_to_msecs(jiffies - since));
-			continue;
-		}
 		waiting = true;
-		if (time_after(jiffies, c->pend_log + 60 * HZ)) {
+		if (!v || atomic_read(&v->vfio_closing) ||
+		    atomic_read(&v->vfio_dev_open_count) <= 0)
+			continue;
+		if (!c->pend_dead) {
+			ok = verbatim_promote_retry_locked(c);
+			if (ok) {
+				pr_info("vgsp-verbatim: promotion of hc=0x%x hChan=0x%x succeeded after %u ms\n",
+					hc, h_chan,
+					jiffies_to_msecs(jiffies - since));
+				continue;
+			}
+			if (!verbatim_promote_expired(c)) {
+				verbatim_promote_wait_log(c);
+				continue;
+			}
+			c->pend_dead = true;
 			c->pend_log = jiffies;
-			pr_err("vgsp-verbatim: hc=0x%x hChan=0x%x has had no lane for %u s; its work cannot run until a lane frees\n",
-			       hc, h_chan,
-			       jiffies_to_msecs(jiffies - since) / 1000u);
+			pr_err("vgsp-verbatim: hc=0x%x hChan=0x%x got no lane in %u ms; failing the channel in the guest\n",
+			       hc, h_chan, jiffies_to_msecs(jiffies - since));
+		}
+		if (c->pend_tries >= VERBATIM_TELL_TRIES) {
+			c->promote_pending = false;
+			pr_err("vgsp-verbatim: hc=0x%x hChan=0x%x: could not write its error notifier; its waits may not end\n",
+			       hc, h_chan);
+			continue;
+		}
+		if (n < VERBATIM_TELL_MAX &&
+		    time_after_eq(jiffies, c->pend_log)) {
+			c->pend_log = jiffies + msecs_to_jiffies(100);
+			c->pend_tries++;
+			tell[n].vgpu = v;
+			tell[n].h_client = hc;
+			tell[n].h_channel = h_chan;
+			tell[n].h_alt = 0;
+			n++;
 		}
 	}
 	verbatim_promote_waiting = waiting;
 	mutex_unlock(&verbatim_lock);
+
+	for (i = 0; i < n; i++)
+		verbatim_tell_guest(&tell[i], "got no lane");
+
+	mutex_lock(&verbatim_lock);
+	for (i = 0; i < n; i++) {
+		struct gsp_verbatim_cand *c;
+
+		if (tell[i].ret)
+			continue;
+		c = verbatim_cand_find_locked(tell[i].vgpu, tell[i].h_client,
+					      tell[i].h_channel);
+		if (c && c->pend_dead)
+			c->promote_pending = false;
+	}
+	mutex_unlock(&verbatim_lock);
 	up_read(&verbatim_vgpu_rwsem);
+}
+
+/*
+ * RTX A4000: a faulted lane is no longer polled, so the guest's waits on its
+ * channel would never end. Fail the channel in the guest as the RM does on
+ * a channel error, retrying the notifier write for a while.
+ */
+static void verbatim_tell_faulted_lanes(void)
+{
+	struct verbatim_tell tell[VERBATIM_TELL_MAX];
+	u32 i, n = 0;
+	bool any = false;
+
+	for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++) {
+		const struct gsp_verbatim_lane *l = &verbatim_lanes[i];
+
+		if (READ_ONCE(l->state) == VERBATIM_LANE_FAULTED &&
+		    !READ_ONCE(l->fault_told))
+			any = true;
+	}
+	if (!any)
+		return;
+
+	down_read(&verbatim_vgpu_rwsem);
+	mutex_lock(&verbatim_lock);
+	for (i = 0; i < GSP_VERBATIM_MAX_LANES && n < VERBATIM_TELL_MAX; i++) {
+		struct gsp_verbatim_lane *l = &verbatim_lanes[i];
+
+		if (l->state != VERBATIM_LANE_FAULTED || l->fault_told)
+			continue;
+		if (!l->vgpu || !vgsp_exact_channels(l->vgpu) ||
+		    atomic_read(&l->vgpu->vfio_closing) ||
+		    l->fault_tries >= VERBATIM_TELL_TRIES) {
+			if (l->vgpu && l->fault_tries >= VERBATIM_TELL_TRIES)
+				pr_err("vgsp-verbatim: faulted slot=%u hc=0x%x hChan=0x%x: could not write its error notifier; its waits may not end\n",
+				       l->slot, l->h_client, l->h_channel);
+			l->fault_told = true;
+			continue;
+		}
+		if (time_before(jiffies, l->fault_retry_at))
+			continue;
+		l->fault_tries++;
+		l->fault_retry_at = jiffies + msecs_to_jiffies(100);
+		tell[n].vgpu = l->vgpu;
+		tell[n].h_client = l->h_client;
+		tell[n].h_channel = l->h_channel;
+		tell[n].h_alt = l->h_gr3d;
+		n++;
+	}
+	mutex_unlock(&verbatim_lock);
+
+	for (i = 0; i < n; i++)
+		verbatim_tell_guest(&tell[i], "lane faulted");
+
+	mutex_lock(&verbatim_lock);
+	for (i = 0; i < n; i++) {
+		struct gsp_verbatim_lane *l;
+
+		if (tell[i].ret)
+			continue;
+		l = verbatim_lane_find_locked(tell[i].vgpu, tell[i].h_client,
+					      tell[i].h_channel);
+		if (l && l->state == VERBATIM_LANE_FAULTED)
+			l->fault_told = true;
+	}
+	mutex_unlock(&verbatim_lock);
+	up_read(&verbatim_vgpu_rwsem);
+}
+
+/*
+ * Promotion retries and fault reports. The gsp-verbatim kthread runs this;
+ * without it (gsp_phys_verbatim_thread=0, or it failed to start) the
+ * gsp-sema-svc thread does.
+ */
+void gsp_phys_verbatim_service_pending(void)
+{
+	static unsigned long retry_at, tell_at;
+
+	if (READ_ONCE(verbatim_promote_waiting) &&
+	    time_after_eq(jiffies, READ_ONCE(retry_at))) {
+		WRITE_ONCE(retry_at, jiffies + msecs_to_jiffies(10));
+		verbatim_retry_pending_promotes();
+	}
+	if (atomic_read(&verbatim_active_lanes) &&
+	    time_after_eq(jiffies, READ_ONCE(tell_at))) {
+		WRITE_ONCE(tell_at, jiffies + msecs_to_jiffies(50));
+		verbatim_tell_faulted_lanes();
+	}
 }
 
 static int verbatim_kthread_fn(void *data)
 {
 	struct nv_vgpu_device *vgpus[32];
-	unsigned long retry_at = jiffies;
 	u64 spin_until_ns = 0;
 	u32 rr_start = 0;
 
@@ -13160,19 +13368,19 @@ static int verbatim_kthread_fn(void *data)
 		bool pumped = false, any_inflight = false, any_busy = false;
 		s64 last_pokes;
 
-		if (READ_ONCE(verbatim_promote_waiting) &&
-		    time_after_eq(jiffies, retry_at)) {
-			retry_at = jiffies + msecs_to_jiffies(10);
-			verbatim_retry_pending_promotes();
-		}
+		gsp_phys_verbatim_service_pending();
 
 		if (!atomic_read(&verbatim_active_lanes)) {
+			/* A pending promotion is retried every 10 ms. */
+			u32 idle_ms = READ_ONCE(verbatim_promote_waiting) ?
+				      10u : 20u;
+
 			wait_event_interruptible_timeout(
 				verbatim_wq,
 				atomic_read(&verbatim_kthread_stop) ||
 				kthread_should_stop() ||
 				atomic_read(&verbatim_active_lanes) > 0,
-				msecs_to_jiffies(20));
+				msecs_to_jiffies(idle_ms));
 			spin_until_ns = 0;
 			continue;
 		}
