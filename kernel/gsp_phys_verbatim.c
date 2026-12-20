@@ -747,6 +747,8 @@ static DEFINE_MUTEX(verbatim_lock);			/* L1 */
 static LIST_HEAD(verbatim_vas_list);			/* under L1 */
 static u32 verbatim_vas_count;				/* under L1 */
 static DECLARE_BITMAP(verbatim_vas_slots, GSP_VERBATIM_MAX_VAS); /* under L1 */
+/* Slots kept out of use while the RM may hold their VAS. Under L1. */
+static DECLARE_BITMAP(verbatim_vas_slots_kept, GSP_VERBATIM_MAX_VAS);
 static DECLARE_BITMAP(verbatim_gr_hw_slots, GSP_VERBATIM_HW_GR_MAX); /* under L1 */
 static DECLARE_BITMAP(verbatim_ce_hw_slots, GSP_VERBATIM_HW_CE_MAX); /* under L1 */
 
@@ -4577,6 +4579,9 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 		       vas->h_client, vas->h_vaspace, vas->nwins);
 		verbatim_gddr6_note_unsafe(vas->vgpu,
 					   "a channel of its VAS was not freed");
+		if (vas->hw_vas.active &&
+		    vas->hw_vas.vas_slot < GSP_VERBATIM_MAX_VAS)
+			set_bit(vas->hw_vas.vas_slot, verbatim_vas_slots_kept);
 		gsp_phys_hw_vas_abandon(&vas->hw_vas);
 		hash_init(vas->win_ht);
 		bitmap_zero(vas->gr_va_slots, GSP_VERBATIM_GR_VA_SLOTS);
@@ -4587,9 +4592,12 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 		u32 vslot = vas->hw_vas.vas_slot;
 
 		/* A VAS the RM did not free keeps its handle: no reuse. */
-		if (!gsp_phys_hw_vas_destroy(&vas->hw_vas) &&
-		    vslot < GSP_VERBATIM_MAX_VAS)
+		if (vslot >= GSP_VERBATIM_MAX_VAS)
+			gsp_phys_hw_vas_destroy(&vas->hw_vas);
+		else if (!gsp_phys_hw_vas_destroy(&vas->hw_vas))
 			clear_bit(vslot, verbatim_vas_slots);
+		else
+			set_bit(vslot, verbatim_vas_slots_kept);
 	}
 
 	hash_for_each_safe(vas->win_ht, bkt, tmp, w, node) {
@@ -11118,8 +11126,18 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		lane->va_slot = vaslot;
 	}
 	if (!vas->hw_vas.active) {
-		u32 vslot = find_first_zero_bit(verbatim_vas_slots,
-						GSP_VERBATIM_MAX_VAS);
+		u32 vslot;
+
+		/* A kept slot is free again once the booter no longer holds it. */
+		for_each_set_bit(vslot, verbatim_vas_slots_kept,
+				 GSP_VERBATIM_MAX_VAS) {
+			if (gsp_phys_hw_vas_slot_dead(vslot))
+				continue;
+			clear_bit(vslot, verbatim_vas_slots_kept);
+			clear_bit(vslot, verbatim_vas_slots);
+		}
+		vslot = find_first_zero_bit(verbatim_vas_slots,
+					    GSP_VERBATIM_MAX_VAS);
 
 		if (vslot < GSP_VERBATIM_MAX_VAS &&
 		    !verbatim_vas_slot_quota_ok_locked(lane->vgpu))
@@ -11152,9 +11170,11 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		}
 		ret = gsp_phys_hw_vas_create(vslot, &vas->hw_vas);
 		if (ret) {
-			/* The RM may still hold that slot: never pick it again. */
-			if (gsp_phys_hw_vas_slot_dead(vslot))
+			/* The RM may still hold that slot: do not pick it. */
+			if (gsp_phys_hw_vas_slot_dead(vslot)) {
 				set_bit(vslot, verbatim_vas_slots);
+				set_bit(vslot, verbatim_vas_slots_kept);
+			}
 			verbatim_scratch_free(vas);
 			if (lane->is_ce && lane->va_slot < GSP_VERBATIM_CE_VA_SLOTS)
 				clear_bit(lane->va_slot, vas->ce_va_slots);
