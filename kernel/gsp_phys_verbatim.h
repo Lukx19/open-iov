@@ -131,6 +131,10 @@ int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 				void *buf, size_t len, bool write);
 int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,
 			      size_t len, const u8 *pat, size_t pat_len);
+bool gsp_phys_verbatim_fb_sysmem_pinned(struct nv_vgpu_device *vgpu,
+					u64 fb_off, size_t len);
+int gsp_phys_verbatim_fb_pin_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    size_t len);
 bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 					u64 fb_off, size_t len);
 bool gsp_phys_verbatim_fb_has_bar1_pins(const struct nv_vgpu_device *vgpu);
