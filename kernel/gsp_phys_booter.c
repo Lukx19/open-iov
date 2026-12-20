@@ -67782,6 +67782,18 @@ static int gsp_phys_hw_vas_free_inject(int ret, u32 h)
 	return gsp_phys_hw_vas_inject(&gsp_phys_hw_vas_free_fail, ret, h,
 				      "VAS FREE");
 }
+
+static unsigned int gsp_phys_hw_vas_alloc_noreply;
+vgsp_dbg_param_named(hw_vas_alloc_noreply, gsp_phys_hw_vas_alloc_noreply,
+		     uint, 0644);
+vgsp_dbg_param_desc(hw_vas_alloc_noreply,
+		    "report the next N host VAS ALLOCs as unanswered");
+
+static int gsp_phys_hw_vas_alloc_inject(int ret, u32 h)
+{
+	return gsp_phys_hw_vas_inject(&gsp_phys_hw_vas_alloc_noreply, ret, h,
+				      "unanswered VAS ALLOC");
+}
 #else
 static inline int gsp_phys_hw_vas_pdb_inject(int ret, u32 h)
 {
@@ -67789,6 +67801,11 @@ static inline int gsp_phys_hw_vas_pdb_inject(int ret, u32 h)
 }
 
 static inline int gsp_phys_hw_vas_free_inject(int ret, u32 h)
+{
+	return ret;
+}
+
+static inline int gsp_phys_hw_vas_alloc_inject(int ret, u32 h)
 {
 	return ret;
 }
@@ -67816,7 +67833,7 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 	struct gsp_phys_rmcall_pdb_params pdb;
 	void __iomem *bar0;
 	u32 rpc = 0, status = 0;
-	u32 h_vas, h_root;
+	u32 h_vas, h_root, sent;
 	bool keep = false;
 	int ret;
 
@@ -67879,11 +67896,19 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 		}
 	}
 
+	/*
+	 * A request that went out and failed may have been carried out with
+	 * its reply lost: the rollback FREEs its object, and keeps the memory
+	 * and the slot when that FREE does not succeed.
+	 */
+	sent = boot_stage.rmcall_rpcs;
 	ret = gsp_phys_hw_register_pt_locked(bar0, &out->root, h_root,
 					     "verbatim VAS root PDB");
-	if (ret)
+	if (ret && boot_stage.rmcall_rpcs == sent)
 		goto err_unlock;
 	out->h_root_mem = h_root;
+	if (ret)
+		goto err_free_root;
 
 	{
 		u8 vas_buf[56];
@@ -67905,6 +67930,7 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 		}
 		memset(vas_buf, 0, sizeof(vas_buf));
 		memcpy(vas_buf, &vas_p, sizeof(vas_p));
+		sent = boot_stage.rmcall_rpcs;
 		ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 					    boot_stage.rmcall_device, h_vas,
 					    GSP_PHYS_RMCALL_CLASS_VASPACE,
@@ -67916,9 +67942,13 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 					    "verbatim FERMI_VASPACE_A", true,
 					    &rpc, &status);
 	}
-	if (ret)
+	ret = gsp_phys_hw_vas_alloc_inject(ret, h_vas);
+	/* Sent without an answer: the VAS may exist. */
+	if (ret && (boot_stage.rmcall_rpcs == sent || rpc || status))
 		goto err_free_root;
 	out->h_vas = h_vas;
+	if (ret)
+		goto err_free_vas;
 
 	memset(&pdb, 0, sizeof(pdb));
 	pdb.phys_address = cpu_to_le64((u64)out->root.dma);
@@ -68001,7 +68031,8 @@ int gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas)
 	    hw_vas_slots[vas->vas_slot] == vas)
 		hw_vas_slots[vas->vas_slot] = NULL;
 	bar0 = gsp_phys_gpu_bar0();
-	if (bar0 && gsp_phys_boot_rm_ready() && !boot_stage.rm_unload_submitted) {
+	if (bar0 && gsp_phys_boot_rm_ready() &&
+	    !boot_stage.rm_unload_submitted && boot_stage.rmcall_client) {
 		if (vas->h_vas &&
 		    gsp_phys_hw_vas_free_locked(bar0, vas->h_vas,
 						"verbatim VAS"))
