@@ -67316,8 +67316,22 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 {
 	u32 i;
 
-	if (!bar0 || !gsp_phys_boot_rm_ready() || boot_stage.rm_unload_submitted)
+	if (!bar0 || !gsp_phys_boot_rm_ready() ||
+	    boot_stage.rm_unload_submitted) {
+		/*
+		 * Without the RM nothing frees the channel, and whether the
+		 * GPU stops it is not known: keep its memory. A freed host
+		 * client took its channels with it.
+		 */
+		if (bar0 && hw->h_channel && boot_stage.rmcall_client) {
+			hw->stuck = true;
+			pr_warn("vgsp-verbatim: channel h=0x%x not freed (RM %s), its memory is kept\n",
+				hw->h_channel,
+				boot_stage.rm_unload_submitted ? "unloaded" :
+								 "not ready");
+		}
 		return;
+	}
 
 	/* Preempt TSG first so GPU ceases fetching from any mirrored page. */
 	if (hw->h_tsg && hw->ready) {
