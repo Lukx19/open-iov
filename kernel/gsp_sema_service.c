@@ -1976,6 +1976,7 @@ struct sema_svc {
 	u64			sem256_log;		/* 256-byte op trace budget */
 	u64			op_tr_log;		/* operand targeted-resolve budget */
 	u32			op_tr_pending;		/* an operand's targeted scan is in progress */
+	u32			op_fb_unready;		/* an op hit SVC_FB_UNREADY */
 	u32			wddm_acq_hold;		/* WDDM CE entry parked on SEMAPHORE_ACQUIRE */
 	u32			wddm_acq_held_any;	/* any WDDM CE channel parked this pass */
 	u32			op_owed;		/* r540: a denied transfer op
@@ -2814,13 +2815,20 @@ static int svc_write_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 	return svc_write(vgpu, addr, buf, len);
 }
 
+/*
+ * A copy or fill touched video memory whose block is still in GDDR6 (its
+ * copy back failed, so the shadow is stale). The op is retried and its
+ * releases are withheld until it runs: they are never delivered without it.
+ */
+#define SVC_FB_UNREADY	(-EREMOTEIO)
+
 static int svc_write_ap(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 			void *buf, size_t len)
 {
 	/* A block still in GDDR6 is authoritative: do not write the shadow. */
 	if (aperture == SVC_APERTURE_FB &&
 	    gsp_phys_verbatim_fb_require_sysmem(vgpu, addr, len, false))
-		return -EIO;
+		return SVC_FB_UNREADY;
 	return svc_write_ap_raw(vgpu, addr, aperture, buf, len);
 }
 
@@ -12445,7 +12453,7 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 		} else {
 			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, addr,
 								total, false))
-				return -EIO;
+				return SVC_FB_UNREADY;
 			for (o = 0; o + 8 <= total; o += 8)
 				memcpy(base + addr + o, pat, 8);
 			if (o < total)
@@ -12574,7 +12582,7 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 									       false)) {
 					if (done_out)
 						*done_out = (u64)o;
-					return -EIO;
+					return SVC_FB_UNREADY;
 				} else {
 					if (value == 0) {
 						memset(base + wpa, 0, run);
@@ -12630,7 +12638,7 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 									false)) {
 					if (done_out)
 						*done_out = (u64)o;
-					return -EIO;
+					return SVC_FB_UNREADY;
 				}
 				memcpy(base + wpa, bounce, chunk);
 			}
@@ -20736,9 +20744,11 @@ static int svc_copy_inline(struct nv_vgpu_device *vgpu, u64 dst, u32 aperture,
 				     SEMA_PAGE_SIZE -
 				     ((dst + o) & (SEMA_PAGE_SIZE - 1)));
 
-		if (svc_write_ap(vgpu, dst + o, ap, (void *)(src + o),
-				 chunk))
-			return -EIO;
+		int wr = svc_write_ap(vgpu, dst + o, ap, (void *)(src + o),
+				      chunk);
+
+		if (wr)
+			return wr == SVC_FB_UNREADY ? wr : -EIO;
 		o += chunk;
 	}
 	if (done_out)
@@ -22631,7 +22641,7 @@ static int svc_copy_1d(struct nv_vgpu_device *vgpu, u64 dst, u64 src, size_t tot
 				if (gsp_phys_verbatim_fb_require_sysmem(vgpu, pa,
 									chunk,
 									false))
-					SVC_COPY_TRUNC_RET(-EIO);
+					SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
 				memcpy(bounce, base + pa, chunk);
 			} else if (svc_read(vgpu, pa, bounce, chunk)) {
 				SVC_COPY_TRUNC_RET(-EIO);
@@ -22644,7 +22654,7 @@ static int svc_copy_1d(struct nv_vgpu_device *vgpu, u64 dst, u64 src, size_t tot
 				SVC_COPY_TRUNC_RET(-EINVAL);
 			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, src + o,
 								chunk, false))
-				SVC_COPY_TRUNC_RET(-EIO);
+				SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
 			memcpy(bounce, base + src + o, chunk);
 		} else {
 			if (svc_read(vgpu, src + o, bounce, chunk))
@@ -22770,7 +22780,7 @@ src_page_done:
 				if (gsp_phys_verbatim_fb_require_sysmem(vgpu, pa,
 									chunk,
 									false))
-					SVC_COPY_TRUNC_RET(-EIO);
+					SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
 				memcpy(base + pa, bounce, chunk);
 			} else if (svc_write(vgpu, pa, bounce, chunk)) {
 				SVC_COPY_TRUNC_RET(-EIO);
@@ -22801,7 +22811,7 @@ src_page_done:
 				SVC_COPY_TRUNC_RET(-EINVAL);
 			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, dst + o,
 								chunk, false))
-				SVC_COPY_TRUNC_RET(-EIO);
+				SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
 			memcpy(base + dst + o, bounce, chunk);
 			svc_note_pte_dirty(vgpu);
 			if (audit && (!o || o + chunk == total))
@@ -24004,6 +24014,17 @@ svc_wait_done:
 		    m->type == 1 && m->inline_src && m->phys &&
 		    !svc_opfail_latched(m->dst))
 			svc.op_owed = 1;
+		/*
+		 * The op's video memory is still in GDDR6 and the shadow is
+		 * stale: whatever its size, hold the entry and withhold its
+		 * releases until a retried pass runs it. No bound or latch
+		 * applies: a release without the op publishes data never
+		 * written.
+		 */
+		if (rc == SVC_FB_UNREADY) {
+			svc.op_fb_unready = 1;
+			svc.op_tr_pending = 1;
+		}
 		if (gsp_sema_dbg && m->bytes == 256 && svc.sem256_log < 64) {
 			svc.sem256_log++;
 			pr_info("sema-256: type=%u dst=0x%llx src=0x%llx bytes=%llu rc=%d h=0x%x done=%llu nomap=%llu fail=%llu\n",
@@ -51789,6 +51810,7 @@ struct svc_opdef_ent {
 	u32	entry_idx;
 	unsigned long since;
 	u8	n;
+	bool	fb_unready;	/* an op failed with SVC_FB_UNREADY: no expiry */
 	struct svc_fwd_rel rel[SVC_FWD_REL_MAX];
 };
 
@@ -52075,9 +52097,12 @@ static bool svc_opdef_release(struct nv_vgpu_device *vgpu,
 		}
 		if (!e) {
 			e = svc_opdef_alloc(vgpu, ch->h_object, entry_idx);
+			/* Table full: inline apply, unless the op must run first. */
 			if (!e)
-				return false;	/* table full: inline apply */
+				return svc.op_fb_unready;
 		}
+		if (svc.op_fb_unready)
+			e->fb_unready = true;
 		if (!svc_opdef_contains(e, r)) {
 			if (r->payload && e->n < SVC_FWD_REL_MAX) {
 				e->rel[e->n++] = *r;
@@ -52116,6 +52141,25 @@ static bool svc_opdef_release(struct nv_vgpu_device *vgpu,
 }
 
 /*
+ * Hold for an entry whose op failed with SVC_FB_UNREADY: always held, the
+ * op is retried on every pass, and no expiry delivers its releases.
+ */
+static bool svc_opdef_hold_unready(struct nv_vgpu_device *vgpu,
+				   struct svc_channel *ch, u32 entry_idx)
+{
+	struct svc_opdef_ent *e = svc_opdef_find(vgpu, ch->h_object, entry_idx);
+
+	if (!e)
+		e = svc_opdef_alloc(vgpu, ch->h_object, entry_idx);
+	if (e)
+		e->fb_unready = true;
+	svc.opdef_held++;
+	pr_warn_ratelimited("vgsp-sema: FB-UNREADY hold h=0x%x idx=%u (video memory still in GDDR6; op retried, releases withheld)\n",
+			    ch->h_object, entry_idx);
+	return true;
+}
+
+/*
  * Pump hold decision for an entry whose pass set svc.op_tr_pending. Uses
  * the slot's first-pending timestamp as the deadline (a slot may not
  * exist yet when the push carried no release: allocate one to time the
@@ -52125,8 +52169,11 @@ static bool svc_opdef_release(struct nv_vgpu_device *vgpu,
 static bool svc_opdef_hold(struct nv_vgpu_device *vgpu, struct svc_channel *ch,
 			   u32 entry_idx, u64 launch_va)
 {
-	struct svc_opdef_ent *e = svc_opdef_find(vgpu, ch->h_object, entry_idx);
+	struct svc_opdef_ent *e;
 
+	if (svc.op_fb_unready)
+		return svc_opdef_hold_unready(vgpu, ch, entry_idx);
+	e = svc_opdef_find(vgpu, ch->h_object, entry_idx);
 	/* r551: a delivered entry is consumed, never held again. */
 	if (svc_opdef_done_entry(ch->h_object, entry_idx))
 		return false;
@@ -52197,7 +52244,7 @@ static void svc_opdef_flush(struct nv_vgpu_device *vgpu, struct svc_channel *ch,
 {
 	struct svc_opdef_ent *e = svc_opdef_find(vgpu, ch->h_object, entry_idx);
 
-	if (!e)
+	if (!e || e->fb_unready)
 		return;
 	if (e->n) {
 		u8 i;
@@ -52374,7 +52421,7 @@ static void svc_opdef_force_flush(void)
 		struct svc_opdef_ent *e = &svc_opdef[i];
 		u8 k;
 
-		if (!e->active || !e->n)
+		if (!e->active || !e->n || e->fb_unready)
 			continue;
 		for (k = 0; k < e->n; k++)
 			svc_opdef_done_note(e->h_object, e->entry_idx,
@@ -52421,7 +52468,7 @@ static void svc_opdef_expire_sweep(void)
 		unsigned long flags;
 		int c;
 
-		if (!e->active || !e->n)
+		if (!e->active || !e->n || e->fb_unready)
 			continue;
 		/*
 		 * Never fire SWEEP-EXPIRED on an entry actively parked by
@@ -70460,6 +70507,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 							svc_entry_outcome("decode", ch,
 									  idx, va, len);
 							svc.op_tr_pending = 0;
+							svc.op_fb_unready = 0;
 							svc.op_owed = 0;
 							svc.wddm_acq_hold = 0;
 							/*
@@ -70587,9 +70635,10 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 							 * consumed instead of held again.
 							 */
 							if (svc.op_tr_pending &&
-							    !svc_gr_hold_bound_expired(ch,
-								    svc_gr_launch_va(ch)) &&
-							    !svc_hold_bypass() &&
+							    (svc.op_fb_unready ||
+							     (!svc_gr_hold_bound_expired(ch,
+								     svc_gr_launch_va(ch)) &&
+							      !svc_hold_bypass())) &&
 							    svc_opdef_hold(vgpu, ch,
 									   (u32)idx,
 									   va)) {
