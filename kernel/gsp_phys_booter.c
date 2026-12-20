@@ -68330,18 +68330,21 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 	u32 i;
 
 	if (!bar0 || !gsp_phys_boot_rm_ready() ||
-	    boot_stage.rm_unload_submitted) {
+	    boot_stage.rm_unload_submitted || !boot_stage.rmcall_client) {
 		/*
-		 * Without the RM nothing frees the channel, and whether the
-		 * GPU stops it is not known: keep its memory. A freed host
-		 * client took its channels with it.
+		 * Nothing can free the channel now, and that it is gone is not
+		 * confirmed: a cleared client handle does not say the client
+		 * FREE worked, and a lost BAR0 does not stop the engines. Keep
+		 * the lane's memory.
 		 */
-		if (bar0 && hw->h_channel && boot_stage.rmcall_client) {
+		if (hw->h_channel) {
 			hw->stuck = true;
-			pr_warn("vgsp-verbatim: channel h=0x%x not freed (RM %s), its memory is kept\n",
+			pr_warn("vgsp-verbatim: channel h=0x%x not freed (%s), its memory is kept\n",
 				hw->h_channel,
-				boot_stage.rm_unload_submitted ? "unloaded" :
-								 "not ready");
+				!bar0 ? "no BAR0" :
+				boot_stage.rm_unload_submitted ? "RM unloaded" :
+				!boot_stage.rmcall_client ? "no host client" :
+				"RM not ready");
 		}
 		return;
 	}
