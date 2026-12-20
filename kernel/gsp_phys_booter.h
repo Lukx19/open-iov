@@ -993,6 +993,7 @@ struct gsp_phys_hw_lane {
 	u32 flcn_ctx_pages;
 	u32 ctxpt_pages, ctx_first_win;
 	u64 main_pa, pm_pa, patch_pa, notif_pa, inst_fb;
+	u32 notif_gen;		/* RM session that allocated h_fb_notif */
 	u32 main_size, pm_size, patch_size;
 	u64 va_base, va_ring, va_pb_tail, va_sem, va_flcn_ctx;
 	u32 gp_fifo_entries;	/* 4096 (or 512 fallback) */

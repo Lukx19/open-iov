@@ -3946,6 +3946,8 @@ static void gsp_phys_scratch14_log(void __iomem *bar0, const char *where)
 		s.booter_binary_version, where);
 }
 
+static void gsp_phys_hw_notif_pool_reset(void);
+
 /*
  * Clear every piece of host-RM-client ladder state (stage progress, handles,
  * token, registration flags and chunk descriptors). It does NOT free DMA
@@ -4092,6 +4094,7 @@ static void gsp_phys_rmcall_reset(void)
 	for (i = 0; i < GSP_PHYS_RMCALL_GR_CTX_PT_MAX; i++)
 		memset(&boot_stage.rmcall_ctx_pt[i], 0,
 		       sizeof(boot_stage.rmcall_ctx_pt[i]));
+	gsp_phys_hw_notif_pool_reset();
 }
 
 int gsp_phys_boot_prime(struct gsp_phys_boot *boot, struct pci_dev *pdev,
@@ -67223,6 +67226,31 @@ static struct {
 	u64 pa;
 	u16 used;
 } gsp_phys_hw_notif_blk[24];	/* under the RM call mutex */
+static u32 gsp_phys_hw_notif_gen;	/* bumped for each new RM session */
+
+/*
+ * A new RM session does not know the old session's notifier handles. A
+ * block that a lane of the old session still holds is never handed out
+ * again, and such a lane does not give its slot back (see put).
+ */
+static void gsp_phys_hw_notif_pool_reset(void)
+{
+	u32 i, kept = 0;
+
+	gsp_phys_hw_notif_gen++;
+	for (i = 0; i < ARRAY_SIZE(gsp_phys_hw_notif_blk); i++) {
+		if (gsp_phys_hw_notif_blk[i].used) {
+			if (gsp_phys_hw_notif_blk[i].used != U16_MAX)
+				kept++;
+			gsp_phys_hw_notif_blk[i].used = U16_MAX;
+		} else {
+			gsp_phys_hw_notif_blk[i].pa = 0;
+		}
+	}
+	if (kept)
+		pr_warn("vgsp-verbatim: %u notifier blocks of the previous RM session stay out of use\n",
+			kept);
+}
 
 static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
 					struct gsp_phys_hw_lane *hw,
@@ -67235,8 +67263,10 @@ static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
 		ret = gsp_phys_rmcall_alloc_fb_mem(bar0, h_own,
 						   GSP_PHYS_RMCALL_NOTIFIER_SIZE,
 						   &hw->notif_pa, what);
-		if (!ret)
+		if (!ret) {
 			hw->h_fb_notif = h_own;
+			hw->notif_gen = gsp_phys_hw_notif_gen;
+		}
 		return ret;
 	}
 	for (i = 0; i < ARRAY_SIZE(gsp_phys_hw_notif_blk); i++) {
@@ -67260,6 +67290,7 @@ static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
 	n = ffz(gsp_phys_hw_notif_blk[i].used);
 	gsp_phys_hw_notif_blk[i].used |= BIT(n);
 	hw->h_fb_notif = GSP_PHYS_HW_HANDLE_NOTIF_BASE + i;
+	hw->notif_gen = gsp_phys_hw_notif_gen;
 	hw->notif_pa = gsp_phys_hw_notif_blk[i].pa +
 		       (u64)n * GSP_PHYS_RMCALL_NOTIFIER_SIZE;
 	return 0;
@@ -67274,6 +67305,9 @@ static void gsp_phys_hw_notif_put_locked(void __iomem *bar0,
 		return;
 	/* A channel that is still live keeps its notifier. */
 	if (hw->stuck)
+		return;
+	/* A handle of an earlier RM session: its block stays out of use. */
+	if (hw->notif_gen != gsp_phys_hw_notif_gen)
 		return;
 	if (i < ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
 		gsp_phys_hw_notif_blk[i].used &=
