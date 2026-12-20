@@ -67345,6 +67345,29 @@ static bool gsp_phys_hw_chan_free_inject(u32 h_channel)
 	return true;
 }
 
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N verbatim channel ALLOCs
+ * that succeeded are reported as unanswered, so the lane build takes the
+ * path of a channel that may exist.
+ */
+static unsigned int gsp_phys_hw_chan_alloc_noreply;
+vgsp_dbg_param_named(hw_chan_alloc_noreply, gsp_phys_hw_chan_alloc_noreply,
+		     uint, 0644);
+vgsp_dbg_param_desc(hw_chan_alloc_noreply,
+		    "report the next N verbatim channel ALLOCs as unanswered");
+
+static int gsp_phys_hw_chan_alloc_inject(int ret, u32 h_channel)
+{
+	unsigned int left = READ_ONCE(gsp_phys_hw_chan_alloc_noreply);
+
+	if (ret || !left)
+		return ret;
+	WRITE_ONCE(gsp_phys_hw_chan_alloc_noreply, left - 1);
+	pr_info("vgsp-verbatim: injected unanswered channel ALLOC h=0x%x (%u left)\n",
+		h_channel, left - 1);
+	return -ETIMEDOUT;
+}
+
 static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 					       struct gsp_phys_hw_lane *hw)
 {
@@ -67860,8 +67883,17 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 					"verbatim BLACKWELL_CHANNEL_GPFIFO_B" :
 					"verbatim CHANNEL_GPFIFO_A",
 				    true, &rpc, &status);
-	if (ret)
+	ret = gsp_phys_hw_chan_alloc_inject(ret, hb + 0x0cu);
+	if (ret) {
+		/*
+		 * Without an answer from the RM the channel may exist and
+		 * use the notifier: free it at teardown, and keep its
+		 * memory when that fails.
+		 */
+		if (ret != -ENOMEM && !rpc && !status)
+			out->h_channel = hb + 0x0cu;
 		goto err_rm;
+	}
 	out->h_channel = hb + 0x0cu;
 
 	if (!shared_tsg) {
@@ -69068,8 +69100,17 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 					"verbatim CE BLACKWELL_CHANNEL_GPFIFO_B" :
 					"verbatim CE CHANNEL_GPFIFO_A",
 				    true, &rpc, &status);
-	if (ret)
+	ret = gsp_phys_hw_chan_alloc_inject(ret, hb + 0x0cu);
+	if (ret) {
+		/*
+		 * Without an answer from the RM the channel may exist and
+		 * use the notifier: free it at teardown, and keep its
+		 * memory when that fails.
+		 */
+		if (ret != -ENOMEM && !rpc && !status)
+			out->h_channel = hb + 0x0cu;
 		goto err_rm;
+	}
 	out->h_channel = hb + 0x0cu;
 
 	/* (6) The guest never supplies a host handle or a raw allocation. */
