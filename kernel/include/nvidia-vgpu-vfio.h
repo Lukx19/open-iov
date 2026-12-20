@@ -727,6 +727,8 @@ struct nv_vgpu_device {
 	u64 gddr6_slice_off;
 	u64 gddr6_slice_bytes;
 	bool gddr6_slice_valid;
+	/* The GPU may still reach the slice: quarantine it on release. */
+	bool gddr6_slice_unsafe;
 	u8 *gddr6_blk;
 	u64 *gddr6_bar1_epoch;
 	u32 gddr6_blk_count;
