@@ -2288,6 +2288,56 @@ void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
 	mutex_unlock(&verbatim_lock);
 }
 
+/*
+ * True when no block of [fb_off, fb_off + len) can be promoted: it is pinned
+ * in the vidmem shadow, or never tracked. A CPU mapping of the shadow, which
+ * a promotion does not unmap, needs this.
+ */
+bool gsp_phys_verbatim_fb_sysmem_pinned(struct nv_vgpu_device *vgpu,
+					u64 fb_off, size_t len)
+{
+	u64 min_off;
+	u8 *blk;
+	u32 blk_count, b0, b1, b;
+
+	if (!vgpu || !len || !gsp_phys_gddr6_enabled())
+		return true;
+	min_off = gsp_phys_gddr6_min_off(vgpu);
+	if (fb_off + len < fb_off || fb_off + len <= min_off)
+		return true;
+	b0 = (u32)(max_t(u64, fb_off, min_off) >> GSP_GDDR6_BLK_SHIFT);
+	b1 = (u32)((fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
+	if (b0 >= GSP_GDDR6_BLK_MAX)
+		return true;
+	blk = READ_ONCE(vgpu->gddr6_blk);
+	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
+	if (!blk || b1 >= blk_count)
+		return false;
+	for (b = b0; b <= b1; b++)
+		if (READ_ONCE(blk[b]) != GDDR6_BLK_PT_PIN)
+			return false;
+	return true;
+}
+
+/* Move [fb_off, fb_off + len) to the vidmem shadow and pin it there. */
+int gsp_phys_verbatim_fb_pin_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    size_t len)
+{
+	int ret;
+
+	if (gsp_phys_verbatim_fb_sysmem_pinned(vgpu, fb_off, len))
+		return 0;
+	if (vgsp_exact_channels(vgpu) &&
+	    gsp_phys_verbatim_fb_needs_sysmem(vgpu, fb_off, len, false))
+		verbatim_fb_wait_unused(vgpu, fb_off, len);
+	mutex_lock(&verbatim_lock);
+	ret = verbatim_fb_ensure_sysmem_locked(vgpu, fb_off, len,
+					       GDDR6_BLK_PT_PIN, 0, NULL,
+					       false);
+	mutex_unlock(&verbatim_lock);
+	return ret;
+}
+
 bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 					u64 fb_off, size_t len)
 {

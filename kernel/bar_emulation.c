@@ -987,15 +987,13 @@ int nv_vgpu_bar_emul_read(struct nv_vgpu_device *vgpu, int bar_idx,
 		u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
 
 		if (fb_off + size <= fb_size) {
-			/* A block left in GDDR6 must not show old memory. */
-			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, fb_off,
-								size, false)) {
+			/* No block of the range moves during the read. */
+			if (gsp_phys_verbatim_fb_access(vgpu, fb_off, val,
+							size, false)) {
 				memset(val, 0xff, size);
 				pr_err_ratelimited("vgsp: PRAMIN read of video memory 0x%llx failed\n",
 						   fb_off);
-				return 0;
 			}
-			memcpy(val, (u8 *)vgpu->bars[1].vaddr + fb_off, size);
 			return 0;
 		}
 		memset(val, 0, size);
@@ -1207,16 +1205,13 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 				     (offset - 0x700000ULL);
 			u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
 
-			if (fb_off + size <= fb_size) {
-				if (gsp_phys_verbatim_fb_require_sysmem(vgpu,
-									fb_off,
-									size,
-									false))
-					pr_err_ratelimited("vgsp: PRAMIN write of video memory 0x%llx failed, dropped\n",
-							   fb_off);
-				else
-					memcpy((u8 *)vgpu->bars[1].vaddr +
-					       fb_off, val, size);
+			/* No block of the range moves during the write. */
+			if (fb_off + size <= fb_size &&
+			    gsp_phys_verbatim_fb_access(vgpu, fb_off, val,
+							size, true)) {
+				pr_err_ratelimited("vgsp: PRAMIN write of video memory 0x%llx failed\n",
+						   fb_off);
+				return -EIO;
 			}
 		}
 		return 0;
@@ -1784,18 +1779,22 @@ retry_fault:
 
 		if (fb_off + PAGE_SIZE >= fb_off &&
 		    fb_off + PAGE_SIZE <= fb_size) {
-			if (gsp_phys_verbatim_fb_needs_sysmem(vgpu, fb_off,
-							      PAGE_SIZE,
-							      false)) {
+			/*
+			 * A promotion does not unmap this page: map only a
+			 * block pinned in the shadow, so it cannot move to
+			 * GDDR6 while mapped.
+			 */
+			if (!gsp_phys_verbatim_fb_sysmem_pinned(vgpu, fb_off,
+								PAGE_SIZE)) {
 				up_read(&vgpu->pramin_sem);
-				/* Never map the shadow of a block in GDDR6. */
-				if (retries >= 8) {
-					pr_err_ratelimited("vgsp: PRAMIN fault at video memory 0x%llx: still in GDDR6\n",
+				if (retries >= 8 ||
+				    gsp_phys_verbatim_fb_pin_sysmem(vgpu,
+								    fb_off,
+								    PAGE_SIZE)) {
+					pr_err_ratelimited("vgsp: PRAMIN fault at video memory 0x%llx: cannot pin it in system memory\n",
 							   fb_off);
 					return VM_FAULT_SIGBUS;
 				}
-				gsp_phys_verbatim_fb_require_sysmem(
-					vgpu, fb_off, PAGE_SIZE, false);
 				retries++;
 				goto retry_fault;
 			}
