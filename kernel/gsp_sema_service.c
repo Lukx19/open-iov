@@ -519,6 +519,7 @@ struct svc_channel {
 	bool	notifier_err;
 	unsigned long notifier_err_until;
 	u32	notifier_err_put;
+	u32	reg_gen;	/* sema_channel_desc.gen when registered */
 	u32	last_get;	/* next GPFIFO entry we have still to run */
 	u64	submissions;	/* GPFIFO entries executed */
 	DECLARE_BITMAP(rel_done, SVC_GPFIFO_MAX_BITS);
@@ -3758,6 +3759,17 @@ static void svc_scrub_bind_vas(struct svc_scrub *s, u32 h_vaspace, u64 ring_va)
  * entry count and the guest-physical USERD/instance blocks), and dropped when
  * the channel is freed.
  */
+u32 gsp_sema_service_channel_gen_next(void)
+{
+	static atomic_t gen = ATOMIC_INIT(0);
+	u32 g;
+
+	do {
+		g = (u32)atomic_inc_return(&gen);
+	} while (!g);
+	return g;
+}
+
 void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 {
 	bool scrub_exec = desc && vgsp_scrub_exec(desc->vgpu);
@@ -4178,6 +4190,7 @@ void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 		ch->verbatim_gl |= ch->hw_only;
 		ch->instance_pa = desc->instance_pa;
 		ch->notifier_pa = desc->notifier_pa;
+		ch->reg_gen = desc->gen;
 	ch->notify_cand_n = desc->notifier_cand_n;
 	if (ch->notify_cand_n > 4)
 		ch->notify_cand_n = 4;
@@ -52306,6 +52319,7 @@ static bool svc_opdef_hold_unready(struct nv_vgpu_device *vgpu,
 	if (e && !e->fb_err && gsp_phys_gddr6_mig_broken()) {
 		e->fb_err = !gsp_sema_service_channel_error(vgpu, ch->h_client,
 							    ch->h_object,
+							    ch->reg_gen,
 							    SVC_RC_REMOVED);
 		if (e->fb_err)
 			gsp_rm_post_channel_event(vgpu, ch->h_object);
@@ -53116,12 +53130,13 @@ static void svc_gr_fault_synth(struct nv_vgpu_device *vgpu, u32 h_object)
 /*
  * Fail a channel the way the RM does when it removes one: write its error
  * notifier (info32 = exceptType, info16 = engine, status 0xffff), which
- * ends the client's waits with an error. h_client must match. Returns 0
- * when written, -ENOENT when the channel or its notifier is not known, or
- * the write error.
+ * ends the client's waits with an error. h_client and, when nonzero, the
+ * registration generation must match, so a channel that reuses the handles
+ * is never hit. Returns 0 when written, -ENOENT when the channel or its
+ * notifier is not known, or the write error.
  */
 int gsp_sema_service_channel_error(struct nv_vgpu_device *vgpu, u32 h_client,
-				   u32 h_object, u32 except_type)
+				   u32 h_object, u32 gen, u32 except_type)
 {
 	u8 notif[SVC_NOTIFY_SIZE] = {0};
 	u16 status = SVC_NOTIFY_ERROR_STATUS;
@@ -53140,7 +53155,7 @@ int gsp_sema_service_channel_error(struct nv_vgpu_device *vgpu, u32 h_client,
 		if (!ch->valid || ch->vgpu != vgpu ||
 		    ch->h_object != h_object ||
 		    (h_client && ch->h_client && ch->h_client != h_client) ||
-		    !ch->notifier_pa)
+		    (gen && ch->reg_gen != gen) || !ch->notifier_pa)
 			continue;
 		pa = ch->notifier_pa;
 		as = ch->notifier_as;
