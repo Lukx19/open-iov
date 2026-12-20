@@ -106,7 +106,7 @@ static bool gsp_phys_verb_hw_nonstall = true;
 module_param_named(gsp_phys_verb_hw_nonstall, gsp_phys_verb_hw_nonstall,
 		   bool, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_hw_nonstall,
-		 "Forward the GR non-stall interrupt of the card to Linux guests while a batch is still in flight (default 1; 0 = only a pulse every 5 ms)");
+		 "Forward the GR non-stall interrupt of the card to Linux guests while a batch is still in flight, on boards with VGSP_CAP_PERF_DEFAULTS (default 1; 0 = only a pulse every 5 ms)");
 
 static bool gsp_phys_verb_pipeline = true;
 vgsp_dbg_param_named(gsp_phys_verb_pipeline, gsp_phys_verb_pipeline,
@@ -747,7 +747,11 @@ static atomic_t verbatim_state_refs = ATOMIC_INIT(0);
 static atomic64_t verbatim_doorbell_pokes = ATOMIC64_INIT(0);
 static atomic64_t verbatim_pte_gen = ATOMIC64_INIT(1);
 static u64 verbatim_pte_dirty_ns;
-/* Non-stall interrupts seen on the card; written by the verbatim thread. */
+/*
+ * Non-stall interrupts seen on the card; written by the verbatim thread. It
+ * stays 0 on boards without VGSP_CAP_PERF_DEFAULTS, so their guests get the
+ * pulse every 5 ms only, as before.
+ */
 static u64 verbatim_hw_nonstall_gen;
 static atomic64_t verbatim_pte_smart_hits = ATOMIC64_INIT(0);
 static atomic64_t verbatim_pte_smart_misses = ATOMIC64_INIT(0);

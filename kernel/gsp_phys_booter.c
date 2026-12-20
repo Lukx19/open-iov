@@ -68353,7 +68353,9 @@ int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 /*
  * Take (read and clear) the latched non-stall interrupt of GR0. The host does
  * not enable CPU interrupts of the card, so nothing else consumes the bit.
- * The vector is 0 on TU10x and GA10x; other chips return false.
+ * The vector is 0 on TU10x and GA10x. Only boards with VGSP_CAP_PERF_DEFAULTS
+ * (the RTX A4000) were measured with it; the others leave the bit alone and
+ * return false, as do other chips.
  */
 bool gsp_phys_hw_take_gr_nonstall(void)
 {
@@ -68361,7 +68363,8 @@ bool gsp_phys_hw_take_gr_nonstall(void)
 
 	if (!bar0 || !gsp_phys_boot_rm_ready() ||
 	    boot_stage.rm_unload_submitted ||
-	    vgsp_arch_is_blackwell(boot_stage.arch))
+	    vgsp_arch_is_blackwell(boot_stage.arch) ||
+	    !gsp_phys_has_cap(VGSP_CAP_PERF_DEFAULTS))
 		return false;
 	leaf = bar0 + GSP_PHYS_CPU_INTR_LEAF0;
 	if (!(readl(leaf) & GSP_PHYS_INTR_GR0_NONSTALL))
