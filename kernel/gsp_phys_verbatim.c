@@ -4329,8 +4329,9 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 	if (vas->hw_vas.active) {
 		u32 vslot = vas->hw_vas.vas_slot;
 
-		gsp_phys_hw_vas_destroy(&vas->hw_vas);
-		if (vslot < GSP_VERBATIM_MAX_VAS)
+		/* A VAS the RM did not free keeps its handle: no reuse. */
+		if (!gsp_phys_hw_vas_destroy(&vas->hw_vas) &&
+		    vslot < GSP_VERBATIM_MAX_VAS)
 			clear_bit(vslot, verbatim_vas_slots);
 	}
 

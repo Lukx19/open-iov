@@ -1012,7 +1012,7 @@ struct device *gsp_phys_hw_dma_dev(void);
 int gsp_phys_hw_pt_alloc(struct gsp_phys_hw_pt *pt);
 void gsp_phys_hw_pt_free(struct gsp_phys_hw_pt *pt);
 int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out);
-void gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas);
+int gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas);
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			   struct gsp_phys_hw_lane *out);
 int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw);
