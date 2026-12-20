@@ -4682,10 +4682,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 			return -EINVAL;
 		if (verbatim_guest_read_locked(vas->vgpu, vas, vas->guest_pdb_pa,
 					       root_ap, sc->pd4,
-					       (size_t)pd4_entries * 8, true)) {
-			verbatim_sync_note_unread(vas);
+					       (size_t)pd4_entries * 8, true))
 			return -ENOENT;
-		}
 		e4 = sc->pd4[0];
 		vas->last_root_e[0] = e4;
 		if (!e4 || (e4 & 1ULL))
@@ -4694,13 +4692,10 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		if (ap3 < 0)
 			return 0;
 		pd3_pa = verbatim_entry_addr_ex(e4, ap3 == GSP_VERBATIM_AP_FB, true);
-		if (!pd3_pa)
+		if (!pd3_pa ||
+		    verbatim_guest_read_locked(vas->vgpu, vas, pd3_pa, (u32)ap3,
+					       sc->pd3, sizeof(sc->pd3), true))
 			return -ENOENT;
-		if (verbatim_guest_read_locked(vas->vgpu, vas, pd3_pa, (u32)ap3,
-					       sc->pd3, sizeof(sc->pd3), true)) {
-			verbatim_sync_note_unread(vas);
-			return -ENOENT;
-		}
 		root_entries = (u32)ARRAY_SIZE(sc->pd3);
 		{
 			u32 r;

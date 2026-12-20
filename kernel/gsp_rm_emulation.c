@@ -4729,7 +4729,6 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 				memset(&vdesc, 0, sizeof(vdesc));
 				vdesc.vgpu = ctx->vgpu;
 				vdesc.h_vaspace = h_object;
-				vdesc.h_client = h_client;
 				vdesc.pdb = rm->pt.levels[0].phys;
 				vdesc.num_entries = (u32)(rm->pt.levels[0].size / 8);
 				vdesc.b_vidmem = vidmem;
@@ -8925,7 +8924,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	u8 *safe_req = NULL;
 	struct gsp_rm_control_req req;
 	u32 ctrl_hdr;
-	u32 avail_req, avail_params;
+	u32 avail_req;
 	u32 reply_data_len = 0;
 	u8 *reply;
 	u32 out_status = 0;
@@ -9029,7 +9028,6 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		return;
 	}
 	memcpy(safe_req, raw_req_data, min(avail_req, reply_data_len));
-	avail_params = min(req.paramsSize, avail_req - ctrl_hdr);
 	req_data = safe_req;
 
 	if (vgsp_is_host_client(ctx->vgpu) &&
@@ -9373,7 +9371,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case 0x90f10106: /* NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES */
 		gsp_rm_handle_copy_server_pdes(ctx, req.hClient, req.hObject,
 					       req_data + ctrl_hdr,
-					       avail_params);
+					       req.paramsSize);
 		out_status = 0;
 		out_params_size = 0;
 		break;
@@ -9388,12 +9386,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u16 gpc, ltpc, lsm, gtpc = 0, nsm = 0;
 		u8 *dst = reply + ctrl_hdr;
 
-		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102 &&
-		    ctx->vgpu->ga10x) {
-			/* GA102: 7x6x2 = 84 -> capped at 82; GA104: 6x4x2 = 48 */
-			n_gpc = ctx->vgpu->ga10x->n_gpc;
-			tpc_per = ctx->vgpu->ga10x->tpc_per_gpc;
-			sm_per = ctx->vgpu->ga10x->sm_per_tpc;
+		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
+			n_gpc = 7; tpc_per = 6; sm_per = 2; /* 84 -> capped at 82 */
 		} else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202) {
 			n_gpc = 11; tpc_per = 8; sm_per = 2;
 		}
@@ -9491,7 +9485,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
 			arch = 0x170u;
-			impl = ctx->vgpu->ga10x ? ctx->vgpu->ga10x->impl : 0x2u;
+			impl = 0x2u;
 		} else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202) {
 			arch = 0x1b0u;
 			impl = 0x2u;
@@ -9633,8 +9627,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u32 flags = 0;
 
 		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102)
-			name = ctx->vgpu->ga10x ? ctx->vgpu->ga10x->name :
-						  "NVIDIA GeForce RTX 3090";
+			name = "NVIDIA GeForce RTX 3090";
 		else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202)
 			name = "NVIDIA GeForce RTX 5090";
 		else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB10B)
@@ -9676,8 +9669,6 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			if (!hvas && ctx->vgpu && ctx->vgpu->is_wddm_guest)
 				hvas = 0xff000850u;
 			vas_key = gsp_rm_vas_key(ctx->vgpu, req.hClient, hvas);
-			if (phys && nent && (hvas == 0xbu || hvas == 0xcu))
-				gsp_rm_kern_vas_note(rm, req.hClient, hvas);
 			vidmem = (fl & 0x3u) == 0;
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm: DMA_SET_PAGE_DIRECTORY hc=0x%x hVas=0x%x key=0x%x pdb=0x%llx entries=%u flags=0x%x (%s)",
@@ -9687,7 +9678,6 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 				memset(&vdesc, 0, sizeof(vdesc));
 				vdesc.vgpu = ctx->vgpu;
 				vdesc.h_vaspace = vas_key;
-				vdesc.h_client = req.hClient;
 				vdesc.pdb = phys;
 				vdesc.num_entries = nent;
 				vdesc.b_vidmem = vidmem;
@@ -9719,9 +9709,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			if (vas_key && hvas != 0xcu && hvas != 0xbu &&
 			    vas_key != 0xff000870u &&
 			    !(ctx->vgpu && ctx->vgpu->is_wddm_guest)) {
-				gsp_sema_service_vaspace_del_client(ctx->vgpu,
-								    req.hClient,
-								    vas_key);
+				gsp_sema_service_vaspace_del(ctx->vgpu, vas_key);
 				gsp_phys_verbatim_vas_unset(ctx->vgpu,
 							    req.hClient,
 							    vas_key);
@@ -10173,8 +10161,9 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		break;
 
 	case TU104_CTRL_FB_GET_INFO_V2:
+		/* The shared helper takes the reply capacity as well. */
 		gsp_rm_handle_fb_get_info_v2(ctx,
-			req_data + ctrl_hdr, avail_params,
+			req_data + ctrl_hdr, req.paramsSize,
 			&out_status,
 			reply + ctrl_hdr, req.paramsSize, &out_params_size);
 		break;
