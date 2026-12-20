@@ -5426,12 +5426,12 @@ static void gsp_rm_note_notifier_candidates(struct gsp_rm_emu *rm,
 
 /*
  * RTX A4000: a channel that names a kernel (0xb/0xc) or WDDM VAS is bound to
- * the key of that VAS. If another client registered the key, leave the
- * channel without a VAS (false) rather than let it walk that client's page
- * tables.
+ * the key of that VAS. False if another client registered the key: the
+ * channel must not walk that client's page tables.
  */
 static bool gsp_rm_chan_key_owned(struct gsp_emu_context *ctx, u32 h_client,
-				  u32 h_object, struct sema_channel_desc *desc)
+				  u32 h_object,
+				  const struct sema_channel_desc *desc)
 {
 	u32 key = desc->h_vaspace;
 
@@ -5441,16 +5441,15 @@ static bool gsp_rm_chan_key_owned(struct gsp_emu_context *ctx, u32 h_client,
 	    gsp_sema_service_vaspace_owner_ok(ctx->vgpu, key, h_client))
 		return true;
 	nv_vgpu_err(ctx->vgpu,
-		    "vgsp-rm: channel 0x%x of client 0x%x not bound: VAS key 0x%x is another client's",
+		    "vgsp-rm: channel 0x%x of client 0x%x not bound: VAS key 0x%x is another client's; failing its alloc",
 		    h_object, h_client, key);
-	desc->h_vaspace = 0;
 	return false;
 }
 
-static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
-				    u32 h_parent,
-				    u32 h_object, u32 class_id,
-				    const u8 *params, u32 params_size)
+static u32 gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
+				   u32 h_parent,
+				   u32 h_object, u32 class_id,
+				   const u8 *params, u32 params_size)
 {
 	struct sema_channel_desc desc;
 	u64 userd_wire_base = 0;
@@ -5495,7 +5494,7 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 	if (params_size < GSPRM_CHAN_NOTIFIER_MEM + sh + 8) {
 		pr_info("vgsp-rm: channel alloc hObject=0x%x params_size=%u too short (< %u); NOT registered\n",
 			h_object, params_size, GSPRM_CHAN_NOTIFIER_MEM + sh + 8);
-		return;
+		return 0;
 	}
 
 	memset(&desc, 0, sizeof(desc));
@@ -5650,10 +5649,17 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 			unbound = true;
 	}
 	/*
+	 * RTX A4000: a channel bound to another client's key is failed in the
+	 * guest. Registered without a VAS, it could still fall back to
+	 * another directory (the WDDM KMD VAS).
+	 */
+	if (unbound)
+		return GSPRM_NV_ERR_STATE_IN_USE;
+	/*
 	 * GA10x: copy and video channels may live in their device's default VAS.
 	 * The kernel's CeUtils channels, libnvidia-encode and libnvcuvid do this.
 	 */
-	if (!desc.h_vaspace && !desc.h_tsg && !unbound &&
+	if (!desc.h_vaspace && !desc.h_tsg &&
 	    ((desc.raw_engine_type >= 9u && desc.raw_engine_type <= 13u) ||
 	     gsp_phys_hw_video_child(desc.raw_engine_type))) {
 		struct gsp_rm_dev_vas *d =
@@ -5909,6 +5915,7 @@ static void gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 	     (h_object & 0xffffff00u) == 0xbfef0000u) &&
 	    !gsp_phys_verbatim_chan_exempt(ctx->vgpu, h_client, h_object))
 		gsp_sema_service_gl_bringup(ctx->vgpu, h_object);
+	return 0;
 }
 
 /*
@@ -6120,7 +6127,7 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 	u32 hc = 0, hp = 0, ho = 0, class_id = 0;
 	u32 params_size = 0, flags = 0;
 	u32 echo_len, reply_len;
-	u32 rpc_res = 0;
+	u32 rpc_res = 0, chan_st = 0;
 	u8 *reply;
 
 	memcpy(&hc, p + 0, 4);
@@ -6248,13 +6255,12 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 			u32 src_k = h_client_share ^ 0xff000850u;
 
 			if (!gsp_sema_service_vaspace_alias_client(ctx->vgpu,
-								   hc, dst_k,
-								   h_client_share,
-								   src_k))
+					hc, dst_k, h_client_share, src_k,
+					GSP_SEMA_ALIAS_DST_KEYED |
+					GSP_SEMA_ALIAS_SRC_KEYED))
 				gsp_sema_service_vaspace_alias_client(ctx->vgpu,
-								      hc, dst_k,
-								      0,
-								      0xff000870u);
+					hc, dst_k, 0, 0xff000870u,
+					GSP_SEMA_ALIAS_DST_KEYED);
 			/*
 			 * Always pass the real (h_client_share, src_k) to
 			 * verbatim VAS aliasing; gsp_phys_verbatim_vas_alias()
@@ -6317,8 +6323,8 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 		gsp_rm_dev_vas_note(ctx, hc, hp, ho, params, params_size);
 
 	if (gsp_rm_is_channel_class(class_id))
-		gsp_rm_register_channel(ctx, hc, hp, ho, class_id,
-					params, params_size);
+		chan_st = gsp_rm_register_channel(ctx, hc, hp, ho, class_id,
+						  params, params_size);
 
 	/*
 	 * r1621: display channel objects (core 0xc57d, window 0xc57e, cursor
@@ -6503,6 +6509,10 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 
 	memcpy(reply, p, reply_len);
 	memset(reply + 16, 0, 4);	/* status = NV_OK */
+	if (chan_st) {
+		rpc_res = chan_st;
+		memcpy(reply + 16, &rpc_res, 4);
+	}
 
 	/*
 	 * GF100_DISP_SW (0x9072) is a software-engine (ENG_SW) VBlank notifier
@@ -10809,11 +10819,16 @@ static void gsp_rm_handle_dup_object(struct gsp_emu_context *ctx,
 		u32 src_vas_key = gsp_rm_vas_key(ctx->vgpu, hSrcClient,
 						 hSrcObject);
 
+		u32 keyed = (dst_vas_key != hDstObject ?
+			     GSP_SEMA_ALIAS_DST_KEYED : 0) |
+			    (src_vas_key != hSrcObject ?
+			     GSP_SEMA_ALIAS_SRC_KEYED : 0);
+
 		if (gsp_sema_service_vaspace_alias_client(ctx->vgpu,
 							  hDstClient,
 							  dst_vas_key,
 							  hSrcClient,
-							  src_vas_key))
+							  src_vas_key, keyed))
 			nv_vgpu_info(ctx->vgpu,
 				     "vgsp-rm: DUP_OBJECT VAS alias h=0x%x -> src h=0x%x (gpfifo VA now resolves through the source directory)\n",
 				     dst_vas_key, src_vas_key);

@@ -214,10 +214,16 @@ void gsp_sema_service_gl_attach(u32 h_object, u32 subch);
  */
 bool gsp_sema_service_vaspace_alias(struct nv_vgpu_device *vgpu, u32 h_dst,
 				    u32 h_src);
-/* As above, naming the RM client that owns each handle (0 = unknown). */
+/*
+ * As above, naming the RM client that owns each handle (0 = unknown) and
+ * which handles are per-client keys (GSP_SEMA_ALIAS_*_KEYED).
+ */
+#define GSP_SEMA_ALIAS_DST_KEYED	0x1u
+#define GSP_SEMA_ALIAS_SRC_KEYED	0x2u
 bool gsp_sema_service_vaspace_alias_client(struct nv_vgpu_device *vgpu,
 					   u32 h_dst_client, u32 h_dst,
-					   u32 h_src_client, u32 h_src);
+					   u32 h_src_client, u32 h_src,
+					   u32 keyed);
 
 /*
  * r820: a driver-declared kernel-buffer translation from an

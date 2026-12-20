@@ -1283,6 +1283,7 @@ struct svc_vas_alias {
 	u32	h_src;
 	u32	h_dst_client;	/* owners of the two handles; 0 = unknown */
 	u32	h_src_client;
+	u32	keyed;		/* GSP_SEMA_ALIAS_*_KEYED */
 };
 
 /*
@@ -3335,12 +3336,14 @@ bool gsp_sema_service_vaspace_owner_ok(struct nv_vgpu_device *vgpu,
 bool gsp_sema_service_vaspace_alias(struct nv_vgpu_device *vgpu, u32 h_dst,
 				    u32 h_src)
 {
-	return gsp_sema_service_vaspace_alias_client(vgpu, 0, h_dst, 0, h_src);
+	return gsp_sema_service_vaspace_alias_client(vgpu, 0, h_dst, 0, h_src,
+						     0);
 }
 
 bool gsp_sema_service_vaspace_alias_client(struct nv_vgpu_device *vgpu,
 					   u32 h_dst_client, u32 h_dst,
-					   u32 h_src_client, u32 h_src)
+					   u32 h_src_client, u32 h_src,
+					   u32 keyed)
 {
 	struct sema_vaspace_desc d;
 	struct svc_vaspace snap;
@@ -3383,6 +3386,7 @@ bool gsp_sema_service_vaspace_alias_client(struct nv_vgpu_device *vgpu,
 		}
 		svc_vas_alias_tab[i].h_dst_client = h_dst_client;
 		svc_vas_alias_tab[i].h_src_client = h_src_client;
+		svc_vas_alias_tab[i].keyed = keyed;
 	}
 	spin_unlock_irqrestore(&svc.vas_lock, flags);
 	if (!found)
@@ -3395,7 +3399,9 @@ bool gsp_sema_service_vaspace_alias_client(struct nv_vgpu_device *vgpu,
 	d.b_vidmem = snap.ap == SVC_APERTURE_FB;
 	d.verified = snap.verified;
 	d.h_client = h_dst_client;
-	gsp_sema_service_vaspace_add(&d);
+	d.keyed = !!(keyed & GSP_SEMA_ALIAS_DST_KEYED);
+	if (!gsp_sema_service_vaspace_add(&d))
+		return false;
 	pr_info("sema-svc: VAS alias 0x%x -> 0x%x (pdb=0x%llx entries=%u verified=%d)\n",
 		h_dst, h_src, snap.pdb, snap.entries, snap.verified ? 1 : 0);
 	return true;
@@ -5370,7 +5376,8 @@ bool gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 	 * mix: keep the first owner's directory and refuse the second, so
 	 * neither client's channels walk the other's page tables.
 	 */
-	if (vs && vs->valid && desc->keyed && desc->h_client &&
+	if (vs && vs->valid && desc->h_client &&
+	    (desc->keyed || svc_vas_keyed[vs - svc.vas]) &&
 	    vs->h_vaspace == desc->h_vaspace &&
 	    svc_vas_owner[vs - svc.vas] &&
 	    svc_vas_owner[vs - svc.vas] != desc->h_client &&
@@ -5520,8 +5527,13 @@ bool gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 		/* A re-registration that does not name its client keeps the owner. */
 		if (desc->h_client || !vs->valid ||
 		    vs->h_vaspace != desc->h_vaspace) {
+			bool same = vs->valid &&
+				    vs->h_vaspace == desc->h_vaspace;
+
 			svc_vas_owner[vs - svc.vas] = desc->h_client;
-			svc_vas_keyed[vs - svc.vas] = desc->keyed;
+			/* A key stays a key while the slot keeps its handle. */
+			svc_vas_keyed[vs - svc.vas] = desc->keyed ||
+				(same && svc_vas_keyed[vs - svc.vas]);
 		}
 		vs->vgpu = vgpu;
 		vs->valid = true;
@@ -5579,6 +5591,7 @@ bool gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 		struct {
 			u32 h;
 			u32 h_client;
+			bool keyed;
 		} pending[16];
 		u32 np = 0;
 
@@ -5593,11 +5606,15 @@ bool gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 			    svc_vas_owner_ok(a->h_src_client, desc->h_client)) {
 				pending[np].h = a->h_dst;
 				pending[np].h_client = a->h_dst_client;
+				pending[np].keyed = a->keyed &
+						    GSP_SEMA_ALIAS_DST_KEYED;
 			} else if (a->h_dst == desc->h_vaspace &&
 				   svc_vas_owner_ok(a->h_dst_client,
 						    desc->h_client)) {
 				pending[np].h = a->h_src;
 				pending[np].h_client = a->h_src_client;
+				pending[np].keyed = a->keyed &
+						    GSP_SEMA_ALIAS_SRC_KEYED;
 			} else {
 				continue;
 			}
@@ -5616,6 +5633,7 @@ bool gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc)
 			ad.b_vidmem = desc->b_vidmem;
 			ad.verified = desc->verified;
 			ad.h_client = pending[i].h_client;
+			ad.keyed = pending[i].keyed;
 			gsp_sema_service_vaspace_add(&ad);
 			pr_info("sema-svc: VAS alias 0x%x <-> 0x%x applied on registration (pdb=0x%llx)\n",
 				pending[i].h, desc->h_vaspace, desc->pdb);
