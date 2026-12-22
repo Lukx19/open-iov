@@ -307,6 +307,9 @@ static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
 		return vgsp_ga10x_caps(dev_id);
 	case VGSP_ARCH_TU104:
 	case VGSP_ARCH_GB202:
+		return VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT |
+		       VGSP_CAP_SCRUB_EXEC | VGSP_CAP_FB_ORIGIN_2M |
+		       VGSP_CAP_PERF_DEFAULTS;
 	case VGSP_ARCH_GB10B:
 		return VGSP_CAP_PERF_DEFAULTS;
 	default:
@@ -778,15 +781,31 @@ static inline bool vgsp_has_cap(const struct nv_vgpu_device *vgpu, u32 cap)
 	return !!(vgsp_arch_caps(vgpu->arch, dev_id) & cap);
 }
 
+static inline bool vgsp_dev_is_host_client(const struct nv_vgpu_device *vgpu)
+{
+#ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
+	return vgpu && vgpu->is_host_client;
+#else
+	return false;
+#endif
+}
+
 /*
  * A Linux guest with exact channel state (VGSP_CAP_EXACT_CHANNELS). Before
  * its first RPC a Windows guest is not known as such yet, so boot code sees
- * it as Linux here.
+ * it as Linux here. Host video clients stay on their dedicated host path.
  */
 static inline bool vgsp_exact_channels(const struct nv_vgpu_device *vgpu)
 {
 	return vgsp_has_cap(vgpu, VGSP_CAP_EXACT_CHANNELS) &&
-	       !vgpu->is_wddm_guest;
+	       !vgpu->is_wddm_guest && !vgsp_dev_is_host_client(vgpu);
+}
+
+/* Guest RM CeUtils scrubber execution (never runs for host video clients). */
+static inline bool vgsp_scrub_exec(const struct nv_vgpu_device *vgpu)
+{
+	return vgsp_has_cap(vgpu, VGSP_CAP_SCRUB_EXEC) &&
+	       !vgsp_dev_is_host_client(vgpu);
 }
 
 /* A Windows guest whose kernel copy channels vgsp runs (VGSP_CAP_WINDOWS). */

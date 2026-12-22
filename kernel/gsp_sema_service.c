@@ -1763,7 +1763,7 @@ void gsp_sema_service_scrub_release(struct nv_vgpu_device *vgpu, u32 h_client,
 {
 	int i;
 
-	if (!vgsp_has_cap(vgpu, VGSP_CAP_SCRUB_EXEC) || !h_client)
+	if (!vgsp_scrub_exec(vgpu) || !h_client)
 		return;
 	mutex_lock(&svc_scrub_lock);
 	for (i = 0; i < SVC_MAX_GUESTS * SVC_SCRUB_RECS; i++) {
@@ -3718,8 +3718,7 @@ static void svc_scrub_bind_vas(struct svc_scrub *s, u32 h_vaspace, u64 ring_va)
  */
 void gsp_sema_service_channel_add(const struct sema_channel_desc *desc)
 {
-	bool scrub_exec = desc &&
-			  vgsp_has_cap(desc->vgpu, VGSP_CAP_SCRUB_EXEC);
+	bool scrub_exec = desc && vgsp_scrub_exec(desc->vgpu);
 	struct svc_channel *ch = NULL;
 	unsigned long flags;
 	u64 prev_notify2d_va = 0;
@@ -74829,7 +74828,7 @@ static u32 svc_scrub_exec_new(struct nv_vgpu_device *vgpu,
 {
 	u32 budget = 64;
 
-	if (!vgsp_has_cap(vgpu, VGSP_CAP_SCRUB_EXEC) || !s->gpfifo_va ||
+	if (!vgsp_scrub_exec(vgpu) || !s->gpfifo_va ||
 	    !s->entries)
 		return put;
 	if (s->exec_parked ||
@@ -75379,8 +75378,7 @@ static void svc_scrub_one(struct nv_vgpu_device *vgpu, struct svc_scrub *s)
 				}
 				fin = svc_scrub_fin_next(s, cur);
 				/* The executor counts the slots it ran. */
-				if (!s->submitted &&
-				    !vgsp_has_cap(vgpu, VGSP_CAP_SCRUB_EXEC))
+				if (!s->submitted && !vgsp_scrub_exec(vgpu))
 					fin = svc_scrub_fin_next_ring(vgpu, s,
 								      fin);
 			} else {

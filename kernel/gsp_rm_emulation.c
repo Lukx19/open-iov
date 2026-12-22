@@ -3756,13 +3756,13 @@ static void gsp_rm_handle_gmmu_get_static_info(struct gsp_emu_context *ctx,
  * comprPageSize-1 == 0xFFFFFFFF becomes the alignment for every compressed
  * 4KB-page surface, so a 48 KB client sysmem surface is rounded up to
  * exactly 4 GiB (the V_Init 7 x 4 GiB nv_alloc_pages wave). Serve the TU104
- * values instead; 128 KiB comprPageSize aligns such surfaces normally.
+ * values instead; 64 KiB comprPageSize aligns such surfaces normally.
  * Param memsys_static_config=0 restores the legacy zero reply.
  */
 static bool gsp_rm_memsys_static_config = true;
 vgsp_dbg_param_named(memsys_static_config, gsp_rm_memsys_static_config, bool, 0644);
 vgsp_dbg_param_desc(memsys_static_config,
-	"Serve the TU104 MEMSYS_GET_STATIC_CONFIG (comprPageSize=128K) instead of the legacy zero reply (default 1)");
+	"Serve the TU104 MEMSYS_GET_STATIC_CONFIG (comprPageSize=64K) instead of the legacy zero reply (default 1)");
 
 static void gsp_rm_handle_memsys_get_static_config(struct gsp_emu_context *ctx,
 						   u8 *out_params,
@@ -11713,7 +11713,8 @@ static u32 gsp_rm_encode_sci_nvkv(struct gsp_emu_context *ctx,
 		 * R620+ puts page directories at the start of the FB. Address 0
 		 * means "not known" in many places here, so keep it free.
 		 */
-		if (!base && !ctx->vgpu->is_wddm_guest && limit > SZ_2M &&
+		if (!base && !ctx->vgpu->is_wddm_guest &&
+		    !vgsp_is_host_client(ctx->vgpu) && limit > SZ_2M &&
 		    vgsp_has_cap(ctx->vgpu, VGSP_CAP_FB_ORIGIN_2M))
 			base = SZ_2M;
 		if (r[28])

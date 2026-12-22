@@ -743,6 +743,10 @@ static void test_consumer_gpu_capability_parity(void)
 	if (!(c & cap_lane_ext))
 		c &= ~cap_exact;
 	assert(c == cap_perf);
+
+	/* Pascal+ compression page size is 64 KiB (shift 16), matching BIG page size. */
+	assert(TU104_MEMSYS_COMPR_PAGE_SIZE == 0x10000u);
+	assert(TU104_MEMSYS_COMPR_PAGE_SHIFT == 16u);
 }
 
 int main(void)

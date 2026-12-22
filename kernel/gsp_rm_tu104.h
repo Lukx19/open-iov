@@ -1153,10 +1153,13 @@ struct tu104_gr_static_info {
  * memmgrAllocDetermineAlignment reads comprPageSize for every compressed 4KB
  * surface; an all-zero generic reply makes comprPageSize-1 == 0xFFFFFFFF and
  * rounds a 48 KB client surface up to exactly 4 GiB (the V_Init sysmem wave).
- * 128 KiB is the Turing comptag page covering one compression page.
+ * 64 KiB (shift 16) is the Pascal+ (GP100/TU104/GA10x/AD102/GB202) compression
+ * page size; reporting 128 KiB exceeds the 64 KiB BIG page size and causes
+ * non-contiguous VIDMEM allocations with COMPR=ANY to fail NV_ERR_INVALID_ARGUMENT
+ * in PMA.
  */
-#define TU104_MEMSYS_COMPR_PAGE_SIZE	0x20000u
-#define TU104_MEMSYS_COMPR_PAGE_SHIFT	17u
+#define TU104_MEMSYS_COMPR_PAGE_SIZE	0x10000u
+#define TU104_MEMSYS_COMPR_PAGE_SHIFT	16u
 #define TU104_MEMSYS_L2_CACHE_SIZE	0x400000ull
 #define TU104_MEMSYS_RAM_TYPE_GDDR6	0x11u
 #define TU104_MEMSYS_LTC_COUNT		8u
