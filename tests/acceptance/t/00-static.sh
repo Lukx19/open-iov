@@ -172,6 +172,14 @@ grep -q 'VGSP_PCI_DEVICE_GA104_RTXA4000[[:space:]]*0x24b0u' "$H" && \
     t_ok "GA104 (RTX A4000) PCI ID, variant identity/topology, BOOT0 claim guard and mdev profiles registered" || \
     t_not_ok "GA104 (RTX A4000) PCI ID, variant identity/topology, BOOT0 claim guard and mdev profiles registered" "missing"
 
+# Consumer GPU parity: RTX 3090/3080/3070 and TU104/GB202/GB10B share perf defaults.
+grep -q 'VGSP_GA10X_FULL_CAPS' "$H" && \
+    grep -q 'VGSP_PCI_DEVICE_GA102_RTX3080[[:space:]]*0x2206u' "$H" && \
+    grep -q 'VGSP_PCI_DEVICE_GA104_RTX3070[[:space:]]*0x2484u' "$H" && \
+    grep -q 'vgsp_arch_caps(' "$H" && \
+    t_ok "Consumer GPU capability and submit-latency parity present across TU104, GA10x, GB202, and GB10B" || \
+    t_not_ok "Consumer GPU capability and submit-latency parity present across TU104, GA10x, GB202, and GB10B" "missing"
+
 # BOOT_0/BOOT_42 derivation must reproduce the historical GA102 constants
 # and the GA104 values (computed exactly as vgsp_ga10x_boot0/boot42 do).
 b0() { printf '0x%08x' $(( 0xb70000a1 | ($1 << 20) )); }

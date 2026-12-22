@@ -116,12 +116,11 @@ static u64 nv_vgpu_total_vram_budget_mb(struct pci_dev *pdev)
 {
 	if (!pdev)
 		return 6144ULL;
+	if (vgsp_is_ga10x_pci_dev(pdev->device))
+		return vgsp_ga10x_variant(pdev->device)->vram_budget_mb;
 	switch (pdev->device) {
 	case 0x2e12:
 		return 114688ULL;	/* GB10 121 GiB unified LPDDR5X */
-	case VGSP_PCI_DEVICE_GA102_RTX3090:
-	case VGSP_PCI_DEVICE_GA104_RTXA4000:
-		return vgsp_ga10x_variant(pdev->device)->vram_budget_mb;
 	case 0x2b85:
 		return 30720ULL;	/* GB202 RTX 5090 32 GiB GDDR7 (~2 GiB GSP/WPR2) */
 	default:
@@ -485,22 +484,36 @@ static struct pci_dev *nv_vgpu_find_parent_gpu(void)
 		return NULL;
 	}
 
-	/* Prefer known validated GPUs first (TU104BM, GA102, GB10B, GB202), then any NVIDIA VGA/3D GPU */
-	pdev = pci_get_device(0x10de, 0x1ed3, NULL);
-	if (pdev)
-		return pdev;
-	pdev = pci_get_device(0x10de, 0x2204, NULL);
-	if (pdev)
-		return pdev;
-	pdev = pci_get_device(0x10de, VGSP_PCI_DEVICE_GA104_RTXA4000, NULL);
-	if (pdev)
-		return pdev;
-	pdev = pci_get_device(0x10de, 0x2e12, NULL);
-	if (pdev)
-		return pdev;
-	pdev = pci_get_device(0x10de, 0x2b85, NULL);
-	if (pdev)
-		return pdev;
+	/*
+	 * Prefer known validated GPUs first (TU104BM, GA10x, GB10B, GB202),
+	 * then fall back to any NVIDIA VGA/3D display controller.
+	 */
+	{
+		static const u16 preferred_ids[] = {
+			0x1ed3u,
+			VGSP_PCI_DEVICE_GA102_RTX3090,
+			VGSP_PCI_DEVICE_GA102_RTX3090TI,
+			VGSP_PCI_DEVICE_GA102_RTX3080TI,
+			VGSP_PCI_DEVICE_GA102_RTX3080_12G,
+			VGSP_PCI_DEVICE_GA102_RTX3080,
+			VGSP_PCI_DEVICE_GA102_RTX3080_LHR,
+			VGSP_PCI_DEVICE_GA102_RTXA6000,
+			VGSP_PCI_DEVICE_GA102_RTXA5000,
+			VGSP_PCI_DEVICE_GA104_RTXA4000,
+			VGSP_PCI_DEVICE_GA104_RTX3070TI,
+			VGSP_PCI_DEVICE_GA104_RTX3070,
+			VGSP_PCI_DEVICE_GA104_RTX3070_LHR,
+			0x2e12u,
+			0x2b85u,
+		};
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(preferred_ids); i++) {
+			pdev = pci_get_device(0x10de, preferred_ids[i], NULL);
+			if (pdev)
+				return pdev;
+		}
+	}
 	while ((pdev = pci_get_device(0x10de, PCI_ANY_ID, pdev)) != NULL) {
 		u8 base_class = (pdev->class >> 16) & 0xff;
 
@@ -563,21 +576,40 @@ static void nv_vgpu_create_static_types(struct pci_dev *pdev)
 		}
 	}
 	if (!registered) {
-		/* Fallback for unlisted NVIDIA PCI IDs: match by detected architecture. */
+		/* Fallback for other NVIDIA PCI IDs: match by detected architecture. */
 		enum vgsp_gpu_arch arch = pdev ? vgsp_arch_from_pci_dev(pdev->device) : VGSP_ARCH_TU104;
+		u64 budget_mb = nv_vgpu_total_vram_budget_mb(pdev);
 		u32 arch_id = 0x10de1ed3u;
 
-		if (arch == VGSP_ARCH_GA102)
-			arch_id = 0x10de2204u;
-		else if (arch == VGSP_ARCH_GB10B)
+		if (arch == VGSP_ARCH_GA102) {
+			if (pdev && vgsp_is_ga10x_pci_dev(pdev->device) &&
+			    vgsp_ga10x_variant(pdev->device)->impl == 0x4)
+				arch_id = 0x10de24b0u;
+			else
+				arch_id = 0x10de2204u;
+		} else if (arch == VGSP_ARCH_GB10B) {
 			arch_id = 0x10de2e12u;
-		else if (arch == VGSP_ARCH_GB202)
+		} else if (arch == VGSP_ARCH_GB202) {
 			arch_id = 0x10de2b85u;
+		}
 		for (i = 0; i < (int)ARRAY_SIZE(static_types); i++) {
-			if (static_types[i].pdev_id == arch_id) {
-				nv_vgpu_register_type_info(&static_types[i]);
-				registered++;
+			struct nv_vgpu_type_info info;
+
+			if (static_types[i].pdev_id != arch_id)
+				continue;
+			if (static_types[i].vram_mb > budget_mb)
+				continue;
+			info = static_types[i];
+			if (host_id) {
+				u32 fit = (u32)(budget_mb / max_t(u64, info.vram_mb, 1ULL));
+
+				info.pdev_id = host_id;
+				info.vdev_id = host_id;
+				if (fit && fit < info.max_instances)
+					info.max_instances = fit;
 			}
+			nv_vgpu_register_type_info(&info);
+			registered++;
 		}
 	}
 	pr_info("vgsp: registered %d host-matching mdev type(s) for GPU 0x%08x\n",

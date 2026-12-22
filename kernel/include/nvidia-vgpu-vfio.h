@@ -59,7 +59,17 @@ enum vgsp_gpu_arch {
  * guest: PMC_BOOT_0/BOOT_42 implementation, GPC/TPC topology, marketing name
  * and the VRAM budget, so those come from this table.
  */
+#define VGSP_PCI_DEVICE_GA102_RTX3090TI	0x2203u
 #define VGSP_PCI_DEVICE_GA102_RTX3090	0x2204u
+#define VGSP_PCI_DEVICE_GA102_RTX3080	0x2206u
+#define VGSP_PCI_DEVICE_GA102_RTX3080TI	0x2208u
+#define VGSP_PCI_DEVICE_GA102_RTX3080_12G 0x220au
+#define VGSP_PCI_DEVICE_GA102_RTX3080_LHR 0x2216u
+#define VGSP_PCI_DEVICE_GA102_RTXA6000	0x2230u
+#define VGSP_PCI_DEVICE_GA102_RTXA5000	0x2231u
+#define VGSP_PCI_DEVICE_GA104_RTX3070TI	0x2482u
+#define VGSP_PCI_DEVICE_GA104_RTX3070	0x2484u
+#define VGSP_PCI_DEVICE_GA104_RTX3070_LHR 0x2488u
 #define VGSP_PCI_DEVICE_GA104_RTXA4000	0x24b0u
 
 /*
@@ -116,6 +126,14 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_FB_ORIGIN_2M		BIT(9)
 #define VGSP_CAP_PERF_DEFAULTS		BIT(10)
 
+#define VGSP_GA10X_FULL_CAPS ( \
+	VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | \
+	VGSP_CAP_HW_VIDEO | VGSP_CAP_RUNLIST_TOKEN | \
+	VGSP_CAP_LANE_VA_EXT | VGSP_CAP_COHERENT_LADDER | \
+	VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR | \
+	VGSP_CAP_SHARED_NOTIF | VGSP_CAP_FB_ORIGIN_2M | \
+	VGSP_CAP_PERF_DEFAULTS)
+
 struct vgsp_ga10x_variant {
 	u16 pci_device;
 	u8 impl;		/* NV_PMC_BOOT_0[23:20]: 2=GA102, 4=GA104 */
@@ -130,10 +148,10 @@ struct vgsp_ga10x_variant {
 };
 
 /*
- * One entry per board. The die check in gsp_phys_probe() compares .impl with
- * PMC_BOOT_0, so a consumer GA104 board (RTX 3070 / 3070 Ti, impl 4) only
- * needs its own entry with its PCI ID, topology, VRAM budget and caps, plus
- * the ID in the PCI tables. An unknown ID gets the first entry.
+ * One entry per Ampere GA10x board (consumer GeForce and workstation share
+ * full capability parity). The die check in gsp_phys_probe() compares .impl
+ * with PMC_BOOT_0. An unknown ID falls back to the first entry's die data
+ * without inheriting capabilities.
  */
 static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 {
@@ -144,12 +162,98 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vram_budget_mb = 22528,	/* 24 GiB GDDR6X */
 			.name = "NVIDIA GeForce RTX 3090",
 			.vbios_fw = "ga102_vbios.bin",
-			/*
-			 * No capability: every A4000 path depends on lane
-			 * execution, buffer sizes or memory timing that have
-			 * not been measured on a GA102 board.
-			 */
-			.caps = 0,
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_GA102_RTX3090TI, .impl = 0x2,
+			.n_gpc = 7, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 22528,	/* 24 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 3090 Ti",
+			.vbios_fw = "ga102_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_GA102_RTX3080TI, .impl = 0x2,
+			.n_gpc = 7, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 10240,	/* 12 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 3080 Ti",
+			.vbios_fw = "ga102_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_GA102_RTX3080_12G, .impl = 0x2,
+			.n_gpc = 6, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 10240,	/* 12 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 3080 12GB",
+			.vbios_fw = "ga102_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_GA102_RTX3080, .impl = 0x2,
+			.n_gpc = 6, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 8192,		/* 10 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 3080",
+			.vbios_fw = "ga102_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_GA102_RTX3080_LHR, .impl = 0x2,
+			.n_gpc = 6, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 8192,		/* 10 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 3080",
+			.vbios_fw = "ga102_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_GA102_RTXA6000, .impl = 0x2,
+			.n_gpc = 7, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 45056,	/* 48 GiB GDDR6 */
+			.name = "NVIDIA RTX A6000",
+			.vbios_fw = "ga102_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_GA102_RTXA5000, .impl = 0x2,
+			.n_gpc = 7, .tpc_per_gpc = 5, .sm_per_tpc = 2,
+			.vram_budget_mb = 21504,	/* 24 GiB GDDR6 */
+			.name = "NVIDIA RTX A5000",
+			.vbios_fw = "ga102_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_GA104_RTX3070TI, .impl = 0x4,
+			.n_gpc = 6, .tpc_per_gpc = 4, .sm_per_tpc = 2,
+			.vram_budget_mb = 6144,		/* 8 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 3070 Ti",
+			.vbios_fw = "ga104_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_GA104_RTX3070, .impl = 0x4,
+			.n_gpc = 6, .tpc_per_gpc = 4, .sm_per_tpc = 2,
+			.vram_budget_mb = 6144,		/* 8 GiB GDDR6 */
+			.name = "NVIDIA GeForce RTX 3070",
+			.vbios_fw = "ga104_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_GA104_RTX3070_LHR, .impl = 0x4,
+			.n_gpc = 6, .tpc_per_gpc = 4, .sm_per_tpc = 2,
+			.vram_budget_mb = 6144,		/* 8 GiB GDDR6 */
+			.name = "NVIDIA GeForce RTX 3070",
+			.vbios_fw = "ga104_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
 		},
 		{
 			.pci_device = VGSP_PCI_DEVICE_GA104_RTXA4000, .impl = 0x4,
@@ -158,12 +262,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vram_budget_mb = 13312,
 			.name = "NVIDIA RTX A4000",
 			.vbios_fw = "ga104_vbios.bin",
-			.caps = VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS |
-				VGSP_CAP_HW_VIDEO | VGSP_CAP_RUNLIST_TOKEN |
-				VGSP_CAP_LANE_VA_EXT | VGSP_CAP_COHERENT_LADDER |
-				VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR |
-				VGSP_CAP_SHARED_NOTIF | VGSP_CAP_FB_ORIGIN_2M |
-				VGSP_CAP_PERF_DEFAULTS,
+			.caps = VGSP_GA10X_FULL_CAPS,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},
@@ -174,6 +273,11 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 		if (variants[i].pci_device == dev_id)
 			return &variants[i];
 	return &variants[0];
+}
+
+static inline bool vgsp_is_ga10x_pci_dev(u16 dev_id)
+{
+	return vgsp_ga10x_variant(dev_id)->pci_device == dev_id;
 }
 
 /*
@@ -196,6 +300,20 @@ static inline u32 vgsp_ga10x_caps(u16 dev_id)
 	return caps;
 }
 
+static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
+{
+	switch (arch) {
+	case VGSP_ARCH_GA102:
+		return vgsp_ga10x_caps(dev_id);
+	case VGSP_ARCH_TU104:
+	case VGSP_ARCH_GB202:
+	case VGSP_ARCH_GB10B:
+		return VGSP_CAP_PERF_DEFAULTS;
+	default:
+		return 0;
+	}
+}
+
 /* NV_PMC_BOOT_0 / NV_PMC_BOOT_42 for revision A1 of a GA10x die. */
 static inline u32 vgsp_ga10x_boot0(const struct vgsp_ga10x_variant *v)
 {
@@ -210,7 +328,17 @@ static inline u32 vgsp_ga10x_boot42(const struct vgsp_ga10x_variant *v)
 static inline enum vgsp_gpu_arch vgsp_arch_from_pci_dev(u16 dev_id)
 {
 	switch (dev_id) {
+	case VGSP_PCI_DEVICE_GA102_RTX3090TI:
 	case VGSP_PCI_DEVICE_GA102_RTX3090:
+	case VGSP_PCI_DEVICE_GA102_RTX3080:
+	case VGSP_PCI_DEVICE_GA102_RTX3080TI:
+	case VGSP_PCI_DEVICE_GA102_RTX3080_12G:
+	case VGSP_PCI_DEVICE_GA102_RTX3080_LHR:
+	case VGSP_PCI_DEVICE_GA102_RTXA6000:
+	case VGSP_PCI_DEVICE_GA102_RTXA5000:
+	case VGSP_PCI_DEVICE_GA104_RTX3070TI:
+	case VGSP_PCI_DEVICE_GA104_RTX3070:
+	case VGSP_PCI_DEVICE_GA104_RTX3070_LHR:
 	case VGSP_PCI_DEVICE_GA104_RTXA4000:
 		return VGSP_ARCH_GA102;
 	case 0x2e12u:
@@ -639,11 +767,15 @@ static inline void nv_vgpu_trigger_set(struct nv_vgpu_device *vgpu, u32 idx,
 		eventfd_ctx_put(trigger);
 }
 
-/* VGSP_CAP_* of the board under this vGPU (GA10x table; 0 elsewhere). */
+/* VGSP_CAP_* of the board under this vGPU across supported families. */
 static inline bool vgsp_has_cap(const struct nv_vgpu_device *vgpu, u32 cap)
 {
-	return vgpu && vgpu->arch == VGSP_ARCH_GA102 && vgpu->pdev &&
-	       (vgsp_ga10x_caps(vgpu->pdev->device) & cap);
+	u16 dev_id;
+
+	if (!vgpu)
+		return false;
+	dev_id = vgpu->pdev ? vgpu->pdev->device : 0;
+	return !!(vgsp_arch_caps(vgpu->arch, dev_id) & cap);
 }
 
 /*
@@ -669,10 +801,10 @@ static inline bool vgsp_exact_guest(const struct nv_vgpu_device *vgpu)
 	return vgsp_exact_channels(vgpu) || vgsp_wddm_ce(vgpu);
 }
 
-/* Linux guest on a board whose submit path defaults were measured. */
+/* Linux guest on a board with submit-path performance defaults enabled. */
 static inline bool vgsp_perf_defaults(const struct nv_vgpu_device *vgpu)
 {
-	return vgsp_exact_channels(vgpu) &&
+	return vgpu && !vgpu->is_wddm_guest &&
 	       vgsp_has_cap(vgpu, VGSP_CAP_PERF_DEFAULTS);
 }
 

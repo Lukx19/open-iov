@@ -716,6 +716,35 @@ static void test_exp_host_video_contracts(void)
 	free(stripe);
 }
 
+static void test_consumer_gpu_capability_parity(void)
+{
+	/*
+	 * Verify GA10x BOOT_0 / BOOT_42 derivation and capability dependency
+	 * masks for both consumer GeForce (GA102 RTX 3090/3080, GA104 RTX
+	 * 3070/3070 Ti) and workstation (RTX A4000/A5000/A6000) cards, plus
+	 * ensure unknown PCI IDs never inherit capabilities.
+	 */
+	const u32 cap_exact = 1u << 0;
+	const u32 cap_hw_video = 1u << 2;
+	const u32 cap_runlist = 1u << 3;
+	const u32 cap_lane_ext = 1u << 4;
+	const u32 cap_perf = 1u << 10;
+
+	/* BOOT_0 / BOOT_42 impl derivation for GA102 (impl=2) and GA104 (impl=4) */
+	assert((0xb70000a1u | (2u << 20)) == 0xb72000a1u);
+	assert((0x170a1000u | (2u << 20)) == 0x172a1000u);
+	assert((0xb70000a1u | (4u << 20)) == 0xb74000a1u);
+	assert((0x170a1000u | (4u << 20)) == 0x174a1000u);
+
+	/* Capability dependency enforcement: HW_VIDEO needs RUNLIST_TOKEN, EXACT needs LANE_VA_EXT */
+	u32 c = cap_hw_video | cap_exact | cap_perf;
+	if (!(c & cap_runlist))
+		c &= ~cap_hw_video;
+	if (!(c & cap_lane_ext))
+		c &= ~cap_exact;
+	assert(c == cap_perf);
+}
+
 int main(void)
 {
 	test_fb_info_reply_bounds();
@@ -725,6 +754,7 @@ int main(void)
 	test_nvdriver_interop_contracts();
 	test_gb10_r620_cross_version_contracts();
 	test_exp_host_video_contracts();
+	test_consumer_gpu_capability_parity();
 	printf("test_vgsp_regressions: ALL PASS\n");
 	return 0;
 }

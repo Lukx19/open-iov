@@ -12136,11 +12136,12 @@ static const struct vgsp_ga10x_variant *gsp_phys_ga10x(void)
 	return vgsp_ga10x_variant(boot_stage.pdev->device);
 }
 
-/* VGSP_CAP_* of the claimed board, see nvidia-vgpu-vfio.h. */
+/* VGSP_CAP_* of the claimed board across supported families. */
 static bool gsp_phys_has_cap(u32 cap)
 {
-	return gsp_phys_ga10x() &&
-	       (vgsp_ga10x_caps(boot_stage.pdev->device) & cap);
+	u16 dev_id = boot_stage.pdev ? boot_stage.pdev->device : 0;
+
+	return !!(vgsp_arch_caps(boot_stage.arch, dev_id) & cap);
 }
 
 /*
@@ -22556,7 +22557,7 @@ static u32 gsp_phys_rmcall_gr_tpc_count(void)
 {
 	const struct vgsp_ga10x_variant *v = gsp_phys_ga10x();
 
-	if (!gsp_phys_has_cap(VGSP_CAP_DIE_GR) || !v->n_gpc ||
+	if (!gsp_phys_has_cap(VGSP_CAP_DIE_GR) || !v || !v->n_gpc ||
 	    !v->tpc_per_gpc)
 		return GSP_PHYS_RMCALL_GR_MAX_SM_COUNT;
 	return (u32)v->n_gpc * v->tpc_per_gpc;
@@ -38183,7 +38184,7 @@ static unsigned int gsp_phys_gr_gpc_count(void)
 {
 	const struct vgsp_ga10x_variant *v = gsp_phys_ga10x();
 
-	if (!gsp_phys_has_cap(VGSP_CAP_DIE_GR) || !v->n_gpc)
+	if (!gsp_phys_has_cap(VGSP_CAP_DIE_GR) || !v || !v->n_gpc)
 		return GSP_PHYS_GR_GPC_COUNT;
 	return v->n_gpc;
 }
@@ -69464,8 +69465,9 @@ bool gsp_phys_gddr6_enabled(void)
 
 /*
  * Small programs get their memory from the first 32 MiB, so their buffers and
- * render targets stay behind PCIe while that range is excluded. On the RTX
- * A4000 the page tables, USERD and BAR1 pages in it are pinned one by one.
+ * render targets stay behind PCIe while that range is excluded. For Linux
+ * guests on boards with VGSP_CAP_PERF_DEFAULTS, page tables, USERD and BAR1
+ * pages below 32 MiB are pinned to host sysmem one by one.
  */
 u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 {

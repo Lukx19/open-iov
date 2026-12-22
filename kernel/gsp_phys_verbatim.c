@@ -2214,15 +2214,16 @@ void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
 #endif
 
 /*
- * Exact channels: a USERD lives in system memory. Move its whole block there before
- * the RM clears it: a later move would bring back old data for every USERD in
- * the block, also for those of channels that have not started yet.
+ * A USERD lives in system memory. Move its whole block there before the RM
+ * clears it: a later move would bring back old data for every USERD in the
+ * block, also for those of channels that have not started yet.
  */
 void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
 				 u32 userd_as)
 {
 	if (!vgpu || !userd_pa || userd_as != GSP_VERBATIM_AP_FB ||
-	    !vgsp_exact_channels(vgpu) || !gsp_phys_gddr6_enabled())
+	    !(vgsp_exact_channels(vgpu) || vgsp_perf_defaults(vgpu)) ||
+	    !gsp_phys_gddr6_enabled())
 		return;
 	if (gsp_phys_verbatim_fb_needs_sysmem(vgpu, userd_pa,
 					      GSP_VERBATIM_USERD_SIZE, false))
@@ -10234,7 +10235,8 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			upgraded = lane->ring_frontier_active;
 			lane->guest_userd_pa = lane->guest_userd_wire_pa;
 			lane->guest_userd_as = lane->guest_userd_wire_as;
-			restore = vgsp_exact_channels(vgpu) &&
+			restore = (vgsp_exact_channels(vgpu) ||
+				   vgsp_perf_defaults(vgpu)) &&
 				  lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
 				  gsp_phys_verbatim_fb_needs_sysmem(vgpu,
 								    lane->guest_userd_pa,
@@ -10243,7 +10245,8 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			    gsp_phys_gddr6_enabled())
 				verbatim_fb_ensure_sysmem_locked(
 					vgpu, lane->guest_userd_pa,
-					vgsp_exact_channels(vgpu) ?
+					(vgsp_exact_channels(vgpu) ||
+					 vgsp_perf_defaults(vgpu)) ?
 					GSP_VERBATIM_USERD_SIZE : PAGE_SIZE,
 					GDDR6_BLK_PT_PIN, 0, NULL, false);
 			/*
