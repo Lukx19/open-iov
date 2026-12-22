@@ -162,7 +162,7 @@ static unsigned long long gsp_phys_gddr6_min_off_param;
 vgsp_dbg_param_named(gsp_phys_gddr6_min_off, gsp_phys_gddr6_min_off_param,
 		   ullong, 0444);
 vgsp_dbg_param_desc(gsp_phys_gddr6_min_off,
-		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM)");
+		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM)");
 
 /*
  * phys_gr_dump_push: development-only raw-push capture. Hexdump the captured
@@ -69466,16 +69466,19 @@ bool gsp_phys_gddr6_enabled(void)
 /*
  * Small programs get their memory from the first 32 MiB, so their buffers and
  * render targets stay behind PCIe while that range is excluded. For Linux
- * guests on boards with VGSP_CAP_PERF_DEFAULTS, page tables, USERD and BAR1
- * pages below 32 MiB are pinned to host sysmem one by one.
+ * guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS,
+ * page tables, USERD and BAR1 pages below 32 MiB are pinned to host sysmem one
+ * by one; boards without exact channel tracking keep the 32 MiB floor so UVM
+ * CE rings/USERDs read by gsp_sema_service never collide with GDDR6 blocks.
  */
 u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 {
 	u64 v = READ_ONCE(gsp_phys_gddr6_min_off_param);
 
 	if (!v)
-		/* Host display clients keep the wider range. */
-		v = vgsp_perf_defaults(vgpu) &&
+		/* Host display clients and non-exact boards keep 32 MiB. */
+		v = vgsp_exact_channels(vgpu) &&
+		    vgsp_perf_defaults(vgpu) &&
 		    !vgsp_is_host_client(vgpu) ?
 		    GSP_PHYS_GDDR6_MIN_OFF_TUNED : GSP_PHYS_GDDR6_MIN_OFF;
 	/* Keep at least low 2 MiB aligned to 64 KiB boundary. */

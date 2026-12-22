@@ -1310,7 +1310,8 @@ static int gsp_emu_thread_fn(void *data)
 				ctx->poll_count++;
 			} else if (ctx->vgpu &&
 				   (vgsp_arch_is_blackwell(ctx->vgpu->arch) ||
-				    vgsp_exact_channels(ctx->vgpu))) {
+				    vgsp_exact_channels(ctx->vgpu) ||
+				    vgsp_perf_defaults(ctx->vgpu))) {
 				if (ktime_get_ns() - ctx->gb10b_last_rm_ns < 50000000ULL)
 					usleep_range(50, 150);
 				else

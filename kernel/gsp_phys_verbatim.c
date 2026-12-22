@@ -6893,7 +6893,7 @@ static bool verbatim_vas_has_gr_lane_locked(struct nv_vgpu_device *vgpu,
 static bool verbatim_guest_wants_nonstall(const struct nv_vgpu_device *vgpu)
 {
 	return vgpu->is_gb10b || vgpu->is_wddm_guest ||
-	       vgsp_exact_channels(vgpu);
+	       vgsp_exact_channels(vgpu) || vgsp_perf_defaults(vgpu);
 }
 
 static bool verbatim_video_allowed(const struct nv_vgpu_device *vgpu)
@@ -11672,7 +11672,8 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				 * the GPU would.
 				 */
 				lane->vas->unmap_force =
-					vgsp_exact_channels(vgpu) &&
+					(vgsp_exact_channels(vgpu) ||
+					 vgsp_perf_defaults(vgpu)) &&
 					lane->vas->unmap_hold_ns &&
 					ktime_get_ns() - lane->vas->unmap_hold_ns >
 					GSP_VERBATIM_UNMAP_HOLD_MS * 1000000ULL;
