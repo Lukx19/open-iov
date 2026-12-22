@@ -30,7 +30,7 @@
 #include "bar_emulation.h"
 #include "gsp_emulation.h"
 
-#ifdef VGSP_HAVE_KVM_WRITE_TRACK
+#if defined(CONFIG_VFIO_VGSP_KVM_INTR_VIEW) && defined(VGSP_HAVE_KVM_WRITE_TRACK)
 
 #include <linux/kvm_host.h>
 #include <asm/kvm_page_track.h>

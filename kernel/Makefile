@@ -6,7 +6,6 @@ vgsp-y := \
 	bar_init.o \
 	bar_emulation.o \
 	bar1_mmu.o \
-	intr_view.o \
 	gsp_comm.o \
 	gsp_emulation.o \
 	gsp_rm_emulation.o \
@@ -35,6 +34,13 @@ KDIR ?= /lib/modules/$(KVER)/build
 
 VGSP_DEBUG ?= 0
 VGSP_EXP_HOST_VIDEO ?= 0
+VGSP_HOST_ARCH := $(if $(ARCH),$(ARCH),$(shell uname -m))
+VGSP_KVM_INTR_VIEW ?= $(if $(filter x86 x86_64 i386 i686,$(VGSP_HOST_ARCH)),1,0)
+
+ifeq ($(VGSP_KVM_INTR_VIEW),1)
+vgsp-y += intr_view.o
+ccflags-y += -DCONFIG_VFIO_VGSP_KVM_INTR_VIEW=1
+endif
 
 ifeq ($(VGSP_EXP_HOST_VIDEO),1)
 vgsp-y += vgsp_host_video.o
@@ -82,6 +88,7 @@ elf-audit: vgsp.ko
 	else \
 		objcopy --strip-debug vgsp.ko vgsp-audit.ko || exit 1; \
 		BAD=$$(strings vgsp-audit.ko | grep -E '^(parm=)?(poke_guest|dump_guest|scan_guest_ram|scan_vidmem|scan_seq|shadow_dump|shadow_scan|poke_fill|poke_vidmem|fill_vidmem|dump_vidmem|dump_bar0|scan_bar0|gsp_phys_fault_inject|grfaultpoke|oserrlog|inject_irq|rmpost|vgsp-vdisp|gsp-phys-va-read|gsp-phys-pgraph-rw|gsp-phys-gr-raw|gsp-phys-gr-override|gsp-phys-mme-dump|gsp-phys-ds-spy|gsp-phys-ctx-read|gsp-phys-ctx-dump|gsp-phys-pbdma|gsp-phys-userd-set)(:|$$)' | sort -u); \
+		rm -f vgsp-audit.ko; \
 		if [ -n "$$BAD" ]; then \
 			echo "ELF AUDIT FAIL: forbidden debug hooks present in release vgsp.ko:"; \
 			echo "$$BAD"; \

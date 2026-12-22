@@ -36,6 +36,18 @@ config VFIO_VGSP_MIGRATION
 	  Enable VFIO migration state serialization for vgsp mediated
 	  devices.
 
+config VFIO_VGSP_KVM_INTR_VIEW
+	bool "Enable x86 KVM write-tracked interrupt register view for vgsp"
+	depends on X86 && KVM_EXTERNAL_WRITE_TRACKING
+	default n
+	help
+	  Map a read-only shadow of BAR0+0xb81000 (CPU interrupt registers)
+	  into x86 KVM guests while routing writes through KVM external page
+	  write tracking, eliminating ~16 VM-exits per guest GPU interrupt.
+
+	  Leave disabled for non-KVM hypervisors, non-x86 hosts (such as
+	  aarch64 GB10), or strict hypervisor-agnostic VFIO builds.
+
 config VFIO_VGSP_EXP_HOST_VIDEO
 	bool "Experimental: host video output on a virtual vGSP PCI device"
 	default n
