@@ -10581,6 +10581,13 @@ static void svc_scan_pass(struct nv_vgpu_device *vgpu, u8 *buf,
 		if (READ_ONCE(svc_sess_flush) ||
 		    atomic_read(&vgpu->vfio_dev_open_count) <= 0)
 			break;	/* ISSUE-0002 / VFIO close: abort scan immediately */
+		/*
+		 * The guest turned out to be Windows (GSP_SET_SYSTEM_INFO)
+		 * while this scan was running. The scan is unused on WDDM and
+		 * can block the service thread past the driver's 2 s timeout.
+		 */
+		if (READ_ONCE(vgpu->is_wddm_guest))
+			break;
 		if (svc_read(vgpu, gpa, buf, SVC_SCAN_CHUNK))
 			continue;
 
