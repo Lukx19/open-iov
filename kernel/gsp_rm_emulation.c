@@ -9777,7 +9777,9 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 			if (vas_key && hvas != 0xcu && hvas != 0xbu &&
 			    vas_key != 0xff000870u &&
 			    !(ctx->vgpu && ctx->vgpu->is_wddm_guest)) {
-				gsp_sema_service_vaspace_del(ctx->vgpu, vas_key);
+				gsp_sema_service_vaspace_del_client(ctx->vgpu,
+								    req.hClient,
+								    vas_key);
 				gsp_phys_verbatim_vas_unset(ctx->vgpu,
 							    req.hClient,
 							    vas_key);
@@ -10904,6 +10906,8 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 							    hRoot ^ 0xff000850u);
 		/* Never a key that a live client registered, see above. */
 		gsp_rm_kern_vas_retire(rm, ctx->vgpu, hRoot);
+		/* Evict any parked VAS candidates owned by the exiting client. */
+		gsp_sema_service_vaspace_del_client(ctx->vgpu, hRoot, 0);
 	}
 	if (hObjOld != hRoot &&
 	    !(hObjOld == 0xcu || hObjOld == 0xbu || hObjOld == 0xff000870u ||

@@ -5042,51 +5042,100 @@ vgsp_dbg_param_desc(gsp_phys_swce_publish,
 	"Software-CE sweep: publish GP_GET + channel event after a completed copy (default 1; 0 = old behaviour)");
 vgsp_dbg_param_desc(sema_vas_cand_ms, "Parked-VAS-candidate age-out (ms, default 15000; 0 = never)");
 
+static bool svc_exact_needs_vas_age_out(struct nv_vgpu_device *vgpu)
+{
+	struct {
+		u32 h_client;
+		u32 h_object;
+		u32 h_vaspace;
+	} snap[32];
+	int base = 0;
+
+	while (base < SVC_MAX_CHANNELS) {
+		unsigned long flags;
+		int i, n = 0;
+
+		spin_lock_irqsave(&svc.chan_lock, flags);
+		for (; base < SVC_MAX_CHANNELS && n < ARRAY_SIZE(snap);
+		     base++) {
+			const struct svc_channel *ch = &svc.chan[base];
+
+			if (!ch->valid || !svc_vgpu_match(ch->vgpu, vgpu))
+				continue;
+			if (ch->rm_ceutils || ch->verbatim_gl || !ch->h_vaspace)
+				continue;
+			snap[n].h_client = ch->h_client;
+			snap[n].h_object = ch->h_object;
+			snap[n].h_vaspace = ch->h_vaspace;
+			n++;
+		}
+		spin_unlock_irqrestore(&svc.chan_lock, flags);
+
+		for (i = 0; i < n; i++) {
+			if (gsp_phys_verbatim_chan_exempt(vgpu,
+							  snap[i].h_client,
+							  snap[i].h_object))
+				continue;
+			if (gsp_sema_service_vaspace_known_vgpu(vgpu,
+								snap[i].h_vaspace))
+				continue;
+			return true;
+		}
+	}
+	return false;
+}
+
 static void svc_vas_candidates_age_out(struct nv_vgpu_device *vgpu)
 {
 	int i;
 
+	if (!svc_vas_cand_age_ms)
+		return;
+	/*
+	 * Exact-channel guests disable the RAM ring scan and track user VASes
+	 * per-client via gsp_phys_verbatim + svc_vas_cand[]. Only promote a
+	 * parked candidate UNVERIFIED into the client-unscoped svc.vas[] table
+	 * if a non-verbatim software channel actually needs an unmapped VAS.
+	 */
+	if (vgsp_exact_channels(vgpu) && !svc_exact_needs_vas_age_out(vgpu))
+		return;
+
 	for (i = 0; i < SVC_VAS_CAND_MAX; i++) {
 		struct sema_vaspace_desc d;
+		unsigned long flags;
+		bool promote = false;
 
-		if (!svc_vas_cand[i].valid ||
-		    !svc_vgpu_match(svc_vas_cand[i].vgpu, vgpu))
+		spin_lock_irqsave(&svc.vas_lock, flags);
+		if (svc_vas_cand[i].valid &&
+		    svc_vgpu_match(svc_vas_cand[i].vgpu, vgpu) &&
+		    !svc_vas_cand[i].aged_out &&
+		    !time_before(jiffies, svc_vas_cand[i].stamp +
+				 msecs_to_jiffies(svc_vas_cand_age_ms))) {
+			memset(&d, 0, sizeof(d));
+			d.vgpu = svc_vas_cand[i].vgpu ?
+				 svc_vas_cand[i].vgpu : vgpu;
+			d.h_client = svc_vas_cand[i].h_client;
+			d.h_vaspace = svc_vas_cand[i].h_vaspace;
+			d.pdb = svc_vas_cand[i].pdb;
+			d.num_entries = svc_vas_cand[i].entries;
+			d.b_vidmem = svc_vas_cand[i].vidmem;
+			/*
+			 * CONT.400/CONT.401: register the fallback directory
+			 * once while keeping the candidate parked for the
+			 * content-verified upgrade path.
+			 */
+			svc_vas_cand[i].aged_out = true;
+			svc_vas_cand[i].stamp = jiffies;
+			promote = true;
+		}
+		spin_unlock_irqrestore(&svc.vas_lock, flags);
+
+		if (!promote)
 			continue;
-		if (!svc_vas_cand_age_ms ||
-		    time_before(jiffies, svc_vas_cand[i].stamp +
-				msecs_to_jiffies(svc_vas_cand_age_ms)))
-			continue;
-		/*
-		 * CONT.401: register the fallback directory exactly once.
-		 * Re-registering (and re-logging) on every pump pass flooded
-		 * dmesg at ~50 Hz with sema_vas_cand_ms=1 and kept the pump
-		 * busy, which starved the ring content scan. The candidate
-		 * stays parked (valid=1) for the verified upgrade path.
-		 */
-		if (svc_vas_cand[i].aged_out)
-			continue;
-		memset(&d, 0, sizeof(d));
-		d.vgpu = svc_vas_cand[i].vgpu ? svc_vas_cand[i].vgpu : vgpu;
-		d.h_vaspace = svc_vas_cand[i].h_vaspace;
-		d.pdb = svc_vas_cand[i].pdb;
-		d.num_entries = svc_vas_cand[i].entries;
-		d.b_vidmem = svc_vas_cand[i].vidmem;
-		/*
-		 * CONT.400: register the parked directory as UNVERIFIED so the
-		 * client can make progress, but KEEP the candidate parked. The
-		 * age-out previously cleared it, which meant that once the
-		 * 1 ms timer fired the content-verified upgrade path
-		 * (svc_chan_vas_candidate_promote) had nothing left to walk -
-		 * exactly why the beef GR ring (VAS 0xbeef0300) stayed
-		 * ring_pa=0 for whole boots. Bumping the stamp only re-arms the
-		 * bounded wait; the candidate stays available for promotion.
-		 */
 		pr_warn("sema-svc: VAS 0x%x page directory registered UNVERIFIED after %u ms parked (pdb=0x%llx entries=%u; the content-verified ring walk never anchored this boot)\n",
 			d.h_vaspace, svc_vas_cand_age_ms, d.pdb,
 			d.num_entries);
 		gsp_sema_service_vaspace_add(&d);
-		svc_vas_cand[i].aged_out = true;
-		svc_vas_cand[i].stamp = jiffies;
 	}
 }
 
@@ -5580,37 +5629,52 @@ void gsp_sema_service_vaspace_del_client(struct nv_vgpu_device *vgpu,
 	int i;
 
 	spin_lock_irqsave(&svc.vas_lock, flags);
-	for (i = 0; i < SVC_MAX_VASPACES; i++) {
-		if (svc.vas[i].valid && svc.vas[i].h_vaspace == h_vaspace &&
-		    svc_vgpu_match(svc.vas[i].vgpu, vgpu)) {
-			if (!svc_vas_owner_ok(svc_vas_owner[i], h_client)) {
-				pr_info_ratelimited("sema-svc: VA space 0x%x of client 0x%x kept; client 0x%x freed its own handle 0x%x\n",
-						    h_vaspace, svc_vas_owner[i],
-						    h_client, h_vaspace);
+	if (h_vaspace) {
+		for (i = 0; i < SVC_MAX_VASPACES; i++) {
+			if (svc.vas[i].valid &&
+			    svc.vas[i].h_vaspace == h_vaspace &&
+			    svc_vgpu_match(svc.vas[i].vgpu, vgpu)) {
+				if (!svc_vas_owner_ok(svc_vas_owner[i],
+						      h_client)) {
+					pr_info_ratelimited("sema-svc: VA space 0x%x of client 0x%x kept; client 0x%x freed its own handle 0x%x\n",
+							    h_vaspace,
+							    svc_vas_owner[i],
+							    h_client,
+							    h_vaspace);
+					break;
+				}
+				dropped_pdb = svc.vas[i].pdb;
+				dropped_vid = (svc.vas[i].ap ==
+					       SVC_APERTURE_FB);
+				svc.vas[i].valid = false;
+				svc.vas[i].vgpu = NULL;
+				svc.vas[i].fb_sys_pdb = 0;
+				svc.vas[i].fb_sys_entries = 0;
+				svc.vas[i].fb_sys_ap = 0;
+				atomic_inc(&svc.vas_drop_seq);
+				svc_lat_flush_vgpu_locked(vgpu);
+				pr_info("sema-svc: VA space 0x%x page directory dropped\n",
+					h_vaspace);
 				break;
 			}
-			dropped_pdb = svc.vas[i].pdb;
-			dropped_vid = (svc.vas[i].ap == SVC_APERTURE_FB);
-			svc.vas[i].valid = false;
-			svc.vas[i].vgpu = NULL;
-			svc.vas[i].fb_sys_pdb = 0;
-			svc.vas[i].fb_sys_entries = 0;
-			svc.vas[i].fb_sys_ap = 0;
-			atomic_inc(&svc.vas_drop_seq);
-			svc_lat_flush_vgpu_locked(vgpu);
-			pr_info("sema-svc: VA space 0x%x page directory dropped\n",
-				h_vaspace);
-			break;
 		}
 	}
-	if (dropped_pdb) {
+	if (dropped_pdb || h_client) {
 		for (i = 0; i < SVC_VAS_CAND_MAX; i++) {
+			bool match_dropped = dropped_pdb &&
+				svc_vas_cand[i].h_vaspace == h_vaspace &&
+				svc_vas_owner_ok(svc_vas_cand[i].h_client,
+						 h_client) &&
+				svc_vas_cand[i].pdb == dropped_pdb &&
+				svc_vas_cand[i].vidmem == dropped_vid;
+			bool match_client = h_client &&
+				svc_vas_cand[i].h_client == h_client &&
+				(!h_vaspace ||
+				 svc_vas_cand[i].h_vaspace == h_vaspace);
+
 			if (svc_vas_cand[i].valid &&
 			    svc_vgpu_match(svc_vas_cand[i].vgpu, vgpu) &&
-			    svc_vas_cand[i].h_vaspace == h_vaspace &&
-			    svc_vas_owner_ok(svc_vas_cand[i].h_client, h_client) &&
-			    svc_vas_cand[i].pdb == dropped_pdb &&
-			    svc_vas_cand[i].vidmem == dropped_vid)
+			    (match_dropped || match_client))
 				svc_vas_cand[i].valid = false;
 		}
 	}
