@@ -12,7 +12,7 @@
 %{!?_modprobedir:%global _modprobedir %{_prefix}/lib/modprobe.d}
 
 Name:           vgsp-dkms
-Version:        1.0.6
+Version:        1.0.7
 Release:        1%{?dist}
 Summary:        Open-IOV vGSP VFIO mediated virtual GPU kernel module (DKMS)
 
@@ -138,6 +138,9 @@ dkms remove -m %{dkms_name} -v %{version} -q --all --rpm_safe_upgrade || :
 %{_modprobedir}/vgsp-dkms.conf
 
 %changelog
+* Tue Dec 22 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.7-1
+- Add Ampere GA10x support (RTX A4000/A5000/A6000, RTX 3070/3080/3090 family), sub-ms verbatim submit latency, non-stall IRQs, exact channels, GDDR6 scrub/quarantine, and WDDM scan hardening (credit: Lukas Jelinek / Lukx19 and mkmark)
+
 * Sat Dec 19 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.6-1
 - Remove all embedded Turing firmware/registry hex headers; load firmware via request_firmware()
 

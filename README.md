@@ -57,11 +57,11 @@ from `list --all` in step 4.
 
 ### 2. Install Open-IOV and initialize the GPU
 
-Build the [1.0.6 release](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.6)
-from source and run the rootless checks (`47/47` assertions; this does not claim the GPU yet):
+Build the [1.0.7 release](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.7)
+from source and run the rootless checks (`60/60` assertions; this does not claim the GPU yet):
 
 ```bash
-git clone --branch 1.0.6 https://github.com/arthurrasmusson/open-iov.git
+git clone --branch 1.0.7 https://github.com/arthurrasmusson/open-iov.git
 cd open-iov
 make kernel
 make test-fast
@@ -69,7 +69,7 @@ make test-fast
 
 **Prefer automatic kernel-upgrade rebuilds on Debian or Ubuntu?** Download
 the release's DKMS package and `.sha256` checksum instead, verify the digest,
-run `sudo apt install ./vgsp-dkms_1.0.6_all.deb`, and check `dkms status vgsp`.
+run `sudo apt install ./vgsp-dkms_1.0.7_all.deb`, and check `dkms status vgsp`.
 Secure Boot requires a module signed by an enrolled key.
 
 **Load `vgsp.ko` first for the shared GPU.** A running display server must
