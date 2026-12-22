@@ -20,6 +20,21 @@ void gsp_phys_gpu_release(void);
 void __iomem *gsp_phys_gpu_bar0(void);
 u32 gsp_phys_gpu_fw_crc32(void);
 
+/* L2 cache maintenance a guest asks for (see gsp_phys_gpu_l2_invalidate). */
+enum gsp_phys_l2_inval {
+	GSP_PHYS_L2_INVAL_SYSMEM,
+	GSP_PHYS_L2_INVAL_PEERMEM,
+};
+
+/*
+ * 0 when done or not needed (no claimed TU104/GA102); -ETIMEDOUT when the L2
+ * did not finish within 10 ms. With @may_back_off, -EAGAIN without polling
+ * within 100 ms of such a caller's timeout of the same domain (only those
+ * timeouts start the backoff); without it the L2 is always polled. May
+ * sleep.
+ */
+int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off);
+
 /*
  * Read by the backend session to enforce the mdev-owned start gate; the
  * gsp_phys_gpu module parameter itself is owned by main.c.

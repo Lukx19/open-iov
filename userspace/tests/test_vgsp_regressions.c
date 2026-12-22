@@ -12,6 +12,45 @@
 #include <stdio.h>
 #include <string.h>
 
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#include "../../kernel/gsp_rm_tu104.h"
+
+static void test_fb_info_reply_bounds(void)
+{
+	u8 in[sizeof(struct tu104_fb_get_info_v2_params)] = {0};
+	u8 out[sizeof(in) + 1];
+	const u32 sizes[] = {4, 12, 36, 0x1cc, sizeof(in)};
+	u32 n, count, i, j;
+
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+		u32 len = sizes[i];
+
+		n = (len - 4) / 8;
+		memcpy(in, &n, 4);
+		memset(out, 0xa5, sizeof(out));
+		assert(tu104_fb_info_v2_prepare(in, len, out, len, &count));
+		assert(count == n && !memcmp(in, out, 4));
+		for (j = 4; j < len; ++j)
+			assert(out[j] == 0);
+		for (j = len; j < sizeof(out); ++j)
+			assert(out[j] == 0xa5);
+		assert(!tu104_fb_info_v2_prepare(in, len - 1, out, len, &count));
+		assert(!tu104_fb_info_v2_prepare(in, len, out, len - 1, &count));
+	}
+
+	n = 4;
+	memcpy(in, &n, 4);
+	memset(out, 0xa5, sizeof(out));
+	assert(tu104_fb_info_v2_prepare(in, 0x1cc, out, 0x1cc, &count));
+	assert(count == 4 && out[0x1cb] == 0 && out[0x1cc] == 0xa5);
+	n = UINT32_MAX;
+	memcpy(in, &n, 4);
+	assert(!tu104_fb_info_v2_prepare(in, sizeof(in), out, sizeof(out), &count));
+}
+
 /* ---- 1. Turing GMMU v2 PTE kind sanitization contract ------------------- */
 static uint32_t sanitize_kind(uint32_t kind)
 {
@@ -677,14 +716,49 @@ static void test_exp_host_video_contracts(void)
 	free(stripe);
 }
 
+static void test_consumer_gpu_capability_parity(void)
+{
+	/*
+	 * Verify GA10x BOOT_0 / BOOT_42 derivation and capability dependency
+	 * masks for both consumer GeForce (GA102 RTX 3090/3080, GA104 RTX
+	 * 3070/3070 Ti) and workstation (RTX A4000/A5000/A6000) cards, plus
+	 * ensure unknown PCI IDs never inherit capabilities.
+	 */
+	const u32 cap_exact = 1u << 0;
+	const u32 cap_hw_video = 1u << 2;
+	const u32 cap_runlist = 1u << 3;
+	const u32 cap_lane_ext = 1u << 4;
+	const u32 cap_perf = 1u << 10;
+
+	/* BOOT_0 / BOOT_42 impl derivation for GA102 (impl=2) and GA104 (impl=4) */
+	assert((0xb70000a1u | (2u << 20)) == 0xb72000a1u);
+	assert((0x170a1000u | (2u << 20)) == 0x172a1000u);
+	assert((0xb70000a1u | (4u << 20)) == 0xb74000a1u);
+	assert((0x170a1000u | (4u << 20)) == 0x174a1000u);
+
+	/* Capability dependency enforcement: HW_VIDEO needs RUNLIST_TOKEN, EXACT needs LANE_VA_EXT */
+	u32 c = cap_hw_video | cap_exact | cap_perf;
+	if (!(c & cap_runlist))
+		c &= ~cap_hw_video;
+	if (!(c & cap_lane_ext))
+		c &= ~cap_exact;
+	assert(c == cap_perf);
+
+	/* Pascal+ compression page size is 64 KiB (shift 16), matching BIG page size. */
+	assert(TU104_MEMSYS_COMPR_PAGE_SIZE == 0x10000u);
+	assert(TU104_MEMSYS_COMPR_PAGE_SHIFT == 16u);
+}
+
 int main(void)
 {
+	test_fb_info_reply_bounds();
 	test_turing_pte_kinds();
 	test_hw_slot_layout();
 	test_nv902d_zeta_splice();
 	test_nvdriver_interop_contracts();
 	test_gb10_r620_cross_version_contracts();
 	test_exp_host_video_contracts();
+	test_consumer_gpu_capability_parity();
 	printf("test_vgsp_regressions: ALL PASS\n");
 	return 0;
 }

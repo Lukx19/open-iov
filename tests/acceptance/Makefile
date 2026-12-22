@@ -3,13 +3,16 @@
 #
 # Thin make adapter for the acceptance suite.  Lane logic lives in run.sh so
 # CI, a developer shell and the video harness all execute the same code.
-.PHONY: fast live nightly all list
+.PHONY: fast live gpu nightly all list
 
 fast:
 	@bash run.sh --lane fast
 
 live:
 	@bash run.sh --lane live
+
+gpu:
+	@bash run.sh --lane gpu
 
 nightly:
 	@bash run.sh --lane nightly

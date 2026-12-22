@@ -1896,6 +1896,17 @@ static int ga10x_reset_hw(void __iomem *bar0, u32 falcon_base, u32 pmc_boot0)
 	u32 eng, i, hwcfg2;
 	unsigned long deadline;
 
+	/*
+	 * kflcnPreResetWait_GA102: wait (bounded, bug 3419321) for
+	 * HWCFG2.RESET_READY before pulsing the engine reset.
+	 */
+	for (i = 0; i < 150; i++) {
+		hwcfg2 = readl(bar0 + falcon_base + GA10X_FALCON_HWCFG2_OFF);
+		if (ga10x_is_pri_err(hwcfg2) || (hwcfg2 & BIT(31)))
+			break;
+		udelay(1);
+	}
+
 	eng = readl(bar0 + falcon_base + GA10X_FALCON_ENGINE_OFF);
 	if (ga10x_is_pri_err(eng))
 		return -EIO;

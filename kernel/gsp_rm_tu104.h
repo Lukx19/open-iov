@@ -14,6 +14,11 @@
 #define _GSP_RM_TU104_H_
 
 #include <linux/types.h>
+#ifdef __KERNEL__
+#include <linux/string.h>
+#else
+#include <string.h>
+#endif
 
 /*
  * ============================================================
@@ -943,6 +948,31 @@ struct tu104_fb_get_info_v2_params {
 	struct tu104_fb_info_entry fbInfoList[TU104_FB_INFO_MAX_LIST_SIZE];
 };
 
+/*
+ * R570 sends a variable-length FB_GET_INFO_V2 packet (460 bytes on the
+ * A4000). The fixed-size ABI type describes the maximum list. Never clear
+ * sizeof(struct tu104_fb_get_info_v2_params) in a shorter reply.
+ */
+static inline bool tu104_fb_info_v2_prepare(const u8 *in, u32 in_len,
+					    u8 *out, u32 out_len, u32 *count)
+{
+	u32 n;
+	const u32 stride = sizeof(struct tu104_fb_info_entry);
+
+	if (in_len < sizeof(n) || out_len < sizeof(n))
+		return false;
+	memcpy(&n, in, sizeof(n));
+	if (n > TU104_FB_INFO_MAX_LIST_SIZE ||
+	    n > (in_len - sizeof(n)) / stride ||
+	    n > (out_len - sizeof(n)) / stride)
+		return false;
+
+	memset(out, 0, out_len);
+	memcpy(out, &n, sizeof(n));
+	*count = n;
+	return true;
+}
+
 /* NV2080_CTRL_FB_INFO_INDEX_* (subset we populate) */
 #define TU104_FB_INFO_IDX_TILE_REGION_COUNT		0x00
 #define TU104_FB_INFO_IDX_COMPRESSION_SIZE		0x01
@@ -1123,10 +1153,13 @@ struct tu104_gr_static_info {
  * memmgrAllocDetermineAlignment reads comprPageSize for every compressed 4KB
  * surface; an all-zero generic reply makes comprPageSize-1 == 0xFFFFFFFF and
  * rounds a 48 KB client surface up to exactly 4 GiB (the V_Init sysmem wave).
- * 128 KiB is the Turing comptag page covering one compression page.
+ * 64 KiB (shift 16) is the Pascal+ (GP100/TU104/GA10x/AD102/GB202) compression
+ * page size; reporting 128 KiB exceeds the 64 KiB BIG page size and causes
+ * non-contiguous VIDMEM allocations with COMPR=ANY to fail NV_ERR_INVALID_ARGUMENT
+ * in PMA.
  */
-#define TU104_MEMSYS_COMPR_PAGE_SIZE	0x20000u
-#define TU104_MEMSYS_COMPR_PAGE_SHIFT	17u
+#define TU104_MEMSYS_COMPR_PAGE_SIZE	0x10000u
+#define TU104_MEMSYS_COMPR_PAGE_SHIFT	16u
 #define TU104_MEMSYS_L2_CACHE_SIZE	0x400000ull
 #define TU104_MEMSYS_RAM_TYPE_GDDR6	0x11u
 #define TU104_MEMSYS_LTC_COUNT		8u

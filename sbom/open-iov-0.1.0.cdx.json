@@ -2,7 +2,7 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
   "serialNumber": "urn:uuid:e626c5a1-9697-4546-bb2b-5b4feb58e922",
-  "version": 1,
+  "version": 2,
   "metadata": {
     "timestamp": "2026-10-02T06:47:39Z",
     "authors": [
@@ -153,6 +153,17 @@
     },
     {
       "type": "application",
+      "bom-ref": "pkg:generic/open-iov-gpu-tests@0.1.0",
+      "name": "open-iov-gpu-tests",
+      "version": "0.1.0",
+      "description": "Self-checking guest GPU tests and benchmarks (Vulkan, EGL/GL, CUDA memory isolation, NVENC/NVDEC) and the Windows guest set (D3D11 and D3D11/Vulkan/CUDA interop, mingw-w64 cross build, PowerShell runner and guest setup).",
+      "supplier": { "name": "The Open-IOV Project" },
+      "licenses": [ { "license": { "id": "BSD-3-Clause" } } ],
+      "purl": "pkg:generic/open-iov-gpu-tests@0.1.0",
+      "properties": [ { "name": "open-iov:path", "value": "tools/gpu-tests/** (except third_party/)" } ]
+    },
+    {
+      "type": "application",
       "bom-ref": "pkg:generic/open-iov-tools-misc@0.1.0",
       "name": "open-iov-tools-misc",
       "version": "0.1.0",
@@ -292,6 +303,25 @@
       "properties": [
         { "name": "open-iov:path", "value": "userspace/extern/src/cargs.c, userspace/extern/inc/cargs.h" },
         { "name": "open-iov:header-sha256", "value": "93d3e1cb40d6eb646b7f50051ee9ad3f664ffe21d103164f98e89e9775bb91cb" }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/nv-codec-headers@12.1.14.0",
+      "name": "nv-codec-headers",
+      "version": "12.1.14.0",
+      "description": "NVENC and NVDEC (CUVID) API headers and run-time loader of the NVIDIA driver libraries, used by tools/gpu-tests/nv_video.c. Unmodified copy; copyright NVIDIA Corporation (2010-2023) and Timo Rothenpieler (2016).",
+      "supplier": { "name": "FFmpeg project (nv-codec-headers)" },
+      "licenses": [ { "license": { "id": "MIT" } } ],
+      "purl": "pkg:generic/nv-codec-headers@12.1.14.0",
+      "externalReferences": [ { "type": "vcs", "url": "https://git.videolan.org/?p=ffmpeg/nv-codec-headers.git" } ],
+      "properties": [
+        { "name": "open-iov:path", "value": "tools/gpu-tests/third_party/nv-codec-headers/include/ffnvcodec/*.h" },
+        { "name": "open-iov:file-sha256", "value": "dbdaa8bcbc2b9325bd24bc68b36170a8432411518040e8d4c8421608cf217425 nvEncodeAPI.h" },
+        { "name": "open-iov:file-sha256", "value": "583811de4cfb34468bc39070c0db6c67e832e48c9a4496208b4cf1a7d013aedc dynlink_cuviddec.h" },
+        { "name": "open-iov:file-sha256", "value": "59790155910c3556720107385607154205983ad35c5395fcd1cb01af6673a803 dynlink_nvcuvid.h" },
+        { "name": "open-iov:file-sha256", "value": "2c74cf9b0ace0503ca18d2c43645d6cb1ec0dd7ea7163f7880bba5141586f275 dynlink_cuda.h" },
+        { "name": "open-iov:file-sha256", "value": "307713c9e46ab1d3fcb9c456dde8da2967a11003d951cd0efdf1329678ff0934 dynlink_loader.h" }
       ]
     },
     {
@@ -542,6 +572,7 @@
         "pkg:generic/open-iov-rmq@0.1.0",
         "pkg:generic/open-iov-ghidra-tools@0.1.0",
         "pkg:generic/open-iov-guest-agent@0.1.0",
+        "pkg:generic/open-iov-gpu-tests@0.1.0",
         "pkg:generic/open-iov-tools-misc@0.1.0",
         "pkg:generic/open-iov-gsp-analysis@570.144W",
         "pkg:generic/open-iov-cuda-analysis@570.144",
@@ -573,6 +604,12 @@
       "dependsOn": [
         "pkg:github/cktan/tomlc99@vendored",
         "pkg:github/likle/cargs@vendored"
+      ]
+    },
+    {
+      "ref": "pkg:generic/open-iov-gpu-tests@0.1.0",
+      "dependsOn": [
+        "pkg:generic/nv-codec-headers@12.1.14.0"
       ]
     },
     {

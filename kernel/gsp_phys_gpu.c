@@ -55,6 +55,8 @@
 #include <linux/pm_runtime.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/slab.h>
 #include <linux/elf.h>
 #include <linux/crc32.h>
@@ -88,6 +90,7 @@
 #define GSP_PHYS_VENDOR			0x10de
 #define GSP_PHYS_DEVICE			0x1ed3
 #define GSP_PHYS_DEVICE_GA102		0x2204
+#define GSP_PHYS_DEVICE_GA104		VGSP_PCI_DEVICE_GA104_RTXA4000 /* RTX A4000 */
 #define GSP_PHYS_DEVICE_GB10B		0x2e12
 #define GSP_PHYS_DEVICE_GB202		0x2b85
 
@@ -1744,6 +1747,146 @@ void __iomem *gsp_phys_gpu_bar0(void)
 }
 
 /*
+ * L2 invalidates on the physical GPU for a guest.
+ *
+ * A guest under vGPU cannot invalidate the L2 itself: its RM writes
+ * NV_VIRTUAL_FUNCTION_PRIV_L2_{SYSMEM,PEERMEM}_INVALIDATE and expects the
+ * host to do the work, and its user-mode pushes end frames with
+ * subchannel-6 MEM_OP_D invalidates that only the host can service. Guest
+ * work runs on the physical GPU here, so the physical L2 must be
+ * invalidated too, or GPU reads (a semaphore acquire polling system memory)
+ * keep seeing lines cached before the CPU wrote them.
+ *
+ * Turing to Ada: RM's kmemsysWriteL2{Sysmem,Peermem}InvalidateReg_TU102
+ * writes PENDING to BAR0 + NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET (0xb80000)
+ * + 0xf00 / 0xf04 and polls until PENDING and OUTSTANDING read 0. Other
+ * architectures: RM's HAL does nothing there, so neither do we.
+ */
+#define GSP_PHYS_VF_FULL_PHYS_OFFSET		0x00b80000u
+#define GSP_PHYS_VF_L2_SYSMEM_INVALIDATE	0x00000f00u
+#define GSP_PHYS_VF_L2_PEERMEM_INVALIDATE	0x00000f04u
+#define GSP_PHYS_L2_INVAL_PENDING		BIT(0)
+#define GSP_PHYS_L2_INVAL_OUTSTANDING		BIT(1)
+#define GSP_PHYS_L2_INVAL_TIMEOUT_US		10000u
+/* After a timeout, invalidates that may back off fail at once this long. */
+#define GSP_PHYS_L2_INVAL_BACKOFF_MS		100u
+#define GSP_PHYS_L2_INVAL_DOMAINS		2
+
+/*
+ * Serialises the invalidates, and keeps BAR0 mapped while one runs: every
+ * path that clears phys.claimed does it under this lock
+ * (gsp_phys_set_unclaimed()) before BAR0 can be unmapped. The callers run in
+ * thread context, so the poll sleeps.
+ */
+static DEFINE_MUTEX(gsp_phys_l2_lock);
+
+/*
+ * Per domain, under gsp_phys_l2_lock: set when an invalidate of a caller that
+ * may back off timed out. Until retry_at such a caller is not polled again,
+ * so a stuck L2 costs it at most one timed-out poll per backoff period. Any
+ * completed invalidate of the domain ends the backoff; a timeout of a caller
+ * that never backs off (a ring batch) does not extend it.
+ */
+static bool gsp_phys_l2_stuck[GSP_PHYS_L2_INVAL_DOMAINS];
+static unsigned long gsp_phys_l2_retry_at[GSP_PHYS_L2_INVAL_DOMAINS];
+
+#if VGSP_DEBUG
+/*
+ * Fault injection: the next N polled invalidates report a timeout after the
+ * real poll.
+ */
+static unsigned int gsp_phys_l2_inval_fail;
+vgsp_dbg_param_named(l2_inval_fail, gsp_phys_l2_inval_fail, uint, 0644);
+vgsp_dbg_param_desc(l2_inval_fail,
+		    "report the next N physical L2 invalidates as timed out");
+
+static int gsp_phys_l2_inval_injected(int ret)
+{
+	unsigned int left = READ_ONCE(gsp_phys_l2_inval_fail);
+
+	if (ret || !left)
+		return ret;
+	/* A concurrent write of the parameter wins. */
+	if (cmpxchg(&gsp_phys_l2_inval_fail, left, left - 1) != left)
+		return ret;
+	pr_info("vgsp-phys: injected L2 invalidate timeout (%u left)\n",
+		left - 1);
+	return -ETIMEDOUT;
+}
+#else
+static inline int gsp_phys_l2_inval_injected(int ret)
+{
+	return ret;
+}
+#endif
+
+static void gsp_phys_set_claimed(void)
+{
+	unsigned int i;
+
+	mutex_lock(&gsp_phys_l2_lock);
+	for (i = 0; i < GSP_PHYS_L2_INVAL_DOMAINS; i++)
+		gsp_phys_l2_stuck[i] = false;
+	WRITE_ONCE(phys.claimed, true);
+	mutex_unlock(&gsp_phys_l2_lock);
+}
+
+static void gsp_phys_set_unclaimed(void)
+{
+	mutex_lock(&gsp_phys_l2_lock);
+	WRITE_ONCE(phys.claimed, false);
+	mutex_unlock(&gsp_phys_l2_lock);
+}
+
+int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
+{
+	unsigned int d = what == GSP_PHYS_L2_INVAL_PEERMEM ? 1 : 0;
+	void __iomem *reg;
+	u32 off, val = 0;
+	int ret;
+
+	might_sleep();
+	if (d)
+		off = GSP_PHYS_VF_L2_PEERMEM_INVALIDATE;
+	else
+		off = GSP_PHYS_VF_L2_SYSMEM_INVALIDATE;
+
+	mutex_lock(&gsp_phys_l2_lock);
+	if (!READ_ONCE(phys.claimed) || !phys.bar0 ||
+	    (phys.arch != VGSP_ARCH_TU104 && phys.arch != VGSP_ARCH_GA102)) {
+		mutex_unlock(&gsp_phys_l2_lock);
+		return 0;
+	}
+	if (may_back_off && gsp_phys_l2_stuck[d] &&
+	    time_before(jiffies, gsp_phys_l2_retry_at[d])) {
+		mutex_unlock(&gsp_phys_l2_lock);
+		return -EAGAIN;
+	}
+	reg = phys.bar0 + GSP_PHYS_VF_FULL_PHYS_OFFSET + off;
+	iowrite32(GSP_PHYS_L2_INVAL_PENDING, reg);
+	ret = readl_poll_timeout(reg, val,
+				 !(val & (GSP_PHYS_L2_INVAL_PENDING |
+					  GSP_PHYS_L2_INVAL_OUTSTANDING)),
+				 10, GSP_PHYS_L2_INVAL_TIMEOUT_US);
+	ret = gsp_phys_l2_inval_injected(ret);
+	if (!ret) {
+		gsp_phys_l2_stuck[d] = false;
+	} else if (may_back_off) {
+		gsp_phys_l2_stuck[d] = true;
+		gsp_phys_l2_retry_at[d] = jiffies +
+			msecs_to_jiffies(GSP_PHYS_L2_INVAL_BACKOFF_MS);
+	}
+	mutex_unlock(&gsp_phys_l2_lock);
+
+	if (ret)
+		pr_warn_ratelimited("vgsp-phys: L2 %s invalidate timed out (reg=0x%x val=0x%x)\n",
+				    what == GSP_PHYS_L2_INVAL_PEERMEM ?
+				    "peermem" : "sysmem",
+				    GSP_PHYS_VF_FULL_PHYS_OFFSET + off, val);
+	return ret;
+}
+
+/*
  * CRC32 of the staged GSP firmware image (0 when no image is loaded). The
  * backend static-config snapshot caches it as its firmware key.
  */
@@ -2895,6 +3038,17 @@ static struct pci_dev *gsp_phys_find_gpu(void)
 	static const u16 supported_devs[] = {
 		GSP_PHYS_DEVICE,
 		GSP_PHYS_DEVICE_GA102,
+		VGSP_PCI_DEVICE_GA102_RTX3090TI,
+		VGSP_PCI_DEVICE_GA102_RTX3080TI,
+		VGSP_PCI_DEVICE_GA102_RTX3080_12G,
+		VGSP_PCI_DEVICE_GA102_RTX3080,
+		VGSP_PCI_DEVICE_GA102_RTX3080_LHR,
+		VGSP_PCI_DEVICE_GA102_RTXA6000,
+		VGSP_PCI_DEVICE_GA102_RTXA5000,
+		GSP_PHYS_DEVICE_GA104,
+		VGSP_PCI_DEVICE_GA104_RTX3070TI,
+		VGSP_PCI_DEVICE_GA104_RTX3070,
+		VGSP_PCI_DEVICE_GA104_RTX3070_LHR,
 		GSP_PHYS_DEVICE_GB10B,
 		GSP_PHYS_DEVICE_GB202,
 	};
@@ -3240,6 +3394,27 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		vgsp_arch_name(phys.arch), phys.is_gb10b);
 	pr_info("vgsp: BOOT0=0x%08x BOOT1=0x%08x BOOT42=0x%08x\n",
 		boot0, boot1, readl(phys.bar0 + 0xa00));
+	if (phys.arch == VGSP_ARCH_GA102) {
+		/*
+		 * The GA10x family path is selected by PCI device ID; refuse
+		 * to run FWSEC/Booter on a die other than the one the variant
+		 * table describes (e.g. a GA103/GA106 board reusing an ID).
+		 */
+		const struct vgsp_ga10x_variant *v =
+			vgsp_ga10x_variant(pdev->device);
+		u32 want = vgsp_ga10x_boot0(v) & 0x1ff00000u;
+
+		if ((boot0 & 0x1ff00000u) != want) {
+			pr_err("vgsp: %04x:%04x BOOT0=0x%08x is not GA10%x (want arch/impl 0x%03x); refusing claim\n",
+			       pdev->vendor, pdev->device, boot0, v->impl,
+			       want >> 20);
+			ret = -ENODEV;
+			goto err_unmap;
+		}
+		pr_info("vgsp: GA10x variant %s (GA10%x, %ux%ux%u SM)\n",
+			v->name, v->impl, v->n_gpc, v->tpc_per_gpc,
+			v->sm_per_tpc);
+	}
 	if (phys.is_gb10b) {
 		pr_info("vgsp: GB10B SEC2 M0=0x%08x M1=0x%08x QHEAD=0x%08x QTAIL=0x%08x GSP_HWCFG2=0x%08x\n",
 			readl(phys.bar0 + 0x00840040),
@@ -3265,7 +3440,7 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		gsp_phys_dump_falcon();
 	}
 
-	phys.claimed = true;
+	gsp_phys_set_claimed();
 	pr_info("vgsp: claimed %s\n", pci_name(pdev));
 	return 0;
 
@@ -3287,7 +3462,7 @@ static void gsp_phys_remove(struct pci_dev *pdev)
 		mutex_unlock(&phys_probe_lock);
 		return;
 	}
-	phys.claimed = false;
+	gsp_phys_set_unclaimed();
 	gsp_phys_unmap(pdev);
 	phys.pdev = NULL;
 	mutex_unlock(&phys_probe_lock);
@@ -3296,6 +3471,17 @@ static void gsp_phys_remove(struct pci_dev *pdev)
 static const struct pci_device_id gsp_phys_ids[] = {
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GA102) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA102_RTX3090TI) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA102_RTX3080TI) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA102_RTX3080_12G) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA102_RTX3080) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA102_RTX3080_LHR) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA102_RTXA6000) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA102_RTXA5000) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GA104) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA104_RTX3070TI) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA104_RTX3070) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA104_RTX3070_LHR) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GB10B) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GB202) },
 	{ }
@@ -3482,7 +3668,7 @@ static void gsp_phys_claim_failed(struct pci_dev *pdev)
 		pci_unregister_driver(&gsp_phys_driver);
 		phys.drv_registered = false;
 	}
-	phys.claimed = false;
+	gsp_phys_set_unclaimed();
 
 	ret = device_attach(&pdev->dev);
 	drv = pdev->dev.driver;
@@ -3914,7 +4100,7 @@ err_board:
 	mutex_lock(&phys_probe_lock);
 	phys.target_pdev = NULL;
 	mutex_unlock(&phys_probe_lock);
-	phys.claimed = false;
+	gsp_phys_set_unclaimed();
 	/*
 	 * Balance note: the runtime-PM reference is taken only after this
 	 * board check passes, so a claim that fails here never held one and
@@ -4026,7 +4212,7 @@ void gsp_phys_gpu_release(void)
 	mutex_lock(&phys_probe_lock);
 	phys.target_pdev = NULL;
 	mutex_unlock(&phys_probe_lock);
-	phys.claimed = false;
+	gsp_phys_set_unclaimed();
 
 	if (pdev) {
 		/*
