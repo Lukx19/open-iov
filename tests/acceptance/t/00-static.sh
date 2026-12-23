@@ -143,8 +143,8 @@ grep -q 'GSPRM_STAT_REPLY_RESERVE_CRIT' "$REPO/kernel/gsp_rm_emulation.c" && \
     t_ok "Status ring reserves reply headroom against POST_EVENT floods" || \
     t_not_ok "Status ring reserves reply headroom against POST_EVENT floods" "missing"
 
-grep -q 'VGSP_ARCH_GA102' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
-    grep -q 'VGSP_ARCH_GB202' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
+grep -q 'VGSP_ARCH_GA102' "$REPO/kernel/include/vgsp_board.h" && \
+    grep -q 'VGSP_ARCH_GB202' "$REPO/kernel/include/vgsp_board.h" && \
     grep -q 'nvidia-vgpu-ga102-4g' "$REPO/kernel/main.c" && \
     grep -q 'nvidia-vgpu-gb202-4g' "$REPO/kernel/main.c" && \
     t_ok "GA102 (RTX 3090) and GB202 (RTX 5090) architectures and mdev profiles registered" || \
@@ -159,7 +159,7 @@ grep -q 'gsp_phys_fwsec_ga102_run' "$REPO/kernel/gsp_phys_fwsec.c" && \
 
 # GA104 (RTX A4000, 10de:24b0) rides the GA10x family path with its own
 # guest-visible identity (BOOT_0 impl 4, 6x4x2 SM topology, name, budget).
-H="$REPO/kernel/include/nvidia-vgpu-vfio.h"
+H="$REPO/kernel/include/vgsp_board.h"
 grep -q 'VGSP_PCI_DEVICE_GA104_RTXA4000[[:space:]]*0x24b0u' "$H" && \
     grep -q 'case VGSP_PCI_DEVICE_GA104_RTXA4000:' "$H" && \
     grep -q '\.impl = 0x4,' "$H" && \
@@ -207,9 +207,9 @@ grep -q 'GSP_PHYS_GA10X_USABLE_FB_SIZE_IN_MB[[:space:]]*0x001183a4' "$B" && \
     t_not_ok "GA10x WPR end honours USABLE_FB_SIZE, PDISP VGA workspace and VBIOS MMU_LOCK" "missing"
 
 grep -q 'gsp_phys_gb202_boot_run' "$REPO/kernel/gsp_phys_booter.c" && \
-    grep -q 'VGSP_ARCH_AD102' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
-    grep -q 'VGSP_PCI_DEVICE_AD102_RTX4090' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
-    grep -q '0x2684' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
+    grep -q 'VGSP_ARCH_AD102' "$REPO/kernel/include/vgsp_board.h" && \
+    grep -q 'VGSP_PCI_DEVICE_AD102_RTX4090' "$REPO/kernel/include/vgsp_board.h" && \
+    grep -q '0x2684' "$REPO/kernel/include/vgsp_board.h" && \
     grep -q '0xc997u' "$REPO/kernel/gsp_phys_booter.c" && \
     grep -q '0xc9c0u' "$REPO/kernel/gsp_phys_booter.c" && \
     grep -q 'nvidia-vgpu-ad102-20g' "$REPO/kernel/main.c" && \
