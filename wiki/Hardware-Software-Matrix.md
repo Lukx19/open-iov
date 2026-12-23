@@ -33,8 +33,9 @@ records the workloads and separate Rust-driver experiments.
 | TU104, `570.144` | Windows 10 x86-64 | `572.83`, `621.47` |
 | GB10, `580.178.04` | Linux Arm64 | `580.196.07`, `620.85.02` |
 
-The [experimental host device](Host-Video-Output.md) ships in `1.0.5` behind
-dual feature flags (`VGSP_EXP_HOST_VIDEO=0` / `vgsp_exp_host_video=0` by default).
+The [host virtual device](Host-Video-Output.md) is built into `vgsp.ko` by default
+(`VGSP_HOST_VIDEO=1`) and enabled at runtime with `vgsp_host_video=1` (legacy
+`vgsp_exp_host_video=1` alias preserved).
 The TU104 host display soak used stock `620.73.04-open` on virtual PCIe `8000:00:00.0`
 alongside Linux `620.85.02` and Windows 10 `621.47` guests (`297/297` cycles, 3 hours,
 `0` faults). The GB10 host soak used `580.178.04` for compute (`0` faults). Neither

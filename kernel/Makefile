@@ -35,7 +35,10 @@ KDIR ?= /lib/modules/$(KVER)/build
 VGSP_DEBUG ?= 0
 VGSP_NOVA_CORE ?= 1
 VGSP_RUST ?= 0
-VGSP_EXP_HOST_VIDEO ?= 0
+VGSP_HOST_VIDEO ?= 1
+ifdef VGSP_EXP_HOST_VIDEO
+VGSP_HOST_VIDEO := $(VGSP_EXP_HOST_VIDEO)
+endif
 VGSP_HOST_ARCH := $(if $(ARCH),$(ARCH),$(shell uname -m))
 VGSP_KVM_INTR_VIEW ?= $(if $(filter x86 x86_64 i386 i686,$(VGSP_HOST_ARCH)),1,0)
 
@@ -68,9 +71,9 @@ $(obj)/rust/vgsp_rust_iso.o: $(src)/rust/src/lib.rs $(src)/rust/src/rpc.rs $(src
 endif
 endif
 
-ifeq ($(VGSP_EXP_HOST_VIDEO),1)
+ifeq ($(VGSP_HOST_VIDEO),1)
 vgsp-y += vgsp_host_video.o
-ccflags-y += -DCONFIG_VFIO_VGSP_EXP_HOST_VIDEO=1
+ccflags-y += -DCONFIG_VFIO_VGSP_HOST_VIDEO=1 -DCONFIG_VFIO_VGSP_EXP_HOST_VIDEO=1
 ifneq ($(wildcard $(KDIR)/include/linux/irqchip/irq-msi-lib.h),)
 ccflags-y += -DVGSP_HAVE_MSI_PARENT_LIB=1
 endif

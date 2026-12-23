@@ -3,9 +3,9 @@
 **Current release: [Open-IOV vGSP 1.0.5](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.5), 17 December 2026.**
 Status reviewed 17 December 2026. Use this release for KVM guests on the
 [tested combinations](Hardware-Software-Matrix.md), or opt in to
-[experimental host acceleration](Host-Video-Output.md) via its dual feature flag
-(`VGSP_EXP_HOST_VIDEO=1` at build time and `vgsp_exp_host_video=1` at load time;
-disabled by default).
+[host video output](Host-Video-Output.md) (built in by default via
+`VGSP_HOST_VIDEO=1`; runtime opt-in via `vgsp_host_video=1`, with legacy
+`vgsp_exp_host_video=1` alias preserved).
 
 ## What to install
 

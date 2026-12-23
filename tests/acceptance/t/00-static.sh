@@ -223,12 +223,14 @@ grep -q 'gsp_rm_patch_slice_static_info' "$REPO/kernel/gsp_rm_emulation.c" && \
     t_ok "No deprecated strncpy() calls remain in kernel/ (Linux 7.3+ compat)" || \
     t_not_ok "No deprecated strncpy() calls remain in kernel/ (Linux 7.3+ compat)" "found strncpy()"
 
-# Experimental host video output: dual-gated OFF by default + required safety invariants.
-grep -q '^VGSP_EXP_HOST_VIDEO ?= 0$' "$REPO/kernel/Makefile" && \
-    grep -q 'config VFIO_VGSP_EXP_HOST_VIDEO' "$REPO/kernel/Kconfig" && \
-    grep -q 'static bool vgsp_exp_host_video_param;' "$REPO/kernel/vgsp_host_video.c" && \
-    t_ok "Experimental host video output is dual-gated OFF by default (compile + runtime)" || \
-    t_not_ok "Experimental host video output is dual-gated OFF by default (compile + runtime)" "default gate mismatch"
+# Host video output: built in by default (VGSP_HOST_VIDEO=1), runtime opt-in
+# OFF by default (vgsp_host_video=0, with vgsp_exp_host_video compat alias).
+grep -q '^VGSP_HOST_VIDEO ?= 1$' "$REPO/kernel/Makefile" && \
+    grep -q 'config VFIO_VGSP_HOST_VIDEO' "$REPO/kernel/Kconfig" && \
+    grep -q 'static bool vgsp_host_video_param;' "$REPO/kernel/vgsp_host_video.c" && \
+    grep -q 'module_param_named(vgsp_exp_host_video,' "$REPO/kernel/vgsp_host_video.c" && \
+    t_ok "Host video output is built-in by default and runtime opt-in OFF (with legacy alias)" || \
+    t_not_ok "Host video output is built-in by default and runtime opt-in OFF (with legacy alias)" "default gate mismatch"
 
 [ -f "$REPO/kernel/vgsp_host_video.c" ] && [ -f "$REPO/kernel/include/vgsp_host_video.h" ] && \
     grep -q 'vgsp_host_iova_to_hpa' "$REPO/kernel/vgsp_host_video.c" && \

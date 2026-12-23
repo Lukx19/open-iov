@@ -108,33 +108,42 @@ else
     t_ok "vgsp.ko carries no private study references"
 fi
 
-# Experimental opt-in build (VGSP_EXP_HOST_VIDEO=1) must compile cleanly with
-# W=1 and expose the dual-gated module parameter.
-exp_log=$(log_file "build-kernel-exp-host-video")
-if ( cd "$REPO/kernel" && make clean && timeout -k 10 900 make -j"$(nproc)" VGSP_EXP_HOST_VIDEO=1 VGSP_DEBUG=0 W=1 ) >"$exp_log" 2>&1; then
-    exp_warns=$(grep -iE 'warning:|error:' "$exp_log" | grep -vE 'compiler differs' || true)
-    if [ -z "$exp_warns" ] && modinfo "$REPO/kernel/vgsp.ko" 2>/dev/null | grep -q 'vgsp_exp_host_video'; then
-        t_ok "make VGSP_EXP_HOST_VIDEO=1 W=1 succeeds with 0 warnings and exposes vgsp_exp_host_video"
+# Default build (VGSP_HOST_VIDEO=1) must compile cleanly with W=1 and expose
+# runtime opt-in vgsp_host_video plus legacy compat alias vgsp_exp_host_video.
+hv1_log=$(log_file "build-kernel-host-video-default")
+if ( cd "$REPO/kernel" && make clean && timeout -k 10 900 make -j"$(nproc)" VGSP_DEBUG=0 W=1 ) >"$hv1_log" 2>&1; then
+    hv1_warns=$(grep -iE 'warning:|error:' "$hv1_log" | grep -vE 'compiler differs|Skipping BTF' || true)
+    if [ -z "$hv1_warns" ] && \
+       modinfo "$REPO/kernel/vgsp.ko" 2>/dev/null | grep -q 'vgsp_host_video' && \
+       modinfo "$REPO/kernel/vgsp.ko" 2>/dev/null | grep -q 'vgsp_exp_host_video'; then
+        t_ok "default build (VGSP_HOST_VIDEO=1) W=1 succeeds with 0 warnings and exposes vgsp_host_video (+ legacy alias)"
     else
-        t_not_ok "make VGSP_EXP_HOST_VIDEO=1 W=1 succeeds with 0 warnings and exposes vgsp_exp_host_video" "see $exp_log"
+        t_not_ok "default build (VGSP_HOST_VIDEO=1) W=1 succeeds with 0 warnings and exposes vgsp_host_video (+ legacy alias)" "see $hv1_log"
     fi
 else
-    t_not_ok "make VGSP_EXP_HOST_VIDEO=1 W=1 succeeds with 0 warnings and exposes vgsp_exp_host_video" "see $exp_log"
+    t_not_ok "default build (VGSP_HOST_VIDEO=1) W=1 succeeds with 0 warnings and exposes vgsp_host_video (+ legacy alias)" "see $hv1_log"
 fi
 
-# Clean default build (VGSP_EXP_HOST_VIDEO=0) must succeed and compile out all
-# experimental host video symbols and module parameters completely.
+# Opt-out build (VGSP_HOST_VIDEO=0) must compile cleanly with W=1 and omit all
+# host video symbols and module parameters.
+hv0_log=$(log_file "build-kernel-host-video-off")
+if ( cd "$REPO/kernel" && make clean && timeout -k 10 900 make -j"$(nproc)" VGSP_HOST_VIDEO=0 VGSP_DEBUG=0 W=1 ) >"$hv0_log" 2>&1; then
+    hv0_warns=$(grep -iE 'warning:|error:' "$hv0_log" | grep -vE 'compiler differs|Skipping BTF' || true)
+    if [ -z "$hv0_warns" ] && ! modinfo "$REPO/kernel/vgsp.ko" 2>/dev/null | grep -q 'vgsp_host_video'; then
+        t_ok "make VGSP_HOST_VIDEO=0 W=1 succeeds with 0 warnings and omits vgsp_host_video"
+    else
+        t_not_ok "make VGSP_HOST_VIDEO=0 W=1 succeeds with 0 warnings and omits vgsp_host_video" "see $hv0_log"
+    fi
+else
+    t_not_ok "make VGSP_HOST_VIDEO=0 W=1 succeeds with 0 warnings and omits vgsp_host_video" "see $hv0_log"
+fi
+
+# Restore default build (VGSP_HOST_VIDEO=1 VGSP_NOVA_CORE=1 VGSP_DEBUG=0).
 restore_log=$(log_file "build-kernel-restore-base")
 if ( cd "$REPO/kernel" && make clean && timeout -k 10 900 make -j"$(nproc)" VGSP_DEBUG=0 ) >"$restore_log" 2>&1; then
-    t_ok "clean default build (VGSP_EXP_HOST_VIDEO=0) succeeds"
+    t_ok "default build (VGSP_HOST_VIDEO=1) restored cleanly"
 else
-    t_not_ok "clean default build (VGSP_EXP_HOST_VIDEO=0) succeeds" "see $restore_log"
-fi
-
-if modinfo "$REPO/kernel/vgsp.ko" 2>/dev/null | grep -q 'vgsp_exp_host_video'; then
-    t_not_ok "baseline vgsp.ko omits vgsp_exp_host_video parameter" "parameter leaked into default build"
-else
-    t_ok "baseline vgsp.ko omits vgsp_exp_host_video parameter"
+    t_not_ok "default build (VGSP_HOST_VIDEO=1) restored cleanly" "see $restore_log"
 fi
 
 # Verify nova-core auxiliary-bus client builds cleanly both enabled (default)

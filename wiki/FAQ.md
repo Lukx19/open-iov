@@ -39,11 +39,11 @@ these independently.
 
 ## Can the host use the GPU while guests are running?
 
-Yes, via an opt-in experimental feature in `v1.0.5` (disabled by default at
-both build and load time: `VGSP_EXP_HOST_VIDEO=0`, `vgsp_exp_host_video=0`).
-The default release and `vgsp-dkms_1.0.5_all.deb` build keep the host on a
-separate display adapter or headless. Enabling the
-[experimental host device](Host-Video-Output.md) creates a software PCIe
+Yes. Host video output is built into `vgsp.ko` by default (`VGSP_HOST_VIDEO=1`,
+including DKMS builds) and enabled at module load via `vgsp_host_video=1`
+(legacy alias `vgsp_exp_host_video=1` preserved; disabled at runtime by default
+so guest-only hosts can stay on a separate display adapter or headless). Enabling the
+[host virtual device](Host-Video-Output.md) creates a software PCIe
 function (`8000:00:00.0`) so the unmodified stock Linux `nvidia` +
 `nvidia-modeset` + `nvidia-drm` stack binds above `vgsp.ko` — similar in spirit
 to legacy VGX merged host/vGPU drivers without patching NVIDIA or Linux. On

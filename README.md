@@ -185,20 +185,21 @@ After the last client exits, `vgsp.ko` can hand the physical GPU back to the
 stock host driver; verify the original PCI address with `nvidia-smi`.
 
 <details>
-<summary>Enable the experimental host device for bare-metal or hybrid use</summary>
+<summary>Enable host video output for bare-metal or hybrid use (built-in, runtime opt-in)</summary>
 
-The [virtual host device](wiki/Host-Video-Output.md) ships in `v1.0.5` behind a
-dual feature flag (disabled by default at both build and load time:
-`VGSP_EXP_HOST_VIDEO=0`, `vgsp_exp_host_video=0`). Build the opt-in variant
-**after** `make test-fast`, which restores the default build:
+The [virtual host device](wiki/Host-Video-Output.md) is **built into `vgsp.ko` by
+default** (`VGSP_HOST_VIDEO=1`, included in DKMS and release builds) and enabled at
+runtime with `vgsp_host_video=1` (legacy alias `vgsp_exp_host_video=1` is preserved
+for backward compatibility; pass `VGSP_HOST_VIDEO=0` at build time if you want to
+compile it out):
 
 ```bash
-make test-fast
-make -C kernel VGSP_EXP_HOST_VIDEO=1 VGSP_DEBUG=0
+make -C kernel VGSP_DEBUG=0
+modinfo -p kernel/vgsp.ko | grep vgsp_host_video
 ```
 
-At physical GPU startup, add `vgsp_exp_host_video=1` (plus `vgsp_exp_host_vram_mb=1280`
-and `vgsp_exp_host_disp_passthrough=1` for discrete host display) to the board's
+At physical GPU startup, add `vgsp_host_video=1` (plus `vgsp_host_vram_mb=1280`
+and `vgsp_host_disp_passthrough=1` for discrete host display) to the board's
 module options. The [host device implementation](kernel/vgsp_host_video.c) creates a
 software PCI domain (`8000:00:00.0`). Once it appears, the stock host `nvidia.ko` can
 bind to the new function. Use `nvidia-uvm` for CUDA and `nvidia-modeset` plus

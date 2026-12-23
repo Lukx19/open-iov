@@ -126,21 +126,47 @@ static inline void vgsp_put_le64(u64 val, u8 *p)
 #include "gsp_phys_verbatim.h"
 #include "vgsp_host_video.h"
 
-/* Runtime opt-in gates (all off by default). */
+/* Runtime opt-in gates (off by default at module load; built-in by default). */
+static bool vgsp_host_video_param;
+module_param_named(vgsp_host_video, vgsp_host_video_param, bool, 0444);
+MODULE_PARM_DESC(vgsp_host_video,
+		 "Expose a host virtual vGSP PCI device for stock nvidia.ko video/CUDA/GL/VK output (default 0, runtime opt-in)");
+
 static bool vgsp_exp_host_video_param;
 module_param_named(vgsp_exp_host_video, vgsp_exp_host_video_param, bool, 0444);
 MODULE_PARM_DESC(vgsp_exp_host_video,
-		 "Experimental: expose a host virtual vGSP PCI device for stock nvidia.ko video output (default 0)");
+		 "Deprecated compatibility alias for vgsp_host_video (default 0)");
 
-static unsigned int vgsp_exp_host_vram_mb = 2048;
+static unsigned int vgsp_host_vram_mb = 2048;
+module_param(vgsp_host_vram_mb, uint, 0444);
+MODULE_PARM_DESC(vgsp_host_vram_mb,
+		 "Host vGSP VRAM partition size in MiB (default 2048)");
+
+static unsigned int vgsp_exp_host_vram_mb;
 module_param(vgsp_exp_host_vram_mb, uint, 0444);
 MODULE_PARM_DESC(vgsp_exp_host_vram_mb,
-		 "Experimental host vGSP VRAM partition size in MiB (default 2048)");
+		 "Deprecated compatibility alias for vgsp_host_vram_mb (0 = use vgsp_host_vram_mb)");
+
+static bool vgsp_host_disp_passthrough = true;
+module_param(vgsp_host_disp_passthrough, bool, 0444);
+MODULE_PARM_DESC(vgsp_host_disp_passthrough,
+		 "Pass physical NV_PDISP/NV_UDISP and display GSP-RM RPCs through to host nvidia.ko (default 1)");
 
 static bool vgsp_exp_host_disp_passthrough = true;
 module_param(vgsp_exp_host_disp_passthrough, bool, 0444);
 MODULE_PARM_DESC(vgsp_exp_host_disp_passthrough,
-		 "Experimental: pass physical NV_PDISP/NV_UDISP and display GSP-RM RPCs through to host nvidia.ko (default 1)");
+		 "Deprecated compatibility alias for vgsp_host_disp_passthrough (default 1)");
+
+static inline bool vgsp_host_disp_pt_active(void)
+{
+	return vgsp_host_disp_passthrough && vgsp_exp_host_disp_passthrough;
+}
+
+static inline unsigned int vgsp_host_vram_mb_effective(void)
+{
+	return vgsp_exp_host_vram_mb ? vgsp_exp_host_vram_mb :
+				       vgsp_host_vram_mb;
+}
 
 /* BAR0 display engine direct-passthrough window: NV_PDISP + NV_UDISP. */
 #define VGSP_HOST_PDISP_BASE		0x610000U
@@ -2123,14 +2149,15 @@ void vgsp_host_vgpu_put(struct nv_vgpu_device *vgpu)
 		wake_up_all(&hdev->vgpu_users_wq);
 }
 
-bool vgsp_exp_host_video_enabled(void)
+bool vgsp_host_video_enabled(void)
 {
-	return vgsp_exp_host_video_param && gsp_phys_gpu_enabled();
+	return (vgsp_host_video_param || vgsp_exp_host_video_param) &&
+	       gsp_phys_gpu_enabled();
 }
 
 bool vgsp_host_disp_passthrough_enabled(void)
 {
-	return vgsp_exp_host_video_enabled() && vgsp_exp_host_disp_passthrough;
+	return vgsp_host_video_enabled() && vgsp_host_disp_pt_active();
 }
 
 resource_size_t vgsp_host_video_bar1_reserve_len(struct pci_dev *phys_pdev)
@@ -3024,7 +3051,7 @@ static int vgsp_host_build_hybrid_bar0(struct vgsp_host_video_dev *hdev)
 	 * (NV_PDISP + NV_UDISP) as uncached device MMIO so nvidia-modeset's
 	 * sub-range channel mappings hit real HDMI/DP/eDP hardware directly.
 	 */
-	if (vgsp_exp_host_disp_passthrough && !vgpu->is_gb10b &&
+	if (vgsp_host_disp_pt_active() && !vgpu->is_gb10b &&
 	    hdev->phys_bar0_len >= VGSP_HOST_PDISP_END) {
 		hdev->pdisp_iomap = ioremap(hdev->phys_bar0_start +
 					    VGSP_HOST_PDISP_BASE,
@@ -3042,7 +3069,7 @@ static int vgsp_host_build_hybrid_bar0(struct vgsp_host_video_dev *hdev)
 	 * real physical GPU BAR0 (UC- MMIO) so even inlined full-BAR0 accesses
 	 * in stock nvidia.ko hit real NV_PDISP/NV_UDISP hardware zero-trap.
 	 */
-	if (vgsp_exp_host_disp_passthrough && !vgpu->is_gb10b &&
+	if (vgsp_host_disp_pt_active() && !vgpu->is_gb10b &&
 	    hdev->phys_bar0_len >= VGSP_HOST_PDISP_END) {
 		unsigned long nr_pages = hdev->vbar0_size >> PAGE_SHIFT;
 		struct page **pages = kvcalloc(nr_pages, sizeof(*pages), GFP_KERNEL);
@@ -4010,7 +4037,7 @@ static int vgsp_host_mod_notify(struct notifier_block *nb,
 
 bool vgsp_host_disp_is_display_class(u32 class_id)
 {
-	if (!vgsp_exp_host_disp_passthrough)
+	if (!vgsp_host_disp_pt_active())
 		return false;
 
 	switch (class_id) {
@@ -4062,7 +4089,7 @@ bool vgsp_host_disp_is_display_ctrl(u32 cmd)
 {
 	u32 cls = cmd >> 16;
 
-	if (!vgsp_exp_host_disp_passthrough)
+	if (!vgsp_host_disp_pt_active())
 		return false;
 
 	/* NV0073 (display common: EDID, heads, connectors, DP AUX, hotplug, OR) */
@@ -4275,7 +4302,7 @@ bool vgsp_host_disp_forward_alloc(struct gsp_emu_context *ctx,
 		return false;
 
 	hdev = ctx->vgpu->host_priv;
-	if (!hdev || !hdev->active || !vgsp_exp_host_disp_passthrough)
+	if (!hdev || !hdev->active || !vgsp_host_disp_pt_active())
 		return false;
 
 	if (params_size > 4096U)
@@ -4480,7 +4507,7 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 		return false;
 
 	hdev = ctx->vgpu->host_priv;
-	if (!hdev || !hdev->active || !vgsp_exp_host_disp_passthrough)
+	if (!hdev || !hdev->active || !vgsp_host_disp_pt_active())
 		return false;
 
 	if (params_size > 65536U)
@@ -4911,7 +4938,7 @@ static int vgsp_host_state_show(struct seq_file *m, void *v)
 		   hdev->vbar3_valid);
 	seq_printf(m, "host_vram_pma=0x%llx host_vram_mb=%llu disp_passthrough=%u\n",
 		   hdev->host_vram_pma_base, hdev->host_vram_size >> 20,
-		   vgsp_exp_host_disp_passthrough);
+		   vgsp_host_disp_pt_active());
 	seq_printf(m, "msi_virq=%u msi_enabled=%u irq_injections=%lld\n",
 		   hdev->msi_virq, hdev->msi_enabled,
 		   atomic64_read(&hdev->irq_injections));
@@ -5173,7 +5200,8 @@ static int vgsp_host_init_vgpu_client(struct vgsp_host_video_dev *hdev,
 	vgpu->ga10x = (vgpu->arch == VGSP_ARCH_GA102) ?
 		      vgsp_ga10x_variant(phys_pdev->device) : NULL;
 	vgpu->is_gb10b = (vgpu->arch == VGSP_ARCH_GB10B);
-	vgpu->fb_emul_size = (u64)clamp_t(unsigned int, vgsp_exp_host_vram_mb,
+	vgpu->fb_emul_size = (u64)clamp_t(unsigned int,
+					  vgsp_host_vram_mb_effective(),
 					  512U, 8192U) << 20;
 	vgpu->state = NV_VGPU_STATE_INITIALIZING;
 	vgpu->stall_vec_gsp = U32_MAX;

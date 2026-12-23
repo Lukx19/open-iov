@@ -77,10 +77,10 @@ Load the module manually (example; see https://open-iov.org for GPU-specific
 firmware and operational flags):
   sudo modprobe vgsp
 
-Optional experimental host video output (dual-gated, OFF by default):
-  To opt in, add VGSP_EXP_HOST_VIDEO=1 to MAKE[0] in /usr/src/vgsp-${VERSION}/dkms.conf,
-  rebuild via "sudo dkms install --force vgsp/${VERSION}", and load with
-  vgsp_exp_host_video=1. See docs/10-post-1.0/host-video-output-design.md.
+Host video output (built in by default, runtime opt-in):
+  Built into vgsp.ko (VGSP_HOST_VIDEO=1) and disabled at runtime until enabled
+  at module load via vgsp_host_video=1 (legacy alias vgsp_exp_host_video=1 is
+  preserved for backward compatibility). See docs/10-post-1.0/host-video-output-design.md.
 
 Project documentation:
   https://github.com/arthurrasmusson/open-iov
