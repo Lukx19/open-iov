@@ -82,20 +82,20 @@
  },
  "Experimental Host Acceleration": {
   "file": "Host-Video-Output.wiki",
-  "new_revid": 24550,
-  "old_revid": 24467,
-  "source_sha": "57ef348cddbb3183",
-  "summary": "Update for Open-IOV vGSP v1.0.5 release",
-  "timestamp": "2026-12-18T04:29:14Z",
+  "new_revid": 24574,
+  "old_revid": 24550,
+  "source_sha": "fdff15aa82e6f6e4",
+  "summary": "Update for Open-IOV vGSP 1.0.8 (RTX 3090/4090/5090 live validation, promoted Host Video, nova-core ABI v2, opt-in Rust core)",
+  "timestamp": "2026-12-23T13:14:10Z",
   "title": "Experimental Host Acceleration"
  },
  "FAQ": {
   "file": "FAQ.wiki",
-  "new_revid": 24548,
-  "old_revid": 24473,
-  "source_sha": "0d151c5742a6613e",
-  "summary": "Update for Open-IOV vGSP v1.0.5 release",
-  "timestamp": "2026-12-18T04:29:12Z",
+  "new_revid": 24571,
+  "old_revid": 24548,
+  "source_sha": "2583ec3a7364a84f",
+  "summary": "Update for Open-IOV vGSP 1.0.8 (RTX 3090/4090/5090 live validation, promoted Host Video, nova-core ABI v2, opt-in Rust core)",
+  "timestamp": "2026-12-23T13:14:08Z",
   "title": "FAQ"
  },
  "GMMU Multi-Tenant Protection": {
@@ -208,11 +208,11 @@
  },
  "Hardware and Software Matrix": {
   "file": "Hardware-Software-Matrix.wiki",
-  "new_revid": 24544,
-  "old_revid": 24479,
-  "source_sha": "b09d6ad0ef62ad95",
-  "summary": "Update for Open-IOV vGSP v1.0.5 release",
-  "timestamp": "2026-12-18T04:29:06Z",
+  "new_revid": 24572,
+  "old_revid": 24544,
+  "source_sha": "4af68198c84f9cbf",
+  "summary": "Update for Open-IOV vGSP 1.0.8 (RTX 3090/4090/5090 live validation, promoted Host Video, nova-core ABI v2, opt-in Rust core)",
+  "timestamp": "2026-12-23T13:14:09Z",
   "title": "Hardware and Software Matrix"
  },
  "High Assurance Platform + AI and Collaboration": {
@@ -271,11 +271,11 @@
  },
  "Main Page": {
   "file": "Main-Page.wiki",
-  "new_revid": 24568,
-  "old_revid": 24566,
-  "source_sha": "524f310d52e14038",
-  "summary": "Add top community callout (Discord, YouTube, Community and Events) and v1.0.7 release note",
-  "timestamp": "2026-12-23T02:40:37Z",
+  "new_revid": 24575,
+  "old_revid": 24568,
+  "source_sha": "5a3d80151a55271f",
+  "summary": "Update for Open-IOV vGSP 1.0.8 (RTX 3090/4090/5090 live validation, promoted Host Video, nova-core ABI v2, opt-in Rust core)",
+  "timestamp": "2026-12-23T13:14:11Z",
   "title": "Main Page"
  },
  "MediaWiki:Sidebar": {
@@ -335,9 +335,9 @@
  "Nova-Core Integration": {
   "file": "Nova-Core-Integration.wiki",
   "new_revid": 24559,
-  "old_revid": 24558,
+  "old_revid": 24559,
   "source_sha": "04e98dcee97d1a38",
-  "summary": "Point spec link to live feat/nova-core-adoption branch",
+  "summary": "Update for Open-IOV vGSP 1.0.8 (RTX 3090/4090/5090 live validation, promoted Host Video, nova-core ABI v2, opt-in Rust core)",
   "timestamp": "2026-12-18T06:58:11Z",
   "title": "Nova-Core Integration"
  },
@@ -415,11 +415,11 @@
  },
  "Project Status": {
   "file": "Project-Status.wiki",
-  "new_revid": 24549,
-  "old_revid": 24492,
-  "source_sha": "feb38638aaac2d30",
-  "summary": "Update for Open-IOV vGSP v1.0.5 release",
-  "timestamp": "2026-12-18T04:29:13Z",
+  "new_revid": 24576,
+  "old_revid": 24549,
+  "source_sha": "a0d0cc0a9980797a",
+  "summary": "Update for Open-IOV vGSP 1.0.8 (RTX 3090/4090/5090 live validation, promoted Host Video, nova-core ABI v2, opt-in Rust core)",
+  "timestamp": "2026-12-23T13:14:12Z",
   "title": "Project Status"
  },
  "Projects": {
@@ -443,9 +443,9 @@
  "Rust Isolation Components": {
   "file": "Rust-Isolation-Components.wiki",
   "new_revid": 24562,
-  "old_revid": null,
+  "old_revid": 24562,
   "source_sha": "ad74b93ca4f4b917",
-  "summary": "Publish Rust Isolation Components architecture and verification guide (PR #2)",
+  "summary": "Update for Open-IOV vGSP 1.0.8 (RTX 3090/4090/5090 live validation, promoted Host Video, nova-core ABI v2, opt-in Rust core)",
   "timestamp": "2026-12-18T07:38:45Z",
   "title": "Rust Isolation Components"
  },
@@ -505,11 +505,11 @@
  },
  "The Host Module (vgsp.ko)": {
   "file": "Host-Module.wiki",
-  "new_revid": 24543,
-  "old_revid": 24508,
-  "source_sha": "dfbc41f24fecebc6",
-  "summary": "Update for Open-IOV vGSP v1.0.5 release",
-  "timestamp": "2026-12-18T04:29:05Z",
+  "new_revid": 24573,
+  "old_revid": 24543,
+  "source_sha": "66d3f93caedf0a6d",
+  "summary": "Update for Open-IOV vGSP 1.0.8 (RTX 3090/4090/5090 live validation, promoted Host Video, nova-core ABI v2, opt-in Rust core)",
+  "timestamp": "2026-12-23T13:14:10Z",
   "title": "The Host Module (vgsp.ko)"
  },
  "The vGSP Execution Plane (vEP)": {
