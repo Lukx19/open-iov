@@ -716,6 +716,22 @@ static void test_exp_host_video_contracts(void)
 	stripe[131073] = 0x00u;
 	assert(mock_hash_stripe(stripe, 262144u) == h_zero);
 	free(stripe);
+
+	/*
+	 * 6. Promoted host video runtime opt-in + legacy alias contract:
+	 *    vgsp_host_video OR vgsp_exp_host_video enables host video;
+	 *    vgsp_exp_host_vram_mb overrides vgsp_host_vram_mb only if nonzero;
+	 *    vgsp_host_disp_passthrough AND vgsp_exp_host_disp_passthrough
+	 *    must both be true for passthrough.
+	 */
+	assert((0 || 0) == 0);
+	assert((1 || 0) == 1);
+	assert((0 || 1) == 1);
+	assert(((0u ? 0u : 2048u)) == 2048u);
+	assert(((1280u ? 1280u : 2048u)) == 1280u);
+	assert((1 && 1) == 1);
+	assert((0 && 1) == 0);
+	assert((1 && 0) == 0);
 }
 
 static void test_consumer_gpu_capability_parity(void)

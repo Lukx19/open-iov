@@ -44,11 +44,32 @@ def run_cmd(cmd, check=True, timeout=60, capture=True):
     )
 
 
-def detect_arch():
+def detect_pci_and_arch():
+    """Auto-detect the active mdev parent PCI BDF and GPU arch from sysfs."""
+    for d in sorted(glob.glob("/sys/bus/pci/devices/*/mdev_supported_types")):
+        pci_bdf = os.path.basename(os.path.dirname(d))
+        names = [os.path.basename(p) for p in glob.glob(os.path.join(d, "*"))]
+        joined = " ".join(names)
+        if "gb10-" in joined:
+            return pci_bdf, "gb10"
+        if "gb202-" in joined:
+            return pci_bdf, "gb202"
+        if "ad102-" in joined:
+            return pci_bdf, "ad102"
+        if "ga104-" in joined:
+            return pci_bdf, "ga104"
+        if "ga102-" in joined:
+            return pci_bdf, "ga102"
+        if "turing" in joined:
+            return pci_bdf, "turing"
     m = os.uname().machine
     if m == "aarch64":
-        return "gb10"
-    return "turing"
+        return "000f:01:00.0", "gb10"
+    return "0000:01:00.0", "turing"
+
+
+def detect_arch():
+    return detect_pci_and_arch()[1]
 
 
 def find_mdev_parent(pci_addr):
@@ -116,11 +137,43 @@ def test_sysfs_budget_and_scaling(arch, pci_addr):
             med_k, med_d = find_type("gb10-16g")
             full_k, full_d = find_type("gb10-128g")
             expected_small_cap = 16
-        else:
+        elif arch == "turing":
             small_k, small_d = find_type("turing-1g")
             med_k, med_d = find_type("turing-2g")
             full_k, full_d = find_type("turing-4g")
             expected_small_cap = 6
+        elif arch == "ga102":
+            small_k, small_d = find_type("ga102-2g")
+            med_k, med_d = find_type("ga102-8g")
+            full_k, full_d = find_type("ga102-20g")
+            if not full_d:
+                full_k, full_d = find_type("ga102-12g")
+            if not full_d:
+                full_k, full_d = med_k, med_d
+            expected_small_cap = types[small_k]["available"] if small_k else 0
+        elif arch == "ga104":
+            small_k, small_d = find_type("ga104-2g")
+            med_k, med_d = find_type("ga104-6g")
+            full_k, full_d = find_type("ga104-12g")
+            if not full_d:
+                full_k, full_d = find_type("ga104-4g")
+            expected_small_cap = types[small_k]["available"] if small_k else 0
+        elif arch == "ad102":
+            small_k, small_d = find_type("ad102-2g")
+            med_k, med_d = find_type("ad102-8g")
+            full_k, full_d = find_type("ad102-20g")
+            if not full_d:
+                full_k, full_d = find_type("ad102-12g")
+            if not full_d:
+                full_k, full_d = med_k, med_d
+            expected_small_cap = types[small_k]["available"] if small_k else 0
+        elif arch == "gb202":
+            small_k, small_d = find_type("gb202-4g")
+            med_k, med_d = find_type("gb202-16g")
+            full_k, full_d = find_type("gb202-28g")
+            expected_small_cap = types[small_k]["available"] if small_k else 0
+        else:
+            raise RuntimeError(f"Unsupported arch {arch}")
 
         assert small_d and med_d and full_d, f"Missing expected mdev types in {list(types.keys())}"
 
@@ -143,7 +196,7 @@ def test_sysfs_budget_and_scaling(arch, pci_addr):
             except OSError:
                 rejected = True
             record("overcommit mdev create rejected by kernel", rejected)
-        else:
+        elif arch == "turing":
             # Turing 4g leaves 2048 MiB out of 6144 MiB -> turing-2g=1, turing-1g=2, turing-4g=0
             ok_drop = (
                 after_full[full_k]["available"] == 0
@@ -159,6 +212,32 @@ def test_sysfs_budget_and_scaling(arch, pci_addr):
             record("4g+2g exhausts 6 GiB budget (available=0 across all types)",
                    after_6g[small_k]["available"] == 0 and after_6g[med_k]["available"] == 0,
                    f"1g={after_6g[small_k]['available']} 2g={after_6g[med_k]['available']}")
+            u_over = str(uuid.uuid4())
+            rejected = False
+            try:
+                create_mdev(small_d, u_over)
+                created.append(u_over)
+            except OSError:
+                rejected = True
+            record("overcommit mdev create rejected by kernel", rejected)
+        else:
+            # Discrete Ampere / Ada / Blackwell: full-size mdev strictly reduces sibling availability
+            ok_drop = (
+                after_full[small_k]["available"] < expected_small_cap
+                and after_full[full_k]["available"] < types[full_k]["available"]
+            )
+            record(f"{full_k} reduces sibling {small_k} availability", ok_drop,
+                   f"{full_k}={after_full[full_k]['available']} {small_k}={after_full[small_k]['available']}/{expected_small_cap}")
+            # Fill remaining small slots to exhaust budget, then confirm overcommit is rejected
+            rem_small = after_full[small_k]["available"]
+            for _ in range(rem_small):
+                u_s = str(uuid.uuid4())
+                create_mdev(small_d, u_s)
+                created.append(u_s)
+            at_zero = list_mdev_types(parent)
+            record(f"{full_k}+{rem_small}x{small_k} exhausts global VRAM budget",
+                   at_zero[small_k]["available"] == 0,
+                   f"{small_k}={at_zero[small_k]['available']}")
             u_over = str(uuid.uuid4())
             rejected = False
             try:
@@ -421,11 +500,11 @@ def run_live_suite(args, arch, pci_addr):
 
     def ensure_turing_armed():
         nonlocal turing_armed
-        if arch != "turing" or turing_armed:
+        if arch not in ("turing", "ga102", "ga104", "ad102") or turing_armed:
             return
         p = "/sys/kernel/debug/vgsp/gsp-phys-rm-call"
         if os.path.exists(p):
-            log("  Arming Turing physical RM-call ladder (5 -> 3 -> 4)...")
+            log(f"  Arming {arch} physical RM-call ladder (5 -> 3 -> 4)...")
             for step in ("5", "3", "4"):
                 try:
                     with open(p, "w") as f:
@@ -638,7 +717,11 @@ def run_live_suite(args, arch, pci_addr):
 
 def main():
     p = argparse.ArgumentParser(description="Open-IOV Multi-Tenant Isolation & Scaling Test Suite")
-    p.add_argument("--arch", choices=["auto", "gb10", "turing"], default="auto")
+    p.add_argument(
+        "--arch",
+        choices=["auto", "gb10", "turing", "ga102", "ga104", "ad102", "gb202"],
+        default="auto",
+    )
     p.add_argument("--mode", choices=["sysfs", "live", "all"], default="all")
     p.add_argument("--pci", default="")
     p.add_argument("--mdev-type", default="")
@@ -658,11 +741,20 @@ def main():
     p.add_argument("--json-out", default="")
     args = p.parse_args()
 
-    arch = detect_arch() if args.arch == "auto" else args.arch
+    det_pci, det_arch = detect_pci_and_arch()
+    arch = det_arch if args.arch == "auto" else args.arch
     if not args.pci:
-        args.pci = "000f:01:00.0" if arch == "gb10" else "0000:01:00.0"
+        args.pci = det_pci if args.arch == "auto" else ("000f:01:00.0" if arch == "gb10" else "0000:01:00.0")
     if not args.mdev_type:
-        args.mdev_type = "gb10-4g" if arch == "gb10" else "turing-1g"
+        default_mdev = {
+            "gb10": "gb10-4g",
+            "turing": "turing-1g",
+            "ga102": "ga102-2g",
+            "ga104": "ga104-2g",
+            "ad102": "ad102-2g",
+            "gb202": "gb202-4g",
+        }
+        args.mdev_type = default_mdev.get(arch, "turing-1g")
     if not args.base_disk:
         args.base_disk = (
             os.path.expanduser("~/work/vm-gb10/gb10-guest.qcow2")

@@ -254,8 +254,18 @@ grep -q '^VGSP_HOST_VIDEO ?= 1$' "$REPO/kernel/Makefile" && \
     t_not_ok "Experimental host video BAR0/BAR1 mmap redirect, GDDR6 scanout mirror, and R620 display bridge present" "missing"
 
 bash -n "$HERE/t/08-host-video.sh" 2>/dev/null && \
-    t_ok "host-video acceptance script (08-host-video.sh) parses" || \
-    t_not_ok "host-video acceptance script (08-host-video.sh) parses" "syntax error or missing"
+    grep -q 'vgsp_host_video' "$HERE/t/08-host-video.sh" && \
+    grep -q 'vgsp_exp_host_video' "$HERE/t/08-host-video.sh" && \
+    t_ok "host-video acceptance script (08-host-video.sh) parses and checks both vgsp_host_video and legacy alias" || \
+    t_not_ok "host-video acceptance script (08-host-video.sh) parses and checks both vgsp_host_video and legacy alias" "syntax error or missing"
+
+python3 -m py_compile "$REPO/tools/test_multi_tenant.py" "$REPO/tools/bench_bare_metal_gpu.py" 2>/dev/null && \
+    grep -q '"ad102"' "$REPO/tools/test_multi_tenant.py" && \
+    grep -q '"ga102"' "$REPO/tools/test_multi_tenant.py" && \
+    grep -q '"gb202"' "$REPO/tools/test_multi_tenant.py" && \
+    grep -q '"2684"' "$REPO/tools/bench_bare_metal_gpu.py" && \
+    t_ok "Multi-tenant and bare-metal GPU benchmark harnesses compile and cover TU104/GA10x/AD102/GB202/GB10" || \
+    t_not_ok "Multi-tenant and bare-metal GPU benchmark harnesses compile and cover TU104/GA10x/AD102/GB202/GB10" "compile or coverage failure"
 
 # Upstream nova-core 2nd-level auxiliary-bus client backend (non-fork).
 [ -f "$REPO/kernel/vgsp_nova_core.c" ] && \
