@@ -57,11 +57,11 @@ from `list --all` in step 4.
 
 ### 2. Install Open-IOV and initialize the GPU
 
-Build the [1.0.7 release](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.7)
-from source and run the rootless checks (`60/60` assertions; this does not claim the GPU yet):
+Build the [1.0.8 release](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.8)
+from source and run the rootless checks (`00-static.sh` + `01-build.sh`; this does not claim the GPU yet):
 
 ```bash
-git clone --branch 1.0.7 https://github.com/arthurrasmusson/open-iov.git
+git clone --branch 1.0.8 https://github.com/arthurrasmusson/open-iov.git
 cd open-iov
 make kernel
 make test-fast
@@ -69,7 +69,7 @@ make test-fast
 
 **Prefer automatic kernel-upgrade rebuilds on Debian or Ubuntu?** Download
 the release's DKMS package and `.sha256` checksum instead, verify the digest,
-run `sudo apt install ./vgsp-dkms_1.0.7_all.deb`, and check `dkms status vgsp`.
+run `sudo apt install ./vgsp-dkms_1.0.8_all.deb`, and check `dkms status vgsp`.
 Secure Boot requires a module signed by an enrolled key.
 
 **Load `vgsp.ko` first for the shared GPU.** A running display server must
@@ -218,8 +218,9 @@ cover the virtual device, CUDA initialization, display forwarding and GPU faults
 | --- | --- | --- |
 | GeForce RTX 2080 SUPER, Turing TU104 | Reference | Linux 6.8 on x86_64. Linux CUDA, PyTorch, OpenGL, Vulkan and DXVK; Windows 10 WDDM, Direct3D 11/12 and CUDA. |
 | DGX Spark, Blackwell GB10 | Supported | Linux 7.0 on Arm64 with unified memory. Linux guests and two-node DeepSeek-V4.1-Flash-1017 inference with `TP=2`. |
-| RTX A4000 (GA104) | Verified (community) | Linux & Windows 10 WDDM guests (CUDA, OpenGL, Vulkan, Direct3D 11, NVENC/NVDEC hardware lanes, sub-ms verbatim submit latency). |
-| RTX 3090 / 3080 / 3070 (GA10x), RTX 4090 / 4080 / 4070 (AD10x), RTX 5090 (GB202) | Supported path (validation in progress) | Full GA10x, Ada Lovelace (`AD102` `0x2684` + `ADA_A` / `ADA_COMPUTE_A` / `NVC9B0` / `NVC9B7`), and Blackwell `GB202` profiles wired with capability parity. [Physical testing guide](docs/06-portability/04-rtx-3090-5090-testing-guide.md). |
+| GeForce RTX 3090 (Ampere GA102, `10de:2204`) & RTX 3080/3070/A4000 (`GA10x`) | Supported | Linux 6.8 x86_64. Live-validated on RTX 3090 (`99.9%` bare metal, 1/2/4-VM multi-tenant, Vulkan 7/7, OpenGL 2/2, zero-scrub, simultaneous `vgsp_host_video=1` host+guest, clean zero-reboot rebind, `0` faults) and RTX A4000 (Linux & Windows 10 WDDM, community verified). |
+| GeForce RTX 4090 (Ada Lovelace AD102, `10de:2684`) & `AD10x` family | Supported | Linux 6.8 x86_64. Live-validated on RTX 4090 (`76.0 TFLOPS` `99.9%` bare metal, 1/2/4-VM multi-tenant Jain `0.9994`, Vulkan 7/7, OpenGL 2/2, zero-scrub, simultaneous `vgsp_host_video=1` host+guest, clean zero-reboot rebind, `0` faults). |
+| GeForce RTX 5090 (Blackwell PCIe GB202, `10de:2b85`) | Supported | Linux 6.8 x86_64. Live-validated on RTX 5090 (`87.0 TFLOPS` `100.3%` bare metal, `1.87–1.94 TB/s` GDDR7 D2D, 1/2/4-VM multi-tenant Jain `0.9998`, `47.2 GB` zero-scrub, Vulkan 7/7, OpenGL 2/2, automatic post-quiesce PCIe FLR reload, `0` faults). |
 
 Check the [hardware and driver matrix](wiki/Hardware-Software-Matrix.md)
 for tested combinations. Host video output is built in by default and enabled
