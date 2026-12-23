@@ -1,4 +1,4 @@
-# Experimental Host Acceleration and Host Display — Post-1.0 Goal
+# Experimental Host Acceleration and Host Display - Post-1.0 Goal
 
 > ## ⛔ DO NOT IMPLEMENT THIS DOCUMENT
 >
@@ -15,16 +15,16 @@
 >
 > **How to treat this goal (from the owner, 2026-10-02).** We are *considering*
 > doing this; we may do this at some point. We will probably take a crack at it
-> because it is a great feature — but **do not block on this, do not pursue it,
+> because it is a great feature - but **do not block on this, do not pursue it,
 > and do not design around it.** It will be important to try at some point, but
 > primary objectives and the other stretch goals come first. Only when we are
-> certain there is no risk — which we are not certain of now — will we make a
+> certain there is no risk - which we are not certain of now - will we make a
 > **human decision** to proceed. This is **never pursued automatically**.
 > Consider it, until further notice, **deferred**.
 >
 > **Do-not-implement rule (binding).** Treat this document and the goal it
 > describes as **"Do not implement"** until after *all* design goals are
-> reached — and even then the goal may be scrapped on architectural grounds.
+> reached - and even then the goal may be scrapped on architectural grounds.
 > No aspect of the software may be designed toward a forward-looking goal that
 > would support this experimental feature: no new abstractions, hooks, seams,
 > parameters, or "just in case" code for it, anywhere in the baseline system.
@@ -57,7 +57,7 @@ system we are building today.
 | 1 | `ioremap` refuses ordinary System RAM | `arch/x86/mm/ioremap.c:68-90`, `:214-218`; `arch/arm64/mm/ioremap.c:16` | A runtime RAM-backed BAR cannot be mapped by the stock driver; the "memremap fallback" fails because the driver itself calls `ioremap` |
 | 2 | `request_mem_region` fails on busy System RAM | `kernel/resource.c` conflict path (`-EBUSY`); the driver requests BAR0 regions | The driver's probe fails before any emulation runs |
 | 3 | Pure change detection cannot observe same-value writes or read side effects | by construction: no dirty bit on RAM, and reads are never seen | The "trap-free observable window" cannot be correct for edge-triggered or read-clear registers |
-| 4 | Real GSP-RM multi-client support is unproven | the only second-client attempt failed `0x23`; the guest bridge still refuses a second mdev | Host + guest coexistence — the whole point — rests on an untested server capability |
+| 4 | Real GSP-RM multi-client support is unproven | the only second-client attempt failed `0x23`; the guest bridge still refuses a second mdev | Host + guest coexistence - the whole point - rests on an untested server capability |
 | 5 | Wrong MSI mechanism | `platform_msi_write_msg` derefs `platform_data` the PCI path never allocates (`drivers/base/platform-msi.c:83-88`) | Interrupt delivery would NULL-deref; the correct API is `pci_msi_create_irq_domain` |
 | 6 | Synthetic bridge bring-up is not routine | x86 derefs `bridge->bus->sysdata` when `parent == NULL` (`arch/x86/pci/acpi.c:591-604`); `pci_scan_root_bus_bridge` does not size/assign BARs or add devices (`drivers/pci/probe.c:3256-3294`) | Registration can oops, and BARs stay unset |
 | 7 | The reused probe contract and device model were wrong | reused config model is VGA class `0x030000` (`kernel/main.c:1725-1726`), not 3D class; `request_mem_region`, RM identity checks, vgaarb/PM/DRM paths are all unaddressed | The stock probe would not complete |
@@ -76,7 +76,7 @@ exception, or (b) not put the stock driver in the host kernel at all.
 * The baseline system and its active critical path are untouched.
 * The project's no-patch rule and component boundaries are intact.
 * The review record is kept privately for the future revisit.
-* The goal itself is not lost — it is captured here, with the corrected
+* The goal itself is not lost - it is captured here, with the corrected
   understanding.
 
 ---
@@ -90,7 +90,7 @@ hardware/software portability. Until these are complete, nothing in this
 document may be started.
 
 **Stretch goal (this document):** on a single-GPU system, let the *host OS
-itself* use the GPU at full capability — host desktop (X11/Wayland) on the
+itself* use the GPU at full capability - host desktop (X11/Wayland) on the
 physical outputs (HDMI/DP), host CUDA/3D through the real stock driver, and
 guests running concurrently in compartments, with scheduling and
 compartmentalization enforced by `vgsp.ko`.
@@ -124,7 +124,7 @@ components in place; shipping experimental code in default builds.
 
 | Retired detail | Corrected direction |
 |---|---|
-| RAM-backed BARs without a boot carve-out | If a synthetic function is ever used, its BARs must live in firmware/boot-reserved memory (e.g. `memmap=`) — a documented deployment requirement, proven on x86_64 **and** aarch64 — or the plane is not used at all |
+| RAM-backed BARs without a boot carve-out | If a synthetic function is ever used, its BARs must live in firmware/boot-reserved memory (e.g. `memmap=`) - a documented deployment requirement, proven on x86_64 **and** aarch64 - or the plane is not used at all |
 | Pure change detection for triggers and reads | Edge-triggered and read-side-effect registers require a real trap plane: a small, generic kernel facility (accessor dispatch) or a paravirtual transport. There is no trap-free substitute |
 | `platform_msi_*` for a PCI device | Use the PCI MSI domain (`pci_msi_create_irq_domain` + a custom chip); MSI-X table semantics verified first |
 | Bridge registration without parent/sysdata | Follow the in-tree software-bridge pattern (valid sysdata/parent, explicit domain, bus-number allocation, resource sizing/assignment, device add) |
@@ -143,17 +143,17 @@ components in place; shipping experimental code in default builds.
 | B. Accessor-dispatch kernel patch + rebuilt open driver | Yes | Yes | Yes (narrow files, wide blast radius) | Rebuild only (artifact) | Yes | Medium; out-of-tree patch maintenance burden; upstream unlikely | **Alternative, only with a maintenance commitment** |
 | C. GPU-as-a-compartment (mdev/VFIO micro-VM + Looking Glass) | Yes | Yes | No | No | Driver runs in the desktop compartment, not dom0 | High; uses existing project design and conventions | **Baseline-safe fallback; recommended ceiling until A/B are accepted** |
 | D. Boot-reserved carve-out + synthetic PCI + a trap plane (T1/T2) | With trap | With trap | Only if T2 | Only if T2 | Yes | Low–medium; boot carve-out + wide patch surface | Retired as a standalone; only as a means inside B |
-| E. Trap-free RAM-backed synthetic PCI (the reverted design) | No | No | No | No | Yes | Falsified | **Retired — do not revive** |
+| E. Trap-free RAM-backed synthetic PCI (the reverted design) | No | No | No | No | Yes | Falsified | **Retired - do not revive** |
 | F. kmmio debug trap | Approximate | No (µs/access, single-step) | No | No | Yes | Prototype-only | Test/validation tool only |
 | G. Time-sliced physical-function ownership | Yes | Yes | No | No | PF-bound, not virtual; not concurrent | High | Baseline fallback for "host acceleration without guests" |
-| H. mdev bound directly by `nvidia.ko` | — | — | — | — | No | Impossible (bus mismatch) | Rejected |
+| H. mdev bound directly by `nvidia.ko` | - | - | - | - | No | Impossible (bus mismatch) | Rejected |
 | I. SR-IOV VF / vendor vGPU | Yes | Yes | No | Vendor | Not on this silicon/vendor semantics | Hardware-gated | Revisit only if silicon appears |
 
 Key trade-off: the original constraints forbade B and A, which are the only two
 approaches that are simultaneously exact and fast. The user has since stated
 that a justified, maintained kernel patch is acceptable; that reopens B, and A
 remains the most upstreamable and maintainable. Either way, the trap/transport
-plane is the *whole* design problem — everything else (device model, forwarding,
+plane is the *whole* design problem - everything else (device model, forwarding,
 display) exists or is already designed.
 
 ---
@@ -176,7 +176,7 @@ display) exists or is already designed.
 5. **Fail closed and reversible.** Every experimental path has a kill switch,
    cannot own hardware the baseline needs, and unloads cleanly.
 
-### 5.2 Primary candidate — virtual accelerator transport (A)
+### 5.2 Primary candidate - virtual accelerator transport (A)
 
 * Add a small virtual bus (auxiliary/vDPA-like) owned by an experimental module.
 * The open host kernel modules gain a transport backend that binds the bus and
@@ -184,13 +184,13 @@ display) exists or is already designed.
   a clearly separated transport file; the proprietary artifact path is not used
   for this experiment.
 * No synthetic PCI config space, no fabricated BARs, no accessor patching: the
-  transport carries register windows, interrupts and DMA semantics explicitly —
+  transport carries register windows, interrupts and DMA semantics explicitly  - 
   the same model a paravirtual device uses, which is why it is exact and fast.
 * Execution: the host client is one more client of the real GSP-RM session, with
   its own root/objects/channels/page tables, subject to the same scheduler and
   the module's policy layer.
 
-### 5.3 Alternative candidate — kernel trap plane (B)
+### 5.3 Alternative candidate - kernel trap plane (B)
 
 * A minimal, generic "virtual MMIO window" facility: a static-key-gated
   dispatcher reached from the accessor layer, covering `readX/writeX`, relaxed
@@ -200,7 +200,7 @@ display) exists or is already designed.
   accepted, carried as a maintained patch with a version matrix and CI; never
   silently enabled.
 
-### 5.4 Baseline-safe fallback — GPU-as-a-compartment (C)
+### 5.4 Baseline-safe fallback - GPU-as-a-compartment (C)
 
 * The requestor's desktop stack (compositor + CUDA/3D) runs in a lightweight
   GPU compartment bound to an mdev exactly like a guest; Looking Glass presents
@@ -282,39 +282,39 @@ display) exists or is already designed.
 Each phase has acceptance gates and abort criteria. No phase may modify a
 baseline path.
 
-**P0 — Prerequisites (must be complete before any experimental code):**
+**P0 - Prerequisites (must be complete before any experimental code):**
 multi-client GSP-RM proven (distinct client root + per-client page tables);
 guest execution bridge (P3–P6 of the guest-wiring design) complete; baseline
 lifecycle stable across repeated cycles; A/B harness working; profile plumbing
 real (not aspirational). *Abort if multi-client cannot be shown.*
 
-**P1 — Bench prototype, no baseline code:** transport/trap prototype in a
+**P1 - Bench prototype, no baseline code:** transport/trap prototype in a
 scratch module and in a virtual machine; prove register semantics, interrupt
 delivery, DMA/IOMMU reachability, and probe on the chosen candidate (A or B).
 *Abort if the candidate cannot be exact on both x86_64 and aarch64.*
 
-**P2 — Experimental module skeleton behind the compile flag:** bus/transport,
+**P2 - Experimental module skeleton behind the compile flag:** bus/transport,
 device model, lifecycle hooks to the existing backend API (read-only use),
 no execution. Gate: baseline rung tests green with the experiment built but
 disabled; guest path byte-identical with the flag off.
 
-**P3 — Control plane:** host client boots and initializes against the emulated
+**P3 - Control plane:** host client boots and initializes against the emulated
 control plane; `nvidia-smi` on the host client; no real work. Gate: guest
 ladder green before/after; no backend claim yet.
 
-**P4 — Execution plane:** host client becomes a real GSP-RM client; first
+**P4 - Execution plane:** host client becomes a real GSP-RM client; first
 correct host workload on hardware. Gate: guest CUDA unaffected; fairness and
 isolation counters clean.
 
-**P5 — Display:** host desktop on the physical outputs, guest frames in a
+**P5 - Display:** host desktop on the physical outputs, guest frames in a
 window; fallback verified. Gate: no regression to guest display or baseline
 headless operation.
 
-**P6 — Measurement and hardening:** A/B distributions for kernels, copies,
+**P6 - Measurement and hardening:** A/B distributions for kernels, copies,
 launch-bound, compositor; portability matrix; negative/fuzz tests for the
 ownership and IRQ paths; unload/soak.
 
-**P7 — Decision:** keep experimental, upstream a mechanism, or retire. The
+**P7 - Decision:** keep experimental, upstream a mechanism, or retire. The
 default is to retire unless the A/B and maintenance burden are acceptable.
 
 ---
@@ -328,8 +328,8 @@ All of the following must hold, and the user must explicitly decide to start:
 2. Multi-client GSP-RM is proven and documented.
 3. The guest execution bridge is complete and stable; no open freeze classes.
 4. The profile/configuration surface is real (code reads it), not aspirational.
-5. An accepted candidate exists — A (paravirtual) or B (patch with a maintenance
-   commitment) — or the decision is to build C (compartment) instead.
+5. An accepted candidate exists - A (paravirtual) or B (patch with a maintenance
+   commitment) - or the decision is to build C (compartment) instead.
 6. The experimental isolation policy (§6.6) is written into the codebase and CI.
 
 Until then, this document is dormant.
@@ -353,31 +353,31 @@ Until then, this document is dormant.
 ## 10. Known unknowns (each with its resolving experiment)
 
 * Whether GSP-RM supports a second concurrent client with independent roots
-  and page tables — experiment: allocate a distinct root/client on the live
+  and page tables - experiment: allocate a distinct root/client on the live
   session and schedule work from both.
-* The exact stock-driver register/RPC inventory for the host version — derive
+* The exact stock-driver register/RPC inventory for the host version - derive
   from traces and the open modules.
 * Whether upstream would accept a generic virtual-MMIO facility, and in what
-  shape — write the RFC; measure reaction before committing to B.
-* Display-engine ownership under a multi-client GSP-RM session — forward a
+  shape - write the RFC; measure reaction before committing to B.
+* Display-engine ownership under a multi-client GSP-RM session - forward a
   modeset on a test client and observe scanout.
-* aarch64/UMA reachability semantics for host pages — prototype on GB10-class
+* aarch64/UMA reachability semantics for host pages - prototype on GB10-class
   hardware when available.
 
 ## 11. Possible unknown unknowns (discovery methods)
 
-* Hidden driver behaviours outside the modeled register/RPC set — full-window
+* Hidden driver behaviours outside the modeled register/RPC set - full-window
   access discovery during bring-up, in a scratch VM, never on a production
   system.
 * Server-side limits (client counts, handle domains, scheduling granularity)
-  not visible in the trace — probe the server's own logs and error paths with a
+  not visible in the trace - probe the server's own logs and error paths with a
   supervised harness.
-* Firmware/driver version interactions introduced by a new host driver family —
+* Firmware/driver version interactions introduced by a new host driver family  - 
   the version-keyed profile workflow (capture, diff, add) is the discovery
   mechanism.
-* Power/display interactions on laptops (MUX, panel ownership) — hardware
+* Power/display interactions on laptops (MUX, panel ownership) - hardware
   bring-up matrix with the D0 discipline.
-* Undocumented vendor expectations encoded in the driver's identity checks —
+* Undocumented vendor expectations encoded in the driver's identity checks  - 
   A/B against the host oracle with the same device data.
 
 ## 12. Limitations and the elegant workarounds
@@ -393,17 +393,17 @@ Until then, this document is dormant.
 
 ## 13. Decision record
 
-* **2026-10-02 — first host-VF design reverted.** Load-bearing assumptions
+* **2026-10-02 - first host-VF design reverted.** Load-bearing assumptions
   falsified (RAM-backed BARs, trap-free observation, unproven multi-client
   GSP-RM, wrong MSI mechanism, incomplete bridge reuse, overstated isolation and
   performance). All tracked edits reverted; the active tree is unchanged.
-* **2026-10-02 — goal retained here as a post-1.0 stretch goal.** Possible
+* **2026-10-02 - goal retained here as a post-1.0 stretch goal.** Possible
   approaches, the recommended future architecture, the experimental isolation
   policy, and the revisit gate are recorded in this document.
 * **Policy:** do not implement unless the user explicitly asks; when
   implemented, it is experimental, compile-time gated, module-load gated,
   duplicate-path, and reversible; the baseline system is never compromised.
-  The goal is **never pursued automatically** — it requires an explicit human
+  The goal is **never pursued automatically** - it requires an explicit human
   decision after every baseline goal is complete and we are certain there is no
-  risk — and it may be scrapped on architectural grounds. Until then, no aspect
+  risk - and it may be scrapped on architectural grounds. Until then, no aspect
   of the baseline software may be designed toward it.

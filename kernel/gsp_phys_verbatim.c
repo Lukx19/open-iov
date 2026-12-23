@@ -105,7 +105,7 @@ static bool gsp_phys_verb_hw_nonstall = true;
 module_param_named(gsp_phys_verb_hw_nonstall, gsp_phys_verb_hw_nonstall,
 		   bool, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_hw_nonstall,
-		 "Forward the GR non-stall interrupt of the card to Linux guests while a batch is still in flight (default 1; 0 = only a pulse every 5 ms)");
+		 "Forward the GR non-stall interrupt of the card to guests while a batch is still in flight (default 1; 0 = only a pulse every 5 ms)");
 
 static bool gsp_phys_verb_pipeline = true;
 vgsp_dbg_param_named(gsp_phys_verb_pipeline, gsp_phys_verb_pipeline,
@@ -250,10 +250,10 @@ vgsp_dbg_param_desc(gsp_phys_verb_gb10b_pte_mode,
 	"GB10B leaf PTE attribute mode: 0=force SYSMEM_COH (0x5), 1=preserve guest aperture+PCF [default], 2=preserve + clear UNCACHED on non-coh, 3=force NON_COH+CACHED on 2 MiB huge leaves");
 
 static uint gsp_phys_verb_mirror_debounce_ms;
-vgsp_dbg_param_named(gsp_phys_verb_mirror_debounce_ms,
+module_param_named(gsp_phys_verb_mirror_debounce_ms,
 		   gsp_phys_verb_mirror_debounce_ms, uint, 0644);
-vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
-	"Optional A/B debounce (ms) for pre-submit PDB mirror re-walks (default 0 = always walk; guest may write new PTEs without MMU_INVALIDATE)");
+MODULE_PARM_DESC(gsp_phys_verb_mirror_debounce_ms,
+		 "Optional A/B debounce (ms) for pre-submit PDB mirror re-walks (default 0 = always walk; guest may write new PTEs without MMU_INVALIDATE)");
 
 /*
  * ============================================================
@@ -310,7 +310,7 @@ vgsp_dbg_param_desc(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_AP_PT		4u	/* pinned guest PT page in pt_cache_ht */
 #define GSP_VERBATIM_AP_LANE		5u	/* pinned guest USERD/GPFIFO ring page */
 
-#define GSP_VERBATIM_RING_PIN_MAX	16u	/* up to 64 KiB guest GPFIFO ring */
+#define GSP_VERBATIM_RING_PIN_MAX	64u	/* up to 256 KiB guest GPFIFO ring */
 #define GSP_VERBATIM_PIPE_MAX		64u	/* max simultaneous inflight tails on GB10B */
 
 #define GSP_GDDR6_BLK_SHIFT		16u	/* 64 KiB coherence blocks */
@@ -598,11 +598,13 @@ struct gsp_verbatim_lane {
 	u64 guest_userd_pa;
 	u32 guest_userd_as;
 	bool guest_userd_latched;
-	struct page *userd_pin_page;	/* GB10B pinned guest USERD page */
+	struct page *userd_pin_page;	/* pinned guest USERD page */
 	u64 userd_pin_gpa;		/* page-aligned GPA of userd_pin_page */
+	bool userd_pin_direct;		/* true: gsp_phys_gpa_pin_vgpu_direct() ref */
 	struct page *ring_pin_pages[GSP_VERBATIM_RING_PIN_MAX];
 	u64 ring_pin_gpas[GSP_VERBATIM_RING_PIN_MAX];
 	u32 ring_pin_n;
+	bool ring_pin_direct;		/* true: gsp_phys_gpa_pin_vgpu_direct() ref */
 	u32 guest_get;
 	u32 guest_submitted;		/* next guest GPFIFO index to submit */
 	u32 userd_scan_tries;
@@ -3362,6 +3364,22 @@ static void verbatim_pd0_snap_inval_all_locked(struct gsp_verbatim_vas *vas)
 		ps->valid = false;
 }
 
+static int verbatim_pd0_snap_cmp_locked(struct gsp_verbatim_vas *vas,
+					struct gsp_verbatim_pd0_snap *ps,
+					u64 pd0_pa, int ap0,
+					bool pte_smart_settled)
+{
+	if (!ps || !ps->valid || ps->pd0_pa != pd0_pa)
+		return -1;
+	if (!ps->all_huge_2m && !pte_smart_settled)
+		return -1;
+	if (ap0 == (int)GSP_VERBATIM_AP_FB)
+		return verbatim_pt_fb_cmp_locked(vas, pd0_pa, ps->snap,
+						 sizeof(ps->snap));
+	return verbatim_pt_cache_cmp_locked(vas, pd0_pa, ps->snap,
+					    sizeof(ps->snap));
+}
+
 static bool verbatim_pd0_snap_seen_locked(struct gsp_verbatim_vas *vas,
 					  u32 pd0_key, u32 sync_gen)
 {
@@ -4698,7 +4716,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	u32 root_entries, root_ap, i3;
 	u32 pinned_now = 0, pin_errs = 0, dirty_wins = 0, vanished = 0;
 
-	if (is_gb10b && verbatim_pte_smart(vas->vgpu) == 1 &&
+	if (verbatim_pte_smart(vas->vgpu) == 1 &&
 	    !force_tlb_inval && vas->last_sync_ns &&
 	    vas->synced_pte_gen == pte_gen_start) {
 		u64 dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
@@ -4728,8 +4746,12 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	 * where a newly allocated host Xorg/GL surface is kicked before
 	 * UFLUSH/MMU_INVALIDATE mirrors its PTEs.
 	 */
-	if (vgsp_is_host_client(vas->vgpu))
-		vgsp_host_sync_bar2_to_fb(vas->vgpu);
+	if (vgsp_is_host_client(vas->vgpu)) {
+		if (force_tlb_inval || !vas->nwins || vas->sync_incomplete)
+			vgsp_host_sync_bar2_to_fb(vas->vgpu);
+		else
+			vgsp_host_sync_bar2_to_fb_periodic(vas->vgpu);
+	}
 	if (!is_gb10b && allow_promote && vas->promote_pending) {
 		struct gsp_verbatim_win *pw;
 		u32 pbkt;
@@ -4897,17 +4919,19 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						is_v3);
 				if (!verbatim_pa_valid(pd0_pa, ap0))
 					continue;
-				if (is_gb10b && ap0 == (int)GSP_VERBATIM_AP_SYS) {
+				if ((is_gb10b && ap0 == (int)GSP_VERBATIM_AP_SYS) ||
+				    (!is_gb10b &&
+				     (ap0 == (int)GSP_VERBATIM_AP_FB ||
+				      ap0 == (int)GSP_VERBATIM_AP_SYS))) {
 					pd0_can_snap = true;
 					pd0_all_huge = true;
 					ps = verbatim_pd0_snap_find_locked(
 						vas, pd0_key);
-					if (ps && ps->valid &&
-					    (ps->all_huge_2m || pte_smart_settled) &&
-					    ps->pd0_pa == pd0_pa &&
-					    verbatim_pt_cache_cmp_locked(
-						vas, pd0_pa, ps->snap,
-						sizeof(ps->snap)) == 0) {
+					if (!verbatim_pd0_snap_cmp_locked(vas,
+									  ps,
+									  pd0_pa,
+									  ap0,
+									  pte_smart_settled)) {
 						ps->sync_gen = vas->sync_gen;
 						win_seen += ps->win_count;
 						continue;
@@ -6340,7 +6364,9 @@ static void verbatim_lane_unpin_userd_locked(struct gsp_verbatim_lane *lane)
 
 	if (!lane->userd_pin_page)
 		return;
-	if (vgpu) {
+	if (lane->userd_pin_direct) {
+		put_page(lane->userd_pin_page);
+	} else if (vgpu) {
 		verbatim_page_own_del(vgpu, lane->userd_pin_gpa,
 				      GSP_VERBATIM_AP_LANE);
 		vfio_unpin_pages(&vgpu->vfio_dev,
@@ -6349,6 +6375,7 @@ static void verbatim_lane_unpin_userd_locked(struct gsp_verbatim_lane *lane)
 	}
 	lane->userd_pin_page = NULL;
 	lane->userd_pin_gpa = 0;
+	lane->userd_pin_direct = false;
 }
 
 static void verbatim_lane_unpin_ring_locked(struct gsp_verbatim_lane *lane)
@@ -6361,7 +6388,9 @@ static void verbatim_lane_unpin_ring_locked(struct gsp_verbatim_lane *lane)
 	for (i = 0; i < lane->ring_pin_n && i < GSP_VERBATIM_RING_PIN_MAX; i++) {
 		if (!lane->ring_pin_pages[i])
 			continue;
-		if (vgpu) {
+		if (lane->ring_pin_direct) {
+			put_page(lane->ring_pin_pages[i]);
+		} else if (vgpu) {
 			verbatim_page_own_del(vgpu, lane->ring_pin_gpas[i],
 					      GSP_VERBATIM_AP_LANE);
 			vfio_unpin_pages(&vgpu->vfio_dev,
@@ -6372,6 +6401,7 @@ static void verbatim_lane_unpin_ring_locked(struct gsp_verbatim_lane *lane)
 		lane->ring_pin_gpas[i] = 0;
 	}
 	lane->ring_pin_n = 0;
+	lane->ring_pin_direct = false;
 }
 
 static u32 verbatim_lane_unpin_range_locked(struct gsp_verbatim_lane *lane,
@@ -6398,12 +6428,45 @@ static u32 verbatim_lane_unpin_range_locked(struct gsp_verbatim_lane *lane,
 	return unpinned;
 }
 
+static void verbatim_lane_pin_userd_locked(struct gsp_verbatim_lane *lane,
+					   struct nv_vgpu_device *vgpu,
+					   u64 pg_gpa)
+{
+	struct page *pg = NULL;
+
+	if (vgpu->is_gb10b) {
+		int n = vfio_pin_pages(&vgpu->vfio_dev, (dma_addr_t)pg_gpa, 1,
+				       IOMMU_READ | IOMMU_WRITE, &pg);
+
+		if (n == 1 && pg) {
+			lane->userd_pin_page = pg;
+			lane->userd_pin_gpa = pg_gpa;
+			lane->userd_pin_direct = false;
+			verbatim_page_own_add(vgpu, pg_gpa,
+					      GSP_VERBATIM_AP_LANE);
+			atomic_inc(&verbatim_gb10b_pinned_pages);
+		}
+		return;
+	}
+
+	{
+		u64 hpa = 0;
+
+		if (!gsp_phys_gpa_pin_vgpu_direct(vgpu, pg_gpa, &hpa, &pg) &&
+		    pg) {
+			lane->userd_pin_page = pg;
+			lane->userd_pin_gpa = pg_gpa;
+			lane->userd_pin_direct = true;
+		}
+	}
+}
+
 static int verbatim_lane_userd_read32(struct gsp_verbatim_lane *lane,
 				      u64 base_pa, u32 as, u32 off, u32 *val)
 {
 	struct nv_vgpu_device *vgpu = lane->vgpu;
 
-	if (vgpu && !vgsp_is_host_client(vgpu) && vgpu->is_gb10b &&
+	if (vgpu && !vgsp_is_host_client(vgpu) &&
 	    as == GSP_VERBATIM_AP_SYS &&
 	    atomic_read(&vgpu->vfio_dev_open_count) > 0) {
 		u64 addr = base_pa + off;
@@ -6414,20 +6477,9 @@ static int verbatim_lane_userd_read32(struct gsp_verbatim_lane *lane,
 			if (lane->userd_pin_page &&
 			    lane->userd_pin_gpa != pg_gpa)
 				verbatim_lane_unpin_userd_locked(lane);
-			if (!lane->userd_pin_page) {
-				struct page *pg = NULL;
-				int n = vfio_pin_pages(&vgpu->vfio_dev,
-						       (dma_addr_t)pg_gpa, 1,
-						       IOMMU_READ | IOMMU_WRITE,
-						       &pg);
-				if (n == 1 && pg) {
-					lane->userd_pin_page = pg;
-					lane->userd_pin_gpa = pg_gpa;
-					verbatim_page_own_add(vgpu, pg_gpa,
-							      GSP_VERBATIM_AP_LANE);
-					atomic_inc(&verbatim_gb10b_pinned_pages);
-				}
-			}
+			if (!lane->userd_pin_page)
+				verbatim_lane_pin_userd_locked(lane, vgpu,
+							       pg_gpa);
 			if (lane->userd_pin_page) {
 				void *k = kmap_local_page(lane->userd_pin_page);
 
@@ -6447,8 +6499,8 @@ static int verbatim_lane_userd_write32(struct gsp_verbatim_lane *lane,
 {
 	struct nv_vgpu_device *vgpu = lane->vgpu;
 
-	if (vgpu && vgpu->is_gb10b && as == GSP_VERBATIM_AP_SYS &&
-	    lane->userd_pin_page) {
+	if (vgpu && !vgsp_is_host_client(vgpu) &&
+	    as == GSP_VERBATIM_AP_SYS && lane->userd_pin_page) {
 		u64 addr = base_pa + off;
 		u64 pg_gpa = addr & ~0xfffULL;
 		u32 pg_off = (u32)(addr & 0xfffu);
@@ -7752,7 +7804,8 @@ int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 {
 	struct gsp_verbatim_vas *matched[GSP_VERBATIM_MAX_VAS];
 	struct gsp_verbatim_vas *vas;
-	u64 pte_gen;
+	u64 pte_gen, now_ns = 0;
+	u32 deb_ms = READ_ONCE(gsp_phys_verb_mirror_debounce_ms);
 	u32 n = 0, i;
 	int ret = 0;
 
@@ -7760,6 +7813,8 @@ int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 		return 0;
 
 	pte_gen = (u64)atomic64_read(&verbatim_pte_gen);
+	if (deb_ms)
+		now_ns = ktime_get_ns();
 
 	mutex_lock(&verbatim_lock);
 	list_for_each_entry(vas, &verbatim_vas_list, list) {
@@ -7767,8 +7822,11 @@ int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 		    !vas->lane_refs)
 			continue;
 		if (READ_ONCE(vas->synced_pte_gen) == pte_gen &&
-		    !atomic_read(&vas->inflight_lanes) &&
-		    !READ_ONCE(vas->sync_incomplete))
+		    !READ_ONCE(vas->sync_incomplete) &&
+		    (!atomic_read(&vas->inflight_lanes) ||
+		     (deb_ms && vas->last_sync_ns &&
+		      now_ns >= vas->last_sync_ns &&
+		      now_ns - vas->last_sync_ns < (u64)deb_ms * 1000000ULL)))
 			continue;
 		if (n < ARRAY_SIZE(matched)) {
 			kref_get(&vas->ref);
@@ -7800,6 +7858,54 @@ int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
  * ============================================================
  */
 
+static bool verbatim_lane_pin_ring_locked(struct gsp_verbatim_lane *lane,
+					  struct nv_vgpu_device *vgpu,
+					  struct gsp_verbatim_vas *vas,
+					  u32 ring_pages)
+{
+	bool direct = !vgpu->is_gb10b;
+	u32 p;
+
+	verbatim_lane_unpin_ring_locked(lane);
+	lane->ring_pin_direct = direct;
+	for (p = 0; p < ring_pages; p++) {
+		u64 va = lane->guest_gpfifo_va + ((u64)p << PAGE_SHIFT);
+		u64 pa = 0;
+		u32 ap = 0;
+		struct page *pg = NULL;
+
+		if (verbatim_guest_walk_va(vgpu, vas->guest_pdb_pa,
+					   vas->guest_pdb_entries,
+					   vas->guest_pdb_vidmem,
+					   va, &pa, &ap) ||
+		    ap != GSP_VERBATIM_AP_SYS || !pa) {
+			verbatim_lane_unpin_ring_locked(lane);
+			return false;
+		}
+		if (direct) {
+			u64 hpa = 0;
+
+			if (gsp_phys_gpa_pin_vgpu_direct(vgpu, pa, &hpa, &pg) ||
+			    !pg) {
+				verbatim_lane_unpin_ring_locked(lane);
+				return false;
+			}
+		} else {
+			if (vfio_pin_pages(&vgpu->vfio_dev, (dma_addr_t)pa, 1,
+					   IOMMU_READ, &pg) != 1 || !pg) {
+				verbatim_lane_unpin_ring_locked(lane);
+				return false;
+			}
+			verbatim_page_own_add(vgpu, pa, GSP_VERBATIM_AP_LANE);
+			atomic_inc(&verbatim_gb10b_pinned_pages);
+		}
+		lane->ring_pin_pages[p] = pg;
+		lane->ring_pin_gpas[p] = pa;
+		lane->ring_pin_n = p + 1u;
+	}
+	return true;
+}
+
 static int verbatim_read_guest_ring(struct gsp_verbatim_lane *lane,
 				    u32 start_idx, u32 count,
 				    struct gsp_phys_gp_entry *out)
@@ -7816,54 +7922,21 @@ static int verbatim_read_guest_ring(struct gsp_verbatim_lane *lane,
 		return -ENOENT;
 
 	/*
-	 * GB10B fast path: pin the guest GPFIFO ring pages once and copy
-	 * directly via kmap_local_page() without per-submit PDB walks or
-	 * vfio_dma_rw() calls.
+	 * Pin guest SYSMEM GPFIFO ring pages once and copy directly via
+	 * kmap_local_page() without per-submit PDB walks or vfio_dma_rw().
+	 * Non-GB10B guests pin directly from the shmem guest RAM file to
+	 * avoid taking mm->mmap_lock under verbatim_lock.
 	 */
-	if (vgpu && !vgsp_is_host_client(vgpu) && vgpu->is_gb10b &&
+	if (vgpu && !vgsp_is_host_client(vgpu) &&
+	    (vgpu->is_gb10b || gsp_phys_guest_ram_active_vgpu(vgpu)) &&
 	    IS_ALIGNED(lane->guest_gpfifo_va, PAGE_SIZE) &&
 	    atomic_read(&vgpu->vfio_dev_open_count) > 0) {
 		u32 ring_pages = DIV_ROUND_UP(entries * 8u, PAGE_SIZE);
 
 		if (ring_pages && ring_pages <= GSP_VERBATIM_RING_PIN_MAX) {
-			if (lane->ring_pin_n != ring_pages) {
-				u32 p;
-				bool ok = true;
-
-				verbatim_lane_unpin_ring_locked(lane);
-				for (p = 0; p < ring_pages; p++) {
-					u64 pa = 0;
-					u32 ap = 0;
-					struct page *pg = NULL;
-
-					if (verbatim_guest_walk_va(vgpu,
-							vas->guest_pdb_pa,
-							vas->guest_pdb_entries,
-							vas->guest_pdb_vidmem,
-							lane->guest_gpfifo_va +
-							((u64)p << PAGE_SHIFT),
-							&pa, &ap) ||
-					    ap != GSP_VERBATIM_AP_SYS || !pa) {
-						ok = false;
-						break;
-					}
-					if (vfio_pin_pages(&vgpu->vfio_dev,
-							   (dma_addr_t)pa, 1,
-							   IOMMU_READ, &pg) != 1 ||
-					    !pg) {
-						ok = false;
-						break;
-					}
-					lane->ring_pin_pages[p] = pg;
-					lane->ring_pin_gpas[p] = pa;
-					verbatim_page_own_add(vgpu, pa,
-							      GSP_VERBATIM_AP_LANE);
-					atomic_inc(&verbatim_gb10b_pinned_pages);
-					lane->ring_pin_n = p + 1u;
-				}
-				if (!ok)
-					verbatim_lane_unpin_ring_locked(lane);
-			}
+			if (lane->ring_pin_n != ring_pages)
+				verbatim_lane_pin_ring_locked(lane, vgpu, vas,
+							      ring_pages);
 			if (lane->ring_pin_n == ring_pages) {
 				while (i < count) {
 					u32 idx = (start_idx + i) % entries;
@@ -11571,7 +11644,6 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 				 * to end: a job in the middle of it is done.
 				 */
 				bool hw_mid = !lane->is_ce &&
-					!vgpu->is_wddm_guest &&
 					gen != vgpu->verbatim_nonstall_gen &&
 					mid_ns - lane->inflight_since_ns >=
 					GSP_VERBATIM_MID_IRQ_AGE_NS;
@@ -11665,8 +11737,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 
 			/* Pre-submission incremental VAS mirror sync. */
 			mutex_lock(&lane->vas->mirror_lock);
-			if (!vgpu->is_wddm_guest &&
-			    lane->batches_submitted > 0 &&
+			if (lane->batches_submitted > 0 &&
 			    lane->vas->nwins > 0 && lane->vas->last_sync_ns &&
 			    !READ_ONCE(lane->vas->unmap_deferred) &&
 			    (!READ_ONCE(lane->vas->promote_pending) ||

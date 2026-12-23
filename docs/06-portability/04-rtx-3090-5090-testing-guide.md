@@ -1,6 +1,6 @@
 # RTX 3090 (`GA102`) & RTX 5090 (`GB202`) Physical Hardware Testing Guide (`v1.0.1`)
 
-> **Status (`v1.0.1`, 2026-12-11): Experimental — Community Hardware Validation Needed.**
+> **Status (`v1.0.1`, 2026-12-11): Experimental - Community Hardware Validation Needed.**
 > Native C support for **NVIDIA GeForce RTX 3090** (Ampere `GA102`, PCI `10de:2204`,
 > `24 GiB` GDDR6X) and **NVIDIA GeForce RTX 5090** (Blackwell PCIe `GB202`, PCI
 > `10de:2b85`, `32 GiB` GDDR7) was ported into `vgsp.ko` in **`v1.0.1`** based on
@@ -17,12 +17,12 @@
 
 1. **Expect a clean reboot path** (SSH + console access) when testing new silicon
    bring-up for the first time.
-2. **Never reload `vgsp.ko` if teardown reports `WPR2` still up** — reboot the host
+2. **Never reload `vgsp.ko` if teardown reports `WPR2` still up** - reboot the host
    cleanly instead.
 3. **Stop all host GPU consumers** (`gdm`/`sddm`/`lightdm`, `nvidia-persistenced`,
    host Xorg/Wayland sessions using the NVIDIA GPU) before claiming the physical
    GPU with `gsp_phys_gpu=1`.
-4. **Keep the guest driver completely stock** — install unmodified NVIDIA Linux
+4. **Keep the guest driver completely stock** - install unmodified NVIDIA Linux
    `570.144` (open kernel modules) inside the VM; never patch the guest driver.
 
 ---
@@ -80,7 +80,7 @@ If Secure Boot is enabled on the host (e.g. Linux 6.19+/7.0), MOK-sign
 
 ---
 
-## 4. Stage A — Physical GSP-RM Bring-Up & Clean Teardown Test (No VM Yet)
+## 4. Stage A - Physical GSP-RM Bring-Up & Clean Teardown Test (No VM Yet)
 
 Always validate **host claim → GSP-RM boot → `GET_GSP_STATIC_INFO` → clean
 teardown → host `nvidia` rebind** before launching a guest VM!
@@ -176,7 +176,7 @@ sudo dmesg -T | grep -E 'vgsp-gb202|vgsp-boot|vgsp:' | tail -n 25
 
 ---
 
-## 5. Stage B — Creating an mdev & Booting a Stock Linux `570.144` Guest
+## 5. Stage B - Creating an mdev & Booting a Stock Linux `570.144` Guest
 
 Once Stage A passes cleanly, reload `vgsp.ko` (and on GA102 run the `5 -> 3 -> 4`
 RM ladder), then create an mdev from `/sys/bus/pci/devices/<BDF>/mdev_supported_types/`:

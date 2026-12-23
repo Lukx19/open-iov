@@ -17,7 +17,7 @@
 | **3. Experimental Host Video Output (`8000:00:00.0`)** | Allows unmodified stock host `nvidia.ko` + `nvidia-modeset` + `nvidia-drm` alongside KVM guests (297/297 3-hour 3-OS soak). | `nova-core` intends host display to run on `nova-drm` (open-source Mesa/NVK), NOT stock `nvidia.ko`. Coexisting `nova-drm` + `vgsp` is cleaner long-term, but stock host `nvidia.ko` coexistence (CUDA + proprietary OpenGL/DLSS on host) may not be welcomed upstream. | Keep `VGSP_EXP_HOST_VIDEO` strictly dual-gated (OFF by default) and evaluate `nova-drm` + `vgsp` coexistence separately. |
 | **4. Control Over Boot Timing, Clock Boost & Quiesce** | Custom P0 boost (`PERF_BOOST_SET_2X`, Tegra BPMP clocks), ECC/FRTS placement, and 11–229 ms clean host rebind without reboot. | Under `nova-core`, `nova-core` owns clocks, power management, WPR2 layout, and reset sequences; bugs or conservative power caps in `nova-core` directly throttle `vGSP` guests. | Expose explicit performance-state & clean-reset contracts in `nova_core_vgpu_ops` and gate adoption on paired A/B benchmarks. |
 | **5. Single-Language C Build on Every Linux 6.6+ Distro** | `vgsp-dkms` builds cleanly with plain `gcc` on Ubuntu 24.04 (`6.8`), EL10 (`6.12`), and DGX OS (`7.0`) with zero Rust toolchain dependency. | Hard-requiring `nova-core` or mandatory Rust imposes `CONFIG_RUST=y` and exact `rustc`/bindgen version coupling across distros. | Make both `CONFIG_VFIO_VGSP_NOVA_CORE` and `CONFIG_VFIO_VGSP_RUST` cleanly configurable with verified C fallback. |
-| **6. Full Observability & Debug Velocity** | Direct access to physical `BAR0`, `cmdq`/`statq`, `loginit`/`logrm`, and register dumps lets us root-cause subtle soak bugs in hours (e.g. Cycle #6, #14, #24, #66, #204). | Strict encapsulation inside `nova-core` can hide low-level GSP ring/register state during bring-up unless `nova-core` exports equivalent debugfs telemetry. | Require `nova-core` debugfs log buffers (`loginit`/`logintr`/`logrm` — already present in `gsp.rs`!) plus RPC tracepoints. |
+| **6. Full Observability & Debug Velocity** | Direct access to physical `BAR0`, `cmdq`/`statq`, `loginit`/`logrm`, and register dumps lets us root-cause subtle soak bugs in hours (e.g. Cycle #6, #14, #24, #66, #204). | Strict encapsulation inside `nova-core` can hide low-level GSP ring/register state during bring-up unless `nova-core` exports equivalent debugfs telemetry. | Require `nova-core` debugfs log buffers (`loginit`/`logintr`/`logrm` - already present in `gsp.rs`!) plus RPC tracepoints. |
 
 ---
 
@@ -40,7 +40,7 @@ purely standalone C carries serious real-world risks too:
    * Maintaining a standalone physical booter across 6+ GPU generations and 5+
      firmware branches consumes engineering time that could otherwise go into
      **multi-tenant isolation, scheduling fairness, Windows WDDM, and live
-     migration** — the parts unique to `vGSP`.
+     migration** - the parts unique to `vGSP`.
 3. **Embedded Firmware Hex Headers Block Mainline Merge:**
    * Standalone Turing boot currently carries 5 legacy hex arrays
      (`gsp_phys_booter_*_img.h`, etc., ~8.7k lines) that mainline Linux will
@@ -113,11 +113,11 @@ Before committing to either upstream path, the community should explicitly ask:
 
 1. **Governance & review bottleneck:** If a critical consumer-GPU regression or
    new guest driver ABI hits Open-IOV users, who controls the merge button on
-   the 1st-level driver — Open-IOV maintainers, or upstream `nova-core`
+   the 1st-level driver - Open-IOV maintainers, or upstream `nova-core`
    maintainers whose primary mandate is `nova-drm` and enterprise SR-IOV?
 2. **Reset & fault blast radius:** When one untrusted KVM guest triggers a
    fatal GPU/MMU fault on a card shared with `nova-core` + `nova-drm`, who owns
-   channel recovery vs. full GPU reset — and can a guest crash take down the
+   channel recovery vs. full GPU reset - and can a guest crash take down the
    host's `nova-drm` desktop?
 3. **What is the minimum viable upstream wedge?** Should Open-IOV upstream a
    small, clean **Turing-only** v1 RFC first (either standalone or on
@@ -133,6 +133,6 @@ Before committing to either upstream path, the community should explicitly ask:
 
 ---
 
-Next: **[Part 3 — Systematic Scoring Model & Recommendation](Nova-Core-Debate-Scoring-and-Recommendation.md)** ·
-Previous: **[Part 1 — Hard Blockers & Firmware Evolution](Nova-Core-Debate-Blockers-and-Gaps.md)** ·
+Next: **[Part 3 - Systematic Scoring Model & Recommendation](Nova-Core-Debate-Scoring-and-Recommendation.md)** ·
+Previous: **[Part 1 - Hard Blockers & Firmware Evolution](Nova-Core-Debate-Blockers-and-Gaps.md)** ·
 Back: **[Nova-Core Adoption Debate Hub](Nova-Core-Adoption-Debate.md)**

@@ -31,10 +31,10 @@ evidence from `v1.0.5` silicon testing and upstream `torvalds/linux v7.4-rc7`:
 ## 2. Four-Option Quantitative Scorecard
 
 The four options evaluated:
-* **Opt 1 — Exclusive `nova-core` Today:** Drop standalone physical backend immediately; depend solely on upstream `nova-core`.
-* **Opt 2 — Pure C Standalone Only:** Keep `master` purely standalone C; never integrate with `nova-core` or Rust.
-* **Opt 3 — Dual-Backend `nova-core` Client + Standalone Fallback + Opt-In Rust Isolation (PR #1 + PR #2):** Attach as 2nd-level `"nova-core.vgsp"` auxiliary driver when available; retain zero-regression standalone fallback for LTS/`GB10`/unblocked firmware work; incrementally move untrusted-guest RPC/GMMU/VRAM validators to opt-in `#![no_std]` Rust.
-* **Opt 4 — Full Rust Rewrite on `nova-core`:** Rewrite the entire ~140k-line `vgsp.ko` in Rust on top of `nova-core`.
+* **Opt 1 - Exclusive `nova-core` Today:** Drop standalone physical backend immediately; depend solely on upstream `nova-core`.
+* **Opt 2 - Pure C Standalone Only:** Keep `master` purely standalone C; never integrate with `nova-core` or Rust.
+* **Opt 3 - Dual-Backend `nova-core` Client + Standalone Fallback + Opt-In Rust Isolation (PR #1 + PR #2):** Attach as 2nd-level `"nova-core.vgsp"` auxiliary driver when available; retain zero-regression standalone fallback for LTS/`GB10`/unblocked firmware work; incrementally move untrusted-guest RPC/GMMU/VRAM validators to opt-in `#![no_std]` Rust.
+* **Opt 4 - Full Rust Rewrite on `nova-core`:** Rewrite the entire ~140k-line `vgsp.ko` in Rust on top of `nova-core`.
 
 | Criterion (Weight) | Opt 1: Exclusive `nova-core` | Opt 2: Pure C Standalone | Opt 3: Dual-Backend + Opt-In Rust | Opt 4: Full Rust Rewrite | Rationale |
 |---|---:|---:|---:|---:|---|
@@ -57,24 +57,24 @@ The four options evaluated:
 A scoring model is only honest if you show **what evidence would change the
 ranking**:
 
-* **Scenario A — Upstream `nova-core` maintainers reject non-SR-IOV consumer
+* **Scenario A - Upstream `nova-core` maintainers reject non-SR-IOV consumer
   vGPU or refuse a vGPU RM control/non-stall-IRQ API:**
   Option 3's upstream-acceptance advantage collapses (`9 -> 5`) while Option 2's
   simplicity wins on maintenance (`+0.4`) and velocity (`+0.3`). **Decision
   flip:** fall back cleanly to **Option 2 (Pure C Standalone `master`)** for
   upstream VFIO submission (`drivers/vfio/pci/vgsp/`) and focus on migrating
   standalone booters to `request_firmware()`.
-* **Scenario B — Upstream `nova-core` lands Client/Device/FIFO/GR/CE/VFN APIs +
+* **Scenario B - Upstream `nova-core` lands Client/Device/FIFO/GR/CE/VFN APIs +
   `GB10B` + non-SR-IOV `"nova-core.vgsp"` by Linux `7.8`:**
   Option 3 smoothly graduates: Linux `7.8+` builds default to `nova-core` while
   out-of-tree DKMS keeps standalone for LTS `6.6`–`7.3` until those LTS
-  branches age out — **zero rewrite required**.
-* **Scenario C — VFIO & DRM maintainers explicitly request Rust for the
+  branches age out - **zero rewrite required**.
+* **Scenario C - VFIO & DRM maintainers explicitly request Rust for the
   2nd-level vGPU driver in mainline:**
   Because PR #2 (`feat/rust-isolation-components`) already introduces the
   `#![no_std]` Rust isolation crate on the exact trust boundaries (RPC, GMMU,
   VRAM, `nova-core` bindings), we can expand Rust coverage incrementally module
-  by module with live silicon regression gates at every commit — never a
+  by module with live silicon regression gates at every commit - never a
   big-bang rewrite.
 
 ---
@@ -108,5 +108,5 @@ and upstream-ready** as our guaranteed Option 2 fallback.
 
 ---
 
-Previous: **[Part 2 — Strategic Risks, Freedoms & Unknowns](Nova-Core-Debate-Risks-and-Unknowns.md)** ·
+Previous: **[Part 2 - Strategic Risks, Freedoms & Unknowns](Nova-Core-Debate-Risks-and-Unknowns.md)** ·
 Back: **[Nova-Core Adoption Debate Hub](Nova-Core-Adoption-Debate.md)**

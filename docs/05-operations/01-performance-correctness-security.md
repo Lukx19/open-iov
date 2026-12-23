@@ -24,7 +24,7 @@ and **Rungs 1–4 are green on Blackwell `DGX Spark GB10`** (`aarch64`, Linux
 bare-metal A/B parity), all on pure `-vga none` guests (zero software/VirtIO
 fallback):
 
-* **Turing TU104 — Linux (RTX 2080 SUPER Max-Q, stock `570.144`, `v1.0.0`):**
+* **Turing TU104 - Linux (RTX 2080 SUPER Max-Q, stock `570.144`, `v1.0.0`):**
   GDDR6 D2D **300.6–318.3 GB/s** · PyTorch FP16 4096² **21.79 TFLOPS** (FP32
   `max_abs_err=3.815e-05` PASS) · vLLM `Qwen2.5-0.5B` CUDA Graphs **104.0 /
   439.0 tok/s** (B=1/B=4) · CUDA 12.8 **15/15 PASS** (`bad=0`) · DOOM OpenGL
@@ -34,7 +34,7 @@ fallback):
   **`leaked_words=0`**, 2-VM concurrent **`10,101.1 GFLOP/s`** (`245.1%`
   scaling, agg D2D `351.75 GB/s`, Jain `0.787`, `mismatches=0`), 32-stream
   noisy-neighbor fault containment PASS · 0 faults · clean 229 ms host rebind.
-* **Turing TU104 — Windows 10 WDDM (RTX 2080 SUPER Max-Q, stock WHQL `572.83`,
+* **Turing TU104 - Windows 10 WDDM (RTX 2080 SUPER Max-Q, stock WHQL `572.83`,
   Looking Glass KVMFR, `v1.0.0`):**
   Direct3D 11 & 12, OpenGL 4.6, Vulkan 1.4, CUDA 12.8 · Unigine Heaven 4.0
   D3D11 (`60–77 FPS`) & OpenGL (`38+ FPS`) · Crysis Remastered (Medium,

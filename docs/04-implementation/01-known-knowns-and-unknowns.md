@@ -22,7 +22,7 @@ listed as an unknown-unknown has a *method* by which we will discover it.
 ### 1.1 Device and platform
 
 * **Dual-architecture unmodified Linux AND Windows 10 guests run end to end on physical silicon:**
-  * **Reference x86_64 Turing — Linux (`TU104`, Linux `6.8`, stock `570.144`, `-vga none`):**
+  * **Reference x86_64 Turing - Linux (`TU104`, Linux `6.8`, stock `570.144`, `-vga none`):**
     Physical host PMA **GDDR6 VRAM** (`300.6–318.3 GB/s` D2D), `PERF_BOOST_SET_2X`
     P0 boost (`21.79 TFLOPS` FP16 GEMM), 15/15 CUDA 12.8 PASS (`bad=0`), vLLM
     CUDA Graphs (`104/439 tok/s`), OpenGL 4.6 (`~244 FPS` DOOM), Vulkan 1.4
@@ -32,7 +32,7 @@ listed as an unknown-unknown has a *method* by which we will discover it.
     post-teardown zero-scrub `leaked_words=0`, 2-VM concurrent `10,101 GFLOP/s`
     & noisy-neighbor containment), and clean `229 ms` GSP-RM suspend & host
     `nvidia` rebind.
-  * **Supported x86_64 Turing — Windows 10 WDDM (`TU104`, stock WHQL `572.83`
+  * **Supported x86_64 Turing - Windows 10 WDDM (`TU104`, stock WHQL `572.83`
     `nvlddmkm.sys`, Looking Glass KVMFR, `-vga none`):**
     Direct3D 11 & 12, OpenGL 4.6, Vulkan 1.4, and CUDA 12.8 on physical GDDR6
     PMA (128 GR0 lanes, 256 MiB PMA ctx arena, multi-VAS `gddr6_state_gen`

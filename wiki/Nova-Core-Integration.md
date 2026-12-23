@@ -70,10 +70,10 @@ evaluation.
 We propose targeting four isolated, guest-facing components for a follow-up
 Rust PR (`CONFIG_VFIO_VGSP_RUST`, `#![no_std]` with C fallback):
 
-1. **Guest GSP-RM RPC header & control allowlist validator** (`gsp_rm_emulation.c`) — bounds-checked parsing of untrusted guest RPC envelopes across R570–R620.
-2. **GMMU VER2/VER3 PTE decoder & tenant ownership validator** (`gsp_phys_verbatim.c`, `bar1_mmu.c`) — pure bitfield/range checking enforcing tenant VRAM/sysmem boundaries.
-3. **Per-mdev VRAM quota & disjoint FB interval allocator** (`main.c`, `gsp_phys_booter.c`) — small state machine with explicit non-overlap invariants.
-4. **Typed Rust 2nd-level `nova-core` auxiliary client** (`vgsp_nova_core`) — direct `nova_core::api::NovaCoreApi` consumer when `CONFIG_RUST=y`.
+1. **Guest GSP-RM RPC header & control allowlist validator** (`gsp_rm_emulation.c`) - bounds-checked parsing of untrusted guest RPC envelopes across R570–R620.
+2. **GMMU VER2/VER3 PTE decoder & tenant ownership validator** (`gsp_phys_verbatim.c`, `bar1_mmu.c`) - pure bitfield/range checking enforcing tenant VRAM/sysmem boundaries.
+3. **Per-mdev VRAM quota & disjoint FB interval allocator** (`main.c`, `gsp_phys_booter.c`) - small state machine with explicit non-overlap invariants.
+4. **Typed Rust 2nd-level `nova-core` auxiliary client** (`vgsp_nova_core`) - direct `nova_core::api::NovaCoreApi` consumer when `CONFIG_RUST=y`.
 
 Reviewer feedback is specifically requested on which of these components belong
 in Rust versus C for an initial upstream Linux submission.

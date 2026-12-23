@@ -3,8 +3,8 @@
 **Current release: [Open-IOV vGSP 1.0.8](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.8), 23 December 2026.**
 Status reviewed 23 December 2026. Use this release for KVM guests across
 **Turing (TU104)**, **Ampere (GA102/GA104)**, **Ada Lovelace (AD102/AD10x)**,
-**Blackwell PCIe (GB202)**, and **Blackwell SoC (DGX Spark GB10)** — see the
-[tested combinations](Hardware-Software-Matrix.md) — or enable
+**Blackwell PCIe (GB202)**, and **Blackwell SoC (DGX Spark GB10)** - see the
+[tested combinations](Hardware-Software-Matrix.md) - or enable
 [host video output](Host-Video-Output.md) (built in by default via
 `VGSP_HOST_VIDEO=1`; runtime opt-in via `vgsp_host_video=1`, with legacy
 `vgsp_exp_host_video=1` alias preserved).

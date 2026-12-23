@@ -1258,8 +1258,9 @@ static int gsp_emu_thread_fn(void *data)
 						(ctx->rm_emu && ctx->rm_emu->parsed)) ? 0 :
 					   gsp_emu_read_doorbell(ctx);
 
-		/* Watch GSP falcon boot registers (physical GSP boot tracing) */
-		gsp_emu_poll_falcon_watch(ctx);
+		/* Watch GSP falcon boot registers (physical GSP boot tracing only) */
+		if (!(ctx->rm_emu && ctx->rm_emu->parsed))
+			gsp_emu_poll_falcon_watch(ctx);
 
 		/* Drive the guest's physical GSP boot to completion */
 		gsp_emu_poll_boot(ctx);
@@ -1312,9 +1313,12 @@ static int gsp_emu_thread_fn(void *data)
 			} else if (ctx->vgpu &&
 				   (vgsp_arch_is_blackwell(ctx->vgpu->arch) ||
 				    vgsp_exact_channels(ctx->vgpu) ||
-				    vgsp_perf_defaults(ctx->vgpu))) {
+				    vgsp_perf_defaults(ctx->vgpu) ||
+				    vgsp_is_host_client(ctx->vgpu))) {
 				if (ktime_get_ns() - ctx->gb10b_last_rm_ns < 50000000ULL)
 					usleep_range(50, 150);
+				else if (vgsp_is_host_client(ctx->vgpu))
+					usleep_range(150, 300);
 				else
 					usleep_range(500, 1000);
 			} else {

@@ -45,9 +45,13 @@ void vgsp_host_vgpu_put(struct nv_vgpu_device *vgpu);
 
 /* Sync virtual BAR2 (PCI BAR3) mapped VIDMEM pages into bars[1].vaddr. */
 void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu);
+/* Rate-limited background BAR2 sync for tight polling loops (e.g. gsp-sema-svc). */
+void vgsp_host_sync_bar2_to_fb_periodic(struct nv_vgpu_device *vgpu);
 
 /* Mirror host NV_PDISP instance memory (with FB ctxdma translation) to GDDR6. */
 void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu);
+/* Rate-limited non-blocking inst_mem sync for tight polling loops. */
+void vgsp_host_sync_disp_inst_mem_periodic(struct nv_vgpu_device *vgpu);
 
 /* Poll physical NV_PDISP channel GET/notifiers and post WRITE_AWAKEN events. */
 void vgsp_host_poll_disp_events(struct nv_vgpu_device *vgpu);
@@ -157,7 +161,17 @@ static inline void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu)
 	(void)vgpu;
 }
 
+static inline void vgsp_host_sync_bar2_to_fb_periodic(struct nv_vgpu_device *vgpu)
+{
+	(void)vgpu;
+}
+
 static inline void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu)
+{
+	(void)vgpu;
+}
+
+static inline void vgsp_host_sync_disp_inst_mem_periodic(struct nv_vgpu_device *vgpu)
 {
 	(void)vgpu;
 }

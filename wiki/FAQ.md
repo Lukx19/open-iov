@@ -45,7 +45,7 @@ including DKMS builds) and enabled at module load via `vgsp_host_video=1`
 so guest-only hosts can stay on a separate display adapter or headless). Enabling the
 [host virtual device](Host-Video-Output.md) creates a software PCIe
 function (`8000:00:00.0`) so the unmodified stock Linux `nvidia` +
-`nvidia-modeset` + `nvidia-drm` stack binds above `vgsp.ko` — similar in spirit
+`nvidia-modeset` + `nvidia-drm` stack binds above `vgsp.ko` - similar in spirit
 to legacy VGX merged host/vGPU drivers without patching NVIDIA or Linux. On
 TU104, this ran a 3-hour 297/297-cycle simultaneous Host GNOME Reverse PRIME +
 Windows 10 + Linux soak with `0` GPU faults. On GB10, host mode is validated

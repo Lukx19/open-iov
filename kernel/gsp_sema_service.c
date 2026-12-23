@@ -75801,8 +75801,8 @@ static int svc_thread(void *arg)
 				svc.direct_base = gs ? gs->direct_base : 0;
 			}
 			if (!vgpu->is_wddm_guest) {
-				vgsp_host_sync_bar2_to_fb(vgpu);
-				vgsp_host_sync_disp_inst_mem(vgpu);
+				vgsp_host_sync_bar2_to_fb_periodic(vgpu);
+				vgsp_host_sync_disp_inst_mem_periodic(vgpu);
 				svc_shared_hold(vgpu);	/* CONT.36: GL slot-word keeper */
 				svc_ro_tick(vgpu);
 				svc_pub_track_tick(vgpu);

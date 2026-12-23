@@ -14,7 +14,7 @@ Related pages:
 [GMMU Multi-Tenant Protection](GMMU-Multi-Tenant-Protection.md) ·
 [GitHub Issue #10](https://github.com/arthurrasmusson/open-iov/issues/10).
 
-![Open-IOV vGSP — Incremental no_std Rust Isolation Boundary](../assets/rust-isolation-architecture.svg)
+![Open-IOV vGSP - Incremental no_std Rust Isolation Boundary](../assets/rust-isolation-architecture.svg)
 
 ---
 

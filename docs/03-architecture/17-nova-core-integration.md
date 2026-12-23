@@ -136,12 +136,12 @@ standard Linux **`auxiliary_driver`** matching `"nova-core.vgsp"`:
    transport rather than interposing per-draw overhead.
 
 ### 3.3 Impact on Open-IOV Project Goals & Upstream Push Strategy
-* **Goal — unmodified stock guest drivers & hardware you own:** Preserved 100%.
+* **Goal - unmodified stock guest drivers & hardware you own:** Preserved 100%.
   Keeping `vgsp_phys_backend=auto` ensures zero disruption to Linux `6.6`–`7.3`
   and `GB10` users while making `vgsp.ko` ready for `nova-core` on Linux `7.4+`.
-* **Goal — upstream Linux inclusion:** Strengthens our upstream RFC by showing
+* **Goal - upstream Linux inclusion:** Strengthens our upstream RFC by showing
   maintainers a working, concrete 2nd-level `nova-core` client rather than an
-  abstract proposal — **while keeping pure-C `master` 100% clean** as a fallback
+  abstract proposal - **while keeping pure-C `master` 100% clean** as a fallback
   if `nova-core` API timelines or drawbacks would otherwise stall upstreaming.
 
 ---

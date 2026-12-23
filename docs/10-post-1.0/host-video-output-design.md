@@ -123,7 +123,7 @@ design resolves all ten findings using standard mainline kernel mechanics:
 
 ## 5. Phased Implementation & Verification Ladder
 
-- **Phase H1 (Device & Hybrid BAR0 bring-up — implemented on this branch)**:
+- **Phase H1 (Device & Hybrid BAR0 bring-up - implemented on this branch)**:
   - Dual-gated Kconfig/Makefile, `vgsp_host_video.{h,c}`, `vmd.c`-style virtual
     PCI domain `8000:00:00.0`, software MSI domain, `vmap_pfn()` hybrid BAR0
     (`NV_PDISP`/`NV_UDISP` direct + isolated `bar0_shadow`), `kretprobe`
@@ -138,7 +138,7 @@ design resolves all ten findings using standard mainline kernel mechanics:
   - `modprobe nvidia` binds stock `nvidia.ko` to `8000:00:00.0` (while
     `0000:01:00.0` stays bound to `open-iov-gsp-phys`), completes virtual GSP
     boot & `msgq` RPC init, and answers `nvidia-smi` on the host!
-- **Phase H3 (Physical HDMI/DP Display Forwarder — implemented on this branch)**:
+- **Phase H3 (Physical HDMI/DP Display Forwarder - implemented on this branch)**:
   - Host client display RM allocations (`0x0073`, `0xc570/3/a/b/d/e/f`,
     `0xc670/d/e`, `0xc970/d/e`) and controls (`NV0073_CTRL_*`,
     `NVC570_CTRL_*`, `NV2080_CTRL_CMD_DISP_*`,

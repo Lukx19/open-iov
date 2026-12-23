@@ -161,9 +161,9 @@ MODULE_PARM_DESC(gsp_phys_gddr6_vram,
 #define GSP_PHYS_GDDR6_MIN_OFF_TUNED	0x200000ULL
 
 static unsigned long long gsp_phys_gddr6_min_off_param;
-vgsp_dbg_param_named(gsp_phys_gddr6_min_off, gsp_phys_gddr6_min_off_param,
-		   ullong, 0444);
-vgsp_dbg_param_desc(gsp_phys_gddr6_min_off,
+module_param_named(gsp_phys_gddr6_min_off, gsp_phys_gddr6_min_off_param,
+		   ullong, 0644);
+MODULE_PARM_DESC(gsp_phys_gddr6_min_off,
 		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM)");
 
 /*
@@ -70405,11 +70405,19 @@ static inline u64 gsp_phys_gddr6_pma_top_guard(void)
 }
 #define GSP_PHYS_GDDR6_MAX_BYTES	(32ULL << 30)		/* up to 32 GiB total PMA arena (TU104/GA102/GB202) */
 #define GSP_PHYS_GDDR6_MAX_SLICES	32u			/* max concurrent isolated vGPU slices */
-#define GSP_PHYS_GDDR6_BOUNCE_PAGES	64u			/* 256 KiB */
-#define GSP_PHYS_GDDR6_BOUNCE_BYTES	(GSP_PHYS_GDDR6_BOUNCE_PAGES * GSP_PHYS_PAGE_SIZE)
-#define GSP_PHYS_GDDR6_VA_BOUNCE	0x00000000ULL		/* pde 0, slots 0..63 */
-#define GSP_PHYS_GDDR6_VA_PB		0x00100000ULL		/* pde 0, slot 256 */
-#define GSP_PHYS_GDDR6_VA_FB_WIN	0x00200000ULL		/* pde 1, 2 MiB sliding window */
+#define GSP_PHYS_GDDR6_BOUNCE_CHUNKS	4u
+#define GSP_PHYS_GDDR6_BOUNCE_CHUNK_PGS	64u		/* 256 KiB per chunk */
+#define GSP_PHYS_GDDR6_BOUNCE_CHUNK_B	\
+	(GSP_PHYS_GDDR6_BOUNCE_CHUNK_PGS * GSP_PHYS_PAGE_SIZE)
+#define GSP_PHYS_GDDR6_BOUNCE_PAGES	\
+	(GSP_PHYS_GDDR6_BOUNCE_CHUNKS * GSP_PHYS_GDDR6_BOUNCE_CHUNK_PGS)
+#define GSP_PHYS_GDDR6_BOUNCE_BYTES	\
+	(GSP_PHYS_GDDR6_BOUNCE_PAGES * GSP_PHYS_PAGE_SIZE)
+#define GSP_PHYS_GDDR6_FB_WIN_PDES	16u		/* 32 MiB (PDEs 1..16) */
+#define GSP_PHYS_GDDR6_FB_WIN_BYTES	((u64)GSP_PHYS_GDDR6_FB_WIN_PDES << 21)
+#define GSP_PHYS_GDDR6_VA_BOUNCE	0x00000000ULL	/* pde 0, 0..255 (1 MiB) */
+#define GSP_PHYS_GDDR6_VA_PB		0x00100000ULL	/* pde 0, slot 256 */
+#define GSP_PHYS_GDDR6_VA_FB_WIN	0x00200000ULL	/* pdes 1..16, 32 MiB */
 
 struct gsp_phys_gddr6_slice {
 	const void *owner;
@@ -70432,10 +70440,10 @@ static struct {
 	struct gsp_phys_gddr6_slice slices[GSP_PHYS_GDDR6_MAX_SLICES];
 	struct gsp_phys_hw_vas mig_vas;
 	struct gsp_phys_hw_lane mig_ce;
-	struct gsp_phys_hw_pt mig_bounce;
+	struct gsp_phys_hw_pt mig_bounce[GSP_PHYS_GDDR6_BOUNCE_CHUNKS];
 	struct gsp_phys_hw_pt mig_pb;
 	struct gsp_phys_hw_pt mig_sys_pt;
-	struct gsp_phys_hw_pt mig_fb_pt;
+	struct gsp_phys_hw_pt mig_fb_pt[GSP_PHYS_GDDR6_FB_WIN_PDES];
 	u64 mig_fb_win_base;
 	u32 mig_host_put;
 	u32 mig_seq;
@@ -70527,10 +70535,10 @@ int gsp_phys_gddr6_fb_pa(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 static int gsp_phys_gddr6_mig_init_locked(void)
 {
 	struct gsp_phys_hw_lane_cfg cfg;
-	struct gsp_phys_hw_pde2_op ops[2];
+	struct gsp_phys_hw_pde2_op *ops = NULL;
 	__le64 *sys_ptes = NULL;
 	__le64 *fb_ptes = NULL;
-	u32 s;
+	u32 c, s, p;
 	int ret;
 
 	if (gddr6_pool.mig_ready)
@@ -70544,56 +70552,69 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 	if (ret)
 		return ret;
 
-	ret = gsp_phys_hw_pages_alloc(&gddr6_pool.mig_bounce,
-				      GSP_PHYS_GDDR6_BOUNCE_PAGES);
-	if (ret)
-		goto err_vas;
+	for (c = 0; c < GSP_PHYS_GDDR6_BOUNCE_CHUNKS; c++) {
+		ret = gsp_phys_hw_pages_alloc(&gddr6_pool.mig_bounce[c],
+					      GSP_PHYS_GDDR6_BOUNCE_CHUNK_PGS);
+		if (ret)
+			goto err_bounce;
+	}
 	ret = gsp_phys_hw_pt_alloc(&gddr6_pool.mig_pb);
 	if (ret)
 		goto err_bounce;
 	ret = gsp_phys_hw_pt_alloc(&gddr6_pool.mig_sys_pt);
 	if (ret)
 		goto err_pb;
-	ret = gsp_phys_hw_pt_alloc(&gddr6_pool.mig_fb_pt);
-	if (ret)
-		goto err_syspt;
+	for (p = 0; p < GSP_PHYS_GDDR6_FB_WIN_PDES; p++) {
+		ret = gsp_phys_hw_pt_alloc(&gddr6_pool.mig_fb_pt[p]);
+		if (ret)
+			goto err_fbpt;
+	}
 
+	ops = kcalloc(1u + GSP_PHYS_GDDR6_FB_WIN_PDES, sizeof(*ops),
+		      GFP_KERNEL);
 	sys_ptes = kvzalloc(512u * sizeof(*sys_ptes), GFP_KERNEL);
 	fb_ptes = kvzalloc(512u * sizeof(*fb_ptes), GFP_KERNEL);
-	if (!sys_ptes || !fb_ptes) {
+	if (!ops || !sys_ptes || !fb_ptes) {
 		ret = -ENOMEM;
 		goto err_ptes;
 	}
 
-	/* Map 256 KiB coherent bounce at VA 0x0 and 4 KiB pushbuf at 0x100000. */
-	for (s = 0; s < GSP_PHYS_GDDR6_BOUNCE_PAGES; s++) {
-		u64 dma = (u64)gddr6_pool.mig_bounce.dma +
-			  (u64)s * GSP_PHYS_PAGE_SIZE;
+	/* Map 1 MiB coherent bounce (4 x 256 KiB) at VA 0x0 and 4 KiB pushbuf at 0x100000. */
+	for (c = 0; c < GSP_PHYS_GDDR6_BOUNCE_CHUNKS; c++) {
+		for (s = 0; s < GSP_PHYS_GDDR6_BOUNCE_CHUNK_PGS; s++) {
+			u32 slot = c * GSP_PHYS_GDDR6_BOUNCE_CHUNK_PGS + s;
+			u64 dma = (u64)gddr6_pool.mig_bounce[c].dma +
+				  (u64)s * GSP_PHYS_PAGE_SIZE;
 
-		sys_ptes[s] = vgsp_arch_is_blackwell(boot_stage.arch) ?
-			cpu_to_le64(0x00dULL | (dma & 0x000ffffffffff000ULL)) :
-			cpu_to_le64(0xdULL | ((dma >> 12) << 8));
+			sys_ptes[slot] = vgsp_arch_is_blackwell(boot_stage.arch) ?
+				cpu_to_le64(0x00dULL | (dma & 0x000ffffffffff000ULL)) :
+				cpu_to_le64(0xdULL | ((dma >> 12) << 8));
+		}
 	}
 	sys_ptes[256] = vgsp_arch_is_blackwell(boot_stage.arch) ?
 		cpu_to_le64(0x00dULL |
 			    ((u64)gddr6_pool.mig_pb.dma & 0x000ffffffffff000ULL)) :
 		cpu_to_le64(0xdULL | (((u64)gddr6_pool.mig_pb.dma >> 12) << 8));
 
-	memset(ops, 0, sizeof(ops));
 	ops[0].pde_index = 0u;
 	ops[0].pt_dma = gddr6_pool.mig_sys_pt.dma;
 	ops[0].pt_va = gddr6_pool.mig_sys_pt.va;
 	ops[0].leaf_ptes = (const u64 *)sys_ptes;
 
-	ops[1].pde_index = 1u;
-	ops[1].pt_dma = gddr6_pool.mig_fb_pt.dma;
-	ops[1].pt_va = gddr6_pool.mig_fb_pt.va;
-	ops[1].leaf_ptes = (const u64 *)fb_ptes;
+	for (p = 0; p < GSP_PHYS_GDDR6_FB_WIN_PDES; p++) {
+		ops[1u + p].pde_index = 1u + p;
+		ops[1u + p].pt_dma = gddr6_pool.mig_fb_pt[p].dma;
+		ops[1u + p].pt_va = gddr6_pool.mig_fb_pt[p].va;
+		ops[1u + p].leaf_ptes = (const u64 *)fb_ptes;
+	}
 
-	ret = gsp_phys_hw_vas_commit_ptes(gddr6_pool.mig_vas.h_vas, ops, 2u,
+	ret = gsp_phys_hw_vas_commit_ptes(gddr6_pool.mig_vas.h_vas, ops,
+					  1u + GSP_PHYS_GDDR6_FB_WIN_PDES,
 					  true);
+	kfree(ops);
 	kvfree(sys_ptes);
 	kvfree(fb_ptes);
+	ops = NULL;
 	sys_ptes = NULL;
 	fb_ptes = NULL;
 	if (ret)
@@ -70639,18 +70660,19 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 	return 0;
 
 err_ptes:
+	kfree(ops);
 	kvfree(sys_ptes);
 	kvfree(fb_ptes);
 err_fbpt:
-	gsp_phys_hw_pt_free(&gddr6_pool.mig_fb_pt);
-err_syspt:
+	for (p = 0; p < GSP_PHYS_GDDR6_FB_WIN_PDES; p++)
+		gsp_phys_hw_pt_free(&gddr6_pool.mig_fb_pt[p]);
 	gsp_phys_hw_pt_free(&gddr6_pool.mig_sys_pt);
 err_pb:
 	gsp_phys_hw_pt_free(&gddr6_pool.mig_pb);
 err_bounce:
-	gsp_phys_hw_pages_free(&gddr6_pool.mig_bounce,
-			       GSP_PHYS_GDDR6_BOUNCE_PAGES);
-err_vas:
+	for (c = 0; c < GSP_PHYS_GDDR6_BOUNCE_CHUNKS; c++)
+		gsp_phys_hw_pages_free(&gddr6_pool.mig_bounce[c],
+				       GSP_PHYS_GDDR6_BOUNCE_CHUNK_PGS);
 	gsp_phys_hw_vas_destroy(&gddr6_pool.mig_vas);
 	return ret;
 }
@@ -70899,28 +70921,46 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 
 	while (done < bytes) {
 		u64 cur = guest_fb_off + done;
-		u64 win_base = cur & ~0x1fffffULL;
-		u32 off_in_win = (u32)(cur & 0x1fffffULL);
+		u64 win_base = cur & ~(GSP_PHYS_GDDR6_FB_WIN_BYTES - 1ULL);
+		u32 off_in_win = (u32)(cur - win_base);
 		u32 slice = min_t(u32, bytes - done,
 				  min_t(u32, GSP_PHYS_GDDR6_BOUNCE_BYTES,
-					0x200000u - off_in_win));
+					(u32)(GSP_PHYS_GDDR6_FB_WIN_BYTES - off_in_win)));
 		u64 src_va, dst_va, sem_scratch;
 		struct gsp_phys_gp_entry ent;
-		u32 words, seq, got;
+		u32 words, seq, got, c;
 		ktime_t deadline;
 		int ret;
 
 		if (win_base != gddr6_pool.mig_fb_win_base) {
-			u64 host_win_pa = gddr6_pool.pma_base + win_base;
-			__le64 *pt = (__le64 *)gddr6_pool.mig_fb_pt.va;
-			u32 s;
+			bool bw = vgsp_arch_is_blackwell(boot_stage.arch);
+			u32 p, s;
 
-			for (s = 0; s < 512u; s++) {
-				u64 pa = host_win_pa + ((u64)s << 12);
+			for (p = 0; p < GSP_PHYS_GDDR6_FB_WIN_PDES; p++) {
+				u64 pde_off = win_base + ((u64)p << 21);
+				__le64 *pt = (__le64 *)gddr6_pool.mig_fb_pt[p].va;
 
-				pt[s] = vgsp_arch_is_blackwell(boot_stage.arch) ?
-					cpu_to_le64(0x001ULL | (pa & 0x000000fffffff000ULL)) :
-					cpu_to_le64(0x1ULL | ((pa >> 12) << 8));
+				if (pde_off >= gddr6_pool.total_bytes) {
+					memset(pt, 0, GSP_PHYS_PAGE_SIZE);
+					continue;
+				}
+				for (s = 0; s < 512u; s++) {
+					u64 fb_off = pde_off + ((u64)s << 12);
+
+					if (fb_off >= gddr6_pool.total_bytes) {
+						pt[s] = 0;
+						continue;
+					}
+					{
+						u64 pa = gddr6_pool.pma_base + fb_off;
+						u64 pte = bw ?
+							(0x001ULL |
+							 (pa & 0x000000fffffff000ULL)) :
+							(0x1ULL | ((pa >> 12) << 8));
+
+						pt[s] = cpu_to_le64(pte);
+					}
+				}
 			}
 			dma_wmb();
 			ret = gsp_phys_hw_tlb_invalidate(
@@ -70937,13 +70977,23 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 		if (to_fb) {
 			if (zero_src) {
 				if (!gddr6_pool.bounce_zeroed) {
-					memset(gddr6_pool.mig_bounce.va, 0,
-					       GSP_PHYS_GDDR6_BOUNCE_BYTES);
+					for (c = 0; c < GSP_PHYS_GDDR6_BOUNCE_CHUNKS; c++)
+						memset(gddr6_pool.mig_bounce[c].va, 0,
+						       GSP_PHYS_GDDR6_BOUNCE_CHUNK_B);
 					gddr6_pool.bounce_zeroed = true;
 				}
 			} else {
-				memcpy(gddr6_pool.mig_bounce.va,
-				       (const u8 *)sys_buf + done, slice);
+				u32 rem = slice, copied = 0;
+
+				for (c = 0; c < GSP_PHYS_GDDR6_BOUNCE_CHUNKS && rem; c++) {
+					u32 n = min_t(u32, rem,
+						      GSP_PHYS_GDDR6_BOUNCE_CHUNK_B);
+
+					memcpy(gddr6_pool.mig_bounce[c].va,
+					       (const u8 *)sys_buf + done + copied, n);
+					copied += n;
+					rem -= n;
+				}
 				gddr6_pool.bounce_zeroed = false;
 			}
 			dma_wmb();
@@ -70994,9 +71044,18 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 		}
 
 		if (!to_fb) {
+			u32 rem = slice, copied = 0;
+
 			dma_rmb();
-			memcpy((u8 *)sys_buf + done, gddr6_pool.mig_bounce.va,
-			       slice);
+			for (c = 0; c < GSP_PHYS_GDDR6_BOUNCE_CHUNKS && rem; c++) {
+				u32 n = min_t(u32, rem,
+					      GSP_PHYS_GDDR6_BOUNCE_CHUNK_B);
+
+				memcpy((u8 *)sys_buf + done + copied,
+				       gddr6_pool.mig_bounce[c].va, n);
+				copied += n;
+				rem -= n;
+			}
 			gddr6_pool.bounce_zeroed = false;
 		}
 		done += slice;
@@ -71089,12 +71148,16 @@ void gsp_phys_gddr6_pool_teardown(void)
 		gddr6_pool.mig_ready = false;
 		gddr6_pool.mig_ce.stuck = true;
 	} else if (gddr6_pool.mig_ready) {
+		u32 c, p;
+
 		gsp_phys_hw_vas_destroy(&gddr6_pool.mig_vas);
-		gsp_phys_hw_pt_free(&gddr6_pool.mig_fb_pt);
+		for (p = 0; p < GSP_PHYS_GDDR6_FB_WIN_PDES; p++)
+			gsp_phys_hw_pt_free(&gddr6_pool.mig_fb_pt[p]);
 		gsp_phys_hw_pt_free(&gddr6_pool.mig_sys_pt);
 		gsp_phys_hw_pt_free(&gddr6_pool.mig_pb);
-		gsp_phys_hw_pages_free(&gddr6_pool.mig_bounce,
-				       GSP_PHYS_GDDR6_BOUNCE_PAGES);
+		for (c = 0; c < GSP_PHYS_GDDR6_BOUNCE_CHUNKS; c++)
+			gsp_phys_hw_pages_free(&gddr6_pool.mig_bounce[c],
+					       GSP_PHYS_GDDR6_BOUNCE_CHUNK_PGS);
 		gddr6_pool.mig_ready = false;
 		gddr6_pool.mig_fb_win_base = ~0ULL;
 		pr_info("vgsp-gddr6: PMA arena torn down (to_fb=%llu/%lluB from_fb=%llu/%lluB zero=%llu/%lluB tlb_inval=%llu)\n",

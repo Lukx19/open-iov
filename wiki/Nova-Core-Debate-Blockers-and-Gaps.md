@@ -15,11 +15,11 @@ Auditing `torvalds/linux` (`v7.4-rc7`, `drivers/gpu/nova-core/`) proves that
 
 | # | Hard Blocker in Upstream `nova-core` (`v7.4-rc7`) | Evidence in Upstream Tree | Impact if Standalone Were Dropped Today |
 |---|---|---|---|
-| **B1** | **No RM Client / Device / Object / Control APIs** | `Documentation/gpu/nova/core/todo.rst` (`Client / Device APIs`: TODO); `api.rs` exposes only `gsp_static_info()`, `spec()`, and `bar1_size()`. | Cannot allocate physical VASes, TSGs, GR0/CE channels, or forward display/RM controls — **0% of CUDA, D3D11/12, OpenGL, or Vulkan runs**. |
+| **B1** | **No RM Client / Device / Object / Control APIs** | `Documentation/gpu/nova/core/todo.rst` (`Client / Device APIs`: TODO); `api.rs` exposes only `gsp_static_info()`, `spec()`, and `bar1_size()`. | Cannot allocate physical VASes, TSGs, GR0/CE channels, or forward display/RM controls - **0% of CUDA, D3D11/12, OpenGL, or Vulkan runs**. |
 | **B2** | **No FIFO, GR Golden Context, CE, or VFN IRQ APIs** | `todo.rst` (`FIFO engine`, `GR engine`, `CE engine`, `VFN IRQ controller`: all TODO). | Verbatim execution plane (`128` GR0 lanes, `32` CE lanes, GDDR6 zero-scrub, WDDM CE promotion) cannot allocate hardware lanes or submit work. |
 | **B3** | **No `nova-core.vgsp` Auxiliary Device & No C API Wrapper** | `driver.rs` registers only `"nova-core.nova-drm"` with Rust-only `NovaCoreApi`; `todo.rst` lists `vGPU manager API` and `nova-core C API` as open TODOs. | Out-of-tree or in-tree C VFIO drivers have zero binding surface on stock `v7.4-rc7` without an upstream `nova-core` patch. |
-| **B4** | **No Blackwell `GB10B` (`0x2e12` DGX Spark) Support** | `gpu.rs` `define_chipset!` lists `TU102`–`GB207` only; `GB10B` (0FB unified LPDDR5X, ARM SMMUv3, Tegra BPMP clocks) is absent. | Immediately breaks 2× DGX Spark `DeepSeek-V4.1-Flash-1017` (`TP=2`) — one of Open-IOV's two primary validated platforms. |
-| **B5** | **SR-IOV / FSP PRC Gate in `vgpu.rs`** | `drivers/gpu/nova-core/vgpu.rs` disables vGPU mode unless `pdev.sriov_get_totalvfs() >= 2` **and** FSP PRC `VgpuMode::Enabled` is active. | Excludes **all consumer GeForce cards** (RTX 2080/3090/5090), which lack SR-IOV VFs and commercial vGPU FSP fuses — directly contradicting Open-IOV's mission ("hardware you own"). |
+| **B4** | **No Blackwell `GB10B` (`0x2e12` DGX Spark) Support** | `gpu.rs` `define_chipset!` lists `TU102`–`GB207` only; `GB10B` (0FB unified LPDDR5X, ARM SMMUv3, Tegra BPMP clocks) is absent. | Immediately breaks 2× DGX Spark `DeepSeek-V4.1-Flash-1017` (`TP=2`) - one of Open-IOV's two primary validated platforms. |
+| **B5** | **SR-IOV / FSP PRC Gate in `vgpu.rs`** | `drivers/gpu/nova-core/vgpu.rs` disables vGPU mode unless `pdev.sriov_get_totalvfs() >= 2` **and** FSP PRC `VgpuMode::Enabled` is active. | Excludes **all consumer GeForce cards** (RTX 2080/3090/5090), which lack SR-IOV VFs and commercial vGPU FSP fuses - directly contradicting Open-IOV's mission ("hardware you own"). |
 | **B6** | **Kernel & Rust Floor (`Linux 7.4+`, `CONFIG_RUST=y`)** | Ubuntu 24.04 (`6.8`), EL10 (`6.12`), and DGX OS (`7.0`) ship without `CONFIG_NOVA_CORE` (`CONFIG_RUST` disabled on Ubuntu `6.8` & DGX OS `7.0`). | Breaks all current DKMS `.deb` and EL10 `.rpm` users immediately. |
 
 **Conclusion:** Any proposal that *replaces* `vgsp`'s standalone physical
@@ -86,7 +86,7 @@ architectural escapes** with `nova-core` maintainers during RFC review:
 2. Retaining a documented **co-maintained vGPU extension module** inside
    `nova-core` (`drivers/gpu/nova-core/vgpu/`) so vGPU-specific physical
    GSP-RM capabilities (P0 boost, display forwarding, NVENC/NVDEC, consumer
-   non-SR-IOV slicing) are first-class citizens — not blocked behind `nova-drm`
+   non-SR-IOV slicing) are first-class citizens - not blocked behind `nova-drm`
    priorities.
 
 ---
@@ -144,5 +144,5 @@ Three concrete performance hazards must be guarded against under `nova-core`:
 
 ---
 
-Next: **[Part 2 — Strategic Risks, Lost Freedoms, Both Sides & Unknowns](Nova-Core-Debate-Risks-and-Unknowns.md)** ·
+Next: **[Part 2 - Strategic Risks, Lost Freedoms, Both Sides & Unknowns](Nova-Core-Debate-Risks-and-Unknowns.md)** ·
 Back: **[Nova-Core Adoption Debate Hub](Nova-Core-Adoption-Debate.md)**
