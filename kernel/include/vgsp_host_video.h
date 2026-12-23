@@ -1,16 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * vgsp_host_video.h - Experimental host video output & bare-metal nvidia.ko
- *                     support on a virtual vGSP PCI device.
+ * vgsp_host_video.h - Host video output & bare-metal nvidia.ko support on a
+ *                     virtual vGSP PCI device.
  *
- * Dual-gated:
- *   1. Compile-time: CONFIG_VFIO_VGSP_EXP_HOST_VIDEO (Makefile: VGSP_EXP_HOST_VIDEO=1)
- *   2. Runtime:      module param vgsp_exp_host_video=1 (+ gsp_phys_gpu=1
- *                    gsp_phys_hazard_ack=1)
+ * Built in by default (CONFIG_VFIO_VGSP_HOST_VIDEO=y, Makefile:
+ * VGSP_HOST_VIDEO=1); runtime opt-in via module param vgsp_host_video=1
+ * (legacy alias vgsp_exp_host_video=1 preserved for compatibility).
  *
- * When CONFIG_VFIO_VGSP_EXP_HOST_VIDEO is not enabled, every entry point below
- * compiles to a trivial constant/no-op inline so baseline vgsp.ko builds are
- * byte-identical.
+ * When compiled out (VGSP_HOST_VIDEO=0), every entry point below compiles to
+ * a trivial constant/no-op inline.
  */
 
 #ifndef _VGSP_HOST_VIDEO_H_
@@ -23,9 +21,13 @@
 struct gsp_emu_context;
 struct page;
 
-#ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
+#if defined(CONFIG_VFIO_VGSP_HOST_VIDEO) || defined(CONFIG_VFIO_VGSP_EXP_HOST_VIDEO)
 
-bool vgsp_exp_host_video_enabled(void);
+bool vgsp_host_video_enabled(void);
+static inline bool vgsp_exp_host_video_enabled(void)
+{
+	return vgsp_host_video_enabled();
+}
 bool vgsp_host_disp_passthrough_enabled(void);
 
 static inline bool vgsp_is_host_client(const struct nv_vgpu_device *vgpu)
@@ -99,7 +101,12 @@ void vgsp_host_disp_free_object(struct nv_vgpu_device *vgpu, u32 h_client,
 				u32 h_object);
 void vgsp_host_on_reset(struct nv_vgpu_device *vgpu);
 
-#else /* !CONFIG_VFIO_VGSP_EXP_HOST_VIDEO */
+#else /* !CONFIG_VFIO_VGSP_HOST_VIDEO */
+
+static inline bool vgsp_host_video_enabled(void)
+{
+	return false;
+}
 
 static inline bool vgsp_exp_host_video_enabled(void)
 {

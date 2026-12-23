@@ -48,18 +48,42 @@ config VFIO_VGSP_KVM_INTR_VIEW
 	  Leave disabled for non-KVM hypervisors, non-x86 hosts (such as
 	  aarch64 GB10), or strict hypervisor-agnostic VFIO builds.
 
-config VFIO_VGSP_EXP_HOST_VIDEO
-	bool "Experimental: host video output on a virtual vGSP PCI device"
+config VFIO_VGSP_NOVA_CORE
+	bool "Enable upstream nova-core auxiliary-bus client backend"
+	default y
+	depends on AUXILIARY_BUS
+	help
+	  Allow vgsp.ko to attach as a 2nd-level auxiliary-bus client
+	  ("nova-core.vgsp") to the upstream Linux nova-core driver
+	  (drivers/gpu/nova-core/) rather than claiming the physical PCI
+	  function directly. When nova-core is absent (e.g. Linux 6.6-7.3),
+	  vgsp_phys_backend=auto transparently falls back to the built-in
+	  standalone physical backend.
+
+config VFIO_VGSP_RUST
+	bool "Enable #![no_std] Rust isolation core for RPC/GMMU/VRAM/nova-core validation"
 	default n
+	depends on RUST
+	help
+	  Compile and link kernel/rust/ (vgsp-isolation #![no_std] crate)
+	  into vgsp.ko so guest GSP-RM RPC envelope validation, GMMU VER2/VER3
+	  PTE boundary checks, disjoint per-mdev VRAM interval allocation, and
+	  nova-core ABI validation execute in memory-safe Rust. Leave disabled
+	  on LTS kernels without a Rust toolchain; identical C fallbacks run.
+
+config VFIO_VGSP_HOST_VIDEO
+	bool "Host video output on a virtual vGSP PCI device (runtime opt-in)"
+	default y
 	depends on KPROBES
 	help
-	  Experimental post-1.0 option that exposes a virtual vGSP PCI device
-	  on a dedicated software PCI domain so an unmodified host nvidia.ko
-	  + nvidia-modeset.ko + nvidia-drm.ko stack can bind on bare metal and
-	  drive physical HDMI/DP outputs while vgsp.ko owns the physical GPU
-	  and serves KVM guest VMs.
+	  Expose a virtual vGSP PCI device on a dedicated software PCI domain
+	  so an unmodified host nvidia.ko, nvidia-modeset.ko, and nvidia-drm.ko
+	  driver stack can bind on bare metal and drive physical HDMI/DP outputs
+	  and host CUDA/OpenGL/Vulkan while vgsp.ko owns the physical GPU and
+	  simultaneously serves isolated KVM/VFIO guest VMs.
 
-	  Dual-gated: requires both this compile-time option and module load
-	  parameter vgsp_exp_host_video=1. Leave disabled for production.
+	  Built in by default for release and DKMS modules; disabled at runtime
+	  unless vgsp_host_video=1 (or legacy alias vgsp_exp_host_video=1) is
+	  passed at module load.
 
 endif

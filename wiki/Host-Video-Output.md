@@ -1,10 +1,8 @@
-# Experimental Host Acceleration
+# Host Acceleration & Video Output
 
-**Experimental opt-in feature in [release 1.0.5](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.5), 17 December 2026.**
-Disabled by default at both build time (`VGSP_EXP_HOST_VIDEO=0`) and load time
-(`vgsp_exp_host_video=0`), this feature lets unmodified stock Linux host drivers
-and applications use the same GPU as mediated KVM guests. Default builds and
-`vgsp-dkms_1.0.5_all.deb` leave it compiled out. For ordinary VMs use
+**Promoted out of experimental: built in by default (`VGSP_HOST_VIDEO=1`, included in DKMS and release builds), runtime opt-in via `vgsp_host_video=1` (legacy alias `vgsp_exp_host_video=1` preserved).**
+Disabled at load time until opted in (`vgsp_host_video=0` default), this feature lets unmodified stock Linux host drivers
+and applications use the same GPU as mediated KVM guests. Pass `VGSP_HOST_VIDEO=0` at build time if you prefer to compile it out. For ordinary VMs use
 [Install and First Run](Install-and-First-Run.md).
 
 ## How the host becomes a client
@@ -31,25 +29,15 @@ attach through VFIO mdev.
 
 ## Build and load order
 
-Both the build and load settings are required. In a clean `1.0.5` source checkout:
+Host video support is compiled in by default (`VGSP_HOST_VIDEO=1`) and enabled at load time via `vgsp_host_video=1`:
 
 ```bash
-git clone --branch 1.0.5 https://github.com/arthurrasmusson/open-iov.git
-cd open-iov
-make test-fast
-make -C kernel VGSP_EXP_HOST_VIDEO=1 VGSP_DEBUG=0
-modinfo -p kernel/vgsp.ko | grep vgsp_exp_host_video
+make -C kernel VGSP_DEBUG=0
+modinfo -p kernel/vgsp.ko | grep vgsp_host_video
 ```
 
-*(With `vgsp-dkms_1.0.5_all.deb`, add `VGSP_EXP_HOST_VIDEO=1` to `MAKE[0]` in
-`/usr/src/vgsp-1.0.5/dkms.conf` and run `sudo dkms install --force vgsp/1.0.5`.)*
-
-Build the opt-in variant last. Check that `vgsp_exp_host_video` is present
-and sign that final module if needed. Enabling the runtime option does not
-add the code to an ordinary build.
-
 1. Prepare the board's [physical startup](Install-and-First-Run.md) with an independent console. The active desktop must not own the physical GPU. Coordinate an actual display session change with its user.
-2. At physical startup add `vgsp_exp_host_video=1 vgsp_exp_host_vram_mb=1280 vgsp_exp_host_disp_passthrough=1` to the reviewed options. Wait for physical RM readiness and the new virtual PCI function (`8000:00:00.0`). A successful boot of the physical GSP is only the first half of this check.
+2. At physical startup add `vgsp_host_video=1 vgsp_host_vram_mb=1280 vgsp_host_disp_passthrough=1` (or legacy `vgsp_exp_host_video=1`) to the reviewed options. Wait for physical RM readiness and the new virtual PCI function (`8000:00:00.0`). A successful boot of the physical GSP is only the first half of this check.
 3. Bind the stock host `nvidia` driver (`NVreg_DynamicPowerManagement=0x00`) to the **virtual** function, then use `nvidia-uvm` for CUDA. For the tested TU104 display configuration, start `nvidia-persistenced` before loading `nvidia-modeset` and `nvidia-drm` with `modeset=1 fbdev=0`.
 4. The reference X11 GNOME session kept the integrated GPU (`modesetting`, `AutoAddGPU "false"`) as the primary desktop provider and added `GPUDevice "Nvidia"` (`BusID "PCI:0@32768:0:0"`) as a Reverse PRIME sink. Verify providers, output geometry and ongoing frame delivery. The GB10 experiment is for compute, not this output path.
 

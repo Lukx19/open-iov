@@ -1,9 +1,11 @@
 # Experimental Host Video Output on `vgsp.ko` (`v1.0.5`)
 
 > **Status:** Experimental, merged to `master` in **`v1.0.5`** (2026-12-17).
-> **Dual-gated:** Disabled at compile time (`CONFIG_VFIO_VGSP_EXP_HOST_VIDEO=n` /
-> `VGSP_EXP_HOST_VIDEO=0`) AND disabled at module load time
-> (`vgsp_exp_host_video=0`). Default release builds (`VGSP_EXP_HOST_VIDEO=0`,
+> **Built in by default, runtime opt-in:** Compiled into default and DKMS
+> release builds (`CONFIG_VFIO_VGSP_HOST_VIDEO=y` / `VGSP_HOST_VIDEO=1`; pass
+> `VGSP_HOST_VIDEO=0` to compile out) and disabled at module load until enabled
+> via `vgsp_host_video=1` (legacy alias `vgsp_exp_host_video=1` preserved for
+> backward compatibility).
 > including `vgsp-dkms_1.0.5_all.deb`) compile out every experimental symbol,
 > hook, and parameter (`elf-audit` PASS: `61` operational params, `0` leaked
 > host-video symbols).

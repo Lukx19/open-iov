@@ -58,7 +58,7 @@ sudo apt install ./vgsp-dkms_1.0.5_all.deb
 dkms status vgsp
 ```
 
-DKMS installs the release sources (`VGSP_DEBUG=0`, `VGSP_EXP_HOST_VIDEO=0`) to `/usr/src/vgsp-<version>/`
+DKMS installs the release sources (`VGSP_DEBUG=0`, `VGSP_HOST_VIDEO=1` built-in default, runtime opt-in `vgsp_host_video=1`) to `/usr/src/vgsp-<version>/`
 and automatically rebuilds `vgsp.ko` across kernel upgrades.
 
 ### Option A2: Out-of-tree DKMS `.rpm` package (Enterprise Linux 10)
@@ -273,26 +273,25 @@ nvidia-smi   # confirms host GPU is back under stock host nvidia.ko
 
 ---
 
-## 8. Experimental: Host Video Output (Dual-Gated, OFF by Default)
+## 8. Host Video Output (Built-In Default, Runtime Opt-In)
 
-Starting in **`v1.0.5`**, `vgsp.ko` includes an opt-in experimental host virtual
-PCIe device (`8000:00:00.0`) that allows the unmodified stock host `nvidia.ko` +
-`nvidia-modeset.ko` + `nvidia-drm.ko` stack to drive physical HDMI/DP outputs
-and host CUDA/OpenGL/Vulkan while simultaneously serving KVM/VFIO guests. It is
-disabled by default at both compile time (`VGSP_EXP_HOST_VIDEO=0`) and load time
-(`vgsp_exp_host_video=0`).
+`vgsp.ko` includes a host virtual PCIe device (`8000:00:00.0`) that allows the
+unmodified stock host `nvidia.ko` + `nvidia-modeset.ko` + `nvidia-drm.ko` stack
+to drive physical HDMI/DP outputs and host CUDA/OpenGL/Vulkan while
+simultaneously serving KVM/VFIO guests. It is **built in by default**
+(`VGSP_HOST_VIDEO=1`, included in DKMS and release builds) and disabled at
+runtime until enabled via `vgsp_host_video=1` (legacy alias
+`vgsp_exp_host_video=1` is preserved; pass `VGSP_HOST_VIDEO=0` at build time to
+compile it out).
 
-1. **Build with the compile-time flag enabled** (after `make test-fast`, which
-   restores the default build):
+1. **Build `vgsp.ko` normally** (host video is already compiled in):
    ```bash
-   make -C kernel VGSP_EXP_HOST_VIDEO=1 VGSP_DEBUG=0 -j$(nproc)
+   make -C kernel VGSP_DEBUG=0 -j$(nproc)
    ```
-   *(With DKMS, add `VGSP_EXP_HOST_VIDEO=1` to `MAKE[0]` in `/usr/src/vgsp-1.0.5/dkms.conf`
-   and run `sudo dkms install --force vgsp/1.0.5`.)*
 2. **Load `vgsp.ko` with the runtime flags enabled** (appending to your board's
    Path B physical options):
    ```bash
-   vgsp_exp_host_video=1 vgsp_exp_host_vram_mb=1280 vgsp_exp_host_disp_passthrough=1
+   vgsp_host_video=1 vgsp_host_vram_mb=1280 vgsp_host_disp_passthrough=1
    ```
    Confirm `8000:00:00.0` appears in `lspci -Dnn` and `/sys/kernel/debug/vgsp-host/state`
    reports `active=1`.

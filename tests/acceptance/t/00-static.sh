@@ -207,7 +207,17 @@ grep -q 'GSP_PHYS_GA10X_USABLE_FB_SIZE_IN_MB[[:space:]]*0x001183a4' "$B" && \
     t_not_ok "GA10x WPR end honours USABLE_FB_SIZE, PDISP VGA workspace and VBIOS MMU_LOCK" "missing"
 
 grep -q 'gsp_phys_gb202_boot_run' "$REPO/kernel/gsp_phys_booter.c" && \
-    grep -q 'gsp_phys_gb202_quiesce' "$REPO/kernel/gsp_phys_booter.c" && \
+    grep -q 'VGSP_ARCH_AD102' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
+    grep -q 'VGSP_PCI_DEVICE_AD102_RTX4090' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
+    grep -q '0x2684' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
+    grep -q '0xc997u' "$REPO/kernel/gsp_phys_booter.c" && \
+    grep -q '0xc9c0u' "$REPO/kernel/gsp_phys_booter.c" && \
+    grep -q 'nvidia-vgpu-ad102-20g' "$REPO/kernel/main.c" && \
+    grep -q 'fwsignature_ad10x' "$REPO/kernel/gsp_phys_gpu.c" && \
+    t_ok "Ada Lovelace AD102 (RTX 4090, 0x2684) architecture, classes, firmware paths, and mdev profiles present" || \
+    t_not_ok "Ada Lovelace AD102 (RTX 4090, 0x2684) architecture, classes, firmware paths, and mdev profiles present" "missing"
+
+grep -q 'gsp_phys_gb202_quiesce' "$REPO/kernel/gsp_phys_booter.c" && \
     grep -q '0x8f2c00' "$REPO/kernel/bar_emulation.c" && \
     grep -q '0x10fd40ULL' "$REPO/kernel/bar_emulation.c" && \
     t_ok "GB202 FSP EMEM COT v2 physical+guest boot, halt teardown, and XAL BAR0 window present" || \
@@ -223,12 +233,14 @@ grep -q 'gsp_rm_patch_slice_static_info' "$REPO/kernel/gsp_rm_emulation.c" && \
     t_ok "No deprecated strncpy() calls remain in kernel/ (Linux 7.3+ compat)" || \
     t_not_ok "No deprecated strncpy() calls remain in kernel/ (Linux 7.3+ compat)" "found strncpy()"
 
-# Experimental host video output: dual-gated OFF by default + required safety invariants.
-grep -q '^VGSP_EXP_HOST_VIDEO ?= 0$' "$REPO/kernel/Makefile" && \
-    grep -q 'config VFIO_VGSP_EXP_HOST_VIDEO' "$REPO/kernel/Kconfig" && \
-    grep -q 'static bool vgsp_exp_host_video_param;' "$REPO/kernel/vgsp_host_video.c" && \
-    t_ok "Experimental host video output is dual-gated OFF by default (compile + runtime)" || \
-    t_not_ok "Experimental host video output is dual-gated OFF by default (compile + runtime)" "default gate mismatch"
+# Host video output: built in by default (VGSP_HOST_VIDEO=1), runtime opt-in
+# OFF by default (vgsp_host_video=0, with vgsp_exp_host_video compat alias).
+grep -q '^VGSP_HOST_VIDEO ?= 1$' "$REPO/kernel/Makefile" && \
+    grep -q 'config VFIO_VGSP_HOST_VIDEO' "$REPO/kernel/Kconfig" && \
+    grep -q 'static bool vgsp_host_video_param;' "$REPO/kernel/vgsp_host_video.c" && \
+    grep -q 'module_param_named(vgsp_exp_host_video,' "$REPO/kernel/vgsp_host_video.c" && \
+    t_ok "Host video output is built-in by default and runtime opt-in OFF (with legacy alias)" || \
+    t_not_ok "Host video output is built-in by default and runtime opt-in OFF (with legacy alias)" "default gate mismatch"
 
 [ -f "$REPO/kernel/vgsp_host_video.c" ] && [ -f "$REPO/kernel/include/vgsp_host_video.h" ] && \
     grep -q 'vgsp_host_iova_to_hpa' "$REPO/kernel/vgsp_host_video.c" && \
@@ -242,8 +254,52 @@ grep -q '^VGSP_EXP_HOST_VIDEO ?= 0$' "$REPO/kernel/Makefile" && \
     t_not_ok "Experimental host video BAR0/BAR1 mmap redirect, GDDR6 scanout mirror, and R620 display bridge present" "missing"
 
 bash -n "$HERE/t/08-host-video.sh" 2>/dev/null && \
-    t_ok "host-video acceptance script (08-host-video.sh) parses" || \
-    t_not_ok "host-video acceptance script (08-host-video.sh) parses" "syntax error or missing"
+    grep -q 'vgsp_host_video' "$HERE/t/08-host-video.sh" && \
+    grep -q 'vgsp_exp_host_video' "$HERE/t/08-host-video.sh" && \
+    t_ok "host-video acceptance script (08-host-video.sh) parses and checks both vgsp_host_video and legacy alias" || \
+    t_not_ok "host-video acceptance script (08-host-video.sh) parses and checks both vgsp_host_video and legacy alias" "syntax error or missing"
+
+python3 -m py_compile "$REPO/tools/test_multi_tenant.py" "$REPO/tools/bench_bare_metal_gpu.py" 2>/dev/null && \
+    grep -q '"ad102"' "$REPO/tools/test_multi_tenant.py" && \
+    grep -q '"ga102"' "$REPO/tools/test_multi_tenant.py" && \
+    grep -q '"gb202"' "$REPO/tools/test_multi_tenant.py" && \
+    grep -q '"2684"' "$REPO/tools/bench_bare_metal_gpu.py" && \
+    t_ok "Multi-tenant and bare-metal GPU benchmark harnesses compile and cover TU104/GA10x/AD102/GB202/GB10" || \
+    t_not_ok "Multi-tenant and bare-metal GPU benchmark harnesses compile and cover TU104/GA10x/AD102/GB202/GB10" "compile or coverage failure"
+
+# Upstream nova-core 2nd-level auxiliary-bus client backend (non-fork).
+[ -f "$REPO/kernel/vgsp_nova_core.c" ] && \
+    [ -f "$REPO/kernel/include/vgsp_nova_core.h" ] && \
+    [ -f "$REPO/kernel/include/vgsp_nova_core_abi.h" ] && \
+    [ -f "$REPO/patches/nova-core/0001-gpu-nova-core-add-C-API-and-auxiliary-device-for-2nd-level-vGPU-drivers.patch" ] && \
+    grep -q 'config VFIO_VGSP_NOVA_CORE' "$REPO/kernel/Kconfig" && \
+    grep -q 'auxiliary_driver_register' "$REPO/kernel/vgsp_nova_core.c" && \
+    grep -q 'vgsp_nova_core_pdev_uses_nova' "$REPO/kernel/gsp_phys_gpu.c" && \
+    t_ok "Upstream nova-core 2nd-level auxiliary-bus client, C ABI, and non-unbind guard present" || \
+    t_not_ok "Upstream nova-core 2nd-level auxiliary-bus client, C ABI, and non-unbind guard present" "missing"
+
+# Opt-in #![no_std] Rust isolation core (VGSP_RUST=0 default, clean C fallback).
+[ -f "$REPO/kernel/rust/Cargo.toml" ] && \
+    [ -f "$REPO/kernel/rust/src/lib.rs" ] && \
+    [ -f "$REPO/kernel/rust/src/rpc.rs" ] && \
+    [ -f "$REPO/kernel/rust/src/gmmu.rs" ] && \
+    [ -f "$REPO/kernel/rust/src/vram.rs" ] && \
+    [ -f "$REPO/kernel/rust/src/nova_abi.rs" ] && \
+    [ -f "$REPO/kernel/include/vgsp_rust_iso.h" ] && \
+    grep -q '^VGSP_RUST ?= 0$' "$REPO/kernel/Makefile" && \
+    grep -q 'config VFIO_VGSP_RUST' "$REPO/kernel/Kconfig" && \
+    t_ok "Opt-in #![no_std] Rust isolation core (RPC/GMMU/VRAM/nova-core) present and OFF by default" || \
+    t_not_ok "Opt-in #![no_std] Rust isolation core (RPC/GMMU/VRAM/nova-core) present and OFF by default" "missing"
+
+# Live-validated GA102/AD102/GB202 hardware invariants & PR #17 sysmem flush.
+grep -q 'gsp_phys_probe_direct_identity_dma' "$REPO/kernel/gsp_phys_gpu.c" && \
+    grep -q 'gsp_phys_sysmem_flush_init' "$REPO/kernel/gsp_phys_gpu.c" && \
+    grep -q 'verbatim_sanitize_kind_v3' "$REPO/kernel/gsp_phys_verbatim.c" && \
+    grep -q 'GSP_PHYS_GB202_OFF_ATTR' "$REPO/kernel/gsp_phys_booter.c" && \
+    grep -q 'pci_reset_function' "$REPO/kernel/gsp_phys_gpu.c" && \
+    grep -q '0x8f2ac0U' "$REPO/kernel/vgsp_host_video.c" && \
+    t_ok "GA102/AD102/GB202 direct identity DMA, sysmem flush, VER3 kind sanitize, GB202 FLR & FSP hooks present" || \
+    t_not_ok "GA102/AD102/GB202 direct identity DMA, sysmem flush, VER3 kind sanitize, GB202 FLR & FSP hooks present" "missing"
 
 rm -rf "$REPO/scripts/__pycache__" "$REPO/tools/guest-diag/__pycache__" 2>/dev/null || true
 t_finish

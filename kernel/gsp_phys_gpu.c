@@ -86,11 +86,13 @@
 #include "gsp_phys_fwsec.h"
 #include "gsp_sema_service.h"
 #include "vgsp_host_video.h"
+#include "vgsp_nova_core.h"
 
 #define GSP_PHYS_VENDOR			0x10de
 #define GSP_PHYS_DEVICE			0x1ed3
 #define GSP_PHYS_DEVICE_GA102		0x2204
 #define GSP_PHYS_DEVICE_GA104		VGSP_PCI_DEVICE_GA104_RTXA4000 /* RTX A4000 */
+#define GSP_PHYS_DEVICE_AD102		VGSP_PCI_DEVICE_AD102_RTX4090  /* RTX 4090 */
 #define GSP_PHYS_DEVICE_GB10B		0x2e12
 #define GSP_PHYS_DEVICE_GB202		0x2b85
 
@@ -110,22 +112,25 @@ MODULE_PARM_DESC(gsp_phys_gb10b_clk_boost,
 #define GSP_PHYS_FW_DEFAULT		"nvidia/570.211.01/gsp_tu10x.bin"
 #define GSP_PHYS_FW_DEFAULT_GA102	"nvidia/ga102/gsp/gsp-570.144.bin"
 #define GSP_PHYS_FW_FALLBACK_GA102	"nvidia/570.144/gsp_ga10x.bin"
+#define GSP_PHYS_FW_DEFAULT_AD102	"nvidia/ad102/gsp/gsp-570.144.bin"
+#define GSP_PHYS_FW_FALLBACK_AD102	"nvidia/570.144/gsp_ga10x.bin"
 #define GSP_PHYS_FW_DEFAULT_GB10B	"nvidia/580.178.04/gsp_ga10x.bin"
 #define GSP_PHYS_FW_DEFAULT_GB202	"nvidia/gb202/gsp/gsp-570.144.bin"
 #define GSP_PHYS_FW_FALLBACK_GB202	"nvidia/570.144/gsp_ga10x.bin"
 
 /*
  * Signature section of the GSP-RM ELF the booter verifies against
- * (TU104=tu10x, GA102=ga10x, GB10B=gb20y, GB202=gb20x).
+ * (TU104=tu10x, GA102=ga10x, AD102=ad10x, GB10B=gb20y, GB202=gb20x).
  */
 #define GSP_PHYS_FW_SIGNATURE_SECTION		".fwsignature_tu10x"
 #define GSP_PHYS_FW_SIGNATURE_SECTION_GA102	".fwsignature_ga10x"
+#define GSP_PHYS_FW_SIGNATURE_SECTION_AD102	".fwsignature_ad10x"
 #define GSP_PHYS_FW_SIGNATURE_SECTION_GB10B	".fwsignature_gb20y"
 #define GSP_PHYS_FW_SIGNATURE_SECTION_GB202	".fwsignature_gb20x"
 
 static char *gsp_phys_fw_name;
 module_param_named(gsp_phys_fw, gsp_phys_fw_name, charp, 0644);
-MODULE_PARM_DESC(gsp_phys_fw, "GSP firmware image to load (default auto per GPU: tu10x, ga102, gb10b, gb202)");
+MODULE_PARM_DESC(gsp_phys_fw, "GSP firmware image to load (default auto per GPU: tu10x, ga102, ad102, gb10b, gb202)");
 
 static char *gsp_phys_bdf_param;
 module_param_named(gsp_phys_bdf, gsp_phys_bdf_param, charp, 0644);
@@ -867,8 +872,8 @@ vgsp_dbg_param_desc(gsp_phys_rmcall_gr_lmem_tpc_size,
 unsigned int gsp_phys_rmcall_gr_lmem_tpc_size_value(void)
 {
 	if (gsp_phys_rmcall_gr_lmem_tpc_size_param == 0x320000u &&
-	    gsp_phys_gpu_arch() == VGSP_ARCH_GA102)
-		return 0x4b0000u; /* GA102 LMEM per TPC (prevents Xid 13 SKEDCHECK05) */
+	    vgsp_arch_is_ga10x_or_ada(gsp_phys_gpu_arch()))
+		return 0x4b0000u; /* GA10x/AD10x LMEM per TPC (prevents Xid 13 SKEDCHECK05) */
 	return gsp_phys_rmcall_gr_lmem_tpc_size_param;
 }
 
@@ -1581,6 +1586,8 @@ struct gsp_phys_gpu {
 	resource_size_t bar0_len;
 	resource_size_t bar1_len;
 	resource_size_t bar3_len;
+	void *flush_va;		/* GA10x/AD10x NV_PFB_NISO_FLUSH_SYSMEM_ADDR page */
+	dma_addr_t flush_dma;
 	const struct firmware *fw;
 	u32 fw_crc32;
 	u64 fw_image_offset;
@@ -1592,6 +1599,8 @@ struct gsp_phys_gpu {
 	bool regions;
 	bool drv_registered;
 	bool claimed;
+	bool nova_core_adopted;
+	bool direct_identity_dma;	/* verified 1:1 DMA when no IOMMU domain exists */
 	enum vgsp_gpu_arch arch;
 	bool is_gb10b;
 	/*
@@ -1746,6 +1755,44 @@ void __iomem *gsp_phys_gpu_bar0(void)
 	return phys.bar0;
 }
 
+void __iomem *gsp_phys_gpu_doorbell_iomem(u64 *bar0_off_out, u64 *size_out)
+{
+	if (phys.nova_core_adopted) {
+		void __iomem *io = vgsp_nova_core_doorbell_iomem(bar0_off_out,
+								 size_out);
+
+		if (io)
+			return io;
+	}
+	if (!phys.bar0)
+		return NULL;
+	/* Standalone USERMODE doorbell window: BAR0 + 0x810000 (64 KiB). */
+	if (bar0_off_out)
+		*bar0_off_out = 0x00810000ULL;
+	if (size_out)
+		*size_out = 0x00010000ULL;
+	return phys.bar0 + 0x00810000u;
+}
+
+void __iomem *gsp_phys_gpu_runlist_iomem(u64 *bar0_off_out, u64 *size_out)
+{
+	if (phys.nova_core_adopted) {
+		void __iomem *io = vgsp_nova_core_runlist_iomem(bar0_off_out,
+								size_out);
+
+		if (io)
+			return io;
+	}
+	if (!phys.bar0)
+		return NULL;
+	/* Standalone FIFO runlist window: BAR0 + 0x002000 (16 KiB). */
+	if (bar0_off_out)
+		*bar0_off_out = 0x00002000ULL;
+	if (size_out)
+		*size_out = 0x00004000ULL;
+	return phys.bar0 + 0x00002000u;
+}
+
 /*
  * L2 invalidates on the physical GPU for a guest.
  *
@@ -1853,7 +1900,8 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 
 	mutex_lock(&gsp_phys_l2_lock);
 	if (!READ_ONCE(phys.claimed) || !phys.bar0 ||
-	    (phys.arch != VGSP_ARCH_TU104 && phys.arch != VGSP_ARCH_GA102)) {
+	    (phys.arch != VGSP_ARCH_TU104 &&
+	     !vgsp_arch_is_ga10x_or_ada(phys.arch))) {
 		mutex_unlock(&gsp_phys_l2_lock);
 		return 0;
 	}
@@ -2948,6 +2996,44 @@ int gsp_phys_gpa_to_hpa(u64 gpa, u64 *hpa_out)
  * domain type (or no claim/domain at all) must refuse the copy. Read-only:
  * one IOMMU lookup, no lock and no device access.
  */
+/*
+ * When no IOMMU domain is attached to @pdev (e.g. host booted with iommu=off
+ * or a nested-virtualisation KVM VM without a vIOMMU), verify empirically with
+ * a single-page DMA mapping that dma_addr_t == phys_addr_t and no dma_range_map
+ * offset exists. Never overrides an active translated IOMMU domain.
+ */
+static void gsp_phys_probe_direct_identity_dma(struct pci_dev *pdev)
+{
+	struct page *pg;
+	dma_addr_t dma;
+	phys_addr_t pa;
+
+	phys.direct_identity_dma = false;
+	if (!pdev)
+		return;
+	if (iommu_get_domain_for_dev(&pdev->dev))
+		return;
+	if (pdev->dev.dma_range_map)
+		return;
+	pg = alloc_page(GFP_KERNEL);
+	if (!pg)
+		return;
+	pa = page_to_phys(pg);
+	dma = dma_map_page(&pdev->dev, pg, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+	if (!dma_mapping_error(&pdev->dev, dma)) {
+		if ((u64)dma == (u64)pa) {
+			phys.direct_identity_dma = true;
+			pr_info("vgsp: no IOMMU domain on %s; verified 1:1 direct identity DMA (pa=0x%llx)\n",
+				pci_name(pdev), (u64)pa);
+		} else {
+			pr_info("vgsp: no IOMMU domain on %s; non-identity DMA (pa=0x%llx dma=0x%llx)\n",
+				pci_name(pdev), (u64)pa, (u64)dma);
+		}
+		dma_unmap_page(&pdev->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+	}
+	__free_page(pg);
+}
+
 int gsp_phys_dma_domain_identity(void)
 {
 	struct iommu_domain *dom;
@@ -2956,7 +3042,7 @@ int gsp_phys_dma_domain_identity(void)
 		return -1;
 	dom = iommu_get_domain_for_dev(&phys.pdev->dev);
 	if (!dom)
-		return -1;
+		return phys.direct_identity_dma ? 1 : -1;
 	return dom->type == IOMMU_DOMAIN_IDENTITY ? 1 : 0;
 }
 
@@ -3030,6 +3116,8 @@ static const char *gsp_phys_fw_section_name(const struct firmware *fw,
  */
 enum vgsp_gpu_arch gsp_phys_gpu_arch(void)
 {
+	if (!phys.claimed && vgsp_nova_core_is_bound())
+		return vgsp_nova_core_arch();
 	return phys.arch;
 }
 
@@ -3049,6 +3137,15 @@ static struct pci_dev *gsp_phys_find_gpu(void)
 		VGSP_PCI_DEVICE_GA104_RTX3070TI,
 		VGSP_PCI_DEVICE_GA104_RTX3070,
 		VGSP_PCI_DEVICE_GA104_RTX3070_LHR,
+		GSP_PHYS_DEVICE_AD102,
+		VGSP_PCI_DEVICE_AD102_RTX4090D,
+		VGSP_PCI_DEVICE_AD102_RTX6000ADA,
+		VGSP_PCI_DEVICE_AD102_L40,
+		VGSP_PCI_DEVICE_AD102_L40S,
+		VGSP_PCI_DEVICE_AD103_RTX4080S,
+		VGSP_PCI_DEVICE_AD103_RTX4080,
+		VGSP_PCI_DEVICE_AD104_RTX4070TI,
+		VGSP_PCI_DEVICE_AD104_RTX4070,
 		GSP_PHYS_DEVICE_GB10B,
 		GSP_PHYS_DEVICE_GB202,
 	};
@@ -3088,6 +3185,8 @@ static const char *gsp_phys_effective_fw_name(void)
 	switch (phys.arch) {
 	case VGSP_ARCH_GA102:
 		return GSP_PHYS_FW_DEFAULT_GA102;
+	case VGSP_ARCH_AD102:
+		return GSP_PHYS_FW_DEFAULT_AD102;
 	case VGSP_ARCH_GB10B:
 		return GSP_PHYS_FW_DEFAULT_GB10B;
 	case VGSP_ARCH_GB202:
@@ -3102,6 +3201,8 @@ static const char *gsp_phys_effective_sig_section(void)
 	switch (phys.arch) {
 	case VGSP_ARCH_GA102:
 		return GSP_PHYS_FW_SIGNATURE_SECTION_GA102;
+	case VGSP_ARCH_AD102:
+		return GSP_PHYS_FW_SIGNATURE_SECTION_AD102;
 	case VGSP_ARCH_GB10B:
 		return GSP_PHYS_FW_SIGNATURE_SECTION_GB10B;
 	case VGSP_ARCH_GB202:
@@ -3125,6 +3226,8 @@ static int gsp_phys_fw_load(void)
 
 		if (phys.arch == VGSP_ARCH_GA102)
 			fb = GSP_PHYS_FW_FALLBACK_GA102;
+		else if (phys.arch == VGSP_ARCH_AD102)
+			fb = GSP_PHYS_FW_FALLBACK_AD102;
 		else if (phys.arch == VGSP_ARCH_GB202)
 			fb = GSP_PHYS_FW_FALLBACK_GB202;
 		if (fb) {
@@ -3206,8 +3309,66 @@ err:
 	return -EINVAL;
 }
 
+/*
+ * NV_PFB_NISO_FLUSH_SYSMEM_ADDR (bits 39:8) and _HI (bits 63:40): the GPU
+ * reads this sysmem page on every sysmembar flush. After the native driver
+ * unloads, the register can still point at a freed page, causing DMAR read
+ * faults on translated IOMMU domains during early FWSEC/GSP boot. Allocate
+ * a dedicated coherent page at claim, program it before FWSEC/GSP boot, and
+ * zero the register before freeing the page at release (GA10x & AD10x).
+ */
+#define GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR		0x00100c10u
+#define GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR_HI	0x00100c40u
+
+static void gsp_phys_sysmem_flush_program(dma_addr_t dma)
+{
+	writel((u32)((u64)dma >> 40),
+	       phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR_HI);
+	writel((u32)((u64)dma >> 8),
+	       phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR);
+	(void)readl(phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR);
+}
+
+static int gsp_phys_sysmem_flush_init(struct pci_dev *pdev)
+{
+	u64 old;
+
+	phys.flush_va = dma_alloc_coherent(&pdev->dev, PAGE_SIZE,
+					   &phys.flush_dma, GFP_KERNEL);
+	if (!phys.flush_va)
+		return -ENOMEM;
+	if (!IS_ALIGNED((u64)phys.flush_dma, 256) ||
+	    ((u64)phys.flush_dma >> 47)) {
+		dma_free_coherent(&pdev->dev, PAGE_SIZE,
+				  phys.flush_va, phys.flush_dma);
+		phys.flush_va = NULL;
+		phys.flush_dma = 0;
+		return -ERANGE;
+	}
+	old = ((u64)readl(phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR) << 8) |
+	      ((u64)(readl(phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR_HI) &
+		     0x00ffffffu) << 40);
+	pr_info("vgsp: %s sysmem flush page 0x%llx (was 0x%llx)\n",
+		vgsp_arch_name(phys.arch), (u64)phys.flush_dma, old);
+	gsp_phys_sysmem_flush_program(phys.flush_dma);
+	return 0;
+}
+
+static void gsp_phys_sysmem_flush_fini(struct pci_dev *pdev)
+{
+	if (!phys.flush_va)
+		return;
+	if (phys.bar0)
+		gsp_phys_sysmem_flush_program(0);
+	dma_free_coherent(&pdev->dev, PAGE_SIZE, phys.flush_va, phys.flush_dma);
+	phys.flush_va = NULL;
+	phys.flush_dma = 0;
+}
+
 static void gsp_phys_unmap(struct pci_dev *pdev)
 {
+	gsp_phys_sysmem_flush_fini(pdev);
+	phys.direct_identity_dma = false;
 	if (phys.bar3) {
 		pci_iounmap(pdev, phys.bar3);
 		phys.bar3 = NULL;
@@ -3332,6 +3493,7 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * pci_disable_device() clears master again.
 	 */
 	pci_set_master(pdev);
+	gsp_phys_probe_direct_identity_dma(pdev);
 	pci_read_config_word(pdev, PCI_COMMAND, &pci_cmd);
 	pr_info("vgsp: claim PCI_COMMAND=0x%04x [bus_master=%s mem=%s io=%s] dev->is_busmaster=%u\n",
 		pci_cmd, pci_cmd & PCI_COMMAND_MASTER ? "on" : "OFF",
@@ -3394,26 +3556,30 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		vgsp_arch_name(phys.arch), phys.is_gb10b);
 	pr_info("vgsp: BOOT0=0x%08x BOOT1=0x%08x BOOT42=0x%08x\n",
 		boot0, boot1, readl(phys.bar0 + 0xa00));
-	if (phys.arch == VGSP_ARCH_GA102) {
+	if (vgsp_arch_is_ga10x_or_ada(phys.arch)) {
 		/*
-		 * The GA10x family path is selected by PCI device ID; refuse
-		 * to run FWSEC/Booter on a die other than the one the variant
-		 * table describes (e.g. a GA103/GA106 board reusing an ID).
+		 * The GA10x/AD10x family path is selected by PCI device ID;
+		 * refuse to run FWSEC/Booter on a die other than the one the
+		 * variant table describes (e.g. a die reusing an ID).
 		 */
 		const struct vgsp_ga10x_variant *v =
 			vgsp_ga10x_variant(pdev->device);
 		u32 want = vgsp_ga10x_boot0(v) & 0x1ff00000u;
 
 		if ((boot0 & 0x1ff00000u) != want) {
-			pr_err("vgsp: %04x:%04x BOOT0=0x%08x is not GA10%x (want arch/impl 0x%03x); refusing claim\n",
-			       pdev->vendor, pdev->device, boot0, v->impl,
-			       want >> 20);
+			pr_err("vgsp: %04x:%04x BOOT0=0x%08x is not %s (want arch/impl 0x%03x); refusing claim\n",
+			       pdev->vendor, pdev->device, boot0,
+			       vgsp_arch_name(phys.arch), want >> 20);
 			ret = -ENODEV;
 			goto err_unmap;
 		}
-		pr_info("vgsp: GA10x variant %s (GA10%x, %ux%ux%u SM)\n",
-			v->name, v->impl, v->n_gpc, v->tpc_per_gpc,
-			v->sm_per_tpc);
+		pr_info("vgsp: %s variant %s (arch=0x%x impl=0x%x, %ux%ux%u SM)\n",
+			vgsp_arch_name(phys.arch), v->name,
+			v->arch_id ? v->arch_id : 0x17u, v->impl,
+			v->n_gpc, v->tpc_per_gpc, v->sm_per_tpc);
+		ret = gsp_phys_sysmem_flush_init(pdev);
+		if (ret)
+			goto err_unmap;
 	}
 	if (phys.is_gb10b) {
 		pr_info("vgsp: GB10B SEC2 M0=0x%08x M1=0x%08x QHEAD=0x%08x QTAIL=0x%08x GSP_HWCFG2=0x%08x\n",
@@ -3482,6 +3648,15 @@ static const struct pci_device_id gsp_phys_ids[] = {
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA104_RTX3070TI) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA104_RTX3070) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA104_RTX3070_LHR) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_AD102) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD102_RTX4090D) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD102_RTX6000ADA) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD102_L40) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD102_L40S) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD103_RTX4080S) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD103_RTX4080) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD104_RTX4070TI) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD104_RTX4070) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GB10B) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GB202) },
 	{ }
@@ -3691,6 +3866,98 @@ static void gsp_phys_fw_boot_sources(struct gsp_phys_boot_sources *src)
 	src->fw_signature_size = phys.fw_sig_size;
 }
 
+static int gsp_phys_gpu_adopt_nova_core(void)
+{
+	struct nova_core_vgpu_spec spec;
+	struct nova_core_vgpu_static_info info;
+	struct pci_dev *pdev;
+	void __iomem *bar0;
+	u64 bar0_len = 0, fb_size, rsvd_start;
+	enum vgsp_gpu_arch arch;
+	int ret;
+
+	ret = vgsp_nova_core_get_spec(&spec);
+	if (ret)
+		return ret;
+	ret = vgsp_nova_core_get_static_info(&info);
+	if (ret)
+		return ret;
+
+	arch = vgsp_nova_core_arch();
+	pdev = vgsp_nova_core_parent_pdev_get();
+	bar0 = vgsp_nova_core_bar0_iomem(&bar0_len);
+	fb_size = info.total_fb_end ? info.total_fb_end : info.vram_size;
+	rsvd_start = vgsp_nova_core_gsp_fw_rsvd_start();
+
+	phys.pdev = pdev;
+	phys.arch = arch;
+	phys.is_gb10b = (arch == VGSP_ARCH_GB10B);
+	gsp_phys_probe_direct_identity_dma(pdev);
+	phys.bar0 = bar0;
+	phys.bar0_len = bar0_len ? bar0_len : info.bar0_size;
+	phys.bar1_len = spec.bar1_size;
+	phys.nova_core_adopted = true;
+	phys.claimed = true;
+	vgsp_nova_core_set_active(true);
+
+	ret = gsp_phys_boot_adopt_nova_core(pdev, arch, fb_size, rsvd_start,
+					    (const char *)info.fw_version);
+	if (ret) {
+		vgsp_nova_core_set_active(false);
+		gsp_phys_set_unclaimed();
+		phys.bar0 = NULL;
+		phys.bar0_len = 0;
+		phys.bar1_len = 0;
+		phys.nova_core_adopted = false;
+		if (phys.pdev) {
+			pci_dev_put(phys.pdev);
+			phys.pdev = NULL;
+		}
+		return ret;
+	}
+
+	if (vgsp_exp_host_video_enabled() && pdev && bar0 &&
+	    gsp_phys_boot_rm_ready()) {
+		int hv_ret = vgsp_host_video_start(pdev);
+
+		if (hv_ret)
+			pr_warn("vgsp: host video start over nova-core failed: %d\n",
+				hv_ret);
+	}
+
+	pr_info("vgsp: adopted upstream nova-core physical backend (%s, arch=%s, bar0=%llu MiB, bar1=%llu MiB, fw=%s)\n",
+		pdev ? pci_name(pdev) : "auxdev", vgsp_arch_name(arch),
+		(unsigned long long)(phys.bar0_len >> 20),
+		(unsigned long long)(phys.bar1_len >> 20),
+		info.fw_version[0] ? (const char *)info.fw_version : "unknown");
+	return 0;
+}
+
+void gsp_phys_gpu_nova_detach(void)
+{
+	if (!phys.nova_core_adopted)
+		return;
+
+	vgsp_host_video_stop();
+	gsp_sema_service_work_quiesce();
+	gsp_phys_verbatim_quiesce_all();
+	gsp_phys_boot_release_nova_core();
+
+	vgsp_nova_core_set_active(false);
+	gsp_phys_set_unclaimed();
+	/* BAR0 and PCI device lifetime are owned by nova-core; do not unmap or disable. */
+	phys.bar0 = NULL;
+	phys.bar0_len = 0;
+	phys.bar1_len = 0;
+	phys.nova_core_adopted = false;
+	if (phys.pdev) {
+		pci_dev_put(phys.pdev);
+		phys.pdev = NULL;
+	}
+	gsp_phys_guest_ram_clear();
+	pr_info("vgsp: detached physical backend from upstream nova-core\n");
+}
+
 int gsp_phys_gpu_claim(void)
 {
 	struct pci_dev *pdev;
@@ -3698,6 +3965,17 @@ int gsp_phys_gpu_claim(void)
 
 	if (phys.claimed)
 		return 0;
+
+	if (vgsp_nova_core_mode() == VGSP_BACKEND_MODE_NOVA_CORE) {
+		if (vgsp_nova_core_is_bound())
+			return gsp_phys_gpu_adopt_nova_core();
+		pr_err("vgsp: vgsp_phys_backend=nova-core requires an active nova-core.vgsp auxiliary device; refusing standalone PCI unbind\n");
+		return -ENODEV;
+	}
+
+	if (vgsp_nova_core_mode() == VGSP_BACKEND_MODE_AUTO &&
+	    vgsp_nova_core_is_bound())
+		return gsp_phys_gpu_adopt_nova_core();
 
 	if (!gsp_phys_hazard_ack) {
 		pr_err("vgsp: REFUSED: claiming the physical GPU unbinds the distribution NVIDIA driver; on this host that can leave the dGPU unresponsive and hard-freeze the system (observed 2026-09-30, no crash record). Pass gsp_phys_hazard_ack=1 only with a reviewed recovery plan and no other work on the host.\n");
@@ -3708,6 +3986,17 @@ int gsp_phys_gpu_claim(void)
 	if (!pdev) {
 		pr_err("vgsp: supported physical GPU (10de:1ed3 or 10de:2e12) not found\n");
 		return -ENODEV;
+	}
+
+	if (vgsp_nova_core_is_bound_for(pdev)) {
+		pci_dev_put(pdev);
+		return gsp_phys_gpu_adopt_nova_core();
+	}
+	if (vgsp_nova_core_pdev_uses_nova(pdev)) {
+		pr_err("vgsp: %s is bound to upstream nova-core without a nova-core.vgsp auxiliary device; refusing to unbind nova-core\n",
+		       pci_name(pdev));
+		pci_dev_put(pdev);
+		return -EBUSY;
 	}
 
 	/*
@@ -3952,12 +4241,13 @@ int gsp_phys_gpu_claim(void)
 						}
 					}
 				}
-			} else if (phys.arch == VGSP_ARCH_GA102 &&
+			} else if (vgsp_arch_is_ga10x_or_ada(phys.arch) &&
 				   (gsp_phys_layout_enabled() ||
 				    gsp_phys_boot_requested())) {
 				if (gsp_phys_boot_layout_init_ga102(
 					    &phys.boot, phys.pdev, phys.bar0,
-					    phys.fw_image_size, 0x6000ULL)) {
+					    phys.fw_image_size,
+					    gsp_phys_ga102_bootloader_size(phys.pdev))) {
 					pr_warn("vgsp: GA102 boot layout/allocation failed; backend stays at rung 2\n");
 				} else if (boot || boot_dry) {
 					struct gsp_phys_boot_sources src;
@@ -4125,8 +4415,14 @@ void gsp_phys_gpu_release(void)
 {
 	struct pci_dev *pdev;
 	struct device_driver *drv;
+	bool was_gb202 = false;
 	int ret, wpr2_ret = 0;
 	int i;
+
+	if (phys.nova_core_adopted) {
+		gsp_phys_gpu_nova_detach();
+		return;
+	}
 
 	if (!phys.drv_registered && !phys.claimed && !phys.nr_locks) {
 		/*
@@ -4183,8 +4479,9 @@ void gsp_phys_gpu_release(void)
 				gsp_phys_gb10b_quiesce(phys.bar0);
 				wpr2_ret = 0;
 			} else if (phys.arch == VGSP_ARCH_GB202) {
+				was_gb202 = true;
 				wpr2_ret = gsp_phys_gb202_quiesce(phys.bar0);
-			} else if (phys.arch == VGSP_ARCH_GA102) {
+			} else if (vgsp_arch_is_ga10x_or_ada(phys.arch)) {
 				gsp_phys_boot_quiesce(phys.bar0);
 				wpr2_ret = gsp_phys_fwsec_ga102_release(
 					&phys.boot, phys.pdev, phys.bar0);
@@ -4230,6 +4527,21 @@ void gsp_phys_gpu_release(void)
 					 pci_name(pdev));
 			pci_dev_put(pdev);
 			return;
+		}
+
+		/*
+		 * On Blackwell PCIe (GB202), FSP Chain-of-Trust EMEM ch0 only
+		 * accepts one COT boot per GPU reset. Issue a clean PCIe FLR
+		 * after WPR2 teardown so subsequent vgsp claims and bare-metal
+		 * nvidia.ko rebinds land on a fresh pre-COT FSP without reboot.
+		 */
+		if (was_gb202 && !wpr2_ret) {
+			int flr_rc = pci_reset_function(pdev);
+
+			pr_info("vgsp-gb202: post-quiesce PCIe FLR on %s rc=%d\n",
+				pci_name(pdev), flr_rc);
+			if (!flr_rc)
+				msleep(1500);
 		}
 
 		/*

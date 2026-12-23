@@ -2538,7 +2538,8 @@ static void gsp_rm_apply_static_overlay_layout(struct gsp_emu_context *ctx,
 	kfree(snap);
 }
 
-static void gsp_rm_patch_slice_static_info_layout(u8 *buf,
+static void gsp_rm_patch_slice_static_info_layout(struct nv_vgpu_device *vgpu,
+						  u8 *buf,
 						  const struct gsp_sci_layout *l,
 						  u64 fb_size)
 {
@@ -2548,14 +2549,22 @@ static void gsp_rm_patch_slice_static_info_layout(u8 *buf,
 	if (!l || fb_size < 0x02000000ULL)
 		return;
 
-	/* Expose only the guest VM's isolated VRAM slice [0 .. fb_size - 1]. */
+	/* Expose only the guest VM's isolated VRAM slice [base .. fb_size - 1]. */
 	memset(buf + l->off_fbRegionInfoParams, 0, l->fb_region_params_size);
 	val32 = 1;
 	memcpy(buf + l->off_fbRegionInfoParams, &val32, 4);
 	{
 		struct tu104_fb_region *region =
 			(void *)(buf + l->off_fbRegionInfoParams + 8);
-		val64 = 0;
+		/*
+		 * Keep VIDMEM offset 0x0 free on Linux guests when
+		 * VGSP_CAP_FB_ORIGIN_2M is set (matching the R620+ NVKV path):
+		 * R580+ Vulkan/OpenGL guests allocate their root PD3 at the
+		 * start of FB, and address 0 is treated as "unknown PDB".
+		 */
+		val64 = (vgpu && !vgpu->is_wddm_guest &&
+			 !vgsp_is_host_client(vgpu) && fb_size > SZ_2M &&
+			 vgsp_has_cap(vgpu, VGSP_CAP_FB_ORIGIN_2M)) ? SZ_2M : 0;
 		memcpy(&region->base, &val64, 8);
 		val64 = fb_size - 1ULL;
 		memcpy(&region->limit, &val64, 8);
@@ -2691,7 +2700,7 @@ static void gsp_rm_handle_get_static_info(struct gsp_emu_context *ctx,
 	}
 
 	if (ctx->vgpu &&
-	    (ctx->vgpu->arch == VGSP_ARCH_GA102 ||
+	    (vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch) ||
 	     ctx->vgpu->arch == VGSP_ARCH_GB202)) {
 		struct gsp_phys_backend_static_config *snap =
 			kzalloc(sizeof(*snap), GFP_KERNEL);
@@ -2705,7 +2714,8 @@ static void gsp_rm_handle_get_static_info(struct gsp_emu_context *ctx,
 			    gsp_rm_translate_static_info(snap->raw_sci,
 							 snap->raw_sci_len,
 							 reply, dst_lay)) {
-				gsp_rm_patch_slice_static_info_layout(reply,
+				gsp_rm_patch_slice_static_info_layout(ctx->vgpu,
+								      reply,
 								      dst_lay,
 								      fb_sz);
 				nv_vgpu_info(ctx->vgpu,
@@ -5980,12 +5990,14 @@ static u32 gsp_rm_chan_obj_engine_for_class(u32 class_id, const u8 *params,
 	case 0xc797u: /* AMPERE_B */
 	case 0xc997u: /* ADA_A */
 	case 0xcb97u: /* HOPPER_A */
-	case 0xce97u: /* BLACKWELL_A */
+	case 0xcd97u: /* BLACKWELL_A (GB202) */
+	case 0xce97u: /* BLACKWELL_B (GB10B) */
 	case 0xc5c0u: /* TURING_COMPUTE_A */
 	case 0xc7c0u: /* AMPERE_COMPUTE_B */
 	case 0xc9c0u: /* ADA_COMPUTE_A */
 	case 0xcbc0u: /* HOPPER_COMPUTE_A */
-	case 0xcec0u: /* BLACKWELL_COMPUTE_A */
+	case 0xcdc0u: /* BLACKWELL_COMPUTE_A (GB202) */
+	case 0xcec0u: /* BLACKWELL_COMPUTE_B (GB10B) */
 		return TU104_RM_ENGINE_GR0;
 	case 0xc5b5u: /* TURING_DMA_COPY_A */
 	case 0xc6b5u: /* AMPERE_DMA_COPY_A */
@@ -6556,13 +6568,20 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 		    /* GA10x: AMPERE_DMA_COPY_B, AMPERE_B, AMPERE_COMPUTE_B */
 		    class_id == 0xc7b5u || class_id == 0xc797u ||
 		    class_id == 0xc7c0u || class_id == GSP_PHYS_CLASS_NVENC_AMP ||
-		    class_id == GSP_PHYS_CLASS_NVDEC_AMP)
+		    class_id == GSP_PHYS_CLASS_NVDEC_AMP ||
+		    /* AD10x: ADA_A, ADA_COMPUTE_A, NVC9B7, NVC9B0 */
+		    class_id == 0xc997u || class_id == 0xc9c0u ||
+		    class_id == GSP_PHYS_CLASS_NVENC_ADA ||
+		    class_id == GSP_PHYS_CLASS_NVDEC_ADA ||
+		    /* GB202: BLACKWELL_A, BLACKWELL_COMPUTE_A */
+		    class_id == 0xcd97u || class_id == 0xcdc0u)
 			verbatim_promoted = gsp_phys_verbatim_on_child_alloc(
 				ctx->vgpu, hc, hp, ho, class_id,
 				params, params_size);
 
 		if (class_id == 0xc597u || class_id == 0xce97u ||
-		    class_id == 0xc797u) {
+		    class_id == 0xc797u || class_id == 0xc997u ||
+		    class_id == 0xcd97u) {
 			u32 rp[4] = { 0, 0, 0, 0 };
 
 			if (echo_len >= 4)
@@ -7826,6 +7845,42 @@ static bool gsp_rm_gb10b_ctrl_should_forward(u32 cmd, bool is_gb10b)
 	case 0x20802a13u: /* INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_MIG_GPU_INSTANCE (R620+) */
 	case 0x20800afeu: /* INTERNAL_INIT_USER_SHARED_DATA (guest DMA addr) */
 	case 0x20800affu: /* INTERNAL_USER_SHARED_DATA_SET_DATA */
+	case 0x20800ab3u: /* INTERNAL_CCU_MAP (guest DMA phyAddr - wedges GB202 GSP) */
+	case 0x20800ab4u: /* INTERNAL_CCU_UNMAP (paired guest CCU unmap) */
+	/* INTERNAL_NVLINK_* controls (vGPU mdevs expose no physical NVLink): */
+	case 0x20800a21u: /* INTERNAL_NVLINK_ENABLE_NVLINK_PEER */
+	case 0x20800a24u: /* INTERNAL_NVLINK_CORE_CALLBACK */
+	case 0x20800a25u: /* INTERNAL_NVLINK_UPDATE_REMOTE_LOCAL_SID */
+	case 0x20800a29u: /* INTERNAL_NVLINK_GET_ALI_ENABLED */
+	case 0x20800a42u: /* INTERNAL_NVLINK_UPDATE_HSHUB_MUX */
+	case 0x20800a4eu: /* INTERNAL_NVLINK_PRE_SETUP_NVLINK_PEER */
+	case 0x20800a50u: /* INTERNAL_NVLINK_POST_SETUP_NVLINK_PEER */
+	case 0x20800a5fu: /* INTERNAL_NVLINK_REMOVE_NVLINK_MAPPING */
+	case 0x20800a62u: /* INTERNAL_NVLINK_SAVE_RESTORE_HSHUB_STATE */
+	case 0x20800a64u: /* INTERNAL_NVLINK_PROGRAM_BUFFERREADY */
+	case 0x20800a78u: /* INTERNAL_NVLINK_UPDATE_CURRENT_CONFIG */
+	case 0x20800a7du: /* INTERNAL_NVLINK_UPDATE_PEER_LINK_MASK */
+	case 0x20800a82u: /* INTERNAL_NVLINK_UPDATE_LINK_CONNECTION */
+	case 0x20800a83u: /* INTERNAL_NVLINK_ENABLE_LINKS_POST_TOPOLOGY */
+	case 0x20800a84u: /* INTERNAL_NVLINK_PRE_LINK_TRAIN_ALI */
+	case 0x20800a85u: /* INTERNAL_NVLINK_GET_LINK_MASK_POST_RX_DET */
+	case 0x20800a86u: /* INTERNAL_NVLINK_LINK_TRAIN_ALI */
+	case 0x20800a87u: /* INTERNAL_NVLINK_GET_NVLINK_DEVICE_INFO */
+	case 0x20800a8eu: /* INTERNAL_NVLINK_GET_IOCTRL_DEVICE_INFO */
+	case 0x20800a8fu: /* INTERNAL_NVLINK_PROGRAM_LINK_SPEED */
+	case 0x20800a90u: /* INTERNAL_NVLINK_ARE_LINKS_TRAINED */
+	case 0x20800a91u: /* INTERNAL_NVLINK_RESET_LINKS */
+	case 0x20800a92u: /* INTERNAL_NVLINK_DISABLE_DL_INTERRUPTS */
+	case 0x20800a93u: /* INTERNAL_NVLINK_GET_LINK_AND_CLOCK_INFO */
+	case 0x20800a94u: /* INTERNAL_NVLINK_SETUP_NVLINK_SYSMEM */
+	case 0x20800a95u: /* INTERNAL_NVLINK_PROCESS_FORCED_CONFIGS */
+	case 0x20800a96u: /* INTERNAL_NVLINK_SYNC_NVLINK_SHUTDOWN_PROPS */
+	case 0x20800a97u: /* INTERNAL_NVLINK_ENABLE_SYSMEM_NVLINK_ATS */
+	case 0x20800aabu: /* INTERNAL_NVLINK_HSHUB_GET_SYSMEM_NVLINK_MASK */
+	case 0x20800aadu: /* INTERNAL_NVLINK_ENABLE_COMPUTE_PEER_ADDR */
+	case 0x20800aaeu: /* INTERNAL_NVLINK_GET_SET_NVSWITCH_FABRIC_ADDR */
+	case 0x20800aeau: /* INTERNAL_NVLINK_POST_FATAL_ERROR_RECOVERY */
+	case 0x20800b01u: /* INTERNAL_NVLINK_REPLAY_SUPPRESSED_ERRORS */
 	case 0x20800301u: /* EVENT_SET_NOTIFICATION (guest event handle) */
 	case 0x20800302u: /* EVENT_SET_TRIGGER (guest event handle) */
 	case 0x20800303u: /* EVENT_SET_MEMORY_NOTIFIES */
@@ -7850,6 +7905,15 @@ static bool gsp_rm_gb10b_ctrl_should_forward(u32 cmd, bool is_gb10b)
 	default:
 		break;
 	}
+
+	/*
+	 * vGPU mdevs do not expose physical NVLink bridges (0x208030xx). On
+	 * NVLink-capable consumer/pro boards (RTX 3090/3090 Ti/A6000) R580+
+	 * guests send resized NVLINK_SYNC_LINK_MASKS / _INIT controls that fail
+	 * with 0x1f against 570.144 GSP-RM; answer them locally as NV_OK/no-links.
+	 */
+	if ((cmd & 0xffffff00u) == 0x20803000u)
+		return false;
 
 	/*
 	 * Never forward PMGR legacy non-privileged telemetry/sensor polls
@@ -8447,6 +8511,23 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	 * left. All guests share one state in the firmware, so it stays set.
 	 * A truncated request is refused rather than padded with zeros.
 	 */
+	if (req.cmd == 0x20800a87u && ctx->vgpu &&
+	    (!vgsp_is_host_client(ctx->vgpu) ||
+	     ctx->vgpu->arch == VGSP_ARCH_GB202)) {
+		/*
+		 * INTERNAL_NVLINK_GET_NVLINK_DEVICE_INFO: vGPU mdevs never
+		 * expose physical NVLink. Returning NV_ERR_NOT_SUPPORTED (0x56)
+		 * tells guest knvlinkCopyNvlinkDeviceInfo() NVLink is absent
+		 * (avoiding R580+ resized NVLink RPCs on GA102 and the
+		 * kceGetP2PCes_GB100 <-> kceIsCeNvlinkP2P_GP100 infinite
+		 * recursion on GB202).
+		 */
+		gsp_rm_send_ctrl_error(ctx, sequence, &req, req_data,
+				       avail_req, hdr_sz,
+				       0x56u /* NV_ERR_NOT_SUPPORTED */);
+		return;
+	}
+
 	if (req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED ||
 	    req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED_R620) {
 		if (!copy_in || copy_in < req.paramsSize) {
@@ -9002,7 +9083,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 	if (ctx->vgpu &&
 	    (ctx->vgpu->is_gb10b ||
-	     ctx->vgpu->arch == VGSP_ARCH_GA102 ||
+	     vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch) ||
 	     ctx->vgpu->arch == VGSP_ARCH_GB202)) {
 		gsp_rm_gb10b_handle_rm_control(ctx, elem, elem_bytes, sequence);
 		return;
@@ -9454,8 +9535,16 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u16 gpc, ltpc, lsm, gtpc = 0, nsm = 0;
 		u8 *dst = reply + ctrl_hdr;
 
-		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
-			n_gpc = 7; tpc_per = 6; sm_per = 2; /* 84 -> capped at 82 */
+		if (ctx->vgpu && vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch)) {
+			if (ctx->vgpu->ga10x) {
+				n_gpc = ctx->vgpu->ga10x->n_gpc;
+				tpc_per = ctx->vgpu->ga10x->tpc_per_gpc;
+				sm_per = ctx->vgpu->ga10x->sm_per_tpc;
+			} else if (ctx->vgpu->arch == VGSP_ARCH_AD102) {
+				n_gpc = 11; tpc_per = 6; sm_per = 2;
+			} else {
+				n_gpc = 7; tpc_per = 6; sm_per = 2;
+			}
 		} else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202) {
 			n_gpc = 11; tpc_per = 8; sm_per = 2;
 		}
@@ -9551,9 +9640,9 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	{
 		u32 arch = 0x160u, impl = 0x4u, rev = 0xa1u;
 
-		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
-			arch = 0x170u;
-			impl = 0x2u;
+		if (ctx->vgpu && vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch)) {
+			arch = (ctx->vgpu->arch == VGSP_ARCH_AD102) ? 0x190u : 0x170u;
+			impl = ctx->vgpu->ga10x ? ctx->vgpu->ga10x->impl : 0x2u;
 		} else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202) {
 			arch = 0x1b0u;
 			impl = 0x2u;
@@ -9694,8 +9783,11 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		const char *name = "NVIDIA GeForce RTX 2080 SUPER";
 		u32 flags = 0;
 
-		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102)
-			name = "NVIDIA GeForce RTX 3090";
+		if (ctx->vgpu && vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch))
+			name = ctx->vgpu->ga10x ? ctx->vgpu->ga10x->name :
+			       (ctx->vgpu->arch == VGSP_ARCH_AD102 ?
+				"NVIDIA GeForce RTX 4090" :
+				"NVIDIA GeForce RTX 3090");
 		else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202)
 			name = "NVIDIA GeForce RTX 5090";
 		else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB10B)
@@ -11841,7 +11933,7 @@ static void gsp_rm_handle_gmcapi(struct gsp_emu_context *ctx,
 		}
 		if (ctx->vgpu &&
 		    (ctx->vgpu->is_gb10b ||
-		     ctx->vgpu->arch == VGSP_ARCH_GA102 ||
+		     vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch) ||
 		     ctx->vgpu->arch == VGSP_ARCH_GB202)) {
 			struct gsp_phys_backend_static_config *snap =
 				kzalloc(sizeof(*snap), GFP_KERNEL);
@@ -11853,7 +11945,7 @@ static void gsp_rm_handle_gmcapi(struct gsp_emu_context *ctx,
 							 sci, lay610)) {
 				if (!ctx->vgpu->is_gb10b)
 					gsp_rm_patch_slice_static_info_layout(
-						sci, lay610,
+						ctx->vgpu, sci, lay610,
 						nv_vgpu_fb_emul_size(ctx->vgpu));
 				got_live = true;
 			}

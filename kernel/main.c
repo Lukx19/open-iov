@@ -21,6 +21,7 @@
 #include <linux/completion.h>
 
 #include "nvidia-vgpu-vfio.h"
+#include "vgsp_compat.h"
 #include "vgsp_debug.h"
 #include "include/mdev_compat.h"
 #include "bar_emulation.h"
@@ -37,6 +38,7 @@
 #include "gsp_phys_gpu.h"
 #include "gsp_phys_booter.h"
 #include "gsp_phys_verbatim.h"
+#include "vgsp_nova_core.h"
 
 #define NV_VERSION_STRING "550.163.01"
 
@@ -503,6 +505,15 @@ static struct pci_dev *nv_vgpu_find_parent_gpu(void)
 			VGSP_PCI_DEVICE_GA104_RTX3070TI,
 			VGSP_PCI_DEVICE_GA104_RTX3070,
 			VGSP_PCI_DEVICE_GA104_RTX3070_LHR,
+			VGSP_PCI_DEVICE_AD102_RTX4090,
+			VGSP_PCI_DEVICE_AD102_RTX4090D,
+			VGSP_PCI_DEVICE_AD102_RTX6000ADA,
+			VGSP_PCI_DEVICE_AD102_L40,
+			VGSP_PCI_DEVICE_AD102_L40S,
+			VGSP_PCI_DEVICE_AD103_RTX4080S,
+			VGSP_PCI_DEVICE_AD103_RTX4080,
+			VGSP_PCI_DEVICE_AD104_RTX4070TI,
+			VGSP_PCI_DEVICE_AD104_RTX4070,
 			0x2e12u,
 			0x2b85u,
 		};
@@ -555,6 +566,26 @@ static void nv_vgpu_create_static_types(struct pci_dev *pdev)
 		  .description = "NVIDIA RTX A4000 Ampere vGPU (12 GiB)",
 		  .vdev_id = 0x10de24b0, .pdev_id = 0x10de24b0,
 		  .max_instances = 1, .vram_mb = 12288 },
+		{ .name = "nvidia-vgpu-ad102-2g",
+		  .description = "NVIDIA RTX 4090 Ada Lovelace vGPU (2 GiB)",
+		  .vdev_id = 0x10de2684, .pdev_id = 0x10de2684,
+		  .max_instances = 11, .vram_mb = 2048 },
+		{ .name = "nvidia-vgpu-ad102-4g",
+		  .description = "NVIDIA RTX 4090 Ada Lovelace vGPU (4 GiB)",
+		  .vdev_id = 0x10de2684, .pdev_id = 0x10de2684,
+		  .max_instances = 5, .vram_mb = 4096 },
+		{ .name = "nvidia-vgpu-ad102-8g",
+		  .description = "NVIDIA RTX 4090 Ada Lovelace vGPU (8 GiB)",
+		  .vdev_id = 0x10de2684, .pdev_id = 0x10de2684,
+		  .max_instances = 2, .vram_mb = 8192 },
+		{ .name = "nvidia-vgpu-ad102-12g",
+		  .description = "NVIDIA RTX 4090 Ada Lovelace vGPU (12 GiB)",
+		  .vdev_id = 0x10de2684, .pdev_id = 0x10de2684,
+		  .max_instances = 1, .vram_mb = 12288 },
+		{ .name = "nvidia-vgpu-ad102-20g",
+		  .description = "NVIDIA RTX 4090 Ada Lovelace vGPU (20 GiB)",
+		  .vdev_id = 0x10de2684, .pdev_id = 0x10de2684,
+		  .max_instances = 1, .vram_mb = 20480 },
 		{ .name = "nvidia-vgpu-gb10-4g", .description = "NVIDIA GB10 Blackwell vGPU (4 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 16, .vram_mb = 4096 },
 		{ .name = "nvidia-vgpu-gb10-8g", .description = "NVIDIA GB10 Blackwell vGPU (8 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 12, .vram_mb = 8192 },
 		{ .name = "nvidia-vgpu-gb10-16g", .description = "NVIDIA GB10 Blackwell vGPU (16 GiB)", .vdev_id = 0x10de2e12, .pdev_id = 0x10de2e12, .max_instances = 6, .vram_mb = 16384 },
@@ -587,6 +618,8 @@ static void nv_vgpu_create_static_types(struct pci_dev *pdev)
 				arch_id = 0x10de24b0u;
 			else
 				arch_id = 0x10de2204u;
+		} else if (arch == VGSP_ARCH_AD102) {
+			arch_id = 0x10de2684u;
 		} else if (arch == VGSP_ARCH_GB10B) {
 			arch_id = 0x10de2e12u;
 		} else if (arch == VGSP_ARCH_GB202) {
@@ -996,7 +1029,7 @@ static int nv_vgpu_vfio_dev_open(struct vfio_device *vdev)
 	vgpu->stall_vec_gsp = U32_MAX;
 	atomic_set(&vgpu->vfio_closing, 0);
 	atomic_inc(&vgpu->vfio_dev_open_count);
-	nv_vgpu_intr_view_open(vgpu, vdev->kvm);
+	nv_vgpu_intr_view_open(vgpu, vgsp_vfio_dev_kvm(vdev));
 	return 0;
 }
 
@@ -2063,12 +2096,22 @@ static int __init nv_vgpu_init(void)
 	}
 	pr_info("vgsp: class created\n");
 
+	/* Register optional 2nd-level nova-core auxiliary client before PCI lookup. */
+	ret = vgsp_nova_core_init();
+	if (ret) {
+		pr_err("vgsp: Failed to initialize nova-core auxiliary client: %d\n",
+		       ret);
+		goto err_class;
+	}
+
 	/* Find the target parent PCI device FIRST so mdev types match the host GPU. */
-	pdev = nv_vgpu_find_parent_gpu();
+	pdev = vgsp_nova_core_parent_pdev_get();
+	if (!pdev)
+		pdev = nv_vgpu_find_parent_gpu();
 	if (!pdev) {
 		pr_err("vgsp: Failed to find supported NVIDIA GPU for mdev parent registration\n");
 		ret = -ENODEV;
-		goto err_class;
+		goto err_nova;
 	}
 	pr_info("vgsp: found GPU %s (%04x:%04x)\n", pci_name(pdev), pdev->vendor, pdev->device);
 
@@ -2160,6 +2203,8 @@ err_types:
 err_put_pdev:
 	if (pdev)
 		pci_dev_put(pdev);
+err_nova:
+	vgsp_nova_core_exit();
 err_class:
 	class_destroy(nv_vgpu_driver.class);
 	vgsp_mdev_compat_exit();
@@ -2265,6 +2310,7 @@ static void __exit nv_vgpu_exit(void)
 	nv_vgpu_free_type_info();
 	pr_info("vgsp: %s: type info freed\n", __func__);
 
+	vgsp_nova_core_exit();
 	vgsp_mdev_compat_exit();
 
 	pr_info("vgsp: NVIDIA vGPU VFIO driver unloaded\n");
@@ -2478,7 +2524,7 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 			     device_id, subsys_vendor, subsys_device);
 
 	vgpu->arch = vgsp_arch_from_pci_dev(device_id);
-	vgpu->ga10x = (vgpu->arch == VGSP_ARCH_GA102) ?
+	vgpu->ga10x = vgsp_arch_is_ga10x_or_ada(vgpu->arch) ?
 		      vgsp_ga10x_variant(device_id) : NULL;
 	vgpu->is_gb10b = (vgpu->arch == VGSP_ARCH_GB10B);
 	if (vgpu->is_gb10b) {
@@ -2757,13 +2803,14 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 	cfg[0x81] = 0x00;
 	cfg[0x82] = 0x10;  /* Device Status */
 	cfg[0x83] = 0x00;
-	cfg[0x84] = (vgpu->arch == VGSP_ARCH_GA102) ? 0x04 : 0x03;  /* Link Capabilities: Gen4 on GA102, Gen3 on TU104 */
-	cfg[0x85] = 0x01;  /* ... MAX_WIDTH 9:4 = 0x10 (x16) */
+	/* Link Capabilities: Gen4 on GA10x/AD10x, Gen3 on TU104 */
+	cfg[0x84] = vgsp_arch_is_ga10x_or_ada(vgpu->arch) ? 0x04 : 0x03;
+	cfg[0x85] = 0x01;
 	cfg[0x86] = 0x00;
 	cfg[0x87] = 0x00;
 	cfg[0x88] = 0x00;  /* Link Control */
 	cfg[0x89] = 0x00;
-	cfg[0x8a] = (vgpu->arch == VGSP_ARCH_GA102) ? 0x04 : 0x03;  /* Link Status */
+	cfg[0x8a] = vgsp_arch_is_ga10x_or_ada(vgpu->arch) ? 0x04 : 0x03;  /* Link Status */
 	cfg[0x8b] = 0x01;  /* ... width 9:4 = 0x10 (x16) */
 	cfg[0x8c] = 0x00;  /* Slot Capabilities */
 	cfg[0x8d] = 0x00;

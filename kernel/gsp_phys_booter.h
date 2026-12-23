@@ -108,6 +108,7 @@ int gsp_phys_gb10b_boot_run(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 void gsp_phys_gb10b_quiesce(void __iomem *bar0);
 
 /* Ampere GA102 (RTX 3090, 10de:2204) BROM RSA3K Booter Load path. */
+u32 gsp_phys_ga102_bootloader_size(struct pci_dev *pdev);
 int gsp_phys_ga102_boot_prime(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 			      void __iomem *bar0,
 			      const struct gsp_phys_boot_sources *src,
@@ -937,6 +938,8 @@ struct gsp_phys_hw_vas {
 #define GSP_PHYS_ENGINE_NVENC0		0x1bu /* NV2080_ENGINE_TYPE_MSENC */
 #define GSP_PHYS_CLASS_NVDEC_AMP	0xc7b0u /* NVC7B0_VIDEO_DECODER */
 #define GSP_PHYS_CLASS_NVENC_AMP	0xc7b7u /* NVC7B7_VIDEO_ENCODER */
+#define GSP_PHYS_CLASS_NVDEC_ADA	0xc9b0u /* NVC9B0_VIDEO_DECODER */
+#define GSP_PHYS_CLASS_NVENC_ADA	0xc9b7u /* NVC9B7_VIDEO_ENCODER */
 
 /* The engine object of a video channel, or 0 for any other engine. */
 static inline u32 gsp_phys_hw_video_child(u32 engine)
@@ -972,7 +975,7 @@ enum gsp_phys_hw_lane_chunk_id {
 	GSP_PHYS_HW_LANE_C_COUNT,
 };
 
-#define GSP_PHYS_HW_LANE_CTX_PT_MAX	8u
+#define GSP_PHYS_HW_LANE_CTX_PT_MAX	32u
 
 struct gsp_phys_hw_lane {
 	u32 lane_slot;
@@ -1030,6 +1033,12 @@ int gsp_phys_hw_tlb_invalidate(u32 h_vas);
 int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 			    const struct gsp_phys_gp_entry *entries, u32 count,
 			    u32 *host_put_io, u32 tail_seq, bool append_tail);
+int gsp_phys_boot_adopt_nova_core(struct pci_dev *pdev,
+				  enum vgsp_gpu_arch arch,
+				  u64 fb_size, u64 gsp_fw_rsvd_start,
+				  const char *fw_version);
+void gsp_phys_boot_release_nova_core(void);
+
 bool gsp_phys_hw_take_gr_nonstall(void);
 u32 gsp_phys_hw_gb10b_tail_slots(void);
 void gsp_phys_status_drain_tick(void);

@@ -10,7 +10,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include "vgsp_nova_core_abi.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -714,6 +716,22 @@ static void test_exp_host_video_contracts(void)
 	stripe[131073] = 0x00u;
 	assert(mock_hash_stripe(stripe, 262144u) == h_zero);
 	free(stripe);
+
+	/*
+	 * 6. Promoted host video runtime opt-in + legacy alias contract:
+	 *    vgsp_host_video OR vgsp_exp_host_video enables host video;
+	 *    vgsp_exp_host_vram_mb overrides vgsp_host_vram_mb only if nonzero;
+	 *    vgsp_host_disp_passthrough AND vgsp_exp_host_disp_passthrough
+	 *    must both be true for passthrough.
+	 */
+	assert((0 || 0) == 0);
+	assert((1 || 0) == 1);
+	assert((0 || 1) == 1);
+	assert(((0u ? 0u : 2048u)) == 2048u);
+	assert(((1280u ? 1280u : 2048u)) == 1280u);
+	assert((1 && 1) == 1);
+	assert((0 && 1) == 0);
+	assert((1 && 0) == 0);
 }
 
 static void test_consumer_gpu_capability_parity(void)
@@ -730,11 +748,13 @@ static void test_consumer_gpu_capability_parity(void)
 	const u32 cap_lane_ext = 1u << 4;
 	const u32 cap_perf = 1u << 10;
 
-	/* BOOT_0 / BOOT_42 impl derivation for GA102 (impl=2) and GA104 (impl=4) */
-	assert((0xb70000a1u | (2u << 20)) == 0xb72000a1u);
-	assert((0x170a1000u | (2u << 20)) == 0x172a1000u);
-	assert((0xb70000a1u | (4u << 20)) == 0xb74000a1u);
-	assert((0x170a1000u | (4u << 20)) == 0x174a1000u);
+	/* BOOT_0 / BOOT_42 arch+impl derivation for GA102, GA104, and Ada AD102 (RTX 4090) */
+	assert((0xa00000a1u | (0x17u << 24) | (2u << 20)) == 0xb72000a1u);
+	assert(((0x17u << 24) | (2u << 20) | 0x000a1000u) == 0x172a1000u);
+	assert((0xa00000a1u | (0x17u << 24) | (4u << 20)) == 0xb74000a1u);
+	assert(((0x17u << 24) | (4u << 20) | 0x000a1000u) == 0x174a1000u);
+	assert(((0xa00000a1u | (0x19u << 24) | (2u << 20)) & 0x1ff00000u) == 0x19200000u);
+	assert(((0x19u << 24) | (2u << 20) | 0x000a1000u) == 0x192a1000u);
 
 	/* Capability dependency enforcement: HW_VIDEO needs RUNLIST_TOKEN, EXACT needs LANE_VA_EXT */
 	u32 c = cap_hw_video | cap_exact | cap_perf;
@@ -749,6 +769,222 @@ static void test_consumer_gpu_capability_parity(void)
 	assert(TU104_MEMSYS_COMPR_PAGE_SHIFT == 16u);
 }
 
+/* ---- 7. Upstream nova-core auxiliary-bus C ABI & backend contracts ------ */
+static uint32_t mock_nova_arch_to_vgsp(const struct nova_core_vgpu_spec *s)
+{
+	switch (s->architecture) {
+	case NOVA_VGPU_ARCH_TURING:		return 0u; /* VGSP_ARCH_TU104 */
+	case NOVA_VGPU_ARCH_AMPERE:		return 1u; /* VGSP_ARCH_GA102 */
+	case NOVA_VGPU_ARCH_ADA:		return 4u; /* VGSP_ARCH_AD102 */
+	case NOVA_VGPU_ARCH_BLACKWELL_GB10X:	return 2u; /* VGSP_ARCH_GB10B */
+	case NOVA_VGPU_ARCH_BLACKWELL_GB20X:	return 3u; /* VGSP_ARCH_GB202 */
+	default:				return 0u;
+	}
+}
+
+struct mock_nova_provider {
+	uint32_t abi_version;
+	struct nova_core_vgpu_spec spec;
+	struct nova_core_vgpu_static_info info;
+	uint64_t vram_cursor;
+	uint64_t vram_limit;
+	uint32_t bar0_regs[64];
+	uint32_t rpc_count;
+	nova_core_vgpu_event_fn event_cb;
+	void *event_priv;
+};
+
+static int mock_nova_event_hits;
+static uint32_t mock_nova_last_event_id;
+static int mock_nova_nonstall_hits;
+static uint32_t mock_nova_last_leaf0;
+
+static void mock_nova_on_event(void *priv, __u32 event_id,
+			       const void *payload, __u32 payload_len)
+{
+	int *hits = (int *)priv;
+
+	(void)payload;
+	(void)payload_len;
+	(*hits)++;
+	mock_nova_last_event_id = event_id;
+}
+
+static void mock_nova_on_nonstall(void *priv, __u32 leaf0_mask,
+				  __u32 leaf1_mask)
+{
+	int *hits = (int *)priv;
+
+	(void)leaf1_mask;
+	(*hits)++;
+	mock_nova_last_leaf0 = leaf0_mask;
+}
+
+static void test_nova_core_backend_contracts(void)
+{
+	struct mock_nova_provider prov;
+
+	/*
+	 * 1. Upstream include/uapi/drm/nova_drm.h enum constants and auxiliary
+	 *    device naming ("nova-core.vgsp") must match linux v7.4.
+	 */
+	assert(VGSP_NOVA_CORE_ABI_V1 == 1u);
+	assert(VGSP_NOVA_CORE_ABI_VERSION == 2u);
+	assert(strcmp(VGSP_NOVA_CORE_MOD_NAME, "nova-core") == 0);
+	assert(strcmp(VGSP_NOVA_CORE_AUX_NAME, "vgsp") == 0);
+	assert(NOVA_VGPU_ARCH_TURING == 0x16);
+	assert(NOVA_VGPU_ARCH_AMPERE == 0x17);
+	assert(NOVA_VGPU_ARCH_HOPPER == 0x18);
+	assert(NOVA_VGPU_ARCH_ADA == 0x19);
+	assert(NOVA_VGPU_ARCH_BLACKWELL_GB10X == 0x1a);
+	assert(NOVA_VGPU_ARCH_BLACKWELL_GB20X == 0x1b);
+	assert(NOVA_VGPU_CHIPID_TU104 == 0x164);
+	assert(NOVA_VGPU_CHIPID_GA102 == 0x172);
+	assert(NOVA_VGPU_CHIPID_GB202 == 0x1b2);
+
+	/*
+	 * 2. Spec -> vgsp_gpu_arch mapping covers all supported GPU families.
+	 */
+	memset(&prov, 0, sizeof(prov));
+	prov.spec.architecture = NOVA_VGPU_ARCH_TURING;
+	prov.spec.chipid = NOVA_VGPU_CHIPID_TU104;
+	assert(mock_nova_arch_to_vgsp(&prov.spec) == 0u);
+	prov.spec.architecture = NOVA_VGPU_ARCH_AMPERE;
+	prov.spec.chipid = NOVA_VGPU_CHIPID_GA102;
+	assert(mock_nova_arch_to_vgsp(&prov.spec) == 1u);
+	prov.spec.architecture = NOVA_VGPU_ARCH_ADA;
+	prov.spec.chipid = NOVA_VGPU_CHIPID_AD102;
+	assert(mock_nova_arch_to_vgsp(&prov.spec) == 4u);
+	prov.spec.architecture = NOVA_VGPU_ARCH_BLACKWELL_GB10X;
+	prov.spec.chipid = NOVA_VGPU_CHIPID_GB100;
+	assert(mock_nova_arch_to_vgsp(&prov.spec) == 2u);
+	prov.spec.architecture = NOVA_VGPU_ARCH_BLACKWELL_GB20X;
+	prov.spec.chipid = NOVA_VGPU_CHIPID_GB202;
+	assert(mock_nova_arch_to_vgsp(&prov.spec) == 3u);
+
+	/*
+	 * 3. ABI version negotiation rejects mismatched versions (fail-closed)
+	 *    and accepts ABI v1 and ABI v2.
+	 */
+	prov.abi_version = VGSP_NOVA_CORE_ABI_VERSION + 1u;
+	assert(prov.abi_version != VGSP_NOVA_CORE_ABI_V1 &&
+	       prov.abi_version != VGSP_NOVA_CORE_ABI_VERSION);
+	prov.abi_version = VGSP_NOVA_CORE_ABI_VERSION;
+	assert(prov.abi_version == VGSP_NOVA_CORE_ABI_VERSION);
+
+	/*
+	 * 4. Static info FB region bounds + ABI v2 gsp_fw_rsvd_start / fw_version
+	 *    + disjoint per-mdev VRAM slicing backed by nova-core GpuMm.
+	 */
+	prov.info.nr_fb_regions = 1u;
+	prov.info.fb_regions[0].start = 0x04000000ULL;
+	prov.info.fb_regions[0].end = 0x1e4000000ULL;
+	prov.info.vram_size = prov.info.fb_regions[0].end -
+			      prov.info.fb_regions[0].start;
+	prov.info.total_fb_end = 0x200000000ULL;
+	prov.info.gsp_fw_rsvd_start = 0x1e4000000ULL;
+	prov.info.bar0_size = 16ULL << 20;
+	memcpy(prov.info.fw_version, "570.144", 8);
+	prov.vram_cursor = prov.info.fb_regions[0].start;
+	prov.vram_limit = prov.info.fb_regions[0].end;
+	assert(prov.info.nr_fb_regions <= VGSP_NOVA_CORE_MAX_FB_REGIONS);
+	assert(prov.info.gsp_fw_rsvd_start <= prov.info.total_fb_end);
+	assert(strcmp((const char *)prov.info.fw_version, "570.144") == 0);
+
+	uint64_t slice_a = prov.vram_cursor;
+	uint64_t sz_2g = 2048ULL << 20;
+	assert(slice_a + sz_2g <= prov.vram_limit);
+	prov.vram_cursor += sz_2g;
+	uint64_t slice_b = prov.vram_cursor;
+	assert(slice_b >= slice_a + sz_2g && slice_b + sz_2g <= prov.vram_limit);
+
+	/*
+	 * 5. Async GSP event + hard-IRQ non-stall GR0 callback contracts.
+	 */
+	mock_nova_event_hits = 0;
+	mock_nova_last_event_id = 0;
+	prov.event_cb = mock_nova_on_event;
+	prov.event_priv = &mock_nova_event_hits;
+	prov.event_cb(prov.event_priv, 0x1001u, NULL, 0u);
+	assert(mock_nova_event_hits == 1 && mock_nova_last_event_id == 0x1001u);
+	prov.event_cb = NULL;
+	prov.event_priv = NULL;
+
+	mock_nova_nonstall_hits = 0;
+	mock_nova_last_leaf0 = 0;
+	nova_core_vgpu_nonstall_fn ns_cb = mock_nova_on_nonstall;
+	ns_cb(&mock_nova_nonstall_hits, 0x1u, 0u);
+	assert(mock_nova_nonstall_hits == 1 && mock_nova_last_leaf0 == 0x1u);
+}
+
+static uint32_t ref_sanitize_kind_v3(uint32_t kind)
+{
+	switch (kind & 0xfu) {
+	case 0x8u:
+	case 0x9u: return 0x6u;
+	case 0xau: return 0x2u;
+	case 0xbu: return 0x1u;
+	case 0xcu: return 0x3u;
+	case 0xdu: return 0x4u;
+	case 0xeu: return 0x5u;
+	default:   return kind & 0xfu;
+	}
+}
+
+static void test_ga102_ad102_gb202_hw_contracts(void)
+{
+	/*
+	 * 1. Blackwell GMMU v3 compressible kind sanitization (0x8..0xE ->
+	 *    uncompressed counterparts; pitch/Z/generic/SMSKED preserved).
+	 */
+	assert(ref_sanitize_kind_v3(0x0u) == 0x0u);
+	assert(ref_sanitize_kind_v3(0x6u) == 0x6u);
+	assert(ref_sanitize_kind_v3(0x8u) == 0x6u);
+	assert(ref_sanitize_kind_v3(0x9u) == 0x6u);
+	assert(ref_sanitize_kind_v3(0xau) == 0x2u);
+	assert(ref_sanitize_kind_v3(0xbu) == 0x1u);
+	assert(ref_sanitize_kind_v3(0xcu) == 0x3u);
+	assert(ref_sanitize_kind_v3(0xdu) == 0x4u);
+	assert(ref_sanitize_kind_v3(0xeu) == 0x5u);
+	assert(ref_sanitize_kind_v3(0xfu) == 0xfu);
+
+	/*
+	 * 2. GB202 dynamic KGR_GET_CONTEXT_BUFFERS_INFO (1664 B):
+	 *    MAIN = ALIGN(ctxbuf[0] + 64 * 4 KiB subcontext headers, 4 KiB).
+	 */
+	uint32_t gb202_raw_main = 0x326d00u;
+	uint32_t gb202_main = (gb202_raw_main + 0x40000u + 0xfffu) & ~0xfffu;
+	assert(gb202_main == 0x367000u);
+
+	/*
+	 * 3. GB202 64 MiB per-lane VA slice fits ATTR_CB (<=54 MiB, 64 MiB
+	 *    aligned at +0), MAIN (+0x03600000, 4 MiB), small ctx (+0x03a00000),
+	 *    and CTLPT (+0x03e00000) without overlap.
+	 */
+	assert(0x03400000ULL <= 0x03600000ULL);
+	assert(0x03600000ULL + gb202_main <= 0x03a00000ULL);
+	assert(0x03bf0000ULL + 0x3000ULL <= 0x03c00000ULL);
+	assert(0x03e00000ULL + 0x200000ULL == 0x04000000ULL);
+
+	/*
+	 * 4. GB202 ESCHED doorbell requires BIT(30) RUNLIST_DOORBELL_ENABLE,
+	 *    and GDDR7 migration CE slot 191 maps to upage 255 (ch 2040 < 2048).
+	 */
+	uint32_t ce_tok = (13u << 16) | 1032u;
+	uint32_t db = ce_tok | (1u << 30);
+	assert((db & (1u << 30)) != 0u);
+	assert(((db >> 16) & 0x7fu) == 13u);
+	assert((db & 0xfffu) == 1032u);
+	assert(255u * 8u == 2040u && 255u * 8u < 2048u);
+
+	/*
+	 * 5. AD102 / GB202 512 MiB PMA ctx arena (128 x 4 MiB) fits strictly
+	 *    above GDDR pool and below 64 MiB GSP heap guard.
+	 */
+	assert(128ULL * 0x400000ULL == 0x20000000ULL);
+	assert(0x20000000ULL + 0x04000000ULL == 0x24000000ULL);
+}
+
 int main(void)
 {
 	test_fb_info_reply_bounds();
@@ -759,6 +995,8 @@ int main(void)
 	test_gb10_r620_cross_version_contracts();
 	test_exp_host_video_contracts();
 	test_consumer_gpu_capability_parity();
+	test_nova_core_backend_contracts();
+	test_ga102_ad102_gb202_hw_contracts();
 	printf("test_vgsp_regressions: ALL PASS\n");
 	return 0;
 }

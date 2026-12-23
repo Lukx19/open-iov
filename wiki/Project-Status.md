@@ -1,20 +1,33 @@
 # Project Status
 
-**Current release: [Open-IOV vGSP 1.0.5](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.5), 17 December 2026.**
-Status reviewed 17 December 2026. Use this release for KVM guests on the
-[tested combinations](Hardware-Software-Matrix.md), or opt in to
-[experimental host acceleration](Host-Video-Output.md) via its dual feature flag
-(`VGSP_EXP_HOST_VIDEO=1` at build time and `vgsp_exp_host_video=1` at load time;
-disabled by default).
+**Current release: [Open-IOV vGSP 1.0.8](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.8), 23 December 2026.**
+Status reviewed 23 December 2026. Use this release for KVM guests across
+**Turing (TU104)**, **Ampere (GA102/GA104)**, **Ada Lovelace (AD102/AD10x)**,
+**Blackwell PCIe (GB202)**, and **Blackwell SoC (DGX Spark GB10)** — see the
+[tested combinations](Hardware-Software-Matrix.md) — or enable
+[host video output](Host-Video-Output.md) (built in by default via
+`VGSP_HOST_VIDEO=1`; runtime opt-in via `vgsp_host_video=1`, with legacy
+`vgsp_exp_host_video=1` alias preserved).
 
 ## What to install
 
 | Goal | Start here | What to expect |
 | --- | --- | --- |
-| Give a guest a GPU | [Install and First Run](Install-and-First-Run.md) | Linux host module from source or the `vgsp-dkms_1.0.5_all.deb` package (`VGSP_EXP_HOST_VIDEO=0` default). The VM uses its normal Linux or Windows NVIDIA driver. |
+| Give a guest a GPU | [Install and First Run](Install-and-First-Run.md) | Linux host module from source or the `vgsp-dkms_1.0.8_all.deb` package (`VGSP_HOST_VIDEO=1` built in, `vgsp_host_video=0` runtime default). The VM uses its normal Linux or Windows NVIDIA driver. |
 | Run a small guest per job | [GPU Deployment Models](GPU-Deployment-Models.md) | One mdev and one memory budget per VM. The machine model must expose PCIe and VFIO. |
-| Run the host and guests together | [Experimental Host Acceleration](Host-Video-Output.md) | Opt-in build and load flags shipped in `1.0.5` (disabled by default). The driver on the host binds to a software PCIe function (`8000:00:00.0`). |
+| Run the host and guests together | [Host Video Output](Host-Video-Output.md) | Built in by default in `1.0.8`; opt in at load time with `vgsp_host_video=1`. The driver on the host binds to a software PCIe function (`8000:00:00.0`). |
 | Try a different board or firmware | [Porting vGSP](Porting-vGSP.md) | Compare with a working combination first. Discovery of a PCI ID alone does not establish support. |
+
+## What changed in 1.0.8
+
+* **Live bare-metal validation across RTX 3090 (GA102), RTX 4090 (AD102), and RTX 5090 (GB202):**
+  * **RTX 3090 (`GA102`, `10de:2204`):** `25,244.1 GFLOP/s` 1-VM (`99.9%` of bare metal `25,274.5`), D2D `829.11 GB/s`, 1/2/4-VM multi-tenant (Jain `0.999998` / `0.9562`), `zero_scrub leaked_words=0`, Vulkan `7/7`, OpenGL `2/2`, `vram_scan` `0/67M`, simultaneous `vgsp_host_video=1` Host (`27,999.4`) + Guest (`25,236.5`), clean zero-reboot bare-metal rebind, `faults: seen=0`.
+  * **RTX 4090 (`AD102`, `10de:2684`):** full Ada Lovelace support (`AD102`/`AD10x` family, `0x9000` bootloader + scrubber, 64 MiB per-lane slice + 512 MiB PMA ctx arena, `ADA_A`/`ADA_COMPUTE_A`). `75,955.8 GFLOP/s` 1-VM (`99.9%` of bare metal `76,052.7`), D2D `896.6–958.0 GB/s`, 1/2/4-VM multi-tenant (`307,074.1` agg, Jain `0.9994`), `zero_scrub leaked_words=0`, Vulkan `7/7`, OpenGL `2/2` (`5,799 / 36,321 FPS`), `vram_scan` `0/67M`, simultaneous `vgsp_host_video=1` Host (`78,618.6`) + Guest (`79,287.4`), clean zero-reboot bare-metal rebind, `faults: seen=0`.
+  * **RTX 5090 (`GB202`, `10de:2b85`):** 5-level Blackwell VER3 BAR2/BAR1/GMMU walks, `BLACKWELL_B` (`0xce97`/`0xcec0`), dynamic `KGR_GET_CONTEXT_BUFFERS_INFO` (1664 B), 64 MiB per-lane slice + 512 MiB GDDR7 PMA ctx arena, `VGSP_CAP_RUNLIST_TOKEN` (`GR0 + COPY0..9`) + `BIT(30)` ESCHED doorbell, VER3 compressible-kind sanitization, discrete `WFI + L2_FLUSH_DIRTY` GR tails, `CA6F` `host_get_cached`, and post-quiesce PCIe FLR for zero-reboot FSP-COT reload. `87,015.9 GFLOP/s` 1-VM (`100.3%` of bare metal `86,799.3`), D2D `1,865–1,944 GB/s`, 1/2/4-VM multi-tenant (`341,353.5` agg, Jain `0.9998`), `47.24 GB` zero-scrub `leaked_words=0`, Vulkan `7/7`, OpenGL `2/2` (`5,869 / 58,080 FPS`), `vram_scan` `0/67M`, `faults: seen=0`.
+* **DGX Spark (`GB10`, `aarch64` Linux `7.0.0-1019-nvidia`) zero-regression:** `25,938.6 GFLOP/s` 1-VM, `49,848.8 GFLOP/s` 2-VM (Jain `0.999`), `leaked_words=0`, fault containment PASS, clean bare-metal rebind, `dsv41.service` `DeepSeek-V4.1-Flash-1214` serving cleanly, `faults: seen=0`.
+* **Host Video Output promoted out of experimental:** built in by default (`VGSP_HOST_VIDEO=1`), runtime opt-in `vgsp_host_video=1` (legacy `vgsp_exp_host_video=1` alias preserved).
+* **Upstream `nova-core` ABI v2 dual-backend + opt-in Rust isolation core:** live-booted on Linux `7.4.0` (`CONFIG_RUST=y`, exported patch in `patches/nova-core/`), plus opt-in `#![no_std]` Rust isolation core (`VGSP_RUST=1`, `0` by default) and PR #17 `NV_PFB_NISO_FLUSH_SYSMEM_ADDR` early-claim + teardown hardening (credit: `@mkmark`, `@zachshallbetter`).
+* **Direct identity DMA probe (`gsp_phys_probe_direct_identity_dma`):** empirically verifies 1:1 DMA when no IOMMU domain exists while keeping translated IOMMU fail-closed, unlocking nested-virt cloud VMs and `iommu=off` hosts.
 
 ## What changed since 1.0.0
 

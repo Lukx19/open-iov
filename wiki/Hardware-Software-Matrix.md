@@ -1,6 +1,6 @@
 # Hardware and Software Matrix
 
-**1.0.5 release track, reviewed 17 December 2026.** Match the board, host
+**1.0.8 release track, reviewed 23 December 2026.** Match the board, host
 kernel, physical GSP firmware and guest driver. A matching marketing name
 alone is insufficient. Check the host with `lspci -Dnn` and `uname -r`.
 
@@ -8,11 +8,12 @@ alone is insufficient. Check the host with `lspci -Dnn` and `uname -r`.
 
 | Hardware and example PCI ID | Status | Memory path and host |
 | --- | --- | --- |
-| Turing TU104, RTX 2080 SUPER, `10de:1ed3` | Reference | x86-64 Linux 6.8. GMMUv2, discrete GDDR6, demand-paged BAR1. Linux and Windows 10 guests. |
-| Blackwell GB10, DGX Spark, `10de:2e12` | Supported | Arm64 Linux `7.0.0-1019-nvidia`. GMMUv3, coherent unified LPDDR5X and Arm SMMUv3. Linux guests. |
-| Ampere GA102, RTX 3090, `10de:2204` | Experimental | In-tree discrete-memory port. Physical validation needed. See also [Luke Hubbard's Rust implementation](https://github.com/luke/open-iov-rs). |
-| Blackwell GB202, RTX 5090, `10de:2b85` | Experimental | In-tree PCIe port with discrete GDDR7. A successful GB10 run does not validate GB202. |
-| Other boards, including Ada, Hopper and Grace systems | Targets | Require a board-specific boot path, memory and engine checks, and measured compatibility. |
+| Turing TU104, RTX 2080 SUPER, `10de:1ed3` | Reference | x86-64 Linux 6.8. GMMUv2, discrete GDDR6, demand-paged BAR1. Linux and Windows 10 guests + promoted `vgsp_host_video=1` Reverse PRIME. |
+| Blackwell GB10, DGX Spark, `10de:2e12` | Supported | Arm64 Linux `7.0.0-1019-nvidia`. GMMUv3, coherent unified LPDDR5X and Arm SMMUv3. Linux guests, 2-VM multi-tenant (`25.9k` 1-VM / `49.8k` 2-VM, Jain `0.999`), and `TP=2` DeepSeek. |
+| Ampere GA102, RTX 3090, `10de:2204` (+ GA104 RTX A4000 `10de:24b0`) | Supported | x86-64 Linux 6.8. GMMUv2, discrete GDDR6X Host PMA. Live-validated on RTX 3090 (`25.2k GFLOP/s` `99.9%` BM, 1/2/4-VM MT, Vulkan 7/7, OpenGL 2/2, zero-scrub, `vgsp_host_video=1` host+guest, clean zero-reboot rebind, `0` faults) and RTX A4000 (Linux + Win10 WDDM). |
+| Ada Lovelace AD102, RTX 4090, `10de:2684` (+ AD10x family) | Supported | x86-64 Linux 6.8. GMMUv2, discrete GDDR6X Host PMA + 512 MiB PMA ctx arena. Live-validated on RTX 4090 (`76.0k GFLOP/s` `99.9%` BM, 1/2/4-VM MT Jain `0.9994`, Vulkan 7/7, OpenGL 2/2, zero-scrub, `vgsp_host_video=1` host+guest, clean zero-reboot rebind, `0` faults). |
+| Blackwell GB202, RTX 5090, `10de:2b85` | Supported | x86-64 Linux 6.8. 5-level GMMUv3, discrete GDDR7 Host PMA (`31.7 GiB`, `1.87–1.94 TB/s` D2D) + FSP-COT v2 + post-quiesce PCIe FLR. Live-validated on RTX 5090 (`87.0k GFLOP/s` `100.3%` BM, 1/2/4-VM MT Jain `0.9998`, `47.2 GB` zero-scrub, Vulkan 7/7, OpenGL 2/2, `0` faults). |
+| Other boards, including Hopper and Grace-Hopper/Blackwell datacenter systems | Targets | Require a board-specific boot path, memory and engine checks, and measured compatibility. |
 
 **Reference** is the primary regression platform. **Supported** means
 documented end-to-end operation on the named hardware. **Experimental** means
@@ -33,8 +34,9 @@ records the workloads and separate Rust-driver experiments.
 | TU104, `570.144` | Windows 10 x86-64 | `572.83`, `621.47` |
 | GB10, `580.178.04` | Linux Arm64 | `580.196.07`, `620.85.02` |
 
-The [experimental host device](Host-Video-Output.md) ships in `1.0.5` behind
-dual feature flags (`VGSP_EXP_HOST_VIDEO=0` / `vgsp_exp_host_video=0` by default).
+The [host virtual device](Host-Video-Output.md) is built into `vgsp.ko` by default
+(`VGSP_HOST_VIDEO=1`) and enabled at runtime with `vgsp_host_video=1` (legacy
+`vgsp_exp_host_video=1` alias preserved).
 The TU104 host display soak used stock `620.73.04-open` on virtual PCIe `8000:00:00.0`
 alongside Linux `620.85.02` and Windows 10 `621.47` guests (`297/297` cycles, 3 hours,
 `0` faults). The GB10 host soak used `580.178.04` for compute (`0` faults). Neither

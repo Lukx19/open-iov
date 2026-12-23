@@ -19,7 +19,7 @@ struct mm_struct;
 struct page;
 struct vm_area_struct;
 
-#define VGSP_VERSION "1.0.7"
+#define VGSP_VERSION "1.0.8"
 #define VGSP_NAME "vgsp"
 
 #define NVIDIA_VGPU_VFIO_VERSION VGSP_VERSION
@@ -41,23 +41,22 @@ struct vm_area_struct;
  * Orthogonal axes:
  *   - is_blackwell (GB10B | GB202): 57-bit GMMU v3, 64 MiB BAR0, CA6F GPFIFO
  *   - is_0fb       (GB10B only):    unified LPDDR5X (no discrete GDDR BAR1)
- *   - has_fb       (TU104 | GA102 | GB202): discrete GDDR6/6X/7 Host PMA
+ *   - has_fb       (TU104 | GA102 | AD102 | GB202): discrete GDDR6/6X/7 Host PMA
  */
 enum vgsp_gpu_arch {
 	VGSP_ARCH_TU104 = 0,	/* Turing TU104/TU102 (RTX 2080/S/Ti, 0x1ed3) */
-	VGSP_ARCH_GA102 = 1,	/* Ampere GA102 (RTX 3090, 0x2204) */
+	VGSP_ARCH_GA102 = 1,	/* Ampere GA102/GA104 (RTX 3090/3080/A4000) */
 	VGSP_ARCH_GB10B = 2,	/* Blackwell SoC GB10/GB20B (DGX Spark, 0x2e12) */
 	VGSP_ARCH_GB202 = 3,	/* Blackwell PCIe GB202 (RTX 5090, 0x2b85) */
+	VGSP_ARCH_AD102 = 4,	/* Ada Lovelace AD10x (RTX 4090, 0x2684) */
 };
 
 /*
- * Ampere GA10x variants.  VGSP_ARCH_GA102 is the GA10x *family* path: the
- * FWSEC V3 / BROM RSA3K / Booter / RISC-V register interfaces it drives are
- * common to GA102..GA107 (nouveau ga102_* HALs and open-gpu-kernel-modules
- * *_GA102 HALs cover the whole family, and all of them load the same
- * gsp_ga10x / ga102 booter images).  What differs per die is exposed to the
- * guest: PMC_BOOT_0/BOOT_42 implementation, GPC/TPC topology, marketing name
- * and the VRAM budget, so those come from this table.
+ * Ampere GA10x & Ada Lovelace AD10x variants.  Both families share the same
+ * FWSEC V3 / BROM RSA3K / Booter / RISC-V / 49-bit GMMU v2 / 32-bit BAR0 /
+ * AMPERE_CHANNEL_GPFIFO_A (0xc56f) / AMPERE_DMA_COPY_B (0xc7b5) low-level
+ * hardware path; Ada adds arch_id=0x19, ADA_A (0xc997) / ADA_COMPUTE_A
+ * (0xc9c0) / NVC9B0 / NVC9B7 classes, and ad102 booter/signature firmware.
  */
 #define VGSP_PCI_DEVICE_GA102_RTX3090TI	0x2203u
 #define VGSP_PCI_DEVICE_GA102_RTX3090	0x2204u
@@ -71,6 +70,15 @@ enum vgsp_gpu_arch {
 #define VGSP_PCI_DEVICE_GA104_RTX3070	0x2484u
 #define VGSP_PCI_DEVICE_GA104_RTX3070_LHR 0x2488u
 #define VGSP_PCI_DEVICE_GA104_RTXA4000	0x24b0u
+#define VGSP_PCI_DEVICE_AD102_RTX4090	0x2684u
+#define VGSP_PCI_DEVICE_AD102_RTX4090D	0x2685u
+#define VGSP_PCI_DEVICE_AD102_RTX6000ADA 0x26b1u
+#define VGSP_PCI_DEVICE_AD102_L40	0x26b5u
+#define VGSP_PCI_DEVICE_AD102_L40S	0x26b9u
+#define VGSP_PCI_DEVICE_AD103_RTX4080S	0x2702u
+#define VGSP_PCI_DEVICE_AD103_RTX4080	0x2704u
+#define VGSP_PCI_DEVICE_AD104_RTX4070TI	0x2782u
+#define VGSP_PCI_DEVICE_AD104_RTX4070	0x2786u
 
 /*
  * Chip capabilities. Each one names what a code path relies on, so a path is
@@ -136,7 +144,8 @@ enum vgsp_gpu_arch {
 
 struct vgsp_ga10x_variant {
 	u16 pci_device;
-	u8 impl;		/* NV_PMC_BOOT_0[23:20]: 2=GA102, 4=GA104 */
+	u8 arch_id;		/* NV_PMC_BOOT_42[28:24]: 0x17=GA10x, 0x19=AD10x */
+	u8 impl;		/* NV_PMC_BOOT_0[23:20]: 2=GA102/AD102, 3=AD103, 4=GA104/AD104 */
 	u8 n_gpc;
 	u8 tpc_per_gpc;
 	u8 sm_per_tpc;
@@ -266,6 +275,97 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},
+		/* Ada Lovelace AD10x family (arch_id = 0x19) */
+		{
+			.pci_device = VGSP_PCI_DEVICE_AD102_RTX4090,
+			.arch_id = 0x19, .impl = 0x2,
+			.n_gpc = 11, .tpc_per_gpc = 6, .sm_per_tpc = 2,	/* 128 SM */
+			.vram_budget_mb = 22528,	/* 24 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 4090",
+			.vbios_fw = "ad102_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_AD102_RTX4090D,
+			.arch_id = 0x19, .impl = 0x2,
+			.n_gpc = 10, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 22528,	/* 24 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 4090 D",
+			.vbios_fw = "ad102_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_AD102_RTX6000ADA,
+			.arch_id = 0x19, .impl = 0x2,
+			.n_gpc = 12, .tpc_per_gpc = 6, .sm_per_tpc = 2,	/* 142 SM */
+			.vram_budget_mb = 45056,	/* 48 GiB GDDR6 */
+			.name = "NVIDIA RTX 6000 Ada Generation",
+			.vbios_fw = "ad102_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_AD102_L40,
+			.arch_id = 0x19, .impl = 0x2,
+			.n_gpc = 12, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 45056,	/* 48 GiB GDDR6 */
+			.name = "NVIDIA L40",
+			.vbios_fw = "ad102_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_AD102_L40S,
+			.arch_id = 0x19, .impl = 0x2,
+			.n_gpc = 12, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 45056,	/* 48 GiB GDDR6 */
+			.name = "NVIDIA L40S",
+			.vbios_fw = "ad102_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_AD103_RTX4080S,
+			.arch_id = 0x19, .impl = 0x3,
+			.n_gpc = 7, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 14336,	/* 16 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 4080 SUPER",
+			.vbios_fw = "ad103_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_AD103_RTX4080,
+			.arch_id = 0x19, .impl = 0x3,
+			.n_gpc = 7, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 14336,	/* 16 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 4080",
+			.vbios_fw = "ad103_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_AD104_RTX4070TI,
+			.arch_id = 0x19, .impl = 0x4,
+			.n_gpc = 5, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 10240,	/* 12 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 4070 Ti",
+			.vbios_fw = "ad104_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
+		{
+			.pci_device = VGSP_PCI_DEVICE_AD104_RTX4070,
+			.arch_id = 0x19, .impl = 0x4,
+			.n_gpc = 4, .tpc_per_gpc = 6, .sm_per_tpc = 2,
+			.vram_budget_mb = 10240,	/* 12 GiB GDDR6X */
+			.name = "NVIDIA GeForce RTX 4070",
+			.vbios_fw = "ad104_vbios.bin",
+			.caps = VGSP_GA10X_FULL_CAPS,
+			.ce_fault_buf_size = 0x5000,
+		},
 	};
 	unsigned int i;
 
@@ -304,12 +404,16 @@ static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
 {
 	switch (arch) {
 	case VGSP_ARCH_GA102:
+	case VGSP_ARCH_AD102:
 		return vgsp_ga10x_caps(dev_id);
 	case VGSP_ARCH_TU104:
-	case VGSP_ARCH_GB202:
 		return VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT |
 		       VGSP_CAP_SCRUB_EXEC | VGSP_CAP_FB_ORIGIN_2M |
 		       VGSP_CAP_PERF_DEFAULTS;
+	case VGSP_ARCH_GB202:
+		return VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_RUNLIST_TOKEN |
+		       VGSP_CAP_LANE_VA_EXT | VGSP_CAP_SCRUB_EXEC |
+		       VGSP_CAP_FB_ORIGIN_2M | VGSP_CAP_PERF_DEFAULTS;
 	case VGSP_ARCH_GB10B:
 		return VGSP_CAP_PERF_DEFAULTS;
 	default:
@@ -317,15 +421,19 @@ static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
 	}
 }
 
-/* NV_PMC_BOOT_0 / NV_PMC_BOOT_42 for revision A1 of a GA10x die. */
+/* NV_PMC_BOOT_0 / NV_PMC_BOOT_42 for revision A1 of a GA10x or AD10x die. */
 static inline u32 vgsp_ga10x_boot0(const struct vgsp_ga10x_variant *v)
 {
-	return 0xb70000a1u | ((u32)v->impl << 20);
+	u32 arch = v->arch_id ? (u32)v->arch_id : 0x17u;
+
+	return 0xa00000a1u | (arch << 24) | ((u32)v->impl << 20);
 }
 
 static inline u32 vgsp_ga10x_boot42(const struct vgsp_ga10x_variant *v)
 {
-	return 0x170a1000u | ((u32)v->impl << 20);
+	u32 arch = v->arch_id ? (u32)v->arch_id : 0x17u;
+
+	return (arch << 24) | ((u32)v->impl << 20) | 0x000a1000u;
 }
 
 static inline enum vgsp_gpu_arch vgsp_arch_from_pci_dev(u16 dev_id)
@@ -344,6 +452,16 @@ static inline enum vgsp_gpu_arch vgsp_arch_from_pci_dev(u16 dev_id)
 	case VGSP_PCI_DEVICE_GA104_RTX3070_LHR:
 	case VGSP_PCI_DEVICE_GA104_RTXA4000:
 		return VGSP_ARCH_GA102;
+	case VGSP_PCI_DEVICE_AD102_RTX4090:
+	case VGSP_PCI_DEVICE_AD102_RTX4090D:
+	case VGSP_PCI_DEVICE_AD102_RTX6000ADA:
+	case VGSP_PCI_DEVICE_AD102_L40:
+	case VGSP_PCI_DEVICE_AD102_L40S:
+	case VGSP_PCI_DEVICE_AD103_RTX4080S:
+	case VGSP_PCI_DEVICE_AD103_RTX4080:
+	case VGSP_PCI_DEVICE_AD104_RTX4070TI:
+	case VGSP_PCI_DEVICE_AD104_RTX4070:
+		return VGSP_ARCH_AD102;
 	case 0x2e12u:
 		return VGSP_ARCH_GB10B;
 	case 0x2b85u:
@@ -356,6 +474,16 @@ static inline enum vgsp_gpu_arch vgsp_arch_from_pci_dev(u16 dev_id)
 static inline bool vgsp_arch_is_ga102(enum vgsp_gpu_arch a)
 {
 	return a == VGSP_ARCH_GA102;
+}
+
+static inline bool vgsp_arch_is_ad102(enum vgsp_gpu_arch a)
+{
+	return a == VGSP_ARCH_AD102;
+}
+
+static inline bool vgsp_arch_is_ga10x_or_ada(enum vgsp_gpu_arch a)
+{
+	return a == VGSP_ARCH_GA102 || a == VGSP_ARCH_AD102;
 }
 
 static inline bool vgsp_arch_is_gb10b(enum vgsp_gpu_arch a)
@@ -382,6 +510,7 @@ static inline const char *vgsp_arch_name(enum vgsp_gpu_arch a)
 {
 	switch (a) {
 	case VGSP_ARCH_GA102: return "GA102";
+	case VGSP_ARCH_AD102: return "AD102";
 	case VGSP_ARCH_GB10B: return "GB10B";
 	case VGSP_ARCH_GB202: return "GB202";
 	default:              return "TU104";
@@ -707,13 +836,14 @@ void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
 		     size_t len, bool write);
 
 /*
- * GA10x guest RM writes RM-internal vidmem (page tables, instance blocks)
- * through BAR2. Trap BAR3 there so those writes reach the emulated FB;
- * every other arch keeps the direct-mapped BAR3 shadow.
+ * GA10x/AD10x/GB202 discrete guest RM writes RM-internal vidmem (page tables,
+ * instance blocks) through BAR2. Trap BAR3 there so those writes reach the
+ * emulated FB; TU104 and 0FB GB10B keep their direct-mapped / absent BAR3.
  */
 static inline bool nv_vgpu_bar2_trapped(const struct nv_vgpu_device *vgpu)
 {
-	return vgpu && vgpu->arch == VGSP_ARCH_GA102;
+	return vgpu && (vgsp_arch_is_ga10x_or_ada(vgpu->arch) ||
+			vgsp_arch_is_gb202(vgpu->arch));
 }
 int nv_vgpu_pramin_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
 void nv_vgpu_pramin_zap_vmas(struct nv_vgpu_device *vgpu);

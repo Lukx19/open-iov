@@ -296,6 +296,51 @@
   "timestamp": "2026-12-08T22:24:37Z",
   "title": "Migration Protocol"
  },
+ "Nova-Core Adoption Debate": {
+  "file": "Nova-Core-Adoption-Debate.wiki",
+  "new_revid": 24555,
+  "old_revid": null,
+  "source_sha": "9cc66f3372c800bc",
+  "summary": "Publish Nova-Core adoption architecture, debate analysis, and upstream readiness",
+  "timestamp": "2026-12-18T06:55:36Z",
+  "title": "Nova-Core Adoption Debate"
+ },
+ "Nova-Core Adoption Debate: Hard Blockers and Technical Gaps": {
+  "file": "Nova-Core-Debate-Blockers-and-Gaps.wiki",
+  "new_revid": 24556,
+  "old_revid": null,
+  "source_sha": "5b848d10357d7239",
+  "summary": "Publish Nova-Core adoption architecture, debate analysis, and upstream readiness",
+  "timestamp": "2026-12-18T06:55:37Z",
+  "title": "Nova-Core Adoption Debate: Hard Blockers and Technical Gaps"
+ },
+ "Nova-Core Adoption Debate: Scoring Model and Recommendation": {
+  "file": "Nova-Core-Debate-Scoring-and-Recommendation.wiki",
+  "new_revid": 24557,
+  "old_revid": null,
+  "source_sha": "5539654517f13f22",
+  "summary": "Publish Nova-Core adoption architecture, debate analysis, and upstream readiness",
+  "timestamp": "2026-12-18T06:55:39Z",
+  "title": "Nova-Core Adoption Debate: Scoring Model and Recommendation"
+ },
+ "Nova-Core Adoption Debate: Strategic Risks, Freedoms and Unknowns": {
+  "file": "Nova-Core-Debate-Risks-and-Unknowns.wiki",
+  "new_revid": 24553,
+  "old_revid": null,
+  "source_sha": "e354e310ef915b07",
+  "summary": "Publish Nova-Core adoption architecture, debate analysis, and upstream readiness",
+  "timestamp": "2026-12-18T06:55:30Z",
+  "title": "Nova-Core Adoption Debate: Strategic Risks, Freedoms and Unknowns"
+ },
+ "Nova-Core Integration": {
+  "file": "Nova-Core-Integration.wiki",
+  "new_revid": 24559,
+  "old_revid": 24558,
+  "source_sha": "04e98dcee97d1a38",
+  "summary": "Point spec link to live feat/nova-core-adoption branch",
+  "timestamp": "2026-12-18T06:58:11Z",
+  "title": "Nova-Core Integration"
+ },
  "Open-IOV:About": {
   "file": "Open-IOV-About.wiki",
   "new_revid": 24512,
@@ -394,6 +439,15 @@
   "summary": "2026-12-08 v1.0.0-prerelease docs overhaul, PlantUML diagrams, split P2PDMA/RoCE & vhost-blk-uring pages (0c809a3a)",
   "timestamp": "2026-12-08T22:24:46Z",
   "title": "RPC Message Format"
+ },
+ "Rust Isolation Components": {
+  "file": "Rust-Isolation-Components.wiki",
+  "new_revid": 24562,
+  "old_revid": null,
+  "source_sha": "ad74b93ca4f4b917",
+  "summary": "Publish Rust Isolation Components architecture and verification guide (PR #2)",
+  "timestamp": "2026-12-18T07:38:45Z",
+  "title": "Rust Isolation Components"
  },
  "System Overview": {
   "file": "System-Overview.wiki",

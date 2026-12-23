@@ -39,6 +39,7 @@
 #include <linux/atomic.h>
 
 #include "nvidia-vgpu-vfio.h"
+#include "vgsp_compat.h"
 #include "gsp_phys_gpu.h"
 #include "gsp_phys_verbatim.h"
 #include "vgsp_host_video.h"
@@ -351,8 +352,8 @@ void nv_vgpu_zap_vmas_locked_mm(struct nv_vgpu_device *vgpu,
 			if (vma->vm_ops == vm_ops &&
 			    vma->vm_private_data == vgpu &&
 			    (vma->vm_flags & VM_PFNMAP))
-				zap_vma_ptes(vma, vma->vm_start,
-					     vma->vm_end - vma->vm_start);
+				vgsp_zap_vma_ptes(vma, vma->vm_start,
+						  vma->vm_end - vma->vm_start);
 		}
 		mmap_write_unlock(mm);
 		mmput(mm);
@@ -1858,10 +1859,34 @@ void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
 	struct bar1_translation tr = { .kind = BAR1_TGT_SPARSE };
 
 	if (READ_ONCE(vgpu->bar2_root_valid)) {
+		u64 pd2_pa;
+		u32 pd2_ap;
+
 		/* Read pd2_ap/pd2_pa after the flag; pairs with the smp_wmb() above. */
 		smp_rmb();
-		bar1_walk_pd2(vgpu, vgpu->bar2_pd2_pa, vgpu->bar2_pd2_ap, off,
-			      true, &tr);
+		pd2_pa = vgpu->bar2_pd2_pa;
+		pd2_ap = vgpu->bar2_pd2_ap;
+		if (vgsp_arch_is_blackwell(vgpu->arch)) {
+			/*
+			 * Blackwell 57-bit VER3: UPDATE_BAR_PDE passes PD4[0]
+			 * (pageShift=56) pointing to PD3; read PD3[0] -> PD2.
+			 */
+			u64 e3 = 0;
+			int ap2 = -ENODEV;
+
+			if (!bar1_read_mem(vgpu, pd2_pa, pd2_ap, &e3,
+					   sizeof(e3), true) &&
+			    e3 && !(e3 & 1ULL))
+				ap2 = gmmu_v2_pde_ap(e3);
+			if (ap2 >= 0) {
+				pd2_pa = gmmu_v2_addr_4k(e3, ap2 == BAR1_AP_FB);
+				pd2_ap = (u32)ap2;
+			} else {
+				pd2_pa = 0;
+				pd2_ap = BAR1_AP_SYS;
+			}
+		}
+		bar1_walk_pd2(vgpu, pd2_pa, pd2_ap, off, true, &tr);
 	}
 	if (tr.kind == BAR1_TGT_VIDMEM &&
 	    tr.pa + len <= nv_vgpu_fb_emul_size(vgpu) && vgpu->bars[1].vaddr) {

@@ -5976,7 +5976,7 @@ static int svc_gmmu_walk(struct nv_vgpu_device *vgpu, u64 pdb, u32 entries,
 	u64 big, small;
 	int sap, bap;
 
-	if (vgpu && vgpu->is_gb10b)
+	if (vgpu && vgsp_arch_is_blackwell(vgpu->arch))
 		return svc_gmmu_walk_v3(vgpu, pdb, entries, va, tap, addr, ap,
 					trace);
 
@@ -32054,7 +32054,9 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 			u32 cls;
 
 			memcpy(&cls, buf + off + 4, 4);
-			if (cls == 0xc597 || cls == 0xce97) {
+			if (cls == 0xc597 || cls == 0xc797 ||
+			    cls == 0xc997 || cls == 0xcd97 ||
+			    cls == 0xce97) {
 				/*
 				 * SESSION 149 R15 (M1.1a): carry the last
 				 * valid release across the section reset.
@@ -38359,6 +38361,7 @@ static int svc_ring_class_of(struct nv_vgpu_device *vgpu,
 	cls &= 0xffff;
 	if (cls == SVC_GR_INIT_CLASS_A || cls == SVC_GR_INIT_CLASS_B ||
 	    cls == 0xc7c0u || cls == 0xc797u ||
+	    cls == 0xc9c0u || cls == 0xc997u ||
 	    cls == 0xcdc0u || cls == 0xcd97u ||
 	    cls == 0xcec0u || cls == 0xce97u)
 		return SVC_RING_CLASS_GR;

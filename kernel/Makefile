@@ -33,7 +33,12 @@ KVER ?= $(shell uname -r)
 KDIR ?= /lib/modules/$(KVER)/build
 
 VGSP_DEBUG ?= 0
-VGSP_EXP_HOST_VIDEO ?= 0
+VGSP_NOVA_CORE ?= 1
+VGSP_RUST ?= 0
+VGSP_HOST_VIDEO ?= 1
+ifdef VGSP_EXP_HOST_VIDEO
+VGSP_HOST_VIDEO := $(VGSP_EXP_HOST_VIDEO)
+endif
 VGSP_HOST_ARCH := $(if $(ARCH),$(ARCH),$(shell uname -m))
 VGSP_KVM_INTR_VIEW ?= $(if $(filter x86 x86_64 i386 i686,$(VGSP_HOST_ARCH)),1,0)
 
@@ -42,15 +47,46 @@ vgsp-y += intr_view.o
 ccflags-y += -DCONFIG_VFIO_VGSP_KVM_INTR_VIEW=1
 endif
 
-ifeq ($(VGSP_EXP_HOST_VIDEO),1)
+ifeq ($(VGSP_NOVA_CORE),1)
+vgsp-y += vgsp_nova_core.o
+ccflags-y += -DCONFIG_VFIO_VGSP_NOVA_CORE=1
+endif
+
+ifeq ($(VGSP_RUST),1)
+ifneq ($(KERNELRELEASE),)
+	vgsp-y += rust/vgsp_rust_iso.o
+ccflags-y += -DCONFIG_VFIO_VGSP_RUST=1
+RUSTC ?= rustc
+ifeq ($(ARCH),arm64)
+_VGSP_RUST_TGT := $(shell $(RUSTC) --print target-list 2>/dev/null | grep -qx aarch64-unknown-none-softfloat && $(RUSTC) --target=aarch64-unknown-none-softfloat --print sysroot >/dev/null 2>&1 && echo --target=aarch64-unknown-none-softfloat)
+_VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=small -C relocation-model=pic -C target-feature=-neon
+else
+_VGSP_RUST_TGT := $(shell test -d "$$($(RUSTC) --print sysroot)/lib/rustlib/x86_64-unknown-none" && echo --target=x86_64-unknown-none)
+_VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=kernel -C relocation-model=static -C no-redzone=yes $(if $(_VGSP_RUST_TGT),,-C target-feature=-mmx,-sse,-sse2,-avx,-avx2)
+endif
+$(obj)/rust/vgsp_rust_iso.o: $(src)/rust/src/lib.rs $(src)/rust/src/rpc.rs $(src)/rust/src/gmmu.rs $(src)/rust/src/vram.rs $(src)/rust/src/nova_abi.rs FORCE
+	@mkdir -p $(dir $@)
+	$(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs
+	@echo "cmd_$@ := $(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs" > $(dir $@).$(notdir $@).cmd
+endif
+endif
+
+ifeq ($(VGSP_HOST_VIDEO),1)
 vgsp-y += vgsp_host_video.o
-ccflags-y += -DCONFIG_VFIO_VGSP_EXP_HOST_VIDEO=1
+ccflags-y += -DCONFIG_VFIO_VGSP_HOST_VIDEO=1 -DCONFIG_VFIO_VGSP_EXP_HOST_VIDEO=1
 ifneq ($(wildcard $(KDIR)/include/linux/irqchip/irq-msi-lib.h),)
 ccflags-y += -DVGSP_HAVE_MSI_PARENT_LIB=1
 endif
 ifneq ($(shell grep -q "(\*map_phys)" $(KDIR)/include/linux/dma-map-ops.h 2>/dev/null && echo 1),)
 ccflags-y += -DVGSP_HAVE_DMA_MAP_PHYS=1
 endif
+endif
+
+ifneq ($(shell grep -qw "zap_special_vma_range" $(KDIR)/include/linux/mm.h 2>/dev/null && echo 1),)
+ccflags-y += -DVGSP_HAVE_ZAP_SPECIAL_VMA_RANGE=1
+endif
+ifneq ($(shell grep -q "struct file \*kvm;" $(KDIR)/include/linux/vfio.h 2>/dev/null && echo 1),)
+ccflags-y += -DVGSP_HAVE_VFIO_KVM_FILE=1
 endif
 
 ccflags-y += -I$(src)/include -I$(src)/architecture -I$(src)/version -DVGSP_DEBUG=$(VGSP_DEBUG) -Wall -Wextra -Wno-error -Wno-unused-parameter -Wno-unused-function

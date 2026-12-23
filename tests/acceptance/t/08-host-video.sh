@@ -1,11 +1,11 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 Open-IOV contributors
-# 08-host-video.sh - Experimental host video output acceptance checks.
+# 08-host-video.sh - Host video output acceptance checks.
 # Validates live virtual host PCI device (8000:00:00.0), unmodified host
 # nvidia stack binding, DRM connector/EDID, host CUDA init, and zero GPU faults
-# when vgsp.ko is loaded with vgsp_exp_host_video=1. Gracefully SKIPs when
-# vgsp is unloaded or the experimental feature flag is disabled (default).
+# when vgsp.ko is loaded with vgsp_host_video=1 (or legacy vgsp_exp_host_video=1).
+# Gracefully SKIPs when vgsp is unloaded or host video is disabled at runtime.
 set -u
 T_ID=hostvid
 . "$(dirname "$0")/../lib.sh"
@@ -18,12 +18,18 @@ if [ ! -d /sys/module/vgsp ]; then
 fi
 
 flag_val=""
-if [ -r /sys/module/vgsp/parameters/vgsp_exp_host_video ]; then
-    flag_val=$(cat /sys/module/vgsp/parameters/vgsp_exp_host_video 2>/dev/null || true)
-fi
+for p in vgsp_host_video vgsp_exp_host_video; do
+    if [ -r "/sys/module/vgsp/parameters/$p" ]; then
+        v=$(cat "/sys/module/vgsp/parameters/$p" 2>/dev/null || true)
+        if [ "$v" = "Y" ] || [ "$v" = "1" ]; then
+            flag_val="$v"
+            break
+        fi
+    fi
+done
 
 if [ "$flag_val" != "Y" ] && [ "$flag_val" != "1" ]; then
-    t_skip "host video live checks" "vgsp_exp_host_video is disabled (default-off feature flag)"
+    t_skip "host video live checks" "vgsp_host_video is disabled (runtime opt-in)"
     t_finish; exit $?
 fi
 
@@ -63,6 +69,9 @@ fi
 if printf '%s\n' "$hv_state" | grep -qE 'disp_alloc_fwd=[1-9]' && \
    printf '%s\n' "$hv_state" | grep -qE 'disp_ctrl_fwd=[1-9]'; then
     t_ok "physical display GSP-RM alloc/ctrl forwarding active"
+elif printf '%s\n' "$hv_state" | grep -q 'disp_passthrough=0' || \
+     lspci -nn -s 8000:00:00.0 2>/dev/null | grep -qiE '10de:2e12'; then
+    t_skip "physical display GSP-RM alloc/ctrl forwarding active" "headless/compute-only GPU or disp_passthrough=0"
 else
     t_not_ok "physical display GSP-RM alloc/ctrl forwarding active" "zero forwarded calls"
 fi

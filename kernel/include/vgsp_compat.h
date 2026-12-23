@@ -2,6 +2,8 @@
 #ifndef _VGSP_COMPAT_H_
 #define _VGSP_COMPAT_H_
 
+#include <linux/fs.h>
+#include <linux/vfio.h>
 #include <linux/version.h>
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -25,5 +27,23 @@
 	LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
 #define VGSP_HAVE_KVM_WRITE_TRACK 1
 #endif
+
+#ifdef VGSP_HAVE_ZAP_SPECIAL_VMA_RANGE
+#define vgsp_zap_vma_ptes(vma, addr, size) \
+	zap_special_vma_range((vma), (addr), (size))
+#else
+#define vgsp_zap_vma_ptes(vma, addr, size) zap_vma_ptes((vma), (addr), (size))
+#endif
+
+struct kvm;
+
+static inline struct kvm *vgsp_vfio_dev_kvm(const struct vfio_device *vdev)
+{
+#ifdef VGSP_HAVE_VFIO_KVM_FILE
+	return vdev->kvm ? (struct kvm *)vdev->kvm->private_data : NULL;
+#else
+	return vdev->kvm;
+#endif
+}
 
 #endif /* _VGSP_COMPAT_H_ */

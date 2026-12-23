@@ -101,6 +101,7 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 void gsp_phys_verbatim_vgpu_stop(struct nv_vgpu_device *vgpu);
 void gsp_phys_verbatim_vgpu_cleanup(struct nv_vgpu_device *vgpu);
 void gsp_phys_verbatim_quiesce_all(void);
+void gsp_phys_verbatim_wake_nonstall(void);
 
 /*
  * Physical host GDDR6 VRAM coherence hooks (for gsp_phys_gddr6_vram=1):

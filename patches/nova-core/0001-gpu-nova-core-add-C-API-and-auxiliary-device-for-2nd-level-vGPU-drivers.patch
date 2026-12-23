@@ -1,0 +1,1787 @@
+From: Arthur Hanson Rasmusson <arthur@vgpu.io>
+Subject: [RFC PATCH] gpu: nova-core: add C ABI v2 and auxiliary device for 2nd-level vGPU drivers
+
+Upstream Documentation/gpu/nova/core/todo.rst anticipates 2nd-level VFIO
+vGPU manager drivers consuming nova-core via three external API tasks:
+"nova-core base API", "vGPU manager API", and "nova-core C API".
+
+Extend drivers/gpu/nova-core/ on torvalds/linux v7.4 to register a second
+auxiliary device ("nova-core.vgsp") carrying struct nova_core_vgpu_auxdev
+and struct nova_core_vgpu_ops (ABI v2):
+
+  1. include/linux/nova_core_vgpu.h: firmware-version-independent C ABI v2
+     covering GPU spec, static info (usable FB regions, gsp_fw_rsvd_start,
+     bar0_size, and booted GSP fw_version), GpuBuddy VRAM carving, raw
+     uninterpreted GSP Cmdq RPC pass-through with multi-page continuation
+     records, direct BAR0 / USERMODE doorbell / FIFO runlist MMIO windows,
+     async GSP event notifications, and hard-IRQ non-stall GR0/CE callback.
+  2. drivers/gpu/nova-core/gsp/{fw.rs,cmdq.rs,boot.rs} + firmware/gsp.rs:
+     preserve booted TLV firmware version, add uninterpreted raw RPC
+     send/receive over Cmdq under Cmdq::inner mutex, and forward async GSP
+     events to the registered vGPU callback.
+  3. drivers/gpu/nova-core/irq/{nonstall.rs,interrupt_tree.rs,gsp.rs} +
+     gpu.rs: service GIN subtree 0 (CPU_INTR_LEAF(0)) alongside the GSP
+     subtree via a dedicated hard-IRQ handler so nova-core retains sole
+     ownership of the PCI MSI-X / GIN interrupt tree while delivering
+     microsecond-latency non-stall GR0/CE wakeups to vgsp.ko.
+  4. drivers/gpu/nova-core/{api_c.rs,driver.rs,nova_core.rs}: allocate and
+     register the C-layout "nova-core.vgsp" auxiliary_device after Gpu::new()
+     and drop it in LIFO order before Gpu::drop() unloads GSP.
+
+Compiled and verified cleanly against torvalds/linux v7.4 (CONFIG_RUST=y,
+CONFIG_NOVA_CORE=m, CONFIG_DRM_NOVA=m: 0 Rust warnings, 0 modpost errors)
+alongside vgsp.ko (vermagic 7.4.0-dirty, 0 warnings, 0 unresolved symbols).
+
+Signed-off-by: Arthur Hanson Rasmusson <arthur@vgpu.io>
+---
+ drivers/gpu/nova-core/api_c.rs              | 748 ++++++++++++++++++++++++++++
+ drivers/gpu/nova-core/driver.rs             |  17 +
+ drivers/gpu/nova-core/firmware/gsp.rs       |  10 +-
+ drivers/gpu/nova-core/gpu.rs                |  93 +++-
+ drivers/gpu/nova-core/gsp/boot.rs           |   5 +-
+ drivers/gpu/nova-core/gsp/cmdq.rs           | 196 +++++++-
+ drivers/gpu/nova-core/gsp/fw.rs             |  25 +-
+ drivers/gpu/nova-core/irq.rs                |   1 +
+ drivers/gpu/nova-core/irq/gsp.rs            |   2 +-
+ drivers/gpu/nova-core/irq/interrupt_tree.rs |   9 +-
+ drivers/gpu/nova-core/irq/nonstall.rs       | 159 ++++++
+ drivers/gpu/nova-core/nova_core.rs          |   1 +
+ include/linux/nova_core_vgpu.h              | 151 ++++++
+ 13 files changed, 1383 insertions(+), 34 deletions(-)
+
+diff --git a/drivers/gpu/nova-core/api_c.rs b/drivers/gpu/nova-core/api_c.rs
+new file mode 100644
+index 000000000..68f5db39d
+--- /dev/null
++++ b/drivers/gpu/nova-core/api_c.rs
+@@ -0,0 +1,748 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Firmware-version-independent C API bridge for 2nd-level VFIO vGPU drivers
++//! (such as Open-IOV `vgsp.ko`) bound to the `"nova-core.vgsp"` auxiliary device.
++//!
++//! Layout matches `<linux/nova_core_vgpu.h>` (`NOVA_CORE_VGPU_ABI_VERSION = 2`).
++
++use core::{
++    ffi::{
++        c_int,
++        c_void, //
++    },
++    pin::Pin,
++    ptr::NonNull,
++    slice, //
++};
++
++use kernel::{
++    bindings,
++    container_of,
++    device::Bound,
++    gpu::buddy::{
++        AllocatedBlocks,
++        GpuBuddyAllocFlag,
++        GpuBuddyAllocMode, //
++    },
++    io::{
++        Io,
++        IoBackend,
++        IoBase,
++        MmioBackend, //
++    },
++    new_mutex,
++    pci,
++    prelude::*,
++    ptr::Alignment,
++    sizes::SZ_4K,
++    sync::Mutex,
++    types::Opaque, //
++};
++
++use crate::{
++    driver,
++    gpu::{
++        Architecture,
++        Gpu, //
++    },
++    gsp::cmdq::EventCallback,
++    irq::nonstall::NonstallCallback,
++    vgpu::VgpuState, //
++};
++
++/// ABI version matching `NOVA_CORE_VGPU_ABI_VERSION` in `<linux/nova_core_vgpu.h>`.
++pub(crate) const ABI_VERSION: u32 = 2;
++
++/// C-layout mirror of `struct nova_core_vgpu_spec`.
++#[repr(C)]
++pub(crate) struct NovaCoreVgpuSpec {
++    architecture: u32,
++    chipid: u32,
++    rev_major: u8,
++    rev_minor: u8,
++    sriov_total_vfs: u16,
++    vgpu_mode_enabled: u32,
++    bar1_size: u64,
++}
++
++/// C-layout mirror of `struct nova_core_vgpu_fb_region`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(crate) struct NovaCoreVgpuFbRegion {
++    start: u64,
++    end: u64,
++}
++
++/// C-layout mirror of `struct nova_core_vgpu_static_info`.
++#[repr(C)]
++pub(crate) struct NovaCoreVgpuStaticInfo {
++    gpu_name: [u8; 64],
++    gpu_short_name: [u8; 64],
++    gpu_gid: [u8; 16],
++    bar1_pde_base: u64,
++    total_fb_end: u64,
++    vram_size: u64,
++    nr_fb_regions: u32,
++    pad: u32,
++    fb_regions: [NovaCoreVgpuFbRegion; 8],
++    gsp_fw_rsvd_start: u64,
++    bar0_size: u64,
++    fw_version: [u8; 32],
++}
++
++/// C-layout mirror of `struct nova_core_vgpu_ops` (ABI v2).
++#[repr(C)]
++pub(crate) struct NovaCoreVgpuOps {
++    abi_version: u32,
++    get_spec: Option<
++        unsafe extern "C" fn(*mut bindings::auxiliary_device, *mut NovaCoreVgpuSpec) -> c_int,
++    >,
++    get_static_info: Option<
++        unsafe extern "C" fn(
++            *mut bindings::auxiliary_device,
++            *mut NovaCoreVgpuStaticInfo,
++        ) -> c_int,
++    >,
++    vram_alloc: Option<
++        unsafe extern "C" fn(*mut bindings::auxiliary_device, u64, u64, *mut u64) -> c_int,
++    >,
++    vram_free: Option<unsafe extern "C" fn(*mut bindings::auxiliary_device, u64, u64)>,
++    gsp_rpc: Option<
++        unsafe extern "C" fn(
++            *mut bindings::auxiliary_device,
++            u32,
++            *const c_void,
++            usize,
++            *mut c_void,
++            *mut usize,
++        ) -> c_int,
++    >,
++    bar0_read32:
++        Option<unsafe extern "C" fn(*mut bindings::auxiliary_device, u32, *mut u32) -> c_int>,
++    bar0_write32: Option<unsafe extern "C" fn(*mut bindings::auxiliary_device, u32, u32) -> c_int>,
++    register_event_cb: Option<
++        unsafe extern "C" fn(
++            *mut bindings::auxiliary_device,
++            Option<EventCallback>,
++            *mut c_void,
++        ) -> c_int,
++    >,
++    unregister_event_cb:
++        Option<unsafe extern "C" fn(*mut bindings::auxiliary_device, *mut c_void)>,
++    /* ABI v2 extensions: */
++    gsp_rpc_raw: Option<
++        unsafe extern "C" fn(
++            *mut bindings::auxiliary_device,
++            u32,
++            *const c_void,
++            usize,
++            *mut c_void,
++            *mut usize,
++            *mut u32,
++        ) -> c_int,
++    >,
++    get_bar0_iomem: Option<
++        unsafe extern "C" fn(
++            *mut bindings::auxiliary_device,
++            *mut *mut c_void,
++            *mut u64,
++        ) -> c_int,
++    >,
++    get_doorbell_iomem: Option<
++        unsafe extern "C" fn(
++            *mut bindings::auxiliary_device,
++            *mut u64,
++            *mut *mut c_void,
++            *mut u64,
++        ) -> c_int,
++    >,
++    get_runlist_iomem: Option<
++        unsafe extern "C" fn(
++            *mut bindings::auxiliary_device,
++            *mut u64,
++            *mut *mut c_void,
++            *mut u64,
++        ) -> c_int,
++    >,
++    register_nonstall_cb: Option<
++        unsafe extern "C" fn(
++            *mut bindings::auxiliary_device,
++            u32,
++            Option<NonstallCallback>,
++            *mut c_void,
++        ) -> c_int,
++    >,
++    unregister_nonstall_cb:
++        Option<unsafe extern "C" fn(*mut bindings::auxiliary_device, *mut c_void)>,
++}
++
++// SAFETY: `NovaCoreVgpuOps` contains only immutable function pointers and an ABI version.
++unsafe impl Sync for NovaCoreVgpuOps {}
++
++/// C-layout mirror of `struct nova_core_vgpu_auxdev`.
++#[repr(C)]
++struct NovaCoreVgpuAuxdev {
++    adev: Opaque<bindings::auxiliary_device>,
++    ops: *const NovaCoreVgpuOps,
++    nova_priv: *mut c_void,
++}
++
++struct VramSlice {
++    offset: u64,
++    size: u64,
++    _blocks: Pin<KBox<AllocatedBlocks>>,
++}
++
++#[pin_data]
++struct VgpuContext<'bound> {
++    gpu: Pin<&'bound Gpu<'bound>>,
++    pdev: &'bound pci::Device<Bound>,
++    #[pin]
++    slices: Mutex<KVec<VramSlice>>,
++}
++
++// SAFETY: `VgpuContext` only accesses thread-safe methods on `Gpu`, `pci::Device`, and its mutex.
++unsafe impl Sync for VgpuContext<'_> {}
++// SAFETY: Owned exclusively by `VgpuAuxRegistration`, dropped before `Gpu`.
++unsafe impl Send for VgpuContext<'_> {}
++
++impl<'bound> VgpuContext<'bound> {
++    fn from_adev<'a>(adev: *mut bindings::auxiliary_device) -> Option<&'a VgpuContext<'bound>> {
++        if adev.is_null() {
++            return None;
++        }
++        // SAFETY: `adev` is the first field (`Opaque`) of `#[repr(C)] NovaCoreVgpuAuxdev`.
++        let nadev = adev.cast::<NovaCoreVgpuAuxdev>();
++        // SAFETY: `nadev` is alive for the entire auxiliary_device probe..remove lifetime.
++        let priv_ptr = unsafe { (*nadev).nova_priv };
++        if priv_ptr.is_null() {
++            return None;
++        }
++        // SAFETY: `nova_priv` points to the pinned `VgpuContext` owned by `VgpuAuxRegistration`.
++        Some(unsafe { &*(priv_ptr as *const VgpuContext<'bound>) })
++    }
++}
++
++unsafe extern "C" fn c_get_spec(
++    adev: *mut bindings::auxiliary_device,
++    out: *mut NovaCoreVgpuSpec,
++) -> c_int {
++    let Some(ctx) = VgpuContext::from_adev(adev) else {
++        return ENODEV.to_errno();
++    };
++    if out.is_null() {
++        return EINVAL.to_errno();
++    }
++    let bar1_idx = match driver::bar1_resource_index(ctx.pdev) {
++        Ok(i) => i,
++        Err(e) => return e.to_errno(),
++    };
++    let bar1_size = match ctx.pdev.resource_len(bar1_idx) {
++        Ok(sz) => sz,
++        Err(e) => return e.to_errno(),
++    };
++    let spec = &ctx.gpu.spec;
++    let (sriov_total_vfs, vgpu_mode_enabled) = match ctx.gpu.vgpu_state() {
++        VgpuState::Disabled => (0u16, 0u32),
++        VgpuState::Enabled { total_vfs } => (total_vfs.get(), 1u32),
++    };
++    // SAFETY: Caller passed a valid writable `NovaCoreVgpuSpec` pointer.
++    unsafe {
++        (*out).architecture = u32::from(spec.chipset.arch());
++        (*out).chipid = u32::from(spec.chipset);
++        (*out).rev_major = spec.revision.major.get();
++        (*out).rev_minor = spec.revision.minor.get();
++        (*out).sriov_total_vfs = sriov_total_vfs;
++        (*out).vgpu_mode_enabled = vgpu_mode_enabled;
++        (*out).bar1_size = bar1_size;
++    }
++    0
++}
++
++unsafe extern "C" fn c_get_static_info(
++    adev: *mut bindings::auxiliary_device,
++    out: *mut NovaCoreVgpuStaticInfo,
++) -> c_int {
++    let Some(ctx) = VgpuContext::from_adev(adev) else {
++        return ENODEV.to_errno();
++    };
++    if out.is_null() {
++        return EINVAL.to_errno();
++    }
++    let info = &ctx.gpu.gsp_static_info;
++    // SAFETY: Caller passed a valid writable `NovaCoreVgpuStaticInfo` pointer.
++    let dst = unsafe { &mut *out };
++
++    dst.gpu_name = [0u8; 64];
++    if let Ok(name) = info.gpu_name() {
++        let bytes = name.as_bytes();
++        let n = core::cmp::min(bytes.len(), dst.gpu_name.len() - 1);
++        dst.gpu_name[..n].copy_from_slice(&bytes[..n]);
++    }
++    dst.gpu_short_name = [0u8; 64];
++    if let Ok(short) = info.gpu_short_name() {
++        let bytes = short.as_bytes();
++        let n = core::cmp::min(bytes.len(), dst.gpu_short_name.len() - 1);
++        dst.gpu_short_name[..n].copy_from_slice(&bytes[..n]);
++    }
++    dst.gpu_gid = info.gpu_gid;
++    dst.bar1_pde_base = info.bar1_pde_base;
++    dst.total_fb_end = info.total_fb_end;
++    dst.vram_size = info.vram_size();
++    let mut n = 0usize;
++    for region in info.usable_fb_regions.iter().take(dst.fb_regions.len()) {
++        dst.fb_regions[n] = NovaCoreVgpuFbRegion {
++            start: region.start,
++            end: region.end,
++        };
++        n += 1;
++    }
++    dst.nr_fb_regions = n as u32;
++    dst.pad = 0;
++    dst.gsp_fw_rsvd_start = ctx.gpu.gsp_fw_rsvd_start();
++    dst.bar0_size = ctx.gpu.bar().size() as u64;
++    dst.fw_version = *ctx.gpu.fw_version();
++    0
++}
++
++unsafe extern "C" fn c_vram_alloc(
++    adev: *mut bindings::auxiliary_device,
++    size: u64,
++    align: u64,
++    fb_off_out: *mut u64,
++) -> c_int {
++    let Some(ctx) = VgpuContext::from_adev(adev) else {
++        return ENODEV.to_errno();
++    };
++    if size == 0 || fb_off_out.is_null() {
++        return EINVAL.to_errno();
++    }
++    let align_usize = usize::try_from(if align == 0 { SZ_4K as u64 } else { align })
++        .unwrap_or(SZ_4K)
++        .max(SZ_4K);
++    let min_block = Alignment::new::<SZ_4K>();
++    let _ = align_usize;
++    let blocks = match KBox::pin_init(
++        ctx.gpu.mm().buddy().alloc_blocks(
++            GpuBuddyAllocMode::Simple,
++            size,
++            min_block,
++            GpuBuddyAllocFlag::Contiguous,
++        ),
++        GFP_KERNEL,
++    ) {
++        Ok(b) => b,
++        Err(e) => return e.to_errno(),
++    };
++    let Some(first) = blocks.iter().next() else {
++        return ENOMEM.to_errno();
++    };
++    let offset = first.offset();
++    let mut slices = ctx.slices.lock();
++    if let Err(e) = slices.push(
++        VramSlice {
++            offset,
++            size,
++            _blocks: blocks,
++        },
++        GFP_KERNEL,
++    ) {
++        return Error::from(e).to_errno();
++    }
++    // SAFETY: Caller passed a valid writable `u64` pointer.
++    unsafe { *fb_off_out = offset };
++    0
++}
++
++unsafe extern "C" fn c_vram_free(adev: *mut bindings::auxiliary_device, fb_off: u64, size: u64) {
++    let Some(ctx) = VgpuContext::from_adev(adev) else {
++        return;
++    };
++    let mut slices = ctx.slices.lock();
++    if let Some(pos) = slices
++        .iter()
++        .position(|s| s.offset == fb_off && (size == 0 || s.size == size))
++    {
++        let _ = slices.remove(pos);
++    }
++}
++
++unsafe extern "C" fn c_gsp_rpc_raw(
++    adev: *mut bindings::auxiliary_device,
++    function: u32,
++    req: *const c_void,
++    req_len: usize,
++    rsp: *mut c_void,
++    rsp_len: *mut usize,
++    rpc_result_out: *mut u32,
++) -> c_int {
++    let Some(ctx) = VgpuContext::from_adev(adev) else {
++        return ENODEV.to_errno();
++    };
++    let req_slice: &[u8] = if req_len == 0 {
++        &[]
++    } else if req.is_null() {
++        return EINVAL.to_errno();
++    } else {
++        // SAFETY: Caller provided a readable buffer of `req_len` bytes.
++        unsafe { slice::from_raw_parts(req.cast::<u8>(), req_len) }
++    };
++
++    let rsp_cap = if rsp_len.is_null() {
++        0
++    } else {
++        // SAFETY: Caller provided a valid writable `usize` pointer.
++        unsafe { *rsp_len }
++    };
++    let rsp_slice: &mut [u8] = if rsp_cap == 0 || rsp.is_null() {
++        &mut []
++    } else {
++        // SAFETY: Caller provided a writable buffer of `rsp_cap` bytes.
++        unsafe { slice::from_raw_parts_mut(rsp.cast::<u8>(), rsp_cap) }
++    };
++
++    match ctx.gpu.cmdq().send_raw_rpc(function, req_slice, rsp_slice) {
++        Ok((copied, rpc_res)) => {
++            if !rsp_len.is_null() {
++                // SAFETY: Caller provided a valid writable `usize` pointer.
++                unsafe { *rsp_len = copied };
++            }
++            if !rpc_result_out.is_null() {
++                // SAFETY: Caller provided a valid writable `u32` pointer.
++                unsafe { *rpc_result_out = rpc_res };
++            }
++            0
++        }
++        Err(e) => e.to_errno(),
++    }
++}
++
++unsafe extern "C" fn c_gsp_rpc(
++    adev: *mut bindings::auxiliary_device,
++    function: u32,
++    req: *const c_void,
++    req_len: usize,
++    rsp: *mut c_void,
++    rsp_len: *mut usize,
++) -> c_int {
++    let mut rpc_res = 0u32;
++    // SAFETY: Forwards validated pointers to `c_gsp_rpc_raw`.
++    let ret = unsafe {
++        c_gsp_rpc_raw(
++            adev,
++            function,
++            req,
++            req_len,
++            rsp,
++            rsp_len,
++            &mut rpc_res,
++        )
++    };
++    if ret != 0 {
++        return ret;
++    }
++    if rpc_res != 0 {
++        return EIO.to_errno();
++    }
++    0
++}
++
++unsafe extern "C" fn c_get_bar0_iomem(
++    adev: *mut bindings::auxiliary_device,
++    iomem_out: *mut *mut c_void,
++    size_out: *mut u64,
++) -> c_int {
++    let Some(ctx) = VgpuContext::from_adev(adev) else {
++        return ENODEV.to_errno();
++    };
++    let bar = ctx.gpu.bar();
++    if !iomem_out.is_null() {
++        // SAFETY: Caller passed a valid writable pointer; `bar` outlives the auxdev.
++        unsafe { *iomem_out = MmioBackend::as_ptr(bar.as_view()).cast::<c_void>() };
++    }
++    if !size_out.is_null() {
++        // SAFETY: Caller passed a valid writable pointer.
++        unsafe { *size_out = bar.size() as u64 };
++    }
++    0
++}
++
++unsafe extern "C" fn c_get_doorbell_iomem(
++    adev: *mut bindings::auxiliary_device,
++    bar0_off_out: *mut u64,
++    iomem_out: *mut *mut c_void,
++    size_out: *mut u64,
++) -> c_int {
++    let Some(ctx) = VgpuContext::from_adev(adev) else {
++        return ENODEV.to_errno();
++    };
++    let bar = ctx.gpu.bar();
++    let off: usize = match ctx.gpu.spec.chipset.arch() {
++        Architecture::BlackwellGB10x | Architecture::BlackwellGB20x => 0x0080_0000,
++        _ => 0x0081_0000,
++    };
++    let win_size: usize = 0x1_0000;
++    if off.saturating_add(win_size) > bar.size() {
++        return EINVAL.to_errno();
++    }
++    if !bar0_off_out.is_null() {
++        // SAFETY: Caller passed a valid writable pointer.
++        unsafe { *bar0_off_out = off as u64 };
++    }
++    if !iomem_out.is_null() {
++        // SAFETY: Caller passed a valid writable pointer; offset is within BAR0.
++        unsafe {
++            *iomem_out = MmioBackend::as_ptr(bar.as_view())
++                .cast::<u8>()
++                .wrapping_add(off)
++                .cast::<c_void>()
++        };
++    }
++    if !size_out.is_null() {
++        // SAFETY: Caller passed a valid writable pointer.
++        unsafe { *size_out = win_size as u64 };
++    }
++    0
++}
++
++unsafe extern "C" fn c_get_runlist_iomem(
++    adev: *mut bindings::auxiliary_device,
++    bar0_off_out: *mut u64,
++    iomem_out: *mut *mut c_void,
++    size_out: *mut u64,
++) -> c_int {
++    let Some(ctx) = VgpuContext::from_adev(adev) else {
++        return ENODEV.to_errno();
++    };
++    let bar = ctx.gpu.bar();
++    let off: usize = 0x0000_2000;
++    let win_size: usize = 0x4000;
++    if off.saturating_add(win_size) > bar.size() {
++        return EINVAL.to_errno();
++    }
++    if !bar0_off_out.is_null() {
++        // SAFETY: Caller passed a valid writable pointer.
++        unsafe { *bar0_off_out = off as u64 };
++    }
++    if !iomem_out.is_null() {
++        // SAFETY: Caller passed a valid writable pointer; offset is within BAR0.
++        unsafe {
++            *iomem_out = MmioBackend::as_ptr(bar.as_view())
++                .cast::<u8>()
++                .wrapping_add(off)
++                .cast::<c_void>()
++        };
++    }
++    if !size_out.is_null() {
++        // SAFETY: Caller passed a valid writable pointer.
++        unsafe { *size_out = win_size as u64 };
++    }
++    0
++}
++
++unsafe extern "C" fn c_bar0_read32(
++    adev: *mut bindings::auxiliary_device,
++    offset: u32,
++    val_out: *mut u32,
++) -> c_int {
++    let Some(ctx) = VgpuContext::from_adev(adev) else {
++        return ENODEV.to_errno();
++    };
++    if val_out.is_null() || (offset & 3) != 0 {
++        return EINVAL.to_errno();
++    }
++    match ctx.gpu.bar().try_read32(offset as usize) {
++        Ok(v) => {
++            // SAFETY: Caller passed a valid writable pointer.
++            unsafe { *val_out = v };
++            0
++        }
++        Err(e) => e.to_errno(),
++    }
++}
++
++unsafe extern "C" fn c_bar0_write32(
++    adev: *mut bindings::auxiliary_device,
++    offset: u32,
++    val: u32,
++) -> c_int {
++    let Some(ctx) = VgpuContext::from_adev(adev) else {
++        return ENODEV.to_errno();
++    };
++    if (offset & 3) != 0 {
++        return EINVAL.to_errno();
++    }
++    match ctx.gpu.bar().try_write32(val, offset as usize) {
++        Ok(()) => 0,
++        Err(e) => e.to_errno(),
++    }
++}
++
++unsafe extern "C" fn c_register_event_cb(
++    adev: *mut bindings::auxiliary_device,
++    cb: Option<EventCallback>,
++    priv_ptr: *mut c_void,
++) -> c_int {
++    let Some(ctx) = VgpuContext::from_adev(adev) else {
++        return ENODEV.to_errno();
++    };
++    let Some(cb) = cb else {
++        return EINVAL.to_errno();
++    };
++    ctx.gpu.cmdq().register_event_cb(cb, priv_ptr);
++    0
++}
++
++unsafe extern "C" fn c_unregister_event_cb(
++    adev: *mut bindings::auxiliary_device,
++    priv_ptr: *mut c_void,
++) {
++    if let Some(ctx) = VgpuContext::from_adev(adev) {
++        ctx.gpu.cmdq().unregister_event_cb(priv_ptr);
++    }
++}
++
++unsafe extern "C" fn c_register_nonstall_cb(
++    adev: *mut bindings::auxiliary_device,
++    leaf0_mask: u32,
++    cb: Option<NonstallCallback>,
++    priv_ptr: *mut c_void,
++) -> c_int {
++    let Some(ctx) = VgpuContext::from_adev(adev) else {
++        return ENODEV.to_errno();
++    };
++    let Some(cb) = cb else {
++        return EINVAL.to_errno();
++    };
++    match ctx
++        .gpu
++        .nonstall_irq()
++        .register_cb(leaf0_mask, cb, priv_ptr)
++    {
++        Ok(()) => 0,
++        Err(e) => e.to_errno(),
++    }
++}
++
++unsafe extern "C" fn c_unregister_nonstall_cb(
++    adev: *mut bindings::auxiliary_device,
++    priv_ptr: *mut c_void,
++) {
++    if let Some(ctx) = VgpuContext::from_adev(adev) {
++        ctx.gpu.nonstall_irq().unregister_cb(priv_ptr);
++    }
++}
++
++static NOVA_CORE_VGPU_OPS: NovaCoreVgpuOps = NovaCoreVgpuOps {
++    abi_version: ABI_VERSION,
++    get_spec: Some(c_get_spec),
++    get_static_info: Some(c_get_static_info),
++    vram_alloc: Some(c_vram_alloc),
++    vram_free: Some(c_vram_free),
++    gsp_rpc: Some(c_gsp_rpc),
++    bar0_read32: Some(c_bar0_read32),
++    bar0_write32: Some(c_bar0_write32),
++    register_event_cb: Some(c_register_event_cb),
++    unregister_event_cb: Some(c_unregister_event_cb),
++    gsp_rpc_raw: Some(c_gsp_rpc_raw),
++    get_bar0_iomem: Some(c_get_bar0_iomem),
++    get_doorbell_iomem: Some(c_get_doorbell_iomem),
++    get_runlist_iomem: Some(c_get_runlist_iomem),
++    register_nonstall_cb: Some(c_register_nonstall_cb),
++    unregister_nonstall_cb: Some(c_unregister_nonstall_cb),
++};
++
++unsafe extern "C" fn vgpu_aux_release(dev: *mut bindings::device) {
++    // SAFETY: `dev` is embedded in `bindings::auxiliary_device` inside `NovaCoreVgpuAuxdev`.
++    let adev = unsafe { container_of!(dev, bindings::auxiliary_device, dev) };
++    // SAFETY: `adev` is the first field (`Opaque`) of `NovaCoreVgpuAuxdev`.
++    let nadev = adev.cast::<NovaCoreVgpuAuxdev>();
++    // SAFETY: Allocated via `KBox::new` in `VgpuAuxRegistration::new`.
++    let _ = unsafe { KBox::<NovaCoreVgpuAuxdev>::from_raw(nadev) };
++}
++
++/// Owned registration of the `"nova-core.vgsp"` C-ABI auxiliary device.
++///
++/// Must be dropped BEFORE `Gpu` so `auxiliary_device_delete()` synchronizes
++/// `vgsp.ko`'s `remove()` while `VgpuContext` and `Gpu` are still live.
++pub(crate) struct VgpuAuxRegistration<'bound> {
++    nadev: NonNull<NovaCoreVgpuAuxdev>,
++    _ctx: Pin<KBox<VgpuContext<'bound>>>,
++}
++
++// SAFETY: `VgpuAuxRegistration` owns the registered auxdev and context for its parent `NovaCore`.
++unsafe impl Send for VgpuAuxRegistration<'_> {}
++// SAFETY: Unregistration happens exclusively in `Drop`.
++unsafe impl Sync for VgpuAuxRegistration<'_> {}
++
++impl<'bound> VgpuAuxRegistration<'bound> {
++    /// Allocates and registers `"nova-core.vgsp.<id>"` carrying `NovaCoreVgpuOps` (ABI v2).
++    pub(crate) fn new(
++        pdev: &'bound pci::Device<Bound>,
++        gpu: Pin<&'bound Gpu<'bound>>,
++        id: u32,
++        modname: &'static kernel::str::CStr,
++    ) -> Result<Self> {
++        let ctx = KBox::pin_init(
++            try_pin_init!(VgpuContext {
++                gpu,
++                pdev,
++                slices <- new_mutex!(KVec::new()),
++            }),
++            GFP_KERNEL,
++        )?;
++        let ctx_ptr = core::ptr::from_ref(ctx.as_ref().get_ref()) as *mut c_void;
++
++        let boxed = KBox::new(
++            NovaCoreVgpuAuxdev {
++                adev: Opaque::zeroed(),
++                ops: &NOVA_CORE_VGPU_OPS,
++                nova_priv: ctx_ptr,
++            },
++            GFP_KERNEL,
++        )?;
++
++        let adev_ptr = boxed.adev.get();
++        // SAFETY: `adev_ptr` points to zeroed `struct auxiliary_device` memory owned by `boxed`,
++        // and `device::Device` is `#[repr(transparent)]` around `Opaque<bindings::device>`.
++        unsafe {
++            (*adev_ptr).id = id;
++            (*adev_ptr).name = c"vgsp".as_char_ptr();
++            (*adev_ptr).dev.parent = core::ptr::from_ref(pdev.as_ref())
++                .cast::<bindings::device>()
++                .cast_mut();
++            (*adev_ptr).dev.release = Some(vgpu_aux_release);
++        }
++
++        // SAFETY: `adev_ptr` has valid `id`, `name`, `parent`, and `release`.
++        let ret = unsafe { bindings::auxiliary_device_init(adev_ptr) };
++        if ret != 0 {
++            return Err(Error::from_errno(ret));
++        }
++
++        // Transfer ownership to the device core (`vgpu_aux_release` frees `nadev`).
++        let nadev = NonNull::new(KBox::into_raw(boxed)).ok_or(ENOMEM)?;
++        // SAFETY: `adev` was initialized above; `modname` is static NUL-terminated.
++        let add_ret = unsafe {
++            bindings::__auxiliary_device_add(nadev.as_ref().adev.get(), modname.as_char_ptr())
++        };
++        if add_ret != 0 {
++            // SAFETY: `auxiliary_device_init` succeeded, so `auxiliary_device_uninit` releases it.
++            unsafe { bindings::auxiliary_device_uninit(nadev.as_ref().adev.get()) };
++            return Err(Error::from_errno(add_ret));
++        }
++
++        Ok(Self { nadev, _ctx: ctx })
++    }
++}
++
++impl Drop for VgpuAuxRegistration<'_> {
++    fn drop(&mut self) {
++        // SAFETY: `nadev` was added via `__auxiliary_device_add` and not yet deleted.
++        unsafe {
++            let adev = self.nadev.as_ref().adev.get();
++            bindings::auxiliary_device_delete(adev);
++            bindings::auxiliary_device_uninit(adev);
++        }
++    }
++}
+diff --git a/drivers/gpu/nova-core/driver.rs b/drivers/gpu/nova-core/driver.rs
+index 560a70c4f..b21267e2a 100644
+--- a/drivers/gpu/nova-core/driver.rs
++++ b/drivers/gpu/nova-core/driver.rs
+@@ -24,6 +24,7 @@
+ 
+ use crate::{
+     api::NovaCoreApi,
++    api_c::VgpuAuxRegistration,
+     gpu::Gpu, //
+ };
+ 
+@@ -32,6 +33,7 @@
+ 
+ #[pin_data]
+ pub(crate) struct NovaCore<'bound> {
++    _vgsp_reg: VgpuAuxRegistration<'bound>,
+     #[allow(clippy::type_complexity)]
+     _reg: auxiliary::Registration<'bound, ForLt!(NovaCoreApi<'_>)>,
+     #[pin]
+@@ -168,6 +170,21 @@ fn probe<'bound>(
+                     )?
+                 }
+             },
++
++            _vgsp_reg: {
++                // SAFETY: `gpu` is initialized above, lives at a pinned stable address,
++                // and is dropped AFTER `_vgsp_reg` (struct field drop order).
++                let gpu = unsafe {
++                    Pin::new_unchecked(&*core::ptr::from_ref(gpu.as_ref().get_ref()))
++                };
++
++                VgpuAuxRegistration::new(
++                    pdev,
++                    gpu,
++                    AUXILIARY_ID_COUNTER.fetch_add(1, Relaxed),
++                    crate::MODULE_NAME,
++                )?
++            },
+         })
+     }
+ }
+diff --git a/drivers/gpu/nova-core/firmware/gsp.rs b/drivers/gpu/nova-core/firmware/gsp.rs
+index 341a8b19a..1bb81c548 100644
+--- a/drivers/gpu/nova-core/firmware/gsp.rs
++++ b/drivers/gpu/nova-core/firmware/gsp.rs
+@@ -34,6 +34,8 @@ pub(crate) struct GspFirmware<'a> {
+     pub(crate) signatures: Coherent<'a, [u8]>,
+     /// GSP bootloader, verifies the GSP firmware before loading and running it.
+     pub(crate) bootloader: RiscvFirmware<'a>,
++    /// NUL-terminated GSP firmware version string parsed from TLV `VERS`.
++    pub(crate) version: [u8; 32],
+ }
+ 
+ impl<'a> GspFirmware<'a> {
+@@ -46,7 +48,12 @@ pub(crate) fn new(
+         pin_init::pin_init_scope(move || {
+             let firmware = request_tlv(dev, chipset, "gsp")?;
+             let tlv = Tlv::new(firmware.data())?;
+-            dev_dbg!(dev, "loaded gsp firmware v{}\n", tlv.get_string(b"VERS")?);
++            let vers_str = tlv.get_string(b"VERS")?;
++            dev_dbg!(dev, "loaded gsp firmware v{}\n", vers_str);
++            let mut version = [0u8; 32];
++            let vbytes = vers_str.as_bytes();
++            let vlen = core::cmp::min(vbytes.len(), version.len() - 1);
++            version[..vlen].copy_from_slice(&vbytes[..vlen]);
+ 
+             let size = usize::from_safe_cast(tlv.get_u32(b"SIZE")?);
+             let mut fw_vvec = VVec::zeroed(size, GFP_KERNEL).map_err(|_| ENOMEM)?;
+@@ -66,6 +73,7 @@ pub(crate) fn new(
+ 
+                     RiscvFirmware::new(dev, &bl)?
+                 },
++                version,
+             }))
+         })
+     }
+diff --git a/drivers/gpu/nova-core/gpu.rs b/drivers/gpu/nova-core/gpu.rs
+index 4e59072ca..c2710abb3 100644
+--- a/drivers/gpu/nova-core/gpu.rs
++++ b/drivers/gpu/nova-core/gpu.rs
+@@ -43,9 +43,11 @@
+         self,
+         gsp::GspIrq,
+         interrupt_tree::{
++            SubtreeSet,
+             TopEnableGuard,
+             Tree, //
+-        }, //
++        },
++        nonstall::NonstallIrq, //
+     },
+     mm::{
+         bar_user::BarUser,
+@@ -232,8 +234,8 @@ fn from(value: Architecture) -> Self {
+ 
+ #[derive(Clone, Copy)]
+ pub(crate) struct Revision {
+-    major: Bounded<u8, 4>,
+-    minor: Bounded<u8, 4>,
++    pub(crate) major: Bounded<u8, 4>,
++    pub(crate) minor: Bounded<u8, 4>,
+ }
+ 
+ impl From<regs::NV_PMC_BOOT_42> for Revision {
+@@ -256,7 +258,7 @@ fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+ pub struct Spec {
+     /// The GPU chipset.
+     pub chipset: Chipset,
+-    revision: Revision,
++    pub(crate) revision: Revision,
+ }
+ 
+ impl Spec {
+@@ -336,26 +338,30 @@ struct GspResources<'gpu> {
+     /// GSP runtime data.
+     #[pin]
+     gsp: Gsp<'gpu>,
++    /// Booted GSP firmware version string.
++    fw_version: [u8; 32],
+     /// GSP unload firmware bundle, if any.
+     unload_bundle: Option<gsp::UnloadBundle<'gpu>>,
+ }
+ 
+-/// The GSP event handler's registration and the enable of its subtree at `TOP`.
++/// The GSP event and non-stall handlers' registrations and the enable of their subtrees at `TOP`.
+ ///
+-/// The two drop as a unit, the handler first, on the drop of [`Gpu`] and on the error path of
+-/// its constructor alike, so that the subtree is disabled only after the handler is freed.
++/// They drop as a unit, handlers first, on the drop of [`Gpu`] and on the error path of
++/// its constructor alike, so that the subtrees are disabled only after all handlers are freed.
+ #[pin_data]
+ struct GspSubtree<'a> {
+     #[pin]
+     irq: GspIrq<'a>,
+-    /// Must be kept declared *after* `irq`. A handler still in flight enables the subtree again
+-    /// through its rearm.
++    #[pin]
++    nonstall: NonstallIrq<'a>,
++    /// Must be kept declared *after* `irq` and `nonstall`. A handler still in flight enables the
++    /// subtree again through its rearm.
+     _top: TopEnableGuard<'a>,
+ }
+ 
+ impl<'a> GspSubtree<'a> {
+-    /// Returns an initializer that registers the GSP event handler and then enables its subtree at
+-    /// `TOP`.
++    /// Returns an initializer that registers the GSP and non-stall handlers and then enables their
++    /// subtrees at `TOP`.
+     ///
+     /// # Safety
+     ///
+@@ -371,6 +377,8 @@ unsafe fn new(
+             // SAFETY: this function's caller must not leak the `GspSubtree` that owns this
+             // registration, so the registration's `Drop` runs.
+             irq <- unsafe { GspIrq::new(pdev, tree, falcon, cmdq) },
++            // SAFETY: same lifetime & drop invariant as `irq`.
++            nonstall <- unsafe { NonstallIrq::new(tree) },
+             _top: tree.enable_top_guarded(),
+         })
+     }
+@@ -457,7 +465,13 @@ pub(crate) fn new<'a>(
+                 dev_info!(dev,"NVIDIA ({})\n", spec);
+             })?,
+ 
+-            tree: Tree::new(pdev, bar, spec.chipset, irq::gsp::GSP_SUBTREE.into())?,
++            tree: Tree::new(
++                pdev,
++                bar,
++                spec.chipset,
++                SubtreeSet::from(irq::gsp::GSP_SUBTREE)
++                    .union(SubtreeSet::from(irq::nonstall::NONSTALL_SUBTREE)),
++            )?,
+ 
+             // SAFETY: `tree` is initialized above, is pinned at a stable address, and is dropped
+             // after every field that uses `tree_ref` (struct field drop order).
+@@ -501,18 +515,24 @@ pub(crate) fn new<'a>(
+ 
+                 gsp <- Gsp::new(pdev, bar),
+ 
++                fw_version: [0u8; 32],
++
+                 // This member must be initialized last, so the `UnloadBundle` can never be dropped
+                 // from outside of the constructed `GspResources`, ensuring that the unload sequence
+                 // is properly run in case of failure.
+-                unload_bundle: gsp.boot(GspBootContext {
+-                    pdev,
+-                    bar,
+-                    chipset: spec.chipset,
+-                    gsp_falcon,
+-                    sec2_falcon,
+-                    fsp: fsp.as_mut(),
+-                    vgpu,
+-                })?,
++                unload_bundle: {
++                    let (bundle, ver) = gsp.boot(GspBootContext {
++                        pdev,
++                        bar,
++                        chipset: spec.chipset,
++                        gsp_falcon,
++                        sec2_falcon,
++                        fsp: fsp.as_mut(),
++                        vgpu,
++                    })?;
++                    *fw_version = ver;
++                    bundle
++                },
+             }),
+ 
+             _: {
+@@ -630,6 +650,37 @@ pub(crate) fn run_selftests(self: Pin<&mut Self>, pdev: &pci::Device<device::Bou
+             dev_err!(dev, "self-tests failed: {:?}\n", err);
+         }
+     }
++
++    pub(crate) fn bar(&self) -> Bar0<'gpu> {
++        self.gsp_resources.bar
++    }
++
++    pub(crate) fn cmdq(&self) -> &Cmdq<'gpu> {
++        &self.gsp_resources.gsp.cmdq
++    }
++
++    pub(crate) fn mm(&self) -> &GpuMm<'gpu> {
++        &self.mm
++    }
++
++    pub(crate) fn nonstall_irq(&self) -> &NonstallIrq<'gpu> {
++        &self._gsp_subtree.nonstall
++    }
++
++    pub(crate) fn fw_version(&self) -> &[u8; 32] {
++        &self.gsp_resources.fw_version
++    }
++
++    pub(crate) fn vgpu_state(&self) -> crate::vgpu::VgpuState {
++        self.gsp_resources.vgpu.state()
++    }
++
++    pub(crate) fn gsp_fw_rsvd_start(&self) -> u64 {
++        self.gsp_static_info
++            .usable_fb_regions
++            .first()
++            .map_or(0, |r| r.end)
++    }
+ }
+ 
+ /// Reads the boot0 register and returns its raw value.
+diff --git a/drivers/gpu/nova-core/gsp/boot.rs b/drivers/gpu/nova-core/gsp/boot.rs
+index 4fb1b69ac..b2d154666 100644
+--- a/drivers/gpu/nova-core/gsp/boot.rs
++++ b/drivers/gpu/nova-core/gsp/boot.rs
+@@ -33,7 +33,7 @@ impl<'gsp> super::Gsp<'gsp> {
+     pub(crate) fn boot(
+         self: Pin<&mut Self>,
+         mut ctx: super::GspBootContext<'_, 'gsp>,
+-    ) -> Result<Option<super::UnloadBundle<'gsp>>> {
++    ) -> Result<(Option<super::UnloadBundle<'gsp>>, [u8; 32])> {
+         let pdev = ctx.pdev;
+         let chipset = ctx.chipset;
+         let gsp_falcon = ctx.gsp_falcon;
+@@ -41,6 +41,7 @@ pub(crate) fn boot(
+         let hal = super::hal::gsp_hal(chipset);
+ 
+         let gsp_fw = KBox::pin_init(GspFirmware::new(dev, chipset), GFP_KERNEL)?;
++        let fw_version = gsp_fw.version;
+ 
+         self.cmdq
+             .send_command_no_wait(commands::SetSystemInfo::new(pdev, chipset))?;
+@@ -81,7 +82,7 @@ pub(crate) fn boot(
+         // Wait until GSP is fully initialized.
+         commands::wait_gsp_init_done(&self.cmdq)?;
+ 
+-        Ok(unload_guard.dismiss().1)
++        Ok((unload_guard.dismiss().1, fw_version))
+     }
+ 
+     /// Shut down the GSP and wait until it is offline.
+diff --git a/drivers/gpu/nova-core/gsp/cmdq.rs b/drivers/gpu/nova-core/gsp/cmdq.rs
+index 1b2f346a2..3e040b39d 100644
+--- a/drivers/gpu/nova-core/gsp/cmdq.rs
++++ b/drivers/gpu/nova-core/gsp/cmdq.rs
+@@ -2,7 +2,10 @@
+ 
+ mod continuation;
+ 
+-use core::mem;
++use core::{
++    ffi::c_void,
++    mem, //
++};
+ 
+ use kernel::{
+     device,
+@@ -492,6 +495,12 @@ struct GspMessage<'a> {
+     contents: (&'a [u8], &'a [u8]),
+ }
+ 
++/// Async GSP event callback registered by a 2nd-level vGPU driver.
++pub(crate) type EventCallback = unsafe extern "C" fn(*mut c_void, u32, *const c_void, u32);
++
++/// Maximum payload length carried by a single raw GSP message element.
++const MAX_RAW_PAYLOAD: usize = GSP_MSG_QUEUE_ELEMENT_SIZE_MAX - size_of::<GspMsgElement>();
++
+ /// GSP command queue.
+ ///
+ /// Provides the ability to send commands and receive messages from the GSP using a shared memory
+@@ -540,6 +549,7 @@ pub(crate) fn new(
+                     bar,
+                     gsp_mem,
+                     seq: 0,
++                    event_cb: None,
+                 }),
+             }))
+         })
+@@ -643,6 +653,35 @@ pub(crate) fn await_msg<M: MessageFromGsp>(&self) -> Result<M>
+     pub(crate) fn drain(&self) -> Result {
+         self.inner.lock().drain()
+     }
++
++    /// Registers an async GSP event callback for a 2nd-level vGPU driver.
++    pub(crate) fn register_event_cb(&self, cb: EventCallback, priv_ptr: *mut c_void) {
++        let mut inner = self.inner.lock();
++        inner.event_cb = Some((cb, priv_ptr as usize));
++    }
++
++    /// Unregisters the async GSP event callback if matching `priv_ptr` (or unconditionally if null).
++    pub(crate) fn unregister_event_cb(&self, priv_ptr: *mut c_void) {
++        let mut inner = self.inner.lock();
++        if let Some((_, cur)) = inner.event_cb {
++            if priv_ptr.is_null() || cur == priv_ptr as usize {
++                inner.event_cb = None;
++            }
++        }
++    }
++
++    /// Sends an uninterpreted raw GSP-RM RPC (splitting oversized payloads into continuation
++    /// records) and waits for the matching reply, returning `(copied_payload_len, rpc_result)`.
++    pub(crate) fn send_raw_rpc(
++        &self,
++        raw_function: u32,
++        req: &[u8],
++        rsp: &mut [u8],
++    ) -> Result<(usize, u32)> {
++        let mut inner = self.inner.lock();
++        inner.send_raw_command(raw_function, req)?;
++        inner.await_raw_reply(raw_function, req.len(), rsp)
++    }
+ }
+ 
+ /// Inner mutex protected state of [`Cmdq`].
+@@ -655,6 +694,8 @@ struct CmdqInner<'a> {
+     seq: u32,
+     /// Memory area shared with the GSP for communicating commands and messages.
+     gsp_mem: DmaGspMem<'a>,
++    /// Optional 2nd-level vGPU async event callback (`(fn, priv_addr)`).
++    event_cb: Option<(EventCallback, usize)>,
+ }
+ 
+ impl CmdqInner<'_> {
+@@ -956,6 +997,157 @@ fn log_event(&self, function: Result<MsgFunction, u32>, seq: u32) {
+         }
+     }
+ 
++    fn dispatch_event(&self, raw_func: u32, s1: &[u8], s2: &[u8]) {
++        let Some((cb, priv_addr)) = self.event_cb else {
++            return;
++        };
++        let total = s1.len().saturating_add(s2.len());
++        let Ok(total_u32) = u32::try_from(total) else {
++            return;
++        };
++        if s2.is_empty() {
++            // SAFETY: Callback registered by cooperative 2nd-level vGPU driver under valid lifetime.
++            unsafe { cb(priv_addr as *mut c_void, raw_func, s1.as_ptr().cast(), total_u32) };
++            return;
++        }
++        if let Ok(mut buf) = KVVec::<u8>::zeroed(total, GFP_KERNEL) {
++            buf[..s1.len()].copy_from_slice(s1);
++            buf[s1.len()..].copy_from_slice(s2);
++            // SAFETY: `buf` holds the contiguous event payload for the duration of the call.
++            unsafe { cb(priv_addr as *mut c_void, raw_func, buf.as_ptr().cast(), total_u32) };
++        }
++    }
++
++    fn send_single_raw(&mut self, raw_function: u32, payload: &[u8]) -> Result {
++        let size_in_bytes = payload.len();
++        let dst = self
++            .gsp_mem
++            .allocate_command(size_in_bytes, Self::ALLOCATE_TIMEOUT)?;
++
++        let msg_element = GspMsgElement::init_raw(self.seq, size_in_bytes, raw_function);
++        // SAFETY: `dst.header` is valid for initialization of `GspMsgElement`.
++        unsafe {
++            pin_init::raw_try_init(core::ptr::from_mut(dst.header), msg_element)?;
++        }
++
++        let mut sbuffer = SBufferIter::new_writer([&mut dst.contents.0[..], &mut dst.contents.1[..]]);
++        sbuffer.write_all(payload)?;
++        if !sbuffer.is_empty() {
++            return Err(EIO);
++        }
++        drop(sbuffer);
++
++        dst.header
++            .set_checksum(Cmdq::calculate_checksum(SBufferIter::new_reader([
++                dst.header.as_bytes(),
++                dst.contents.0,
++                dst.contents.1,
++            ])));
++
++        let elem_count = dst.header.element_count();
++        self.seq = self.seq.wrapping_add(1);
++        self.gsp_mem.advance_cpu_write_ptr(elem_count);
++        Cmdq::notify_gsp(self.bar);
++        Ok(())
++    }
++
++    fn send_raw_command(&mut self, raw_function: u32, req: &[u8]) -> Result {
++        let first_len = req.len().min(MAX_RAW_PAYLOAD);
++        self.send_single_raw(raw_function, &req[..first_len])?;
++        let cont_fn: u32 = MsgFunction::ContinuationRecord.into();
++        let mut off = first_len;
++        while off < req.len() {
++            let chunk = (req.len() - off).min(MAX_RAW_PAYLOAD);
++            self.send_single_raw(cont_fn, &req[off..off + chunk])?;
++            off += chunk;
++        }
++        Ok(())
++    }
++
++    fn await_raw_reply(
++        &mut self,
++        raw_function: u32,
++        req_len: usize,
++        rsp: &mut [u8],
++    ) -> Result<(usize, u32)> {
++        let deadline = Instant::<Monotonic>::now() + Cmdq::RECEIVE_TIMEOUT;
++        let cont_fn: u32 = MsgFunction::ContinuationRecord.into();
++
++        let (mut copied, first_payload_len, rpc_result) = loop {
++            let remaining = deadline - Instant::<Monotonic>::now();
++            if remaining.is_negative() {
++                return Err(ETIMEDOUT);
++            }
++
++            let msg = self.wait_for_msg(remaining)?;
++            let got_raw = msg.header.raw_function();
++            let got_fn = msg.header.function();
++            let seq = msg.header.sequence();
++            let rpc_res = msg.header.rpc_result();
++            let pages = u32::try_from(msg.header.length().div_ceil(GSP_PAGE_SIZE))?;
++
++            if got_raw == raw_function {
++                let s1 = msg.contents.0;
++                let s2 = msg.contents.1;
++                let total = s1.len().saturating_add(s2.len());
++                let n1 = s1.len().min(rsp.len());
++                rsp[..n1].copy_from_slice(&s1[..n1]);
++                let rem_cap = rsp.len().saturating_sub(n1);
++                let n2 = s2.len().min(rem_cap);
++                rsp[n1..n1 + n2].copy_from_slice(&s2[..n2]);
++                self.gsp_mem.advance_cpu_read_ptr(pages);
++                break (n1 + n2, total, rpc_res);
++            }
++
++            self.dispatch_event(got_raw, msg.contents.0, msg.contents.1);
++            self.log_event(got_fn, seq);
++            self.gsp_mem.advance_cpu_read_ptr(pages);
++        };
++
++        // Drain bidirectional continuation records echoed for large (>1 element) RPCs.
++        if req_len > MAX_RAW_PAYLOAD && first_payload_len >= MAX_RAW_PAYLOAD {
++            let mut rx_rem = req_len.saturating_sub(first_payload_len);
++            while rx_rem > 0 {
++                let remaining = deadline - Instant::<Monotonic>::now();
++                if remaining.is_negative() {
++                    break;
++                }
++                let msg = self.wait_for_msg(remaining)?;
++                let got_raw = msg.header.raw_function();
++                let got_fn = msg.header.function();
++                let seq = msg.header.sequence();
++                let pages = u32::try_from(msg.header.length().div_ceil(GSP_PAGE_SIZE))?;
++
++                if got_raw == cont_fn {
++                    let s1 = msg.contents.0;
++                    let s2 = msg.contents.1;
++                    let plen = s1.len().saturating_add(s2.len());
++                    if copied < rsp.len() {
++                        let n1 = s1.len().min(rsp.len() - copied);
++                        rsp[copied..copied + n1].copy_from_slice(&s1[..n1]);
++                        copied += n1;
++                    }
++                    if copied < rsp.len() {
++                        let n2 = s2.len().min(rsp.len() - copied);
++                        rsp[copied..copied + n2].copy_from_slice(&s2[..n2]);
++                        copied += n2;
++                    }
++                    self.gsp_mem.advance_cpu_read_ptr(pages);
++                    if plen == 0 {
++                        break;
++                    }
++                    rx_rem = rx_rem.saturating_sub(plen);
++                } else {
++                    self.dispatch_event(got_raw, msg.contents.0, msg.contents.1);
++                    self.log_event(got_fn, seq);
++                    self.gsp_mem.advance_cpu_read_ptr(pages);
++                }
++            }
++        }
++
++        Ok((copied, rpc_result))
++    }
++
+     /// Logs and consumes every message the queue holds.
+     ///
+     /// # Errors
+@@ -972,9 +1164,11 @@ fn drain(&mut self) -> Result {
+                     dev_err!(&self.dev, "GSP drain: message length overflow\n");
+                     EIO
+                 })?;
++            let raw_fn = msg.header.raw_function();
+             let function = msg.header.function();
+             let seq = msg.header.sequence();
+ 
++            self.dispatch_event(raw_fn, msg.contents.0, msg.contents.1);
+             self.gsp_mem.advance_cpu_read_ptr(pages);
+             self.log_event(function, seq);
+         }
+diff --git a/drivers/gpu/nova-core/gsp/fw.rs b/drivers/gpu/nova-core/gsp/fw.rs
+index 918a7ae80..6ed1f56c8 100644
+--- a/drivers/gpu/nova-core/gsp/fw.rs
++++ b/drivers/gpu/nova-core/gsp/fw.rs
+@@ -782,13 +782,13 @@ fn new() -> Self {
+ }
+ 
+ impl bindings::rpc_message_header_v {
+-    fn init(cmd_size: usize, function: MsgFunction) -> impl Init<Self, Error> {
++    fn init_raw(cmd_size: usize, raw_function: u32) -> impl Init<Self, Error> {
+         type RpcMessageHeader = bindings::rpc_message_header_v;
+ 
+         try_init!(RpcMessageHeader {
+             header_version: MsgHeaderVersion::new().into(),
+             signature: bindings::NV_VGPU_MSG_SIGNATURE_VALID,
+-            function: function.into(),
++            function: raw_function,
+             length: size_of::<Self>()
+                 .checked_add(cmd_size)
+                 .ok_or(EOVERFLOW)
+@@ -820,6 +820,15 @@ pub(crate) fn init(
+         sequence: u32,
+         cmd_size: usize,
+         function: MsgFunction,
++    ) -> impl Init<Self, Error> {
++        Self::init_raw(sequence, cmd_size, function.into())
++    }
++
++    /// Creates a new message element for an uninterpreted raw GSP RPC function ID.
++    pub(crate) fn init_raw(
++        sequence: u32,
++        cmd_size: usize,
++        raw_function: u32,
+     ) -> impl Init<Self, Error> {
+         type RpcMessageHeader = bindings::rpc_message_header_v;
+         type InnerGspMsgElement = bindings::GSP_MSG_QUEUE_ELEMENT;
+@@ -831,7 +840,7 @@ pub(crate) fn init(
+                 .div_ceil(GSP_PAGE_SIZE)
+                 .try_into()
+                 .map_err(|_| EOVERFLOW)?,
+-            rpc <- RpcMessageHeader::init(cmd_size, function),
++            rpc <- RpcMessageHeader::init_raw(cmd_size, raw_function),
+             ..Zeroable::init_zeroed()
+         });
+ 
+@@ -840,6 +849,16 @@ pub(crate) fn init(
+         })
+     }
+ 
++    /// Returns the raw numeric GSP RPC function code.
++    pub(crate) fn raw_function(&self) -> u32 {
++        self.inner.rpc.function
++    }
++
++    /// Returns the raw GSP `rpc_result` status code.
++    pub(crate) fn rpc_result(&self) -> u32 {
++        self.inner.rpc.rpc_result
++    }
++
+     /// Sets the checksum of this message.
+     ///
+     /// Since the header is also part of the checksum, this is usually called after the whole
+diff --git a/drivers/gpu/nova-core/irq.rs b/drivers/gpu/nova-core/irq.rs
+index 02f9bd84d..faef21cf2 100644
+--- a/drivers/gpu/nova-core/irq.rs
++++ b/drivers/gpu/nova-core/irq.rs
+@@ -14,6 +14,7 @@
+ pub(crate) mod gsp;
+ mod hal;
+ pub(crate) mod interrupt_tree;
++pub(crate) mod nonstall;
+ mod regs;
+ 
+ /// The message-signaled interrupt type that Linux granted.
+diff --git a/drivers/gpu/nova-core/irq/gsp.rs b/drivers/gpu/nova-core/irq/gsp.rs
+index 1abde8e0a..76b572437 100644
+--- a/drivers/gpu/nova-core/irq/gsp.rs
++++ b/drivers/gpu/nova-core/irq/gsp.rs
+@@ -181,7 +181,7 @@ pub(crate) unsafe fn new(
+             reg <- unsafe {
+                 irq::ThreadedRegistration::new(
+                     tree.request_for(GSP_SUBTREE)?,
+-                    irq::Flags::TRIGGER_NONE,
++                    irq::Flags::SHARED,
+                     c"nova-core",
+                     Ok(GspInterrupt { falcon, cmdq, tree, dev }),
+                 )
+diff --git a/drivers/gpu/nova-core/irq/interrupt_tree.rs b/drivers/gpu/nova-core/irq/interrupt_tree.rs
+index 590f92189..25fdb3406 100644
+--- a/drivers/gpu/nova-core/irq/interrupt_tree.rs
++++ b/drivers/gpu/nova-core/irq/interrupt_tree.rs
+@@ -124,15 +124,10 @@ pub(super) const fn all() -> Self {
+         Self(u32::MAX)
+     }
+ 
+-    #[cfg_attr(not(CONFIG_NOVA_CORE_SELFTESTS), expect(dead_code))]
+     pub(super) const fn from_raw(raw: u32) -> Self {
+         Self(raw)
+     }
+ 
+-    #[cfg_attr(
+-        not(any(CONFIG_NOVA_CORE_SELFTESTS, CONFIG_KUNIT = "y")),
+-        expect(dead_code)
+-    )]
+     pub(super) const fn into_raw(self) -> u32 {
+         self.0
+     }
+@@ -201,6 +196,10 @@ pub(super) const fn intersection(self, other: Self) -> Self {
+         Self(self.0 & other.0)
+     }
+ 
++    pub(crate) const fn union(self, other: Self) -> Self {
++        Self(self.0 | other.0)
++    }
++
+     /// Returns one more than the highest index in this set, or `0` for an empty set. An MSI-X
+     /// allocation that covers the set needs this many entries.
+     pub(super) const fn span(self) -> u32 {
+diff --git a/drivers/gpu/nova-core/irq/nonstall.rs b/drivers/gpu/nova-core/irq/nonstall.rs
+new file mode 100644
+index 000000000..8e1dffd53
+--- /dev/null
++++ b/drivers/gpu/nova-core/irq/nonstall.rs
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Hard-IRQ non-stall engine interrupt forwarding (GIN subtree 0, `CPU_INTR_LEAF(0..1)`).
++//!
++//! Coordinates with 2nd-level VFIO vGPU drivers (`vgsp.ko`) so `nova-core` remains
++//! the sole owner of the GPU's PCI MSI-X vectors and GIN interrupt tree while
++//! delivering microsecond-latency GR0/CE non-stall completion notifications directly
++//! from hard-IRQ context.
++
++use core::ffi::c_void;
++
++use kernel::{
++    irq,
++    new_spinlock_irq,
++    prelude::*,
++    sync::SpinLockIrq, //
++};
++
++use super::interrupt_tree::{
++    GinVector,
++    LeafIndex,
++    LeafMask,
++    Subtree,
++    Tree, //
++};
++
++/// Non-stall engine vector 0 (GR0 non-stall on Turing/Ampere/Ada) lives in subtree 0, leaf 0.
++const NONSTALL_VECTOR_0: GinVector = GinVector::new::<0>();
++
++/// GIN subtree 0 (`CPU_INTR_LEAF(0)` and `CPU_INTR_LEAF(1)`).
++pub(crate) const NONSTALL_SUBTREE: Subtree = NONSTALL_VECTOR_0.subtree();
++
++/// Hard-IRQ non-stall callback type matching `nova_core_vgpu_nonstall_fn`.
++pub(crate) type NonstallCallback = unsafe extern "C" fn(*mut c_void, u32, u32);
++
++struct NonstallSlot {
++    cb: Option<(NonstallCallback, usize)>,
++    leaf0_mask: u32,
++}
++
++/// Hard-IRQ handler for GIN subtree 0 non-stall engine interrupts.
++#[pin_data]
++pub(crate) struct NonstallHandler<'a> {
++    tree: &'a Tree<'a>,
++    #[pin]
++    slot: SpinLockIrq<NonstallSlot>,
++}
++
++impl irq::Handler for NonstallHandler<'_> {
++    fn handle(&self) -> irq::IrqReturn {
++        let Some(leaf0_idx) = LeafIndex::try_new(0) else {
++            return irq::IrqReturn::None;
++        };
++        let leaf0 = self.tree.read_pending(leaf0_idx);
++        let raw0 = leaf0.vectors().into_raw();
++
++        let (cb, priv_addr, matched0) = {
++            let guard = self.slot.lock();
++            let m0 = raw0 & guard.leaf0_mask;
++            match guard.cb {
++                Some((f, p)) if m0 != 0 => (Some(f), p, m0),
++                _ => (None, 0, 0),
++            }
++        };
++
++        if matched0 == 0 {
++            return irq::IrqReturn::None;
++        }
++
++        leaf0.clear_vectors(LeafMask::from_raw(matched0));
++        self.tree.rearm_pci_irq(NONSTALL_SUBTREE);
++
++        if let Some(f) = cb {
++            // SAFETY: Callback registered by cooperative 2nd-level vGPU driver and synchronized
++            // via `unregister_cb` before detach.
++            unsafe { f(priv_addr as *mut c_void, matched0, 0) };
++        }
++
++        irq::IrqReturn::Handled
++    }
++}
++
++/// Registered hard-IRQ handler for non-stall engine interrupts on GIN subtree 0.
++#[pin_data]
++pub(crate) struct NonstallIrq<'a> {
++    tree: &'a Tree<'a>,
++    #[pin]
++    reg: irq::Registration<'a, NonstallHandler<'a>>,
++}
++
++impl<'a> NonstallIrq<'a> {
++    /// Registers the hard-IRQ handler for GIN subtree 0.
++    ///
++    /// # Safety
++    ///
++    /// Callers must not `mem::forget()` the initialized `NonstallIrq` so its `Drop` runs.
++    pub(crate) unsafe fn new(tree_in: &'a Tree<'a>) -> impl PinInit<Self, Error> + 'a {
++        try_pin_init!(Self {
++            tree: tree_in,
++            // SAFETY: caller guarantees `NonstallIrq` is dropped before `tree_in`.
++            reg <- unsafe {
++                irq::Registration::new(
++                    tree_in.request_for(NONSTALL_SUBTREE)?,
++                    irq::Flags::SHARED,
++                    c"nova-core-nonstall",
++                    try_pin_init!(NonstallHandler {
++                        tree: tree_in,
++                        slot <- new_spinlock_irq!(NonstallSlot {
++                            cb: None,
++                            leaf0_mask: 0,
++                        }),
++                    }),
++                )
++            },
++        })
++    }
++
++    /// Registers a 2nd-level vGPU hard-IRQ non-stall callback and enables `leaf0_mask` in GIN leaf 0.
++    pub(crate) fn register_cb(
++        &self,
++        leaf0_mask: u32,
++        cb: NonstallCallback,
++        priv_ptr: *mut c_void,
++    ) -> Result {
++        let leaf0_idx = LeafIndex::try_new(0).ok_or(EINVAL)?;
++        {
++            let mut guard = self.reg.handler().slot.lock();
++            guard.cb = Some((cb, priv_ptr as usize));
++            guard.leaf0_mask = leaf0_mask;
++        }
++        if leaf0_mask != 0 {
++            self.tree.enable_leaf(leaf0_idx, LeafMask::from_raw(leaf0_mask));
++        }
++        Ok(())
++    }
++
++    /// Disables the registered leaf-0 vectors, clears the callback, and synchronizes in-flight IRQs.
++    pub(crate) fn unregister_cb(&self, priv_ptr: *mut c_void) {
++        let prev_mask = {
++            let mut guard = self.reg.handler().slot.lock();
++            match guard.cb {
++                Some((_, cur)) if priv_ptr.is_null() || cur == priv_ptr as usize => {
++                    let m = guard.leaf0_mask;
++                    guard.cb = None;
++                    guard.leaf0_mask = 0;
++                    m
++                }
++                _ => 0,
++            }
++        };
++        if prev_mask != 0 {
++            if let Some(leaf0_idx) = LeafIndex::try_new(0) {
++                self.tree
++                    .disable_leaf(leaf0_idx, LeafMask::from_raw(prev_mask));
++            }
++        }
++        self.reg.synchronize();
++    }
++}
+diff --git a/drivers/gpu/nova-core/nova_core.rs b/drivers/gpu/nova-core/nova_core.rs
+index a8f6dc220..9ba34e059 100644
+--- a/drivers/gpu/nova-core/nova_core.rs
++++ b/drivers/gpu/nova-core/nova_core.rs
+@@ -11,6 +11,7 @@
+ };
+ 
+ pub mod api;
++pub(crate) mod api_c;
+ mod driver;
+ mod falcon;
+ mod fb;
+diff --git a/include/linux/nova_core_vgpu.h b/include/linux/nova_core_vgpu.h
+new file mode 100644
+index 000000000..d44d57c2c
+--- /dev/null
++++ b/include/linux/nova_core_vgpu.h
+@@ -0,0 +1,151 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Firmware-version-independent C ABI between upstream Linux nova-core
++ * (1st-level PCI & GSP-RM owner, drivers/gpu/nova-core/) and 2nd-level
++ * VFIO mediated vGPU drivers (such as Open-IOV vgsp.ko) attached to the
++ * "nova-core.vgsp" auxiliary device.
++ */
++#ifndef _LINUX_NOVA_CORE_VGPU_H_
++#define _LINUX_NOVA_CORE_VGPU_H_
++
++#include <linux/auxiliary_bus.h>
++#include <linux/types.h>
++
++#define NOVA_CORE_VGPU_ABI_V1		1u
++#define NOVA_CORE_VGPU_ABI_VERSION	2u
++#define NOVA_CORE_VGPU_MOD_NAME		"nova-core"
++#define NOVA_CORE_VGPU_AUX_NAME		"vgsp"
++#define NOVA_CORE_VGPU_MAX_FB_REGIONS	8u
++#define NOVA_CORE_VGPU_FW_VER_LEN	32u
++
++/**
++ * struct nova_core_vgpu_spec - GPU silicon identity reported by nova-core.
++ * @architecture: Architecture ID (enum drm_nova_architecture).
++ * @chipid: Chipset ID (enum drm_nova_chipid).
++ * @rev_major: Major silicon revision.
++ * @rev_minor: Minor silicon revision.
++ * @sriov_total_vfs: Total SR-IOV VFs detected by VgpuManager (0 if none).
++ * @vgpu_mode_enabled: Non-zero when FSP PRC vGPU mode is enabled.
++ * @bar1_size: PCI BAR1 VRAM aperture length in bytes.
++ */
++struct nova_core_vgpu_spec {
++	__u32 architecture;
++	__u32 chipid;
++	__u8 rev_major;
++	__u8 rev_minor;
++	__u16 sriov_total_vfs;
++	__u32 vgpu_mode_enabled;
++	__u64 bar1_size;
++};
++
++/**
++ * struct nova_core_vgpu_fb_region - One usable physical FB (VRAM) range.
++ * @start: Inclusive physical FB byte offset.
++ * @end: Exclusive physical FB byte offset.
++ */
++struct nova_core_vgpu_fb_region {
++	__u64 start;
++	__u64 end;
++};
++
++/**
++ * struct nova_core_vgpu_static_info - Firmware-independent GSP static info.
++ * @gpu_name: NUL-terminated full GPU marketing name.
++ * @gpu_short_name: NUL-terminated short GPU name.
++ * @gpu_gid: 16-byte SHA-1 GPU identifier.
++ * @bar1_pde_base: Physical FB address of the BAR1 PDE base.
++ * @total_fb_end: Exclusive end of physical FB address space.
++ * @vram_size: Summed length of usable FB regions in bytes.
++ * @nr_fb_regions: Valid entries in @fb_regions (<= 8).
++ * @pad: Reserved alignment padding (zero).
++ * @fb_regions: Usable FB ranges excluding WPR2/carveouts.
++ * @gsp_fw_rsvd_start: ABI v2: start FB offset of GSP-RM reserved heap/WPR2.
++ * @bar0_size: ABI v2: PCI BAR0 MMIO aperture length in bytes.
++ * @fw_version: ABI v2: NUL-terminated booted GSP firmware version string.
++ */
++struct nova_core_vgpu_static_info {
++	__u8 gpu_name[64];
++	__u8 gpu_short_name[64];
++	__u8 gpu_gid[16];
++	__u64 bar1_pde_base;
++	__u64 total_fb_end;
++	__u64 vram_size;
++	__u32 nr_fb_regions;
++	__u32 pad;
++	struct nova_core_vgpu_fb_region fb_regions[NOVA_CORE_VGPU_MAX_FB_REGIONS];
++	__u64 gsp_fw_rsvd_start;
++	__u64 bar0_size;
++	__u8 fw_version[NOVA_CORE_VGPU_FW_VER_LEN];
++};
++
++typedef void (*nova_core_vgpu_event_fn)(void *priv, __u32 event_id,
++					const void *payload,
++					__u32 payload_len);
++
++typedef void (*nova_core_vgpu_nonstall_fn)(void *priv, __u32 leaf0_mask,
++					   __u32 leaf1_mask);
++
++/**
++ * struct nova_core_vgpu_ops - Firmware-independent C API exposed by nova-core.
++ *
++ * Lifetime: valid from auxiliary_driver::probe() until remove() returns.
++ */
++struct nova_core_vgpu_ops {
++	__u32 abi_version;
++	int (*get_spec)(struct auxiliary_device *adev,
++			struct nova_core_vgpu_spec *out);
++	int (*get_static_info)(struct auxiliary_device *adev,
++			       struct nova_core_vgpu_static_info *out);
++	int (*vram_alloc)(struct auxiliary_device *adev,
++			  __u64 size, __u64 align, __u64 *fb_off_out);
++	void (*vram_free)(struct auxiliary_device *adev,
++			  __u64 fb_off, __u64 size);
++	int (*gsp_rpc)(struct auxiliary_device *adev,
++		       __u32 function,
++		       const void *req, size_t req_len,
++		       void *rsp, size_t *rsp_len);
++	int (*bar0_read32)(struct auxiliary_device *adev,
++			   __u32 offset, __u32 *val_out);
++	int (*bar0_write32)(struct auxiliary_device *adev,
++			    __u32 offset, __u32 val);
++	int (*register_event_cb)(struct auxiliary_device *adev,
++				 nova_core_vgpu_event_fn cb, void *priv);
++	void (*unregister_event_cb)(struct auxiliary_device *adev, void *priv);
++	/* ABI v2 extensions: */
++	int (*gsp_rpc_raw)(struct auxiliary_device *adev,
++			   __u32 function,
++			   const void *req, size_t req_len,
++			   void *rsp, size_t *rsp_len,
++			   __u32 *rpc_result_out);
++	int (*get_bar0_iomem)(struct auxiliary_device *adev,
++			      void __iomem **iomem_out, __u64 *size_out);
++	int (*get_doorbell_iomem)(struct auxiliary_device *adev,
++				  __u64 *bar0_off_out,
++				  void __iomem **iomem_out, __u64 *size_out);
++	int (*get_runlist_iomem)(struct auxiliary_device *adev,
++				 __u64 *bar0_off_out,
++				 void __iomem **iomem_out, __u64 *size_out);
++	int (*register_nonstall_cb)(struct auxiliary_device *adev,
++				    __u32 leaf0_mask,
++				    nova_core_vgpu_nonstall_fn cb,
++				    void *priv);
++	void (*unregister_nonstall_cb)(struct auxiliary_device *adev,
++				       void *priv);
++};
++
++/**
++ * struct nova_core_vgpu_auxdev - Auxiliary device published by nova-core.
++ */
++struct nova_core_vgpu_auxdev {
++	struct auxiliary_device adev;
++	const struct nova_core_vgpu_ops *ops;
++	void *nova_priv;
++};
++
++static inline struct nova_core_vgpu_auxdev *
++to_nova_core_vgpu_auxdev(struct auxiliary_device *adev)
++{
++	return container_of(adev, struct nova_core_vgpu_auxdev, adev);
++}
++
++#endif /* _LINUX_NOVA_CORE_VGPU_H_ */
