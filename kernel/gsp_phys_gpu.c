@@ -1586,6 +1586,8 @@ struct gsp_phys_gpu {
 	resource_size_t bar0_len;
 	resource_size_t bar1_len;
 	resource_size_t bar3_len;
+	void *flush_va;		/* GA10x/AD10x NV_PFB_NISO_FLUSH_SYSMEM_ADDR page */
+	dma_addr_t flush_dma;
 	const struct firmware *fw;
 	u32 fw_crc32;
 	u64 fw_image_offset;
@@ -1598,6 +1600,7 @@ struct gsp_phys_gpu {
 	bool drv_registered;
 	bool claimed;
 	bool nova_core_adopted;
+	bool direct_identity_dma;	/* verified 1:1 DMA when no IOMMU domain exists */
 	enum vgsp_gpu_arch arch;
 	bool is_gb10b;
 	/*
@@ -2993,6 +2996,44 @@ int gsp_phys_gpa_to_hpa(u64 gpa, u64 *hpa_out)
  * domain type (or no claim/domain at all) must refuse the copy. Read-only:
  * one IOMMU lookup, no lock and no device access.
  */
+/*
+ * When no IOMMU domain is attached to @pdev (e.g. host booted with iommu=off
+ * or a nested-virtualisation KVM VM without a vIOMMU), verify empirically with
+ * a single-page DMA mapping that dma_addr_t == phys_addr_t and no dma_range_map
+ * offset exists. Never overrides an active translated IOMMU domain.
+ */
+static void gsp_phys_probe_direct_identity_dma(struct pci_dev *pdev)
+{
+	struct page *pg;
+	dma_addr_t dma;
+	phys_addr_t pa;
+
+	phys.direct_identity_dma = false;
+	if (!pdev)
+		return;
+	if (iommu_get_domain_for_dev(&pdev->dev))
+		return;
+	if (pdev->dev.dma_range_map)
+		return;
+	pg = alloc_page(GFP_KERNEL);
+	if (!pg)
+		return;
+	pa = page_to_phys(pg);
+	dma = dma_map_page(&pdev->dev, pg, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+	if (!dma_mapping_error(&pdev->dev, dma)) {
+		if ((u64)dma == (u64)pa) {
+			phys.direct_identity_dma = true;
+			pr_info("vgsp: no IOMMU domain on %s; verified 1:1 direct identity DMA (pa=0x%llx)\n",
+				pci_name(pdev), (u64)pa);
+		} else {
+			pr_info("vgsp: no IOMMU domain on %s; non-identity DMA (pa=0x%llx dma=0x%llx)\n",
+				pci_name(pdev), (u64)pa, (u64)dma);
+		}
+		dma_unmap_page(&pdev->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+	}
+	__free_page(pg);
+}
+
 int gsp_phys_dma_domain_identity(void)
 {
 	struct iommu_domain *dom;
@@ -3001,7 +3042,7 @@ int gsp_phys_dma_domain_identity(void)
 		return -1;
 	dom = iommu_get_domain_for_dev(&phys.pdev->dev);
 	if (!dom)
-		return -1;
+		return phys.direct_identity_dma ? 1 : -1;
 	return dom->type == IOMMU_DOMAIN_IDENTITY ? 1 : 0;
 }
 
@@ -3268,8 +3309,66 @@ err:
 	return -EINVAL;
 }
 
+/*
+ * NV_PFB_NISO_FLUSH_SYSMEM_ADDR (bits 39:8) and _HI (bits 63:40): the GPU
+ * reads this sysmem page on every sysmembar flush. After the native driver
+ * unloads, the register can still point at a freed page, causing DMAR read
+ * faults on translated IOMMU domains during early FWSEC/GSP boot. Allocate
+ * a dedicated coherent page at claim, program it before FWSEC/GSP boot, and
+ * zero the register before freeing the page at release (GA10x & AD10x).
+ */
+#define GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR		0x00100c10u
+#define GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR_HI	0x00100c40u
+
+static void gsp_phys_sysmem_flush_program(dma_addr_t dma)
+{
+	writel((u32)((u64)dma >> 40),
+	       phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR_HI);
+	writel((u32)((u64)dma >> 8),
+	       phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR);
+	(void)readl(phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR);
+}
+
+static int gsp_phys_sysmem_flush_init(struct pci_dev *pdev)
+{
+	u64 old;
+
+	phys.flush_va = dma_alloc_coherent(&pdev->dev, PAGE_SIZE,
+					   &phys.flush_dma, GFP_KERNEL);
+	if (!phys.flush_va)
+		return -ENOMEM;
+	if (!IS_ALIGNED((u64)phys.flush_dma, 256) ||
+	    ((u64)phys.flush_dma >> 47)) {
+		dma_free_coherent(&pdev->dev, PAGE_SIZE,
+				  phys.flush_va, phys.flush_dma);
+		phys.flush_va = NULL;
+		phys.flush_dma = 0;
+		return -ERANGE;
+	}
+	old = ((u64)readl(phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR) << 8) |
+	      ((u64)(readl(phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR_HI) &
+		     0x00ffffffu) << 40);
+	pr_info("vgsp: %s sysmem flush page 0x%llx (was 0x%llx)\n",
+		vgsp_arch_name(phys.arch), (u64)phys.flush_dma, old);
+	gsp_phys_sysmem_flush_program(phys.flush_dma);
+	return 0;
+}
+
+static void gsp_phys_sysmem_flush_fini(struct pci_dev *pdev)
+{
+	if (!phys.flush_va)
+		return;
+	if (phys.bar0)
+		gsp_phys_sysmem_flush_program(0);
+	dma_free_coherent(&pdev->dev, PAGE_SIZE, phys.flush_va, phys.flush_dma);
+	phys.flush_va = NULL;
+	phys.flush_dma = 0;
+}
+
 static void gsp_phys_unmap(struct pci_dev *pdev)
 {
+	gsp_phys_sysmem_flush_fini(pdev);
+	phys.direct_identity_dma = false;
 	if (phys.bar3) {
 		pci_iounmap(pdev, phys.bar3);
 		phys.bar3 = NULL;
@@ -3394,6 +3493,7 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * pci_disable_device() clears master again.
 	 */
 	pci_set_master(pdev);
+	gsp_phys_probe_direct_identity_dma(pdev);
 	pci_read_config_word(pdev, PCI_COMMAND, &pci_cmd);
 	pr_info("vgsp: claim PCI_COMMAND=0x%04x [bus_master=%s mem=%s io=%s] dev->is_busmaster=%u\n",
 		pci_cmd, pci_cmd & PCI_COMMAND_MASTER ? "on" : "OFF",
@@ -3477,6 +3577,9 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			vgsp_arch_name(phys.arch), v->name,
 			v->arch_id ? v->arch_id : 0x17u, v->impl,
 			v->n_gpc, v->tpc_per_gpc, v->sm_per_tpc);
+		ret = gsp_phys_sysmem_flush_init(pdev);
+		if (ret)
+			goto err_unmap;
 	}
 	if (phys.is_gb10b) {
 		pr_info("vgsp: GB10B SEC2 M0=0x%08x M1=0x%08x QHEAD=0x%08x QTAIL=0x%08x GSP_HWCFG2=0x%08x\n",
@@ -3789,6 +3892,7 @@ static int gsp_phys_gpu_adopt_nova_core(void)
 	phys.pdev = pdev;
 	phys.arch = arch;
 	phys.is_gb10b = (arch == VGSP_ARCH_GB10B);
+	gsp_phys_probe_direct_identity_dma(pdev);
 	phys.bar0 = bar0;
 	phys.bar0_len = bar0_len ? bar0_len : info.bar0_size;
 	phys.bar1_len = spec.bar1_size;
@@ -4142,7 +4246,8 @@ int gsp_phys_gpu_claim(void)
 				    gsp_phys_boot_requested())) {
 				if (gsp_phys_boot_layout_init_ga102(
 					    &phys.boot, phys.pdev, phys.bar0,
-					    phys.fw_image_size, 0x6000ULL)) {
+					    phys.fw_image_size,
+					    gsp_phys_ga102_bootloader_size(phys.pdev))) {
 					pr_warn("vgsp: GA102 boot layout/allocation failed; backend stays at rung 2\n");
 				} else if (boot || boot_dry) {
 					struct gsp_phys_boot_sources src;
@@ -4310,6 +4415,7 @@ void gsp_phys_gpu_release(void)
 {
 	struct pci_dev *pdev;
 	struct device_driver *drv;
+	bool was_gb202 = false;
 	int ret, wpr2_ret = 0;
 	int i;
 
@@ -4373,6 +4479,7 @@ void gsp_phys_gpu_release(void)
 				gsp_phys_gb10b_quiesce(phys.bar0);
 				wpr2_ret = 0;
 			} else if (phys.arch == VGSP_ARCH_GB202) {
+				was_gb202 = true;
 				wpr2_ret = gsp_phys_gb202_quiesce(phys.bar0);
 			} else if (vgsp_arch_is_ga10x_or_ada(phys.arch)) {
 				gsp_phys_boot_quiesce(phys.bar0);
@@ -4420,6 +4527,21 @@ void gsp_phys_gpu_release(void)
 					 pci_name(pdev));
 			pci_dev_put(pdev);
 			return;
+		}
+
+		/*
+		 * On Blackwell PCIe (GB202), FSP Chain-of-Trust EMEM ch0 only
+		 * accepts one COT boot per GPU reset. Issue a clean PCIe FLR
+		 * after WPR2 teardown so subsequent vgsp claims and bare-metal
+		 * nvidia.ko rebinds land on a fresh pre-COT FSP without reboot.
+		 */
+		if (was_gb202 && !wpr2_ret) {
+			int flr_rc = pci_reset_function(pdev);
+
+			pr_info("vgsp-gb202: post-quiesce PCIe FLR on %s rc=%d\n",
+				pci_name(pdev), flr_rc);
+			if (!flr_rc)
+				msleep(1500);
 		}
 
 		/*

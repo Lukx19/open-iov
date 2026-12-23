@@ -1010,6 +1010,7 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
  *
  * Caller MUST hold L2 (vas->mirror_lock) and NOT L2b (verbatim_gddr6_lock).
  */
+static inline u32 verbatim_sanitize_kind_v3(u32 kind);
 static inline u64 verbatim_gb10b_pte_low12(u64 guest_pte, bool is_huge);
 
 static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
@@ -1068,9 +1069,13 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 					continue;
 				e = w->guest_pte[s];
 				if (vgsp_arch_is_blackwell(vgpu->arch)) {
+					u32 kind_v3 = verbatim_sanitize_kind_v3(
+						(u32)((e >> 8) & 0xfu));
+
 					w->host_pte[s] = cpu_to_le64(
 						0x1ULL |
-						(e & 0x0f28ULL) |
+						(e & 0x00f8ULL) |
+						((u64)kind_v3 << 8) |
 						(host_fb_pa &
 						 0x000000fffffff000ULL));
 				} else {
@@ -3408,20 +3413,50 @@ static u32 verbatim_gb10b_demote_huge_win_locked(struct gsp_verbatim_vas *vas,
 	return verbatim_gb10b_unmap_huge_sgt(vas->vgpu, w);
 }
 
+static inline u32 verbatim_sanitize_kind_v3(u32 kind)
+{
+	/*
+	 * Blackwell GMMU v3 compressible kinds (0x8..0xE, gb202/dev_mmu.h)
+	 * fault with FAULT_UNSUPPORTED_APERTURE on SYSMEM and require CBC
+	 * compbit backing tags on VIDMEM; downgrade each to its uncompressed
+	 * counterpart while preserving pitch (0x0), Z (0x1..0x5), generic
+	 * (0x6), and SMSKED_MESSAGE (0xF).
+	 */
+	switch (kind & 0xfu) {
+	case 0x8u: /* GENERIC_MEMORY_COMPRESSIBLE */
+	case 0x9u: /* GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC */
+		return 0x6u; /* GENERIC_MEMORY */
+	case 0xau: /* S8_COMPRESSIBLE_DISABLE_PLC */
+		return 0x2u; /* S8 */
+	case 0xbu: /* Z16_COMPRESSIBLE_DISABLE_PLC */
+		return 0x1u; /* Z16 */
+	case 0xcu: /* S8Z24_COMPRESSIBLE_DISABLE_PLC */
+		return 0x3u; /* S8Z24 */
+	case 0xdu: /* ZF32_X24S8_COMPRESSIBLE_DISABLE_PLC */
+		return 0x4u; /* ZF32_X24S8 */
+	case 0xeu: /* Z24S8_COMPRESSIBLE_DISABLE_PLC */
+		return 0x5u; /* Z24S8 */
+	default:
+		return kind & 0xfu;
+	}
+}
+
 static inline u64 verbatim_gb10b_pte_low12(u64 guest_pte, bool is_huge)
 {
 	u32 mode = READ_ONCE(gsp_phys_verb_gb10b_pte_mode);
-	u64 low = guest_pte & 0x0fffULL;
+	u32 kind = verbatim_sanitize_kind_v3((u32)((guest_pte >> 8) & 0xfu));
+	u64 pcf_kind = (guest_pte & 0x00f8ULL) | ((u64)kind << 8);
+	u64 low = (guest_pte & 0x00ffULL) | ((u64)kind << 8);
 
 	if (mode == 0u)
-		return 0x5ULL | (guest_pte & 0x0ff8ULL);
+		return 0x5ULL | pcf_kind;
 	if (mode == 3u && is_huge)
-		return 0x7ULL | ((guest_pte & 0x0ff8ULL) & ~0x8ULL);
+		return 0x7ULL | (pcf_kind & ~0x8ULL);
 	if (mode == 2u && (low & 0x7ULL) == 0x7ULL)
 		low &= ~0x8ULL;
 	/* Ensure VALID + SYSMEM aperture (2=COH or 3=NON_COH). */
 	if (((low >> 1) & 3u) < 2u)
-		low = 0x5ULL | (guest_pte & 0x0ff8ULL);
+		low = 0x5ULL | pcf_kind;
 	return low | 1ULL;
 }
 
@@ -5526,9 +5561,13 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 									w->pinned_ap[s] = 0;
 								}
 								if (is_v3) {
+									u32 kind_v3 = verbatim_sanitize_kind_v3(
+										(u32)((e >> 8) & 0xfu));
+
 									w->host_pte[s] = cpu_to_le64(
 										0x1ULL |
-										(e & 0x0f28ULL) |
+										(e & 0x00f8ULL) |
+										((u64)kind_v3 << 8) |
 										(host_fb_pa &
 										 0x000000fffffff000ULL));
 								} else {
@@ -10428,6 +10467,8 @@ static bool verbatim_join_tsg(const struct gsp_verbatim_lane *lane)
 {
 	int mode = READ_ONCE(gsp_phys_verb_join_tsg);
 
+	if (lane->vgpu && vgsp_arch_is_blackwell(lane->vgpu->arch) && mode <= 0)
+		return false;
 	if (!(mode < 0 ? vgsp_perf_defaults(lane->vgpu) : mode))
 		return false;
 	return lane->subctx_id && lane->subctx_id < 64u &&
@@ -11167,7 +11208,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		u64 now_ns = 0;
 
 		dma_rmb();
-		if (!vgpu->is_gb10b)
+		if (!vgsp_arch_is_blackwell(vgpu->arch))
 			lane->host_get_cached = READ_ONCE(*(u32 *)((u8 *)lane->hw.c[GSP_PHYS_HW_C_USERD].va +
 								   GSP_VERBATIM_USERD_GPGET_OFF)) & hmask;
 
@@ -11178,7 +11219,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 
 				if ((s32)(sem_val - pe->seq) < 0)
 					break;
-				if (vgpu->is_gb10b)
+				if (vgsp_arch_is_blackwell(vgpu->arch))
 					lane->host_get_cached = pe->host_end & hmask;
 				gget = pe->guest_end;
 				lane->pipe_head = (lane->pipe_head + 1u) %
@@ -11202,7 +11243,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			}
 		} else if ((s32)(sem_val - lane->inflight_seq) >= 0) {
 			gget = lane->inflight_guest_end;
-			if (vgpu->is_gb10b)
+			if (vgsp_arch_is_blackwell(vgpu->arch))
 				lane->host_get_cached = lane->host_put & hmask;
 			lane->guest_get = gget;
 			verbatim_lane_set_inflight(lane, false);
@@ -11547,7 +11588,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 					nonstall_ce_eng = lane->ce_engine_type;
 				}
 			}
-			if (!(vgpu->is_gb10b && READ_ONCE(gsp_phys_verb_pipeline) &&
+			if (!(vgsp_arch_is_blackwell(vgpu->arch) && READ_ONCE(gsp_phys_verb_pipeline) &&
 			      lane->pipe_cnt < min_t(u32, GSP_VERBATIM_PIPE_MAX,
 						     gsp_phys_hw_gb10b_tail_slots()) &&
 			      lane->vas && !READ_ONCE(lane->vas->unmap_deferred) &&
@@ -11573,7 +11614,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 	 * final method run is still open even at a GP_PUT boundary.
 	 */
 	{
-		bool use_pipe = vgpu->is_gb10b &&
+		bool use_pipe = vgsp_arch_is_blackwell(vgpu->arch) &&
 				READ_ONCE(gsp_phys_verb_pipeline);
 		u32 pipe_lim = min_t(u32, GSP_VERBATIM_PIPE_MAX,
 				     gsp_phys_hw_gb10b_tail_slots());
@@ -11599,7 +11640,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		 * reserved/zero); track host_get_cached from hardware tail
 		 * semaphore completions instead of reading USERD + 0x88.
 		 */
-		u32 hget = vgpu->is_gb10b ?
+		u32 hget = vgsp_arch_is_blackwell(vgpu->arch) ?
 			   (lane->host_get_cached & hmask) :
 			   (READ_ONCE(*(u32 *)((u8 *)lane->hw.c[GSP_PHYS_HW_C_USERD].va +
 					       GSP_VERBATIM_USERD_GPGET_OFF)) & hmask);
@@ -11848,7 +11889,7 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		} else if (rem <= ring_cap && hfree >= rem + 1u) {
 			n = rem;
 			append_tail = true;
-		} else if (vgpu->is_gb10b && rem >= 1u && hfree >= 2u) {
+		} else if (vgsp_arch_is_blackwell(vgpu->arch) && rem >= 1u && hfree >= 2u) {
 			/*
 			 * Blackwell has no hardware USERD.GPGet; always close
 			 * multi-chunk bursts with a tail semaphore so

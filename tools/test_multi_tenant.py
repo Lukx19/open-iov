@@ -373,7 +373,7 @@ class GuestVM:
         log(f"  VM{self.idx} launched pid={self.proc.pid} mdev={self.mdev_uuid} ssh=127.0.0.1:{self.ssh_port}")
 
     def register_turing_guest_ram(self):
-        if self.arch != "turing":
+        if self.arch not in ("turing", "ga102", "ga104", "ad102", "gb202"):
             return
         ram_bytes = self.ram_mb * 1024 * 1024
         low_sz = min(ram_bytes, 2 * 1024 * 1024 * 1024)

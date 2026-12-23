@@ -543,7 +543,9 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 		for (foff = 0x824140; foff < 0x824180; foff += 4)
 			*(u32 *)((u8 *)ctx->bar0_shadow + foff) = 0x00000001;
 		for (foff = 0x8241c0; foff < 0x824200; foff += 4)
-			*(u32 *)((u8 *)ctx->bar0_shadow + foff) = 0x00000002;
+			*(u32 *)((u8 *)ctx->bar0_shadow + foff) = 0x00000001;
+		/* AD102 scrubber handoff done: guest kgspExecuteScrubberIfNeeded_AD102 skips SEC2 scrubber */
+		*(u32 *)((u8 *)ctx->bar0_shadow + 0x1180fc) = 0x60000000;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x8400f4) = 0x80000400;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x840100) = 0x00000010;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x840118) = 0x00000002;

@@ -3666,6 +3666,18 @@ static bool vgsp_nv_reg_needs_hook(struct vgsp_host_video_dev *hdev, u32 off)
 	     off == 0x840c80U || off == 0x840c84U))
 		return true;
 
+	if (hdev->vgpu && hdev->vgpu->arch == VGSP_ARCH_GB202 &&
+	    (off == 0x8f2ac0U || off == 0x8f2ac4U ||
+	     off == 0x8f2c00U || off == 0x8f2c04U ||
+	     off == 0x8f2c80U || off == 0x8f2c84U ||
+	     off == 0x1103c0U || off == 0x118df4U ||
+	     off == 0x118f54U || off == 0x118f58U ||
+	     off == 0x009400U || off == 0x009410U ||
+	     off == 0xbb0080U || off == 0xbb0084U ||
+	     off == 0x8a1d58U || off == 0x8a1d5cU ||
+	     (off >= 0x92000U && off < 0x93000U)))
+		return true;
+
 	if (hdev->pdisp_iomap &&
 	    off >= VGSP_HOST_PDISP_BASE && off < VGSP_HOST_PDISP_END)
 		return true;

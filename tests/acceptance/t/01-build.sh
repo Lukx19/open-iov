@@ -196,10 +196,16 @@ if command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1; then
     fi
 
     # Restore clean default C build (VGSP_RUST=0).
-    ( cd "$REPO/kernel" && make clean && timeout -k 10 900 make -j"$(nproc)" VGSP_DEBUG=0 ) >/dev/null 2>&1 || true
+    rust_restore_log=$(log_file "build-kernel-rust-restore")
+    if ( cd "$REPO/kernel" && make clean && timeout -k 10 900 make -j"$(nproc)" VGSP_RUST=0 VGSP_DEBUG=0 ) >"$rust_restore_log" 2>&1; then
+        t_ok "default C build restored after Rust opt-in"
+    else
+        t_not_ok "default C build restored after Rust opt-in" "see $rust_restore_log"
+    fi
 else
     t_skip "Rust isolation crate unit tests (cargo test) PASS" "cargo/rustc not installed"
     t_skip "make VGSP_RUST=1 W=1 links #![no_std] Rust isolation core into vgsp.ko with 0 warnings" "cargo/rustc not installed"
+    t_skip "default C build restored after Rust opt-in" "Rust opt-in build skipped"
 fi
 
 t_finish

@@ -407,10 +407,13 @@ static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
 	case VGSP_ARCH_AD102:
 		return vgsp_ga10x_caps(dev_id);
 	case VGSP_ARCH_TU104:
-	case VGSP_ARCH_GB202:
 		return VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT |
 		       VGSP_CAP_SCRUB_EXEC | VGSP_CAP_FB_ORIGIN_2M |
 		       VGSP_CAP_PERF_DEFAULTS;
+	case VGSP_ARCH_GB202:
+		return VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_RUNLIST_TOKEN |
+		       VGSP_CAP_LANE_VA_EXT | VGSP_CAP_SCRUB_EXEC |
+		       VGSP_CAP_FB_ORIGIN_2M | VGSP_CAP_PERF_DEFAULTS;
 	case VGSP_ARCH_GB10B:
 		return VGSP_CAP_PERF_DEFAULTS;
 	default:
@@ -833,13 +836,14 @@ void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
 		     size_t len, bool write);
 
 /*
- * GA10x guest RM writes RM-internal vidmem (page tables, instance blocks)
- * through BAR2. Trap BAR3 there so those writes reach the emulated FB;
- * every other arch keeps the direct-mapped BAR3 shadow.
+ * GA10x/AD10x/GB202 discrete guest RM writes RM-internal vidmem (page tables,
+ * instance blocks) through BAR2. Trap BAR3 there so those writes reach the
+ * emulated FB; TU104 and 0FB GB10B keep their direct-mapped / absent BAR3.
  */
 static inline bool nv_vgpu_bar2_trapped(const struct nv_vgpu_device *vgpu)
 {
-	return vgpu && vgsp_arch_is_ga10x_or_ada(vgpu->arch);
+	return vgpu && (vgsp_arch_is_ga10x_or_ada(vgpu->arch) ||
+			vgsp_arch_is_gb202(vgpu->arch));
 }
 int nv_vgpu_pramin_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
 void nv_vgpu_pramin_zap_vmas(struct nv_vgpu_device *vgpu);

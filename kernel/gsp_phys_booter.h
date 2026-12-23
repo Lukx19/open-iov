@@ -108,6 +108,7 @@ int gsp_phys_gb10b_boot_run(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 void gsp_phys_gb10b_quiesce(void __iomem *bar0);
 
 /* Ampere GA102 (RTX 3090, 10de:2204) BROM RSA3K Booter Load path. */
+u32 gsp_phys_ga102_bootloader_size(struct pci_dev *pdev);
 int gsp_phys_ga102_boot_prime(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 			      void __iomem *bar0,
 			      const struct gsp_phys_boot_sources *src,
@@ -974,7 +975,7 @@ enum gsp_phys_hw_lane_chunk_id {
 	GSP_PHYS_HW_LANE_C_COUNT,
 };
 
-#define GSP_PHYS_HW_LANE_CTX_PT_MAX	8u
+#define GSP_PHYS_HW_LANE_CTX_PT_MAX	32u
 
 struct gsp_phys_hw_lane {
 	u32 lane_slot;
