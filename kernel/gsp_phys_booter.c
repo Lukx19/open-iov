@@ -67617,6 +67617,53 @@ void gsp_phys_hw_pt_free(struct gsp_phys_hw_pt *pt)
 	gsp_phys_hw_pages_free(pt, 1u);
 }
 
+static void gsp_phys_bw_parse_kgr_ctxbufs(const __le32 *w)
+{
+	u32 idx, v;
+
+	for (idx = 0; idx < 26u; idx++) {
+		u32 sz = le32_to_cpu(w[idx * 2u]);
+		u32 al = le32_to_cpu(w[idx * 2u + 1u]);
+
+		if (sz || al)
+			pr_info("vgsp-verbatim:   ctxbuf[%2u]: size=0x%x align=0x%x\n",
+				idx, sz, al);
+	}
+	if (!vgsp_arch_is_blackwell(boot_stage.arch) || gb10b_gctx.ready)
+		return;
+
+	v = le32_to_cpu(w[0u * 2u]);
+	if (v && v != U32_MAX && v + 0x40000u <= 0x3a0000u)
+		gb10b_gctx.main_sz = ALIGN(v + 0x40000u, GSP_PHYS_PAGE_SIZE);
+	v = le32_to_cpu(w[9u * 2u]);
+	if (v && v != U32_MAX && v <= 0x30000u)
+		gb10b_gctx.pm_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
+	v = le32_to_cpu(w[16u * 2u]);
+	if (v && v != U32_MAX && v <= 0x10000u)
+		gb10b_gctx.patch_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
+	v = le32_to_cpu(w[17u * 2u]);
+	if (v && v != U32_MAX && v <= 0x10000u)
+		gb10b_gctx.bundle_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
+	v = le32_to_cpu(w[18u * 2u]);
+	if (v && v != U32_MAX && v <= 0x80000u)
+		gb10b_gctx.pagepool_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
+	v = le32_to_cpu(w[19u * 2u]);
+	if (v && v != U32_MAX && v <= 0x3600000u)
+		gb10b_gctx.attr_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
+	v = le32_to_cpu(w[20u * 2u]);
+	if (v && v != U32_MAX && v <= 0x100000u)
+		gb10b_gctx.rtv_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
+	v = le32_to_cpu(w[23u * 2u]);
+	if (v && v != U32_MAX && v <= 0x20000u)
+		gb10b_gctx.fecs_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
+	v = le32_to_cpu(w[24u * 2u]);
+	if (v && v != U32_MAX && v <= 0x100000u) {
+		gb10b_gctx.priv_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
+		gb10b_gctx.unr_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
+	}
+	gb10b_gctx.sizes_from_kgr = true;
+}
+
 int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 {
 	struct gsp_phys_rmcall_vas_params vas_p;
@@ -67676,54 +67723,8 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 							"Blackwell KGR_GET_CONTEXT_BUFFERS_INFO");
 				pr_info("vgsp-verbatim: Blackwell KGR_GET_CONTEXT_BUFFERS_INFO ret=%d status=0x%x rpc=0x%x\n",
 					kret, kst, krpc);
-				if (!kret && !kst) {
-					const __le32 *w = kgr_buf;
-					u32 idx;
-
-					for (idx = 0; idx < 26u; idx++) {
-						u32 sz = le32_to_cpu(w[idx * 2u]);
-						u32 al = le32_to_cpu(w[idx * 2u + 1u]);
-
-						if (sz || al)
-							pr_info("vgsp-verbatim:   ctxbuf[%2u]: size=0x%x align=0x%x\n",
-								idx, sz, al);
-					}
-					if (vgsp_arch_is_blackwell(boot_stage.arch) &&
-					    !gb10b_gctx.ready) {
-						u32 v;
-
-						v = le32_to_cpu(w[0u * 2u]);
-						if (v && v != U32_MAX && v + 0x40000u <= 0x3a0000u)
-							gb10b_gctx.main_sz = ALIGN(v + 0x40000u, GSP_PHYS_PAGE_SIZE);
-						v = le32_to_cpu(w[9u * 2u]);
-						if (v && v != U32_MAX && v <= 0x30000u)
-							gb10b_gctx.pm_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
-						v = le32_to_cpu(w[16u * 2u]);
-						if (v && v != U32_MAX && v <= 0x10000u)
-							gb10b_gctx.patch_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
-						v = le32_to_cpu(w[17u * 2u]);
-						if (v && v != U32_MAX && v <= 0x10000u)
-							gb10b_gctx.bundle_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
-						v = le32_to_cpu(w[18u * 2u]);
-						if (v && v != U32_MAX && v <= 0x80000u)
-							gb10b_gctx.pagepool_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
-						v = le32_to_cpu(w[19u * 2u]);
-						if (v && v != U32_MAX && v <= 0x3600000u)
-							gb10b_gctx.attr_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
-						v = le32_to_cpu(w[20u * 2u]);
-						if (v && v != U32_MAX && v <= 0x100000u)
-							gb10b_gctx.rtv_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
-						v = le32_to_cpu(w[23u * 2u]);
-						if (v && v != U32_MAX && v <= 0x20000u)
-							gb10b_gctx.fecs_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
-						v = le32_to_cpu(w[24u * 2u]);
-						if (v && v != U32_MAX && v <= 0x100000u) {
-							gb10b_gctx.priv_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
-							gb10b_gctx.unr_sz = ALIGN(v, GSP_PHYS_PAGE_SIZE);
-						}
-						gb10b_gctx.sizes_from_kgr = true;
-					}
-				}
+				if (!kret && !kst)
+					gsp_phys_bw_parse_kgr_ctxbufs(kgr_buf);
 				kvfree(kgr_buf);
 			}
 		}
