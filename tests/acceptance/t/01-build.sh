@@ -191,6 +191,40 @@ else
     t_not_ok "default build (VGSP_NOVA_CORE=1) restored cleanly" "see $restore2_log"
 fi
 
+# The KVM interrupt register view (intr_view.c) is on by default on x86 and
+# can be built out with VGSP_KVM_INTR_VIEW=0: that build must have 0 warnings
+# and no gsp_intr_view, and the default build must have it again afterwards.
+case "$(uname -m)" in
+x86_64 | i?86)
+    if modinfo "$REPO/kernel/vgsp.ko" 2>/dev/null | grep -q 'gsp_intr_view'; then
+        t_ok "default vgsp.ko exposes gsp_intr_view (KVM interrupt view on x86)"
+    else
+        t_not_ok "default vgsp.ko exposes gsp_intr_view (KVM interrupt view on x86)" "missing parameter"
+    fi
+    iv0_log=$(log_file "build-kernel-intr-view-off")
+    if ( cd "$REPO/kernel" && make clean && timeout -k 10 900 make -j"$(nproc)" VGSP_KVM_INTR_VIEW=0 VGSP_DEBUG=0 W=1 ) >"$iv0_log" 2>&1; then
+        iv0_warns=$(grep -iE 'warning:|error:' "$iv0_log" | grep -vE 'compiler differs|Skipping BTF' || true)
+        if [ -z "$iv0_warns" ] && ! modinfo "$REPO/kernel/vgsp.ko" 2>/dev/null | grep -q 'gsp_intr_view'; then
+            t_ok "make VGSP_KVM_INTR_VIEW=0 W=1 succeeds with 0 warnings and omits gsp_intr_view"
+        else
+            t_not_ok "make VGSP_KVM_INTR_VIEW=0 W=1 succeeds with 0 warnings and omits gsp_intr_view" "see $iv0_log"
+        fi
+    else
+        t_not_ok "make VGSP_KVM_INTR_VIEW=0 W=1 succeeds with 0 warnings and omits gsp_intr_view" "see $iv0_log"
+    fi
+    iv_restore_log=$(log_file "build-kernel-restore-intr-view")
+    if ( cd "$REPO/kernel" && make clean && timeout -k 10 900 make -j"$(nproc)" VGSP_DEBUG=0 ) >"$iv_restore_log" 2>&1 &&
+            modinfo "$REPO/kernel/vgsp.ko" 2>/dev/null | grep -q 'gsp_intr_view'; then
+        t_ok "default build restored with gsp_intr_view after VGSP_KVM_INTR_VIEW=0"
+    else
+        t_not_ok "default build restored with gsp_intr_view after VGSP_KVM_INTR_VIEW=0" "see $iv_restore_log"
+    fi
+    ;;
+*)
+    t_skip "make VGSP_KVM_INTR_VIEW=0 W=1 succeeds with 0 warnings and omits gsp_intr_view" "not x86"
+    ;;
+esac
+
 # Opt-in Rust isolation core tests & kernel build (skipped cleanly if rustc/cargo absent).
 if command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1; then
     rust_test_log=$(log_file "rust-cargo-test")
