@@ -1818,6 +1818,13 @@ void __iomem *gsp_phys_gpu_runlist_iomem(u64 *bar0_off_out, u64 *size_out)
 #define GSP_PHYS_L2_INVAL_PENDING		BIT(0)
 #define GSP_PHYS_L2_INVAL_OUTSTANDING		BIT(1)
 #define GSP_PHYS_L2_INVAL_TIMEOUT_US		10000u
+/*
+ * An invalidate normally completes within a few microseconds, and the
+ * verbatim submit path waits for two of them before each batch. Poll that
+ * long without sleeping: a sleeping poll returns after about 13 us, which
+ * doubled the round trip of small guest jobs. Longer waits sleep.
+ */
+#define GSP_PHYS_L2_INVAL_SPIN_US		50u
 /* After a timeout, invalidates that may back off fail at once this long. */
 #define GSP_PHYS_L2_INVAL_BACKOFF_MS		100u
 #define GSP_PHYS_L2_INVAL_DOMAINS		2
@@ -1826,7 +1833,7 @@ void __iomem *gsp_phys_gpu_runlist_iomem(u64 *bar0_off_out, u64 *size_out)
  * Serialises the invalidates, and keeps BAR0 mapped while one runs: every
  * path that clears phys.claimed does it under this lock
  * (gsp_phys_set_unclaimed()) before BAR0 can be unmapped. The callers run in
- * thread context, so the poll sleeps.
+ * thread context, so a poll past GSP_PHYS_L2_INVAL_SPIN_US sleeps.
  */
 static DEFINE_MUTEX(gsp_phys_l2_lock);
 
@@ -1915,10 +1922,16 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 	}
 	reg = phys.bar0 + GSP_PHYS_VF_FULL_PHYS_OFFSET + off;
 	iowrite32(GSP_PHYS_L2_INVAL_PENDING, reg);
-	ret = readl_poll_timeout(reg, val,
-				 !(val & (GSP_PHYS_L2_INVAL_PENDING |
-					  GSP_PHYS_L2_INVAL_OUTSTANDING)),
-				 10, GSP_PHYS_L2_INVAL_TIMEOUT_US);
+	ret = readl_poll_timeout_atomic(reg, val,
+					!(val & (GSP_PHYS_L2_INVAL_PENDING |
+						 GSP_PHYS_L2_INVAL_OUTSTANDING)),
+					1, GSP_PHYS_L2_INVAL_SPIN_US);
+	if (ret)
+		ret = readl_poll_timeout(reg, val,
+					 !(val & (GSP_PHYS_L2_INVAL_PENDING |
+						  GSP_PHYS_L2_INVAL_OUTSTANDING)),
+					 10, GSP_PHYS_L2_INVAL_TIMEOUT_US -
+					 GSP_PHYS_L2_INVAL_SPIN_US);
 	ret = gsp_phys_l2_inval_injected(ret);
 	if (!ret) {
 		gsp_phys_l2_stuck[d] = false;
