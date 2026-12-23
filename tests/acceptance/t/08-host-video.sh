@@ -69,6 +69,9 @@ fi
 if printf '%s\n' "$hv_state" | grep -qE 'disp_alloc_fwd=[1-9]' && \
    printf '%s\n' "$hv_state" | grep -qE 'disp_ctrl_fwd=[1-9]'; then
     t_ok "physical display GSP-RM alloc/ctrl forwarding active"
+elif printf '%s\n' "$hv_state" | grep -q 'disp_passthrough=0' || \
+     lspci -nn -s 8000:00:00.0 2>/dev/null | grep -qiE '10de:2e12'; then
+    t_skip "physical display GSP-RM alloc/ctrl forwarding active" "headless/compute-only GPU or disp_passthrough=0"
 else
     t_not_ok "physical display GSP-RM alloc/ctrl forwarding active" "zero forwarded calls"
 fi
