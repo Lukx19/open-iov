@@ -1,0 +1,24 @@
+{{About message}}
+
+== Community Calls ==
+'''Open-IOV Community Calls take place once per month.'''
+
+''Schedule placeholder:'' Further details on upcoming monthly Community Call dates, times, agendas, and meeting links will be posted here as each call is scheduled.
+
+* '''Past call recordings:''' Watch recorded Open-IOV Community Calls on '''[https://youtube.com/@open-iov-dn9db YouTube (@open-iov-dn9db)]'''.
+* '''Live discussion &amp; announcements:''' Join the '''[https://discord.gg/Rb9K9DYxKK Open-IOV Community Discord]''' for call reminders, agenda proposals, and day-to-day engineering chat.
+
+== Requesting Wiki Edit Access ==
+Open-IOV welcomes community documentation improvements, hardware test reports, and guides directly on this wiki.
+
+* To request an '''Open-IOV Wiki account and edit access''', email '''[mailto:hanson.rasmusson@gmail.com hanson.rasmusson@gmail.com]'''.
+* If you do not receive a response, follow up with '''[mailto:arthur@open-iov.org arthur@open-iov.org]'''.
+* Please include your desired username and a brief note on what pages or topics you would like to edit or add.
+
+== Contributing Pages on GitHub ==
+You can also contribute new wiki pages, corrections, hardware reports, and code changes directly via pull requests or issues on GitHub:
+
+* '''GitHub repository:''' [https://github.com/arthurrasmusson/open-iov github.com/arthurrasmusson/open-iov]
+* '''Self-hosted Git mirror:''' [https://git.vgpu.io/open-iov.git/ git.vgpu.io/open-iov]
+* '''Contributor guide:''' [[Developer Onboarding and Contributing]]
+* '''General community overview:''' [[Community]]
