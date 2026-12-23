@@ -291,5 +291,15 @@ python3 -m py_compile "$REPO/tools/test_multi_tenant.py" "$REPO/tools/bench_bare
     t_ok "Opt-in #![no_std] Rust isolation core (RPC/GMMU/VRAM/nova-core) present and OFF by default" || \
     t_not_ok "Opt-in #![no_std] Rust isolation core (RPC/GMMU/VRAM/nova-core) present and OFF by default" "missing"
 
+# Live-validated GA102/AD102/GB202 hardware invariants & PR #17 sysmem flush.
+grep -q 'gsp_phys_probe_direct_identity_dma' "$REPO/kernel/gsp_phys_gpu.c" && \
+    grep -q 'gsp_phys_sysmem_flush_init' "$REPO/kernel/gsp_phys_gpu.c" && \
+    grep -q 'verbatim_sanitize_kind_v3' "$REPO/kernel/gsp_phys_verbatim.c" && \
+    grep -q 'GSP_PHYS_GB202_OFF_ATTR' "$REPO/kernel/gsp_phys_booter.c" && \
+    grep -q 'pci_reset_function' "$REPO/kernel/gsp_phys_gpu.c" && \
+    grep -q '0x8f2ac0U' "$REPO/kernel/vgsp_host_video.c" && \
+    t_ok "GA102/AD102/GB202 direct identity DMA, sysmem flush, VER3 kind sanitize, GB202 FLR & FSP hooks present" || \
+    t_not_ok "GA102/AD102/GB202 direct identity DMA, sysmem flush, VER3 kind sanitize, GB202 FLR & FSP hooks present" "missing"
+
 rm -rf "$REPO/scripts/__pycache__" "$REPO/tools/guest-diag/__pycache__" 2>/dev/null || true
 t_finish

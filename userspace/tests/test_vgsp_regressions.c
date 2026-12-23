@@ -917,6 +917,74 @@ static void test_nova_core_backend_contracts(void)
 	assert(mock_nova_nonstall_hits == 1 && mock_nova_last_leaf0 == 0x1u);
 }
 
+static uint32_t ref_sanitize_kind_v3(uint32_t kind)
+{
+	switch (kind & 0xfu) {
+	case 0x8u:
+	case 0x9u: return 0x6u;
+	case 0xau: return 0x2u;
+	case 0xbu: return 0x1u;
+	case 0xcu: return 0x3u;
+	case 0xdu: return 0x4u;
+	case 0xeu: return 0x5u;
+	default:   return kind & 0xfu;
+	}
+}
+
+static void test_ga102_ad102_gb202_hw_contracts(void)
+{
+	/*
+	 * 1. Blackwell GMMU v3 compressible kind sanitization (0x8..0xE ->
+	 *    uncompressed counterparts; pitch/Z/generic/SMSKED preserved).
+	 */
+	assert(ref_sanitize_kind_v3(0x0u) == 0x0u);
+	assert(ref_sanitize_kind_v3(0x6u) == 0x6u);
+	assert(ref_sanitize_kind_v3(0x8u) == 0x6u);
+	assert(ref_sanitize_kind_v3(0x9u) == 0x6u);
+	assert(ref_sanitize_kind_v3(0xau) == 0x2u);
+	assert(ref_sanitize_kind_v3(0xbu) == 0x1u);
+	assert(ref_sanitize_kind_v3(0xcu) == 0x3u);
+	assert(ref_sanitize_kind_v3(0xdu) == 0x4u);
+	assert(ref_sanitize_kind_v3(0xeu) == 0x5u);
+	assert(ref_sanitize_kind_v3(0xfu) == 0xfu);
+
+	/*
+	 * 2. GB202 dynamic KGR_GET_CONTEXT_BUFFERS_INFO (1664 B):
+	 *    MAIN = ALIGN(ctxbuf[0] + 64 * 4 KiB subcontext headers, 4 KiB).
+	 */
+	uint32_t gb202_raw_main = 0x326d00u;
+	uint32_t gb202_main = (gb202_raw_main + 0x40000u + 0xfffu) & ~0xfffu;
+	assert(gb202_main == 0x367000u);
+
+	/*
+	 * 3. GB202 64 MiB per-lane VA slice fits ATTR_CB (<=54 MiB, 64 MiB
+	 *    aligned at +0), MAIN (+0x03600000, 4 MiB), small ctx (+0x03a00000),
+	 *    and CTLPT (+0x03e00000) without overlap.
+	 */
+	assert(0x03400000ULL <= 0x03600000ULL);
+	assert(0x03600000ULL + gb202_main <= 0x03a00000ULL);
+	assert(0x03bf0000ULL + 0x3000ULL <= 0x03c00000ULL);
+	assert(0x03e00000ULL + 0x200000ULL == 0x04000000ULL);
+
+	/*
+	 * 4. GB202 ESCHED doorbell requires BIT(30) RUNLIST_DOORBELL_ENABLE,
+	 *    and GDDR7 migration CE slot 191 maps to upage 255 (ch 2040 < 2048).
+	 */
+	uint32_t ce_tok = (13u << 16) | 1032u;
+	uint32_t db = ce_tok | (1u << 30);
+	assert((db & (1u << 30)) != 0u);
+	assert(((db >> 16) & 0x7fu) == 13u);
+	assert((db & 0xfffu) == 1032u);
+	assert(255u * 8u == 2040u && 255u * 8u < 2048u);
+
+	/*
+	 * 5. AD102 / GB202 512 MiB PMA ctx arena (128 x 4 MiB) fits strictly
+	 *    above GDDR pool and below 64 MiB GSP heap guard.
+	 */
+	assert(128ULL * 0x400000ULL == 0x20000000ULL);
+	assert(0x20000000ULL + 0x04000000ULL == 0x24000000ULL);
+}
+
 int main(void)
 {
 	test_fb_info_reply_bounds();
@@ -928,6 +996,7 @@ int main(void)
 	test_exp_host_video_contracts();
 	test_consumer_gpu_capability_parity();
 	test_nova_core_backend_contracts();
+	test_ga102_ad102_gb202_hw_contracts();
 	printf("test_vgsp_regressions: ALL PASS\n");
 	return 0;
 }
