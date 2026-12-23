@@ -301,5 +301,17 @@ grep -q 'gsp_phys_probe_direct_identity_dma' "$REPO/kernel/gsp_phys_gpu.c" && \
     t_ok "GA102/AD102/GB202 direct identity DMA, sysmem flush, VER3 kind sanitize, GB202 FLR & FSP hooks present" || \
     t_not_ok "GA102/AD102/GB202 direct identity DMA, sysmem flush, VER3 kind sanitize, GB202 FLR & FSP hooks present" "missing"
 
+# The KVM interrupt view builds only with VGSP_KVM_INTR_VIEW=1 (default on
+# x86); without it the header stubs keep the interrupt page trapped.
+K="$REPO/kernel/Makefile"
+# shellcheck disable=SC2016 # the patterns are Makefile text, not expansions
+[ "$(grep -c 'intr_view\.o' "$K")" = 1 ] && \
+    grep -A1 '^ifeq ($(VGSP_KVM_INTR_VIEW),1)' "$K" | grep -q 'intr_view\.o' && \
+    grep -q '^VGSP_KVM_INTR_VIEW ?= $(if $(filter x86 x86_64 i386 i686,' "$K" && \
+    grep -q 'static inline bool nv_vgpu_intr_view_active' "$REPO/kernel/include/bar_emulation.h" && \
+    grep -q 'static inline int nv_vgpu_intr_view_mmap' "$REPO/kernel/include/bar_emulation.h" && \
+    t_ok "KVM interrupt view is built only with VGSP_KVM_INTR_VIEW=1 and has header stubs" || \
+    t_not_ok "KVM interrupt view is built only with VGSP_KVM_INTR_VIEW=1 and has header stubs" "missing"
+
 rm -rf "$REPO/scripts/__pycache__" "$REPO/tools/guest-diag/__pycache__" 2>/dev/null || true
 t_finish
