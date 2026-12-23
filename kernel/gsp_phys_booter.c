@@ -70478,8 +70478,13 @@ u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 	u64 v = READ_ONCE(gsp_phys_gddr6_min_off_param);
 
 	if (!v)
-		/* Host display clients and non-exact boards keep 32 MiB. */
-		v = vgsp_exact_channels(vgpu) &&
+		/*
+		 * Host display clients keep 32 MiB so frontbuffer scanouts stay
+		 * directly CPU-accessible in host SYSMEM; Linux exact-channel
+		 * guests and Windows WDDM guests promote from 2 MiB into GDDR6.
+		 */
+		v = (vgsp_exact_channels(vgpu) ||
+		     (vgpu && vgpu->is_wddm_guest)) &&
 		    vgsp_perf_defaults(vgpu) &&
 		    !vgsp_is_host_client(vgpu) ?
 		    GSP_PHYS_GDDR6_MIN_OFF_TUNED : GSP_PHYS_GDDR6_MIN_OFF;

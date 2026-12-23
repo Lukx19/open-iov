@@ -1601,6 +1601,7 @@ struct gsp_phys_gpu {
 	bool claimed;
 	bool nova_core_adopted;
 	bool direct_identity_dma;	/* verified 1:1 DMA when no IOMMU domain exists */
+	int dma_domain_identity_cached;	/* -2 = uncached, else cached identity result */
 	enum vgsp_gpu_arch arch;
 	bool is_gb10b;
 	/*
@@ -1619,7 +1620,9 @@ struct gsp_phys_gpu {
 #endif
 };
 
-static struct gsp_phys_gpu phys;
+static struct gsp_phys_gpu phys = {
+	.dma_domain_identity_cached = -2,
+};
 static DEFINE_MUTEX(phys_probe_lock);
 
 const char *gsp_phys_bdf_filter(void)
@@ -3009,6 +3012,7 @@ static void gsp_phys_probe_direct_identity_dma(struct pci_dev *pdev)
 	phys_addr_t pa;
 
 	phys.direct_identity_dma = false;
+	WRITE_ONCE(phys.dma_domain_identity_cached, -2);
 	if (!pdev)
 		return;
 	if (iommu_get_domain_for_dev(&pdev->dev))
@@ -3037,13 +3041,21 @@ static void gsp_phys_probe_direct_identity_dma(struct pci_dev *pdev)
 int gsp_phys_dma_domain_identity(void)
 {
 	struct iommu_domain *dom;
+	struct pci_dev *pdev = READ_ONCE(phys.pdev);
+	int cached, res;
 
-	if (!phys.pdev)
+	if (!pdev)
 		return -1;
-	dom = iommu_get_domain_for_dev(&phys.pdev->dev);
+	cached = READ_ONCE(phys.dma_domain_identity_cached);
+	if (cached != -2)
+		return cached;
+	dom = iommu_get_domain_for_dev(&pdev->dev);
 	if (!dom)
-		return phys.direct_identity_dma ? 1 : -1;
-	return dom->type == IOMMU_DOMAIN_IDENTITY ? 1 : 0;
+		res = phys.direct_identity_dma ? 1 : -1;
+	else
+		res = dom->type == IOMMU_DOMAIN_IDENTITY ? 1 : 0;
+	WRITE_ONCE(phys.dma_domain_identity_cached, res);
+	return res;
 }
 
 /*
@@ -3369,6 +3381,7 @@ static void gsp_phys_unmap(struct pci_dev *pdev)
 {
 	gsp_phys_sysmem_flush_fini(pdev);
 	phys.direct_identity_dma = false;
+	WRITE_ONCE(phys.dma_domain_identity_cached, -2);
 	if (phys.bar3) {
 		pci_iounmap(pdev, phys.bar3);
 		phys.bar3 = NULL;
@@ -3950,6 +3963,7 @@ void gsp_phys_gpu_nova_detach(void)
 	phys.bar0_len = 0;
 	phys.bar1_len = 0;
 	phys.nova_core_adopted = false;
+	WRITE_ONCE(phys.dma_domain_identity_cached, -2);
 	if (phys.pdev) {
 		pci_dev_put(phys.pdev);
 		phys.pdev = NULL;

@@ -12042,7 +12042,7 @@ static int svc_fill_dst_page_pa(struct nv_vgpu_device *vgpu, u64 va,
 
 static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value,
 		       u32 elem, u32 count, u32 phys, u32 aperture,
-		       u64 *done_out);
+		       u64 *done_out, bool *touched_sysmem_out);
 static int svc_copy_1d(struct nv_vgpu_device *vgpu, u64 dst, u64 src,
 		       size_t total, u32 dst_phys, u32 dst_aperture,
 		       u32 src_phys, u32 src_aperture, u64 *done_out,
@@ -12059,7 +12059,10 @@ static int svc_fill(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 elem,
 		    u32 count, u32 phys, u32 aperture, u64 *done_out,
 		    u32 rows, u32 dpitch)
 {
-	svc_note_pte_dirty(vgpu);
+	bool touched_sysmem = false;
+
+	if (value != 0)
+		svc_note_pte_dirty(vgpu);
 	if (rows > 1 && dpitch) {
 		u64 done = 0;
 		int rc = 0;
@@ -12067,6 +12070,7 @@ static int svc_fill(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 elem,
 
 		for (r = 0; r < rows; r++) {
 			u64 row_done = 0;
+			bool row_sys = false;
 			s64 r_addr = (s64)addr + (s64)r * (s32)dpitch;
 
 			if (r_addr < 0) {
@@ -12075,21 +12079,25 @@ static int svc_fill(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 elem,
 			}
 			rc = svc_fill_1d(vgpu, (u64)r_addr,
 					 value, elem, count, phys, aperture,
-					 &row_done);
+					 &row_done, &row_sys);
 			done += row_done;
+			if (row_sys)
+				touched_sysmem = true;
 			if (rc)
 				break;
 		}
 		if (done_out)
 			*done_out = done;
-		svc_note_pte_dirty(vgpu);
+		if (touched_sysmem || value != 0)
+			svc_note_pte_dirty(vgpu);
 		return rc;
 	}
 	{
 		int rc = svc_fill_1d(vgpu, addr, value, elem, count, phys,
-				     aperture, done_out);
+				     aperture, done_out, &touched_sysmem);
 
-		svc_note_pte_dirty(vgpu);
+		if (touched_sysmem || value != 0)
+			svc_note_pte_dirty(vgpu);
 		return rc;
 	}
 }
@@ -12126,7 +12134,8 @@ static bool svc_fill_floor_walk(struct nv_vgpu_device *vgpu, u64 va0,
 }
 
 static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 elem,
-		       u32 count, u32 phys, u32 aperture, u64 *done_out)
+		       u32 count, u32 phys, u32 aperture, u64 *done_out,
+		       bool *touched_sysmem_out)
 {
 	u8 pat[16];
 	u8 bounce[256];
@@ -12134,10 +12143,13 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 	size_t o;
 	bool shadow = false;
 	bool gddr6_zeroed = false;
+	bool touched_sysmem = false;
 	u64 va0 = addr;		/* original destination VA (fills, C2) */
 
 	if (done_out)
 		*done_out = 0;
+	if (touched_sysmem_out)
+		*touched_sysmem_out = false;
 	if (elem != 1 && elem != 2 && elem != 4 && elem != 8 &&
 	    elem != 12 && elem != 16)
 		return -EINVAL;
@@ -12377,7 +12389,12 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 	}
 
 	if (shadow) {
-		int rc = svc_vas_fill(addr, pat, elem, total);
+		int rc;
+
+		svc_note_pte_dirty(vgpu);
+		if (touched_sysmem_out)
+			*touched_sysmem_out = true;
+		rc = svc_vas_fill(addr, pat, elem, total);
 
 		if (!rc && done_out)
 			*done_out = (u64)total;
@@ -12421,6 +12438,10 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 			/* Zeroed directly in physical host GDDR6. */
 			gddr6_zeroed = true;
 		} else {
+			if (!touched_sysmem) {
+				touched_sysmem = true;
+				svc_note_pte_dirty(vgpu);
+			}
 			gsp_phys_verbatim_fb_require_sysmem(vgpu, addr, total,
 							    false);
 			for (o = 0; o + 8 <= total; o += 8)
@@ -12430,6 +12451,8 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 		}
 		if (done_out)
 			*done_out = (u64)total;
+		if (touched_sysmem_out)
+			*touched_sysmem_out = touched_sysmem;
 		if (!gddr6_zeroed)
 			svc_fill_audit(vgpu, va0, addr, aperture, total, pat,
 				       elem);
@@ -12546,6 +12569,10 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 					/* Zeroed directly in physical GDDR6. */
 					gddr6_zeroed = true;
 				} else {
+					if (!touched_sysmem) {
+						touched_sysmem = true;
+						svc_note_pte_dirty(vgpu);
+					}
 					gsp_phys_verbatim_fb_require_sysmem(
 						vgpu, wpa, run, false);
 					if (value == 0) {
@@ -12596,18 +12623,31 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 				/* Zeroed directly in physical host GDDR6. */
 				gddr6_zeroed = true;
 			} else {
+				if (!touched_sysmem) {
+					touched_sysmem = true;
+					svc_note_pte_dirty(vgpu);
+				}
 				gsp_phys_verbatim_fb_require_sysmem(vgpu, wpa,
 								    chunk,
 								    false);
 				memcpy(base + wpa, bounce, chunk);
 			}
-		} else if (svc_write(vgpu, wpa, bounce, chunk)) {
-			if (done_out)
-				*done_out = (u64)o;
-			if (total >= SVC_COPY_AUDIT_MIN)
-				pr_err_ratelimited("vgsp: COPY-TRUNC va=0x%llx want=0x%llx done=0x%llx path=sema-fill rc=%d\n",
-						   va0, (u64)total, (u64)o, -EIO);
-			return -EIO;
+		} else {
+			if (!touched_sysmem) {
+				touched_sysmem = true;
+				svc_note_pte_dirty(vgpu);
+			}
+			if (svc_write(vgpu, wpa, bounce, chunk)) {
+				if (done_out)
+					*done_out = (u64)o;
+				if (touched_sysmem_out)
+					*touched_sysmem_out = true;
+				if (total >= SVC_COPY_AUDIT_MIN)
+					pr_err_ratelimited("vgsp: COPY-TRUNC va=0x%llx want=0x%llx done=0x%llx path=sema-fill rc=%d\n",
+							   va0, (u64)total,
+							   (u64)o, -EIO);
+				return -EIO;
+			}
 		}
 		/*
 		 * r391: record this page's landing (the readers follow the
@@ -12622,6 +12662,8 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 	}
 	if (done_out)
 		*done_out = (u64)total;
+	if (touched_sysmem_out)
+		*touched_sysmem_out = touched_sysmem;
 	if (!gddr6_zeroed)
 		svc_fill_audit(vgpu, va0, addr, aperture, total, pat, elem);
 	return 0;

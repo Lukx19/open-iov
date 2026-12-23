@@ -4746,12 +4746,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	 * where a newly allocated host Xorg/GL surface is kicked before
 	 * UFLUSH/MMU_INVALIDATE mirrors its PTEs.
 	 */
-	if (vgsp_is_host_client(vas->vgpu)) {
-		if (force_tlb_inval || !vas->nwins || vas->sync_incomplete)
-			vgsp_host_sync_bar2_to_fb(vas->vgpu);
-		else
-			vgsp_host_sync_bar2_to_fb_periodic(vas->vgpu);
-	}
+	if (vgsp_is_host_client(vas->vgpu))
+		vgsp_host_sync_bar2_to_fb(vas->vgpu);
 	if (!is_gb10b && allow_promote && vas->promote_pending) {
 		struct gsp_verbatim_win *pw;
 		u32 pbkt;
@@ -7813,6 +7809,8 @@ int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 		return 0;
 
 	pte_gen = (u64)atomic64_read(&verbatim_pte_gen);
+	if (vgsp_is_host_client(vgpu))
+		deb_ms = 0;
 	if (deb_ms)
 		now_ns = ktime_get_ns();
 
@@ -11052,8 +11050,56 @@ static void verbatim_perf_log(const struct gsp_verbatim_lane *lane, u64 now_ns)
 		(unsigned long long)total_us);
 }
 
-bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
-			    u32 h_channel)
+static bool verbatim_can_skip_mirror_locked(struct nv_vgpu_device *vgpu,
+					    struct gsp_verbatim_lane *lane,
+					    u64 perf_start_ns, u32 deb_ms,
+					    int smart, bool *check_skip_out)
+{
+	struct gsp_verbatim_vas *vas = lane->vas;
+	u64 delta, dirty_ns, settle_ns;
+	u32 settle_ms;
+
+	if (vgsp_is_host_client(vgpu) || lane->batches_submitted == 0 ||
+	    vas->nwins == 0 || !vas->last_sync_ns ||
+	    READ_ONCE(vas->unmap_deferred) ||
+	    (READ_ONCE(vas->promote_pending) &&
+	     perf_start_ns >= vas->promote_retry_ns))
+		return false;
+
+	if (vgpu->gsp_comm_ctx) {
+		struct gsp_emu_context *ectx = vgpu->gsp_comm_ctx;
+
+		if ((gsp_emu_shadow_read32(ectx, GSP_EMU_REG_MMU_INVALIDATE) &
+		     GSP_EMU_MMU_INVALIDATE_TRIGGER) ||
+		    (gsp_emu_shadow_read32(ectx,
+					   GSP_EMU_REG_MMU_INVALIDATE_WIN) &
+		     GSP_EMU_MMU_INVALIDATE_TRIGGER))
+			return false;
+	}
+
+	delta = perf_start_ns >= vas->last_sync_ns ?
+		(perf_start_ns - vas->last_sync_ns) : 0;
+	if (deb_ms && delta < (u64)deb_ms * 1000000ULL)
+		return true;
+
+	if (vgpu->is_gb10b || !smart ||
+	    vas->synced_pte_gen != (u64)atomic64_read(&verbatim_pte_gen) ||
+	    delta >= 100000000ULL)
+		return false;
+
+	dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
+	settle_ms = READ_ONCE(gsp_phys_verb_pte_settle_ms);
+	settle_ns = (u64)settle_ms * 1000000ULL;
+	if (dirty_ns && vas->last_sync_start_ns < dirty_ns + settle_ns)
+		return false;
+
+	*check_skip_out = (smart == 2);
+	return !(*check_skip_out);
+}
+
+static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
+					u32 h_client, u32 h_channel,
+					u32 slot_hint)
 {
 	struct gsp_verbatim_lane *lane;
 	struct gsp_phys_fault_info fi;
@@ -11073,7 +11119,14 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 		return false;
 
 	mutex_lock(&verbatim_lock);
-	lane = verbatim_lane_find_locked(vgpu, h_client, h_channel);
+	if (slot_hint < GSP_VERBATIM_MAX_LANES &&
+	    verbatim_lanes[slot_hint].state != VERBATIM_LANE_FREE &&
+	    verbatim_lanes[slot_hint].vgpu == vgpu &&
+	    verbatim_lanes[slot_hint].h_client == h_client &&
+	    verbatim_lanes[slot_hint].h_channel == h_channel)
+		lane = &verbatim_lanes[slot_hint];
+	else
+		lane = verbatim_lane_find_locked(vgpu, h_client, h_channel);
 	if (!lane || lane->state == VERBATIM_LANE_FREE ||
 	    lane->state == VERBATIM_LANE_FAULTED) {
 		mutex_unlock(&verbatim_lock);
@@ -11737,53 +11790,12 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 
 			/* Pre-submission incremental VAS mirror sync. */
 			mutex_lock(&lane->vas->mirror_lock);
-			if (lane->batches_submitted > 0 &&
-			    lane->vas->nwins > 0 && lane->vas->last_sync_ns &&
-			    !READ_ONCE(lane->vas->unmap_deferred) &&
-			    (!READ_ONCE(lane->vas->promote_pending) ||
-			     perf_start_ns < lane->vas->promote_retry_ns)) {
-				bool inv_pending = false;
-
-				if (vgpu->gsp_comm_ctx) {
-					struct gsp_emu_context *ectx =
-						vgpu->gsp_comm_ctx;
-
-					if ((gsp_emu_shadow_read32(ectx,
-						GSP_EMU_REG_MMU_INVALIDATE) &
-					     GSP_EMU_MMU_INVALIDATE_TRIGGER) ||
-					    (gsp_emu_shadow_read32(ectx,
-						GSP_EMU_REG_MMU_INVALIDATE_WIN) &
-					     GSP_EMU_MMU_INVALIDATE_TRIGGER))
-						inv_pending = true;
-				}
-				if (!inv_pending) {
-				u64 delta = perf_start_ns >=
-					    lane->vas->last_sync_ns ?
-					    (perf_start_ns -
-					     lane->vas->last_sync_ns) : 0;
-
-				if (deb_ms &&
-				    delta < (u64)deb_ms * 1000000ULL) {
-					skip_mirror = true;
-				} else if (!vgpu->is_gb10b &&
-					   smart &&
-					   lane->vas->synced_pte_gen ==
-					   (u64)atomic64_read(&verbatim_pte_gen) &&
-					   delta < 100000000ULL) {
-					u64 dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
-					u64 settle_ns = (u64)READ_ONCE(
-						gsp_phys_verb_pte_settle_ms) *
-						1000000ULL;
-
-					if (!dirty_ns ||
-					    lane->vas->last_sync_start_ns >=
-					    dirty_ns + settle_ns) {
-						check_skip = smart == 2;
-						skip_mirror = !check_skip;
-					}
-				}
-				}
-			}
+			skip_mirror = verbatim_can_skip_mirror_locked(vgpu,
+								      lane,
+								      perf_start_ns,
+								      deb_ms,
+								      smart,
+								      &check_skip);
 			if (!skip_mirror) {
 				verbatim_vas_rebase_if_stale(lane);
 				/*
@@ -12669,13 +12681,22 @@ post_unlock:
 	return active_work;
 }
 
+bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
+			    u32 h_channel)
+{
+	return gsp_phys_verbatim_tick_slot(vgpu, h_client, h_channel,
+					   GSP_VERBATIM_MAX_LANES);
+}
+
 bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
 {
-	/* Called exclusively on the single gsp-sema-svc kthread. */
+	/* Called exclusively on the single verbatim/sema polling kthread. */
 	static u32 prio_clients[GSP_VERBATIM_MAX_LANES];
 	static u32 prio_chans[GSP_VERBATIM_MAX_LANES];
+	static u32 prio_slots[GSP_VERBATIM_MAX_LANES];
 	static u32 rest_clients[GSP_VERBATIM_MAX_LANES];
 	static u32 rest_chans[GSP_VERBATIM_MAX_LANES];
+	static u32 rest_slots[GSP_VERBATIM_MAX_LANES];
 	u32 i, n_prio = 0, n_rest = 0;
 	bool any = false;
 	bool stalled_inflight = false;
@@ -12705,6 +12726,7 @@ bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
 		    (l->inflight || l->burst_active || l->guest_userd_latched)) {
 			prio_clients[n_prio] = l->h_client;
 			prio_chans[n_prio] = l->h_channel;
+			prio_slots[n_prio] = i;
 			n_prio++;
 			if (l->inflight &&
 			    time_after(jiffies,
@@ -12713,14 +12735,15 @@ bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
 		} else {
 			rest_clients[n_rest] = l->h_client;
 			rest_chans[n_rest] = l->h_channel;
+			rest_slots[n_rest] = i;
 			n_rest++;
 		}
 	}
 	mutex_unlock(&verbatim_lock);
 
 	for (i = 0; i < n_prio; i++) {
-		if (gsp_phys_verbatim_tick(vgpu, prio_clients[i],
-					   prio_chans[i]))
+		if (gsp_phys_verbatim_tick_slot(vgpu, prio_clients[i],
+						prio_chans[i], prio_slots[i]))
 			any = true;
 	}
 
@@ -12730,8 +12753,9 @@ bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
 			if (!stalled_inflight &&
 			    gsp_phys_verbatim_has_inflight(vgpu))
 				break;
-			if (gsp_phys_verbatim_tick(vgpu, rest_clients[i],
-						   rest_chans[i]))
+			if (gsp_phys_verbatim_tick_slot(vgpu, rest_clients[i],
+							rest_chans[i],
+							rest_slots[i]))
 				any = true;
 		}
 	}
