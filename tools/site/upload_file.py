@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""upload_file.py — upload an image to open-iov.org as WikiBot.
+"""upload_file.py - upload an image to open-iov.org as WikiBot.
 
 Usage:
   upload_file.py --file PATH --name "File:Example.png" --text "wikitext description"

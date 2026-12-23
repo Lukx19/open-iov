@@ -1,6 +1,6 @@
 # Hardware and Software Matrix
 
-**1.0.8 release track, reviewed 23 December 2026.** Match the board, host
+**1.0.9 release track, reviewed 23 December 2026.** Match the board, host
 kernel, physical GSP firmware and guest driver. A matching marketing name
 alone is insufficient. Check the host with `lspci -Dnn` and `uname -r`.
 

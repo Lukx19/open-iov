@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""md2wiki.py — convert tracked wiki/*.md pages to MediaWiki wikitext for open-iov.org.
+"""md2wiki.py - convert tracked wiki/*.md pages to MediaWiki wikitext for open-iov.org.
 
-Design rules (public/private discipline — see AGENTS.md):
+Design rules (public/private discipline - see AGENTS.md):
   * Only *tracked* repository paths may be linked. A link to an untracked
     (private) path aborts the conversion.
   * Sentences that name non-public provenance are stripped (SANITIZE rules

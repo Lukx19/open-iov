@@ -5,10 +5,11 @@
 > `dri-devel@lists.freedesktop.org`, `nouveau@lists.freedesktop.org`,
 > `linux-pci@vger.kernel.org`, and `linux-kernel@vger.kernel.org`.
 >
-> **Updated:** 2026-12-23 (`v1.0.8` baseline on `master`: Turing `TU104`,
-> Ampere `GA104`/`GA102`, Ada `AD102`, Blackwell `GB202`/`GB10` verified;
-> `nova-core` ABI v2 auxiliary-bus client and opt-in `#![no_std]` Rust
-> isolation core merged; Dec 19-23 LKML `[RFC]` feedback recorded below).
+> **Updated:** 2026-12-23 (`v1.0.9` baseline on `master`: Turing `TU104`,
+> Ampere `GA104`/`GA102`, Ada `AD102`, Blackwell `GB202`/`GB10` re-validated;
+> `nova-core` ABI v2 auxiliary-bus prototype and opt-in `#![no_std]` Rust
+> isolation core merged; Dec 19-23 LKML `[RFC]` feedback and `guidelines.rst`
+> alignment audit recorded below).
 
 ---
 
@@ -82,7 +83,7 @@ of `v1.0.8`:
 | 4 | Release attack surface (`VGSP_DEBUG=0` & `elf-audit`) | **`ELF AUDIT PASS`**: `0` forbidden debug/fault hooks; `00-static.sh` `46/46` PASS | **READY** | Prune remaining out-of-tree bring-up module params for any in-tree series |
 | 5 | `EXPORT_SYMBOL` hygiene | `12` `EXPORT_SYMBOL_GPL` (down from `206`) | **READY** | Remove out-of-tree test exports in upstream patches |
 | 6 | Firmware loading (`request_firmware()` only) | **100% `request_firmware()`** with `MODULE_FIRMWARE()` declarations; zero embedded firmware or registry hex arrays in `kernel/` | **READY** | None |
-| 7 | Upstream `nova-core` tree alignment | `patches/nova-core/0001-*.patch` (+1,383/-34) targets `v7.4-rc7` `nova-core` | **NEEDS REBASE TO `drm-rust-next`** | Align any proposed minimal mediation interface with `drm-rust-next` (`vgpu/vgpu_api.rs` and `vfio/nova-vgpu` v6) once maintainers confirm direction |
+| 7 | Upstream `nova-core` tree alignment | `patches/nova-core/0001-*.patch` (+1,383/-34) applies cleanly to `torvalds/linux v7.4` (`nova-core`), but exposes raw `Cmdq` RPC pass-through which violates `Documentation/gpu/nova/core/guidelines.rst` (no firmware-version leakage across the 2nd-level driver API) | **OUT-OF-TREE PROTOTYPE ONLY** | Replace raw RPC pass-through with typed, firmware-version-independent primitives (`VramSlice`, `GmmuSpace`, `HwChannel`, `FaultEventFd`, `NonstallIrqFd`) aligned with `drm-rust-next` (`vgpu/vgpu_api.rs` and `vfio/nova-vgpu` v6) once maintainers confirm direction |
 | 8 | Out-of-tree `LINUX_VERSION_CODE` `#ifdef`s | Isolated in `include/vgsp_compat.h` & `mdev_compat.c` | **OUT-OF-TREE ONLY** | Strip completely when formatting patches against `drm-rust-next` / `linux-next` |
 | 9 | Monolith decomposition & scope | `kernel/` is ~210.8k LOC (`gsp_sema_service.c` 76.9k, `gsp_phys_booter.c` 71.1k) | **SCOPED DOWN BY TRACK C** | Moving guest GSP-RM emulation to userspace (`vfio-user`) avoids upstreaming large monoliths; any in-tree kernel interface stays small and bisectable (`<2,500` LOC per patch) |
 | 10 | `sparse` (`C=1`) endianness / `__iomem` / `__user` audit | `sparse` not yet installed/run in CI | **PENDING** | Run `C=1` on any C patches proposed upstream |

@@ -1,6 +1,6 @@
 # Project Status
 
-**Current release: [Open-IOV vGSP 1.0.8](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.8), 23 December 2026.**
+**Current release: [Open-IOV vGSP 1.0.9](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.9), 23 December 2026.**
 Status reviewed 23 December 2026. Use this release for KVM guests across
 **Turing (TU104)**, **Ampere (GA102/GA104)**, **Ada Lovelace (AD102/AD10x)**,
 **Blackwell PCIe (GB202)**, and **Blackwell SoC (DGX Spark GB10)** - see the
@@ -13,10 +13,23 @@ Status reviewed 23 December 2026. Use this release for KVM guests across
 
 | Goal | Start here | What to expect |
 | --- | --- | --- |
-| Give a guest a GPU | [Install and First Run](Install-and-First-Run.md) | Linux host module from source or the `vgsp-dkms_1.0.8_all.deb` package (`VGSP_HOST_VIDEO=1` built in, `vgsp_host_video=0` runtime default). The VM uses its normal Linux or Windows NVIDIA driver. |
+| Give a guest a GPU | [Install and First Run](Install-and-First-Run.md) | Linux host module from source or the `vgsp-dkms_1.0.9_all.deb` package (`VGSP_HOST_VIDEO=1` built in, `vgsp_host_video=0` runtime default). The VM uses its normal Linux or Windows NVIDIA driver. |
 | Run a small guest per job | [GPU Deployment Models](GPU-Deployment-Models.md) | One mdev and one memory budget per VM. The machine model must expose PCIe and VFIO. |
-| Run the host and guests together | [Host Video Output](Host-Video-Output.md) | Built in by default in `1.0.8`; opt in at load time with `vgsp_host_video=1`. The driver on the host binds to a software PCIe function (`8000:00:00.0`). |
+| Run the host and guests together | [Host Video Output](Host-Video-Output.md) | Built in by default in `1.0.9`; opt in at load time with `vgsp_host_video=1`. The driver on the host binds to a software PCIe function (`8000:00:00.0`). |
 | Try a different board or firmware | [Porting vGSP](Porting-vGSP.md) | Compare with a working combination first. Discovery of a PCI ID alone does not establish support. |
+
+## What changed in 1.0.9
+
+* **WDDM and Host Video frame-pacing, latency, and CPU overhead reduction:**
+  * Expanded GDDR6 migration bounce buffer to `1 MiB` (`4x256 KiB`) and FB sliding window to `32 MiB` (`16` PDEs), cutting BenQ `2560x1440` display scanout TLB invalidates ~99% (`762 -> 0..12`).
+  * Offloaded host-video scanout mirroring from `gsp_emu_0` onto a dedicated `WQ_HIGHPRI` `vgsp-scanout` workqueue, rate-limited periodic `disp_inst_mem` / BAR2 syncs in `gsp-sema-svc`, replaced `HZ=250` jiffy flip/notifier timers with `ktime_get_ns()` (`250 us` notifier polling, `14 ms` periodic / `2 ms` flip scanout), lowered host-display `gsp_emu_0` polling, and reduced `GSP_EMU_POLL_BUSY_US` from `100 us` to `15 us` (dropping `gsp_emu_0` CPU `-73%`).
+  * Cached `gsp_phys_dma_domain_identity()` across physical claim lifetime, added O(1) slot hints in `gsp_phys_verbatim_tick_all()`, lowered default `gsp_phys_gddr6_min_off` to `2 MiB` for Windows WDDM guests (while keeping host display clients at `32 MiB`), pinned non-GB10B 256 KiB GPFIFO rings directly from shmem, enabled WDDM GR0 non-stall IRQ forwarding, restricted `gsp_phys_verb_pte_smart` to `GB10B` and WDDM guests, and skipped redundant `svc_note_pte_dirty()` bumps on GDDR6-only fast zero fills.
+  * Localhost TU104 Win10 (`621.47`) native `2560x1440` Heaven D3D11 on BenQ `HDMI-1-0` improved from `11.67 UPS` (`p50=82.2 ms` on `1.0.6`) to `25.5-26.5 UPS` (`p50=34.0-35.0 ms`, `stdev=16.1 ms`) with zero-extra-buffer VSync and simultaneous Linux guest (`620.85.02`) + Host Video (`620.73.04`) CUDA/EGL/Vulkan coexistence.
+* **5-GPU re-validation on `1.0.9` (`0` GPU faults across all 5 architectures):**
+  * **DGX Spark (`GB10`, `aarch64` Linux `7.0` MOK-signed):** `25,944.6 GFLOP/s` 1-VM (`227.19 GB/s` D2D), `50,036.5 GFLOP/s` 2-VM (`192.9%`, `423.46 GB/s` D2D, Jain `1.000`), `leaked_words=0`, fault containment PASS, clean bare-metal rebind, `dsv41.service` active.
+  * **RTX 3090 (`GA102`):** `24,811.0 GFLOP/s` 1-VM, `49,571.2` 2-VM (Jain `1.000`), `89,288.7` 4-VM (`3,049.51 GB/s` D2D, Jain `0.925`), Vulkan 7/7, OpenGL 2/2 (`43,564` frames), `vram_scan` `0/67M`, simultaneous `vgsp_host_video=1` Host (`23,398.4`) + Guest (`28,610.5`), clean rebind (`25,221.3`), `faults: seen=0`.
+  * **RTX 4090 (`AD102`):** `73,153.1 GFLOP/s` 1-VM, `139,345.4` 2-VM (Jain `1.000`), `283,356.3` 4-VM (`3,617.05 GB/s` D2D, Jain `0.993`), Vulkan 7/7, OpenGL 2/2 (`50,495` frames), `vram_scan` `0/67M`, simultaneous `vgsp_host_video=1` Host (`77,457.1`) + Guest (`73,519.8`), clean rebind (`73,843.4`), `faults: seen=0`.
+  * **RTX 5090 (`GB202`):** `87,109.1-89,074.7 GFLOP/s` 1-VM (`1,985.8-2,043.1 GB/s` GDDR7 D2D), `175,792.3` 2-VM (Jain `0.9999`), `340,821.4` 4-VM (`7,209.16 GB/s` D2D, Jain `0.9990`), Vulkan 7/7, OpenGL 2/2, `vram_scan` `0/67M`, `47.24 GB` zero-scrub, clean rebind (`86,625.6 GFLOP/s`, `2,149.49 GB/s` D2D), `faults: seen=0`. Live-verified GB202 `vgsp_host_video=1` `8000:00:00.0` FSP-EMEM probe + `nvidia-drm` init + simultaneous guest CUDA (`88,266.3 GFLOP/s`; GB202 VER3 host BAR2 PTE scanner remains follow-up work), and live Windows 10 guest boot with unmodified `nvdriver-windows v0.3.0` (GB202 FSP COT + GMCAPI + VER3 VAS + promoted CE `0xcab5` submission with `0` GPU faults) and official `621.47` adapter enumeration.
 
 ## What changed in 1.0.8
 

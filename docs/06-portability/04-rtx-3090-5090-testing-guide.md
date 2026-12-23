@@ -155,8 +155,7 @@ sudo insmod kernel/vgsp.ko \
   gsp_phys_gpu=1 gsp_phys_hazard_ack=1 gsp_phys_boot=1 gsp_phys_nocat=1 \
   gsp_phys_fw=nvidia/gb202/gsp/gsp-570.144.bin \
   gsp_phys_guest_mem=1 gsp_phys_gddr6_vram=1 gsp_phys_perf_boost=1 \
-  gsp_phys_verbatim_gl=2 gsp_phys_verbatim_ce=1 gsp_phys_verbatim_cuda=1 \
-  gsp_phys_verb_pte_smart=1 gsp_phys_verb_pte_settle_ms=100
+  gsp_phys_verbatim_gl=2 gsp_phys_verbatim_ce=1 gsp_phys_verbatim_cuda=1
 
 sleep 3
 sudo cat /sys/kernel/debug/vgsp/gsp-phys-state | head -n 30

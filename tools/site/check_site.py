@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check_site.py — audit the live open-iov.org content.
+"""check_site.py - audit the live open-iov.org content.
 
 Checks, for every page:
   * forbidden private markers (same list as publish.py)

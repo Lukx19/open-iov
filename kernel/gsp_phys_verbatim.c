@@ -4716,7 +4716,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	u32 root_entries, root_ap, i3;
 	u32 pinned_now = 0, pin_errs = 0, dirty_wins = 0, vanished = 0;
 
-	if (verbatim_pte_smart(vas->vgpu) == 1 &&
+	if ((is_gb10b || (vas->vgpu && vas->vgpu->is_wddm_guest)) &&
+	    verbatim_pte_smart(vas->vgpu) == 1 &&
 	    !force_tlb_inval && vas->last_sync_ns &&
 	    vas->synced_pte_gen == pte_gen_start) {
 		u64 dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
@@ -11082,7 +11083,7 @@ static bool verbatim_can_skip_mirror_locked(struct nv_vgpu_device *vgpu,
 	if (deb_ms && delta < (u64)deb_ms * 1000000ULL)
 		return true;
 
-	if (vgpu->is_gb10b || !smart ||
+	if (vgpu->is_gb10b || !vgpu->is_wddm_guest || !smart ||
 	    vas->synced_pte_gen != (u64)atomic64_read(&verbatim_pte_gen) ||
 	    delta >= 100000000ULL)
 		return false;

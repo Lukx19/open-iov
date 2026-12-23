@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""publish.py — publish converted wiki pages to open-iov.org via the MediaWiki API.
+"""publish.py - publish converted wiki pages to open-iov.org via the MediaWiki API.
 
 Credentials: WIKI_BOT_USER / WIKI_BOT_PASS from the environment or from
 ~/.config/open-iov/wiki-bot.env (never from the repository).

@@ -12,7 +12,7 @@
 %{!?_modprobedir:%global _modprobedir %{_prefix}/lib/modprobe.d}
 
 Name:           vgsp-dkms
-Version:        1.0.8
+Version:        1.0.9
 Release:        1%{?dist}
 Summary:        Open-IOV vGSP VFIO mediated virtual GPU kernel module (DKMS)
 
@@ -138,6 +138,12 @@ dkms remove -m %{dkms_name} -v %{version} -q --all --rpm_safe_upgrade || :
 %{_modprobedir}/vgsp-dkms.conf
 
 %changelog
+* Wed Dec 23 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.9-1
+- Expand GDDR6 migration bounce buffer (1 MiB) and 32 MiB FB sliding window, cutting display scanout TLB invalidates ~99%
+- Offload host-video scanout sync to dedicated WQ_HIGHPRI workqueue, replace HZ=250 jiffy VSync timers with ktime_get_ns(), and lower host display polling latency
+- Cache DMA identity checks, add O(1) verbatim lane tick slot hints, default WDDM GDDR6 floor to 2 MiB, guard smart PTE skip to GB10B/WDDM, and skip redundant pte_dirty on GDDR6-only zero fills
+- Re-validated across all 5 GPU generations (TU104, GA102, AD102, GB202, GB10) with 0 GPU faults
+
 * Wed Dec 23 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.8-1
 - Live-validated Ampere GA102 (RTX 3090), Ada Lovelace AD102 (RTX 4090), and Blackwell GB202 (RTX 5090) multi-tenant CUDA, Vulkan 7/7, OpenGL 2/2, zero-scrub, and clean zero-reboot rebind
 - Promote host video output to built-in default (VGSP_HOST_VIDEO=1, runtime opt-in vgsp_host_video=1)

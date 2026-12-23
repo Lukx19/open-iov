@@ -14,7 +14,7 @@
 | **Target** | architecture designed for it; bring-up in progress |
 | **Out of scope** | not planned |
 
-## 2. Host platforms (`v1.0.8`, 2026-12-23)
+## 2. Host platforms (`v1.0.9`, 2026-12-23)
 
 | Platform | Status | Notes |
 |---|---|---|

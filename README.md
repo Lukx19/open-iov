@@ -4,7 +4,7 @@
 physical GPU across Linux and Windows KVM guests with completely unmodified
 stock drivers and no proprietary vGPU license.
 
-> **[Join the Open-IOV Community Discord](https://discord.gg/Rb9K9DYxKK)** —
+> **[Join the Open-IOV Community Discord](https://discord.gg/Rb9K9DYxKK)** -
 > for users and developers: come here if you need install or setup support,
 > want to help test new hardware, are building software that uses our APIs, or
 > are a kernel developer looking to contribute.
@@ -57,11 +57,11 @@ from `list --all` in step 4.
 
 ### 2. Install Open-IOV and initialize the GPU
 
-Build the [1.0.8 release](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.8)
+Build the [1.0.9 release](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.9)
 from source and run the rootless checks (`00-static.sh` + `01-build.sh`; this does not claim the GPU yet):
 
 ```bash
-git clone --branch 1.0.8 https://github.com/arthurrasmusson/open-iov.git
+git clone --branch 1.0.9 https://github.com/arthurrasmusson/open-iov.git
 cd open-iov
 make kernel
 make test-fast
@@ -69,7 +69,7 @@ make test-fast
 
 **Prefer automatic kernel-upgrade rebuilds on Debian or Ubuntu?** Download
 the release's DKMS package and `.sha256` checksum instead, verify the digest,
-run `sudo apt install ./vgsp-dkms_1.0.8_all.deb`, and check `dkms status vgsp`.
+run `sudo apt install ./vgsp-dkms_1.0.9_all.deb`, and check `dkms status vgsp`.
 Secure Boot requires a module signed by an enrolled key.
 
 **Load `vgsp.ko` first for the shared GPU.** A running display server must
