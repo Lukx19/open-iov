@@ -116,18 +116,7 @@ static DEFINE_MUTEX(g_vgpu_type_lock);
  */
 static u64 nv_vgpu_total_vram_budget_mb(struct pci_dev *pdev)
 {
-	if (!pdev)
-		return 6144ULL;
-	if (vgsp_is_ga10x_pci_dev(pdev->device))
-		return vgsp_ga10x_variant(pdev->device)->vram_budget_mb;
-	switch (pdev->device) {
-	case 0x2e12:
-		return 114688ULL;	/* GB10 121 GiB unified LPDDR5X */
-	case 0x2b85:
-		return 30720ULL;	/* GB202 RTX 5090 32 GiB GDDR7 (~2 GiB GSP/WPR2) */
-	default:
-		return 6144ULL;		/* 8 GiB Turing discrete GDDR6 (~2 GiB GSP/WPR2) */
-	}
+	return vgsp_board_vram_budget_mb(pdev ? pdev->device : 0);
 }
 
 /*
