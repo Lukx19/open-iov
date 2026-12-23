@@ -2123,11 +2123,18 @@ struct gsp_sci_layout {
 	u32 off_hInternalDevice;
 	u32 off_hInternalSubdevice;
 	u32 off_fwWprLayoutOffset;
+	/*
+	 * The guest RM keeps its FB region at address 0. Set for 570/575: an
+	 * R570 Linux guest on the RTX A4000 faults on a copy engine and hangs
+	 * when the region is moved to 2 MiB (VGSP_CAP_FB_ORIGIN_2M).
+	 */
+	bool fb_origin0;
 };
 
 static const struct gsp_sci_layout gsp_sci_layouts[] = {
 	{ /* OpenRM 570.x / 575.x */
 		.label = "570/575",
+		.fb_origin0 = true,
 		.total_size = 1656,
 		.off_grCapsBits = 0,
 		.off_gidInfo = 24,
@@ -2561,8 +2568,9 @@ static void gsp_rm_patch_slice_static_info_layout(struct nv_vgpu_device *vgpu,
 		 * VGSP_CAP_FB_ORIGIN_2M is set (matching the R620+ NVKV path):
 		 * R580+ Vulkan/OpenGL guests allocate their root PD3 at the
 		 * start of FB, and address 0 is treated as "unknown PDB".
+		 * R570/575 guests keep the region at 0 (fb_origin0).
 		 */
-		val64 = (vgpu && !vgpu->is_wddm_guest &&
+		val64 = (vgpu && !vgpu->is_wddm_guest && !l->fb_origin0 &&
 			 !vgsp_is_host_client(vgpu) && fb_size > SZ_2M &&
 			 vgsp_has_cap(vgpu, VGSP_CAP_FB_ORIGIN_2M)) ? SZ_2M : 0;
 		memcpy(&region->base, &val64, 8);
