@@ -185,7 +185,7 @@ void gsp_emu_clear_boot_state(struct gsp_emu_context *ctx, const char *reason)
 	gsp_emu_shadow_write32(ctx, GSP_EMU_REG_RISCV_STATUS, 0);
 	if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202)
 		gsp_emu_shadow_write32(ctx, 0x111388u, 0x10u); /* RISCV_CPUCTL_HALTED */
-	else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102)
+	else if (ctx->vgpu && vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch))
 		gsp_emu_shadow_write32(ctx, 0x111388u, 0);
 	gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_MAILBOX0, 0);
 	gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_MAILBOX1, 0);
@@ -346,7 +346,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	 * transfer as done (IDLE, queue not FULL); otherwise the poll times
 	 * out and RmInitAdapter fails with 0x62:0x65.
 	 */
-	if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
+	if (ctx->vgpu && vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch)) {
 		static const u32 dmatrfcmd_regs[] = { 0x110118, 0x840118 };
 		static const u32 bcr_ctrl_regs[] = { 0x111668, 0x841668 };
 		unsigned int i;
@@ -764,7 +764,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 	     gsp_emu_shadow_read32(ctx, GSP_EMU_REG_GSP_MAILBOX0 + 4)) != 0) {
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_SEC2_MAILBOX0, 0);
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_RISCV_STATUS, 0x1);
-		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
+		if (ctx->vgpu && vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch)) {
 			gsp_emu_shadow_write32(ctx, 0x111388u, 0x80u); /* ACTIVE_STAT */
 			gsp_emu_shadow_write32(ctx, 0x111668u,
 				gsp_emu_shadow_read32(ctx, 0x111668u) | 0x1u);
@@ -799,7 +799,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 		gsp_emu_shadow_write32(ctx, GSP_EMU_REG_GSP_CPUCTL,
 				       GSP_EMU_CPUCTL_HALTED);
 	if (sec2_cpuctl & GSP_EMU_CPUCTL_STARTCPU) {
-		bool unload = ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102 &&
+		bool unload = ctx->vgpu &&
+			      vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch) &&
 			      ctx->boot_stage == GSP_BOOT_STAGE_BOOTER_DONE;
 
 		if (ctx->boot_stage >= GSP_BOOT_STAGE_FWSEC_DONE)

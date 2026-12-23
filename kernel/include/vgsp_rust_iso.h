@@ -117,6 +117,9 @@ static inline int vgsp_iso_nova_validate_spec(u32 abi_version,
 	case NOVA_VGPU_ARCH_AMPERE:
 		arch = 1u;
 		break;
+	case NOVA_VGPU_ARCH_ADA:
+		arch = 4u;
+		break;
 	case NOVA_VGPU_ARCH_BLACKWELL_GB10X:
 		arch = 2u;
 		break;

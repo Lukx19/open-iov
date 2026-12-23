@@ -21,6 +21,8 @@ pub const VGSP_ARCH_GA102: u32 = 1;
 pub const VGSP_ARCH_GB10B: u32 = 2;
 /// Blackwell PCIe `GB20x`.
 pub const VGSP_ARCH_GB202: u32 = 3;
+/// Ada Lovelace `AD10x`.
+pub const VGSP_ARCH_AD102: u32 = 4;
 
 /// C-layout mirror of `struct nova_core_vgpu_spec`.
 #[repr(C)]
@@ -90,6 +92,7 @@ pub fn validate_spec(abi_version: u32, spec: &NovaCoreVgpuSpec) -> Result<u32, i
     let arch = match spec.architecture {
         0x16 => VGSP_ARCH_TU104,
         0x17 => VGSP_ARCH_GA102,
+        0x19 => VGSP_ARCH_AD102,
         0x1a => VGSP_ARCH_GB10B,
         0x1b => VGSP_ARCH_GB202,
         _ => return Err(EINVAL),
@@ -189,6 +192,9 @@ mod tests {
         assert_eq!(validate_spec(NOVA_ABI_V1, &s), Ok(VGSP_ARCH_TU104));
         assert_eq!(validate_spec(NOVA_ABI_VERSION, &s), Ok(VGSP_ARCH_TU104));
         assert_eq!(validate_spec(NOVA_ABI_VERSION + 1, &s), Err(EINVAL));
+        s.architecture = 0x19;
+        s.chipid = 0x192;
+        assert_eq!(validate_spec(NOVA_ABI_VERSION, &s), Ok(VGSP_ARCH_AD102));
         s.architecture = 0x1b;
         assert_eq!(validate_spec(NOVA_ABI_VERSION, &s), Ok(VGSP_ARCH_GB202));
         s.architecture = 0xff;

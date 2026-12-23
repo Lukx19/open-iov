@@ -732,11 +732,13 @@ static void test_consumer_gpu_capability_parity(void)
 	const u32 cap_lane_ext = 1u << 4;
 	const u32 cap_perf = 1u << 10;
 
-	/* BOOT_0 / BOOT_42 impl derivation for GA102 (impl=2) and GA104 (impl=4) */
-	assert((0xb70000a1u | (2u << 20)) == 0xb72000a1u);
-	assert((0x170a1000u | (2u << 20)) == 0x172a1000u);
-	assert((0xb70000a1u | (4u << 20)) == 0xb74000a1u);
-	assert((0x170a1000u | (4u << 20)) == 0x174a1000u);
+	/* BOOT_0 / BOOT_42 arch+impl derivation for GA102, GA104, and Ada AD102 (RTX 4090) */
+	assert((0xa00000a1u | (0x17u << 24) | (2u << 20)) == 0xb72000a1u);
+	assert(((0x17u << 24) | (2u << 20) | 0x000a1000u) == 0x172a1000u);
+	assert((0xa00000a1u | (0x17u << 24) | (4u << 20)) == 0xb74000a1u);
+	assert(((0x17u << 24) | (4u << 20) | 0x000a1000u) == 0x174a1000u);
+	assert(((0xa00000a1u | (0x19u << 24) | (2u << 20)) & 0x1ff00000u) == 0x19200000u);
+	assert(((0x19u << 24) | (2u << 20) | 0x000a1000u) == 0x192a1000u);
 
 	/* Capability dependency enforcement: HW_VIDEO needs RUNLIST_TOKEN, EXACT needs LANE_VA_EXT */
 	u32 c = cap_hw_video | cap_exact | cap_perf;
@@ -757,6 +759,7 @@ static uint32_t mock_nova_arch_to_vgsp(const struct nova_core_vgpu_spec *s)
 	switch (s->architecture) {
 	case NOVA_VGPU_ARCH_TURING:		return 0u; /* VGSP_ARCH_TU104 */
 	case NOVA_VGPU_ARCH_AMPERE:		return 1u; /* VGSP_ARCH_GA102 */
+	case NOVA_VGPU_ARCH_ADA:		return 4u; /* VGSP_ARCH_AD102 */
 	case NOVA_VGPU_ARCH_BLACKWELL_GB10X:	return 2u; /* VGSP_ARCH_GB10B */
 	case NOVA_VGPU_ARCH_BLACKWELL_GB20X:	return 3u; /* VGSP_ARCH_GB202 */
 	default:				return 0u;
@@ -833,6 +836,9 @@ static void test_nova_core_backend_contracts(void)
 	prov.spec.architecture = NOVA_VGPU_ARCH_AMPERE;
 	prov.spec.chipid = NOVA_VGPU_CHIPID_GA102;
 	assert(mock_nova_arch_to_vgsp(&prov.spec) == 1u);
+	prov.spec.architecture = NOVA_VGPU_ARCH_ADA;
+	prov.spec.chipid = NOVA_VGPU_CHIPID_AD102;
+	assert(mock_nova_arch_to_vgsp(&prov.spec) == 4u);
 	prov.spec.architecture = NOVA_VGPU_ARCH_BLACKWELL_GB10X;
 	prov.spec.chipid = NOVA_VGPU_CHIPID_GB100;
 	assert(mock_nova_arch_to_vgsp(&prov.spec) == 2u);

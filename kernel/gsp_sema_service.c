@@ -38359,6 +38359,7 @@ static int svc_ring_class_of(struct nv_vgpu_device *vgpu,
 	cls &= 0xffff;
 	if (cls == SVC_GR_INIT_CLASS_A || cls == SVC_GR_INIT_CLASS_B ||
 	    cls == 0xc7c0u || cls == 0xc797u ||
+	    cls == 0xc9c0u || cls == 0xc997u ||
 	    cls == 0xcdc0u || cls == 0xcd97u ||
 	    cls == 0xcec0u || cls == 0xce97u)
 		return SVC_RING_CLASS_GR;

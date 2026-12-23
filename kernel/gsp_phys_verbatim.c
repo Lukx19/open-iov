@@ -338,10 +338,12 @@ enum gsp_gddr6_blk_state {
 #define GSP_VERBATIM_CLASS_CE_BW_B	0xcab5u
 #define GSP_VERBATIM_CLASS_GR3D		0xc597u
 #define GSP_VERBATIM_CLASS_GR3D_AMP	0xc797u
+#define GSP_VERBATIM_CLASS_GR3D_ADA	0xc997u
 #define GSP_VERBATIM_CLASS_GR3D_BW_A	0xcd97u
 #define GSP_VERBATIM_CLASS_GR3D_BW	0xce97u
 #define GSP_VERBATIM_CLASS_COMPUTE	0xc5c0u
 #define GSP_VERBATIM_CLASS_COMPUTE_AMP	0xc7c0u
+#define GSP_VERBATIM_CLASS_COMPUTE_ADA	0xc9c0u
 #define GSP_VERBATIM_CLASS_COMPUTE_BW_A	0xcdc0u
 #define GSP_VERBATIM_CLASS_COMPUTE_BW	0xcec0u
 #define GSP_VERBATIM_CLASS_CH_TURING	0xc46fu
@@ -371,6 +373,7 @@ static inline bool verbatim_is_gr3d_class(u32 cls)
 {
 	return cls == GSP_VERBATIM_CLASS_GR3D ||
 	       cls == GSP_VERBATIM_CLASS_GR3D_AMP ||
+	       cls == GSP_VERBATIM_CLASS_GR3D_ADA ||
 	       cls == GSP_VERBATIM_CLASS_GR3D_BW_A ||
 	       cls == GSP_VERBATIM_CLASS_GR3D_BW;
 }
@@ -379,6 +382,7 @@ static inline bool verbatim_is_compute_class(u32 cls)
 {
 	return cls == GSP_VERBATIM_CLASS_COMPUTE ||
 	       cls == GSP_VERBATIM_CLASS_COMPUTE_AMP ||
+	       cls == GSP_VERBATIM_CLASS_COMPUTE_ADA ||
 	       cls == GSP_VERBATIM_CLASS_COMPUTE_BW_A ||
 	       cls == GSP_VERBATIM_CLASS_COMPUTE_BW;
 }
@@ -7330,8 +7334,10 @@ static u32 verbatim_child_bit(u32 class_id)
 {
 	switch (class_id) {
 	case GSP_PHYS_CLASS_NVENC_AMP:
+	case GSP_PHYS_CLASS_NVENC_ADA:
 		return GSP_PHYS_HW_CHILD_NVENC;
 	case GSP_PHYS_CLASS_NVDEC_AMP:
+	case GSP_PHYS_CLASS_NVDEC_ADA:
 		return GSP_PHYS_HW_CHILD_NVDEC;
 	case GSP_VERBATIM_CLASS_2D:
 		return GSP_PHYS_HW_CHILD_2D;
@@ -7345,10 +7351,14 @@ static u32 verbatim_child_bit(u32 class_id)
 		return GSP_PHYS_HW_CHILD_I2M;
 	case GSP_VERBATIM_CLASS_GR3D:
 	case GSP_VERBATIM_CLASS_GR3D_AMP:
+	case GSP_VERBATIM_CLASS_GR3D_ADA:
+	case GSP_VERBATIM_CLASS_GR3D_BW_A:
 	case GSP_VERBATIM_CLASS_GR3D_BW:
 		return GSP_PHYS_HW_CHILD_GR3D;
 	case GSP_VERBATIM_CLASS_COMPUTE:
 	case GSP_VERBATIM_CLASS_COMPUTE_AMP:
+	case GSP_VERBATIM_CLASS_COMPUTE_ADA:
+	case GSP_VERBATIM_CLASS_COMPUTE_BW_A:
 	case GSP_VERBATIM_CLASS_COMPUTE_BW:
 		return GSP_PHYS_HW_CHILD_COMPUTE;
 	default:

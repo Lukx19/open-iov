@@ -31,6 +31,7 @@
 #include <linux/crc32.h>
 #include <linux/firmware.h>
 #include "vgsp_compat.h"
+#include "nvidia-vgpu-vfio.h"
 
 #include "gsp_phys_fwsec.h"
 #include "gsp_phys_falcon.h"
@@ -1877,6 +1878,7 @@ int gsp_phys_fwsec_release(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 #define GA10X_RSA3K_SIG_SIZE		384u
 #define GA10X_NVFW_MAGIC		0x10deu
 #define GA102_FW_BOOTER_UNLOAD		"nvidia/ga102/gsp/booter_unload-570.144.bin"
+#define AD102_FW_BOOTER_UNLOAD		"nvidia/ad102/gsp/booter_unload-570.144.bin"
 
 static inline bool ga10x_is_pri_err(u32 v)
 {
@@ -2540,11 +2542,18 @@ int gsp_phys_fwsec_ga102_release(struct gsp_phys_boot *boot,
 							  GSP_PHYS_FWSEC_HALT_TIMEOUT_MS);
 		}
 
-		ret = request_firmware(&fw_ul, GA102_FW_BOOTER_UNLOAD, &pdev->dev);
-		if (ret) {
-			pr_err("vgsp-fwsec: GA102 request_firmware(%s) failed: %d\n",
-			       GA102_FW_BOOTER_UNLOAD, ret);
-			goto out_cleanup;
+		{
+			const char *ul_path =
+				vgsp_arch_is_ad102(vgsp_arch_from_pci_dev(pdev->device)) ?
+				AD102_FW_BOOTER_UNLOAD : GA102_FW_BOOTER_UNLOAD;
+
+			ret = request_firmware(&fw_ul, ul_path, &pdev->dev);
+			if (ret) {
+				pr_err("vgsp-fwsec: %s request_firmware(%s) failed: %d\n",
+				       vgsp_arch_name(vgsp_arch_from_pci_dev(pdev->device)),
+				       ul_path, ret);
+				goto out_cleanup;
+			}
 		}
 		ret = gsp_phys_ga10x_parse_nvfw_booter(fw_ul->data, fw_ul->size, &ul);
 		if (ret || ul.ucode_id < 1u || ul.ucode_id > 16u) {

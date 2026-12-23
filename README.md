@@ -218,12 +218,13 @@ cover the virtual device, CUDA initialization, display forwarding and GPU faults
 | --- | --- | --- |
 | GeForce RTX 2080 SUPER, Turing TU104 | Reference | Linux 6.8 on x86_64. Linux CUDA, PyTorch, OpenGL, Vulkan and DXVK; Windows 10 WDDM, Direct3D 11/12 and CUDA. |
 | DGX Spark, Blackwell GB10 | Supported | Linux 7.0 on Arm64 with unified memory. Linux guests and two-node DeepSeek-V4.1-Flash-1017 inference with `TP=2`. |
-| RTX 3090 (GA102) and RTX 5090 (GB202) | Experimental | Community ports based on [Luke Hubbard's Rust implementation](https://github.com/luke/open-iov-rs). [Physical testing needed](docs/06-portability/04-rtx-3090-5090-testing-guide.md). |
+| RTX A4000 (GA104) | Verified (community) | Linux & Windows 10 WDDM guests (CUDA, OpenGL, Vulkan, Direct3D 11, NVENC/NVDEC hardware lanes, sub-ms verbatim submit latency). |
+| RTX 3090 / 3080 / 3070 (GA10x), RTX 4090 / 4080 / 4070 (AD10x), RTX 5090 (GB202) | Supported path (validation in progress) | Full GA10x, Ada Lovelace (`AD102` `0x2684` + `ADA_A` / `ADA_COMPUTE_A` / `NVC9B0` / `NVC9B7`), and Blackwell `GB202` profiles wired with capability parity. [Physical testing guide](docs/06-portability/04-rtx-3090-5090-testing-guide.md). |
 
 Check the [hardware and driver matrix](wiki/Hardware-Software-Matrix.md)
-for tested combinations. Host acceleration is experimental even on reference
-hardware. The Turing example uses Reverse PRIME for an external display. The
-GB10 host example is for compute.
+for tested combinations. Host video output is built in by default and enabled
+at runtime with `vgsp_host_video=1`. The Turing example uses Reverse PRIME for
+an external display. The GB10 host example is for compute.
 
 <details>
 <summary>What has run on real hardware?</summary>

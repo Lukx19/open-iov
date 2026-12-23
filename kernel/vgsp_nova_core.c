@@ -102,6 +102,8 @@ vgsp_nova_core_arch_from_spec(const struct nova_core_vgpu_spec *spec)
 		return VGSP_ARCH_TU104;
 	case NOVA_VGPU_ARCH_AMPERE:
 		return VGSP_ARCH_GA102;
+	case NOVA_VGPU_ARCH_ADA:
+		return VGSP_ARCH_AD102;
 	case NOVA_VGPU_ARCH_BLACKWELL_GB20X:
 		return VGSP_ARCH_GB202;
 	case NOVA_VGPU_ARCH_BLACKWELL_GB10X:
@@ -118,6 +120,12 @@ vgsp_nova_core_arch_from_spec(const struct nova_core_vgpu_spec *spec)
 	case NOVA_VGPU_CHIPID_GA106:
 	case NOVA_VGPU_CHIPID_GA107:
 		return VGSP_ARCH_GA102;
+	case NOVA_VGPU_CHIPID_AD102:
+	case NOVA_VGPU_CHIPID_AD103:
+	case NOVA_VGPU_CHIPID_AD104:
+	case NOVA_VGPU_CHIPID_AD106:
+	case NOVA_VGPU_CHIPID_AD107:
+		return VGSP_ARCH_AD102;
 	case NOVA_VGPU_CHIPID_GB202:
 	case NOVA_VGPU_CHIPID_GB203:
 	case NOVA_VGPU_CHIPID_GB205:

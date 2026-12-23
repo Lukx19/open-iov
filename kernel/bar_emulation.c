@@ -521,13 +521,15 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 	 * driver's halmgrGetHalForGpu() fails and probe aborts with the
 	 * "does not include the required GPU System Processor (GSP)" error.
 	 */
-	if (vgpu->arch == VGSP_ARCH_GA102) {
+	if (vgsp_arch_is_ga10x_or_ada(vgpu->arch)) {
 		u32 foff;
 		u64 fb = nv_vgpu_fb_emul_size(ctx->vgpu);
 
 		const struct vgsp_ga10x_variant *v = vgpu->ga10x ?
 			vgpu->ga10x :
-			vgsp_ga10x_variant(VGSP_PCI_DEVICE_GA102_RTX3090);
+			vgsp_ga10x_variant(vgsp_arch_is_ad102(vgpu->arch) ?
+					   VGSP_PCI_DEVICE_AD102_RTX4090 :
+					   VGSP_PCI_DEVICE_GA102_RTX3090);
 
 		/* GA102: 0xb72000a1/0x172a1000, GA104: 0xb74000a1/0x174a1000 */
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x000) = vgsp_ga10x_boot0(v);
@@ -679,7 +681,7 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 	 *             setting the GPU clock otherwise.
 	 */
 	*(u32 *)((u8 *)ctx->bar0_shadow + 0x1100f4) =
-		(vgpu->arch == VGSP_ARCH_GA102) ? 0x80000400 : 0x00000400;
+		vgsp_arch_is_ga10x_or_ada(vgpu->arch) ? 0x80000400 : 0x00000400;
 	*(u32 *)((u8 *)ctx->bar0_shadow + 0x009430) = 0x00000010;
 
 	/*
@@ -803,9 +805,10 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 	 */
 	{
 		const struct firmware *vbios_fw;
-		const char *vbios_name = (vgpu->arch == VGSP_ARCH_GA102) ?
+		const char *vbios_name = vgsp_arch_is_ga10x_or_ada(vgpu->arch) ?
 					 (vgpu->ga10x ? vgpu->ga10x->vbios_fw :
-					  "ga102_vbios.bin") :
+					  (vgsp_arch_is_ad102(vgpu->arch) ?
+					   "ad102_vbios.bin" : "ga102_vbios.bin")) :
 					 NV_VGPU_VBIOS_FW_NAME;
 		int fw_ret = request_firmware(&vbios_fw, vbios_name,
 					      &vgpu->pdev->dev);
@@ -823,7 +826,7 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 					     copy_size);
 			}
 			release_firmware(vbios_fw);
-		} else if (vgpu->arch == VGSP_ARCH_GA102 && vgpu->bars[0].vaddr &&
+		} else if (vgsp_arch_is_ga10x_or_ada(vgpu->arch) && vgpu->bars[0].vaddr &&
 			   vgpu->bars[0].size >= NV_VGPU_PROM_WINDOW_OFFSET + NV_VGPU_VBIOS_MAX_SIZE) {
 			memcpy_fromio((u8 *)ctx->bar0_shadow + NV_VGPU_PROM_WINDOW_OFFSET,
 				      (u8 __iomem *)vgpu->bars[0].vaddr + NV_VGPU_PROM_WINDOW_OFFSET,

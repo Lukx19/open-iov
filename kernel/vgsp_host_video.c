@@ -5197,7 +5197,7 @@ static int vgsp_host_init_vgpu_client(struct vgsp_host_video_dev *hdev,
 	vgpu->pdev = pci_dev_get(phys_pdev);
 	vgpu->arch = gsp_phys_gpu_arch();
 	/* Die data of the claimed board, as an mdev on it would get. */
-	vgpu->ga10x = (vgpu->arch == VGSP_ARCH_GA102) ?
+	vgpu->ga10x = vgsp_arch_is_ga10x_or_ada(vgpu->arch) ?
 		      vgsp_ga10x_variant(phys_pdev->device) : NULL;
 	vgpu->is_gb10b = (vgpu->arch == VGSP_ARCH_GB10B);
 	vgpu->fb_emul_size = (u64)clamp_t(unsigned int,

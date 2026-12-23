@@ -92,6 +92,7 @@
 #define GSP_PHYS_DEVICE			0x1ed3
 #define GSP_PHYS_DEVICE_GA102		0x2204
 #define GSP_PHYS_DEVICE_GA104		VGSP_PCI_DEVICE_GA104_RTXA4000 /* RTX A4000 */
+#define GSP_PHYS_DEVICE_AD102		VGSP_PCI_DEVICE_AD102_RTX4090  /* RTX 4090 */
 #define GSP_PHYS_DEVICE_GB10B		0x2e12
 #define GSP_PHYS_DEVICE_GB202		0x2b85
 
@@ -111,22 +112,25 @@ MODULE_PARM_DESC(gsp_phys_gb10b_clk_boost,
 #define GSP_PHYS_FW_DEFAULT		"nvidia/570.211.01/gsp_tu10x.bin"
 #define GSP_PHYS_FW_DEFAULT_GA102	"nvidia/ga102/gsp/gsp-570.144.bin"
 #define GSP_PHYS_FW_FALLBACK_GA102	"nvidia/570.144/gsp_ga10x.bin"
+#define GSP_PHYS_FW_DEFAULT_AD102	"nvidia/ad102/gsp/gsp-570.144.bin"
+#define GSP_PHYS_FW_FALLBACK_AD102	"nvidia/570.144/gsp_ga10x.bin"
 #define GSP_PHYS_FW_DEFAULT_GB10B	"nvidia/580.178.04/gsp_ga10x.bin"
 #define GSP_PHYS_FW_DEFAULT_GB202	"nvidia/gb202/gsp/gsp-570.144.bin"
 #define GSP_PHYS_FW_FALLBACK_GB202	"nvidia/570.144/gsp_ga10x.bin"
 
 /*
  * Signature section of the GSP-RM ELF the booter verifies against
- * (TU104=tu10x, GA102=ga10x, GB10B=gb20y, GB202=gb20x).
+ * (TU104=tu10x, GA102=ga10x, AD102=ad10x, GB10B=gb20y, GB202=gb20x).
  */
 #define GSP_PHYS_FW_SIGNATURE_SECTION		".fwsignature_tu10x"
 #define GSP_PHYS_FW_SIGNATURE_SECTION_GA102	".fwsignature_ga10x"
+#define GSP_PHYS_FW_SIGNATURE_SECTION_AD102	".fwsignature_ad10x"
 #define GSP_PHYS_FW_SIGNATURE_SECTION_GB10B	".fwsignature_gb20y"
 #define GSP_PHYS_FW_SIGNATURE_SECTION_GB202	".fwsignature_gb20x"
 
 static char *gsp_phys_fw_name;
 module_param_named(gsp_phys_fw, gsp_phys_fw_name, charp, 0644);
-MODULE_PARM_DESC(gsp_phys_fw, "GSP firmware image to load (default auto per GPU: tu10x, ga102, gb10b, gb202)");
+MODULE_PARM_DESC(gsp_phys_fw, "GSP firmware image to load (default auto per GPU: tu10x, ga102, ad102, gb10b, gb202)");
 
 static char *gsp_phys_bdf_param;
 module_param_named(gsp_phys_bdf, gsp_phys_bdf_param, charp, 0644);
@@ -868,8 +872,8 @@ vgsp_dbg_param_desc(gsp_phys_rmcall_gr_lmem_tpc_size,
 unsigned int gsp_phys_rmcall_gr_lmem_tpc_size_value(void)
 {
 	if (gsp_phys_rmcall_gr_lmem_tpc_size_param == 0x320000u &&
-	    gsp_phys_gpu_arch() == VGSP_ARCH_GA102)
-		return 0x4b0000u; /* GA102 LMEM per TPC (prevents Xid 13 SKEDCHECK05) */
+	    vgsp_arch_is_ga10x_or_ada(gsp_phys_gpu_arch()))
+		return 0x4b0000u; /* GA10x/AD10x LMEM per TPC (prevents Xid 13 SKEDCHECK05) */
 	return gsp_phys_rmcall_gr_lmem_tpc_size_param;
 }
 
@@ -1893,7 +1897,8 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 
 	mutex_lock(&gsp_phys_l2_lock);
 	if (!READ_ONCE(phys.claimed) || !phys.bar0 ||
-	    (phys.arch != VGSP_ARCH_TU104 && phys.arch != VGSP_ARCH_GA102)) {
+	    (phys.arch != VGSP_ARCH_TU104 &&
+	     !vgsp_arch_is_ga10x_or_ada(phys.arch))) {
 		mutex_unlock(&gsp_phys_l2_lock);
 		return 0;
 	}
@@ -3091,6 +3096,15 @@ static struct pci_dev *gsp_phys_find_gpu(void)
 		VGSP_PCI_DEVICE_GA104_RTX3070TI,
 		VGSP_PCI_DEVICE_GA104_RTX3070,
 		VGSP_PCI_DEVICE_GA104_RTX3070_LHR,
+		GSP_PHYS_DEVICE_AD102,
+		VGSP_PCI_DEVICE_AD102_RTX4090D,
+		VGSP_PCI_DEVICE_AD102_RTX6000ADA,
+		VGSP_PCI_DEVICE_AD102_L40,
+		VGSP_PCI_DEVICE_AD102_L40S,
+		VGSP_PCI_DEVICE_AD103_RTX4080S,
+		VGSP_PCI_DEVICE_AD103_RTX4080,
+		VGSP_PCI_DEVICE_AD104_RTX4070TI,
+		VGSP_PCI_DEVICE_AD104_RTX4070,
 		GSP_PHYS_DEVICE_GB10B,
 		GSP_PHYS_DEVICE_GB202,
 	};
@@ -3130,6 +3144,8 @@ static const char *gsp_phys_effective_fw_name(void)
 	switch (phys.arch) {
 	case VGSP_ARCH_GA102:
 		return GSP_PHYS_FW_DEFAULT_GA102;
+	case VGSP_ARCH_AD102:
+		return GSP_PHYS_FW_DEFAULT_AD102;
 	case VGSP_ARCH_GB10B:
 		return GSP_PHYS_FW_DEFAULT_GB10B;
 	case VGSP_ARCH_GB202:
@@ -3144,6 +3160,8 @@ static const char *gsp_phys_effective_sig_section(void)
 	switch (phys.arch) {
 	case VGSP_ARCH_GA102:
 		return GSP_PHYS_FW_SIGNATURE_SECTION_GA102;
+	case VGSP_ARCH_AD102:
+		return GSP_PHYS_FW_SIGNATURE_SECTION_AD102;
 	case VGSP_ARCH_GB10B:
 		return GSP_PHYS_FW_SIGNATURE_SECTION_GB10B;
 	case VGSP_ARCH_GB202:
@@ -3167,6 +3185,8 @@ static int gsp_phys_fw_load(void)
 
 		if (phys.arch == VGSP_ARCH_GA102)
 			fb = GSP_PHYS_FW_FALLBACK_GA102;
+		else if (phys.arch == VGSP_ARCH_AD102)
+			fb = GSP_PHYS_FW_FALLBACK_AD102;
 		else if (phys.arch == VGSP_ARCH_GB202)
 			fb = GSP_PHYS_FW_FALLBACK_GB202;
 		if (fb) {
@@ -3436,26 +3456,27 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		vgsp_arch_name(phys.arch), phys.is_gb10b);
 	pr_info("vgsp: BOOT0=0x%08x BOOT1=0x%08x BOOT42=0x%08x\n",
 		boot0, boot1, readl(phys.bar0 + 0xa00));
-	if (phys.arch == VGSP_ARCH_GA102) {
+	if (vgsp_arch_is_ga10x_or_ada(phys.arch)) {
 		/*
-		 * The GA10x family path is selected by PCI device ID; refuse
-		 * to run FWSEC/Booter on a die other than the one the variant
-		 * table describes (e.g. a GA103/GA106 board reusing an ID).
+		 * The GA10x/AD10x family path is selected by PCI device ID;
+		 * refuse to run FWSEC/Booter on a die other than the one the
+		 * variant table describes (e.g. a die reusing an ID).
 		 */
 		const struct vgsp_ga10x_variant *v =
 			vgsp_ga10x_variant(pdev->device);
 		u32 want = vgsp_ga10x_boot0(v) & 0x1ff00000u;
 
 		if ((boot0 & 0x1ff00000u) != want) {
-			pr_err("vgsp: %04x:%04x BOOT0=0x%08x is not GA10%x (want arch/impl 0x%03x); refusing claim\n",
-			       pdev->vendor, pdev->device, boot0, v->impl,
-			       want >> 20);
+			pr_err("vgsp: %04x:%04x BOOT0=0x%08x is not %s (want arch/impl 0x%03x); refusing claim\n",
+			       pdev->vendor, pdev->device, boot0,
+			       vgsp_arch_name(phys.arch), want >> 20);
 			ret = -ENODEV;
 			goto err_unmap;
 		}
-		pr_info("vgsp: GA10x variant %s (GA10%x, %ux%ux%u SM)\n",
-			v->name, v->impl, v->n_gpc, v->tpc_per_gpc,
-			v->sm_per_tpc);
+		pr_info("vgsp: %s variant %s (arch=0x%x impl=0x%x, %ux%ux%u SM)\n",
+			vgsp_arch_name(phys.arch), v->name,
+			v->arch_id ? v->arch_id : 0x17u, v->impl,
+			v->n_gpc, v->tpc_per_gpc, v->sm_per_tpc);
 	}
 	if (phys.is_gb10b) {
 		pr_info("vgsp: GB10B SEC2 M0=0x%08x M1=0x%08x QHEAD=0x%08x QTAIL=0x%08x GSP_HWCFG2=0x%08x\n",
@@ -3524,6 +3545,15 @@ static const struct pci_device_id gsp_phys_ids[] = {
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA104_RTX3070TI) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA104_RTX3070) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GA104_RTX3070_LHR) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_AD102) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD102_RTX4090D) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD102_RTX6000ADA) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD102_L40) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD102_L40S) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD103_RTX4080S) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD103_RTX4080) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD104_RTX4070TI) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD104_RTX4070) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GB10B) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GB202) },
 	{ }
@@ -4107,7 +4137,7 @@ int gsp_phys_gpu_claim(void)
 						}
 					}
 				}
-			} else if (phys.arch == VGSP_ARCH_GA102 &&
+			} else if (vgsp_arch_is_ga10x_or_ada(phys.arch) &&
 				   (gsp_phys_layout_enabled() ||
 				    gsp_phys_boot_requested())) {
 				if (gsp_phys_boot_layout_init_ga102(
@@ -4344,7 +4374,7 @@ void gsp_phys_gpu_release(void)
 				wpr2_ret = 0;
 			} else if (phys.arch == VGSP_ARCH_GB202) {
 				wpr2_ret = gsp_phys_gb202_quiesce(phys.bar0);
-			} else if (phys.arch == VGSP_ARCH_GA102) {
+			} else if (vgsp_arch_is_ga10x_or_ada(phys.arch)) {
 				gsp_phys_boot_quiesce(phys.bar0);
 				wpr2_ret = gsp_phys_fwsec_ga102_release(
 					&phys.boot, phys.pdev, phys.bar0);

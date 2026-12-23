@@ -207,7 +207,17 @@ grep -q 'GSP_PHYS_GA10X_USABLE_FB_SIZE_IN_MB[[:space:]]*0x001183a4' "$B" && \
     t_not_ok "GA10x WPR end honours USABLE_FB_SIZE, PDISP VGA workspace and VBIOS MMU_LOCK" "missing"
 
 grep -q 'gsp_phys_gb202_boot_run' "$REPO/kernel/gsp_phys_booter.c" && \
-    grep -q 'gsp_phys_gb202_quiesce' "$REPO/kernel/gsp_phys_booter.c" && \
+    grep -q 'VGSP_ARCH_AD102' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
+    grep -q 'VGSP_PCI_DEVICE_AD102_RTX4090' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
+    grep -q '0x2684' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
+    grep -q '0xc997u' "$REPO/kernel/gsp_phys_booter.c" && \
+    grep -q '0xc9c0u' "$REPO/kernel/gsp_phys_booter.c" && \
+    grep -q 'nvidia-vgpu-ad102-20g' "$REPO/kernel/main.c" && \
+    grep -q 'fwsignature_ad10x' "$REPO/kernel/gsp_phys_gpu.c" && \
+    t_ok "Ada Lovelace AD102 (RTX 4090, 0x2684) architecture, classes, firmware paths, and mdev profiles present" || \
+    t_not_ok "Ada Lovelace AD102 (RTX 4090, 0x2684) architecture, classes, firmware paths, and mdev profiles present" "missing"
+
+grep -q 'gsp_phys_gb202_quiesce' "$REPO/kernel/gsp_phys_booter.c" && \
     grep -q '0x8f2c00' "$REPO/kernel/bar_emulation.c" && \
     grep -q '0x10fd40ULL' "$REPO/kernel/bar_emulation.c" && \
     t_ok "GB202 FSP EMEM COT v2 physical+guest boot, halt teardown, and XAL BAR0 window present" || \

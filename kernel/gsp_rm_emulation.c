@@ -2691,7 +2691,7 @@ static void gsp_rm_handle_get_static_info(struct gsp_emu_context *ctx,
 	}
 
 	if (ctx->vgpu &&
-	    (ctx->vgpu->arch == VGSP_ARCH_GA102 ||
+	    (vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch) ||
 	     ctx->vgpu->arch == VGSP_ARCH_GB202)) {
 		struct gsp_phys_backend_static_config *snap =
 			kzalloc(sizeof(*snap), GFP_KERNEL);
@@ -6556,13 +6556,20 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 		    /* GA10x: AMPERE_DMA_COPY_B, AMPERE_B, AMPERE_COMPUTE_B */
 		    class_id == 0xc7b5u || class_id == 0xc797u ||
 		    class_id == 0xc7c0u || class_id == GSP_PHYS_CLASS_NVENC_AMP ||
-		    class_id == GSP_PHYS_CLASS_NVDEC_AMP)
+		    class_id == GSP_PHYS_CLASS_NVDEC_AMP ||
+		    /* AD10x: ADA_A, ADA_COMPUTE_A, NVC9B7, NVC9B0 */
+		    class_id == 0xc997u || class_id == 0xc9c0u ||
+		    class_id == GSP_PHYS_CLASS_NVENC_ADA ||
+		    class_id == GSP_PHYS_CLASS_NVDEC_ADA ||
+		    /* GB202: BLACKWELL_A, BLACKWELL_COMPUTE_A */
+		    class_id == 0xcd97u || class_id == 0xcdc0u)
 			verbatim_promoted = gsp_phys_verbatim_on_child_alloc(
 				ctx->vgpu, hc, hp, ho, class_id,
 				params, params_size);
 
 		if (class_id == 0xc597u || class_id == 0xce97u ||
-		    class_id == 0xc797u) {
+		    class_id == 0xc797u || class_id == 0xc997u ||
+		    class_id == 0xcd97u) {
 			u32 rp[4] = { 0, 0, 0, 0 };
 
 			if (echo_len >= 4)
@@ -9002,7 +9009,7 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 
 	if (ctx->vgpu &&
 	    (ctx->vgpu->is_gb10b ||
-	     ctx->vgpu->arch == VGSP_ARCH_GA102 ||
+	     vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch) ||
 	     ctx->vgpu->arch == VGSP_ARCH_GB202)) {
 		gsp_rm_gb10b_handle_rm_control(ctx, elem, elem_bytes, sequence);
 		return;
@@ -9454,8 +9461,16 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u16 gpc, ltpc, lsm, gtpc = 0, nsm = 0;
 		u8 *dst = reply + ctrl_hdr;
 
-		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
-			n_gpc = 7; tpc_per = 6; sm_per = 2; /* 84 -> capped at 82 */
+		if (ctx->vgpu && vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch)) {
+			if (ctx->vgpu->ga10x) {
+				n_gpc = ctx->vgpu->ga10x->n_gpc;
+				tpc_per = ctx->vgpu->ga10x->tpc_per_gpc;
+				sm_per = ctx->vgpu->ga10x->sm_per_tpc;
+			} else if (ctx->vgpu->arch == VGSP_ARCH_AD102) {
+				n_gpc = 11; tpc_per = 6; sm_per = 2;
+			} else {
+				n_gpc = 7; tpc_per = 6; sm_per = 2;
+			}
 		} else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202) {
 			n_gpc = 11; tpc_per = 8; sm_per = 2;
 		}
@@ -9551,9 +9566,9 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	{
 		u32 arch = 0x160u, impl = 0x4u, rev = 0xa1u;
 
-		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102) {
-			arch = 0x170u;
-			impl = 0x2u;
+		if (ctx->vgpu && vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch)) {
+			arch = (ctx->vgpu->arch == VGSP_ARCH_AD102) ? 0x190u : 0x170u;
+			impl = ctx->vgpu->ga10x ? ctx->vgpu->ga10x->impl : 0x2u;
 		} else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202) {
 			arch = 0x1b0u;
 			impl = 0x2u;
@@ -9694,8 +9709,11 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		const char *name = "NVIDIA GeForce RTX 2080 SUPER";
 		u32 flags = 0;
 
-		if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GA102)
-			name = "NVIDIA GeForce RTX 3090";
+		if (ctx->vgpu && vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch))
+			name = ctx->vgpu->ga10x ? ctx->vgpu->ga10x->name :
+			       (ctx->vgpu->arch == VGSP_ARCH_AD102 ?
+				"NVIDIA GeForce RTX 4090" :
+				"NVIDIA GeForce RTX 3090");
 		else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB202)
 			name = "NVIDIA GeForce RTX 5090";
 		else if (ctx->vgpu && ctx->vgpu->arch == VGSP_ARCH_GB10B)
@@ -11841,7 +11859,7 @@ static void gsp_rm_handle_gmcapi(struct gsp_emu_context *ctx,
 		}
 		if (ctx->vgpu &&
 		    (ctx->vgpu->is_gb10b ||
-		     ctx->vgpu->arch == VGSP_ARCH_GA102 ||
+		     vgsp_arch_is_ga10x_or_ada(ctx->vgpu->arch) ||
 		     ctx->vgpu->arch == VGSP_ARCH_GB202)) {
 			struct gsp_phys_backend_static_config *snap =
 				kzalloc(sizeof(*snap), GFP_KERNEL);

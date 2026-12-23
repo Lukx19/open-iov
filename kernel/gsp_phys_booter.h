@@ -937,6 +937,8 @@ struct gsp_phys_hw_vas {
 #define GSP_PHYS_ENGINE_NVENC0		0x1bu /* NV2080_ENGINE_TYPE_MSENC */
 #define GSP_PHYS_CLASS_NVDEC_AMP	0xc7b0u /* NVC7B0_VIDEO_DECODER */
 #define GSP_PHYS_CLASS_NVENC_AMP	0xc7b7u /* NVC7B7_VIDEO_ENCODER */
+#define GSP_PHYS_CLASS_NVDEC_ADA	0xc9b0u /* NVC9B0_VIDEO_DECODER */
+#define GSP_PHYS_CLASS_NVENC_ADA	0xc9b7u /* NVC9B7_VIDEO_ENCODER */
 
 /* The engine object of a video channel, or 0 for any other engine. */
 static inline u32 gsp_phys_hw_video_child(u32 engine)

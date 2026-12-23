@@ -1114,7 +1114,7 @@ bool gsp_phys_boot_requested(void)
  */
 #define GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_GA10X	(GSP_PHYS_RMCALL_VA_GR_CTX + 0xcb0000ULL)
 #define GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL				\
-	(boot_stage.arch == VGSP_ARCH_GA102 ?				\
+	(vgsp_arch_is_ga10x_or_ada(boot_stage.arch) ?			\
 	 GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_GA10X :		\
 	 GSP_PHYS_RMCALL_VA_GOLDEN9_RTV_CB_GLOBAL_TU)
 /*
@@ -1144,7 +1144,7 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_TU		0x800000u
 #define GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_GA10X	0xa00000u
 #define GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX				\
-	(boot_stage.arch == VGSP_ARCH_GA102 ?				\
+	(vgsp_arch_is_ga10x_or_ada(boot_stage.arch) ?			\
 	 GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_GA10X :			\
 	 GSP_PHYS_RMCALL_GR_ATTRIBUTE_CB_MAX_TU)
 #define GSP_PHYS_RMCALL_GR_RTV_CB_GLOBAL_MAX		0x80000u
@@ -4674,7 +4674,7 @@ static int gsp_phys_seq_core_resume(struct gsp_phys_boot *boot,
 
 	pr_info("vgsp-boot: stage 3e sequencer CORE_RESUME: reset GSP into RISC-V, libos args 0x%llx, start SEC2 (GSP-RM reload)\n",
 		(u64)boot->libos_args_dma);
-	if (boot_stage.arch == VGSP_ARCH_GA102)
+	if (vgsp_arch_is_ga10x_or_ada(boot_stage.arch))
 		ret = gsp_phys_ga10x_reset_gsp_riscv(bar0,
 						     boot_stage.ga102_pmc_boot0);
 	else
@@ -4712,7 +4712,7 @@ static int gsp_phys_seq_core_resume(struct gsp_phys_boot *boot,
 		       m0);
 		return -EIO;
 	}
-	if (boot_stage.arch == VGSP_ARCH_GA102) {
+	if (vgsp_arch_is_ga10x_or_ada(boot_stage.arch)) {
 		writel(boot_stage.ga102_app_ver,
 		       bar0 + GSP_PHYS_GSP_BASE + GSP_PHYS_FALCON_OS);
 		riscv = readl(bar0 + GSP_PHYS_GA102_GSP_RISCV_CPUCTL);
@@ -4882,7 +4882,7 @@ static int gsp_phys_seq_execute_req(struct gsp_phys_boot *boot,
 			 * falcon core select, HWCFG2 scrub wait, FALCON_RM),
 			 * as kflcnReset_TU102 does with the _GA102 HALs.
 			 */
-			if (boot_stage.arch == VGSP_ARCH_GA102)
+			if (vgsp_arch_is_ga10x_or_ada(boot_stage.arch))
 				ret = gsp_phys_ga10x_reset_falcon(bar0,
 								  GSP_PHYS_GSP_BASE,
 						GSP_PHYS_GA102_GSP_RISCV_BASE,
@@ -9337,7 +9337,7 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 				GSP_PHYS_FALCON_MAILBOX0);
 	}
 
-	if (boot_stage.is_gb10b || boot_stage.arch == VGSP_ARCH_GA102) {
+	if (boot_stage.is_gb10b || vgsp_arch_is_ga10x_or_ada(boot_stage.arch)) {
 		pr_info("vgsp-boot: %s UNLOADING_GUEST_DRIVER done: GSP-RM suspended (MAILBOX0=0x%08x) after %u ms\n",
 			vgsp_arch_name(boot_stage.arch), mailbox,
 			jiffies_to_msecs(jiffies - start));
@@ -12156,7 +12156,8 @@ static int gsp_phys_rmcall_stage1(void __iomem *bar0)
 static inline u32 gsp_phys_rmcall_class_channel(void)
 {
 	switch (boot_stage.arch) {
-	case VGSP_ARCH_GA102: return 0xc56fu; /* AMPERE_CHANNEL_GPFIFO_A */
+	case VGSP_ARCH_GA102:
+	case VGSP_ARCH_AD102: return 0xc56fu; /* AMPERE_CHANNEL_GPFIFO_A */
 	case VGSP_ARCH_GB10B:
 	case VGSP_ARCH_GB202: return 0xca6fu; /* BLACKWELL_CHANNEL_GPFIFO_B */
 	default:              return GSP_PHYS_RMCALL_CLASS_CHANNEL; /* 0xc46f */
@@ -12166,7 +12167,8 @@ static inline u32 gsp_phys_rmcall_class_channel(void)
 static inline u32 gsp_phys_rmcall_class_ce(void)
 {
 	switch (boot_stage.arch) {
-	case VGSP_ARCH_GA102: return 0xc7b5u; /* AMPERE_DMA_COPY_B */
+	case VGSP_ARCH_GA102:
+	case VGSP_ARCH_AD102: return 0xc7b5u; /* AMPERE_DMA_COPY_B */
 	case VGSP_ARCH_GB10B:
 	case VGSP_ARCH_GB202: return 0xcab5u; /* BLACKWELL_DMA_COPY_B */
 	default:              return GSP_PHYS_RMCALL_CLASS_CE; /* 0xc5b5 */
@@ -12177,6 +12179,7 @@ static inline u32 gsp_phys_rmcall_class_gr_3d(void)
 {
 	switch (boot_stage.arch) {
 	case VGSP_ARCH_GA102: return 0xc797u; /* AMPERE_B (3D) */
+	case VGSP_ARCH_AD102: return 0xc997u; /* ADA_A (3D) */
 	case VGSP_ARCH_GB10B: return 0xce97u; /* BLACKWELL_B (3D) */
 	case VGSP_ARCH_GB202: return 0xcd97u; /* BLACKWELL_A (3D) */
 	default:              return GSP_PHYS_RMCALL_CLASS_GR_3D; /* 0xc597 */
@@ -12187,6 +12190,7 @@ static inline u32 gsp_phys_rmcall_class_compute(void)
 {
 	switch (boot_stage.arch) {
 	case VGSP_ARCH_GA102: return 0xc7c0u; /* AMPERE_COMPUTE_B */
+	case VGSP_ARCH_AD102: return 0xc9c0u; /* ADA_COMPUTE_A */
 	case VGSP_ARCH_GB10B: return 0xcec0u; /* BLACKWELL_COMPUTE_B */
 	case VGSP_ARCH_GB202: return 0xcdc0u; /* BLACKWELL_COMPUTE_A */
 	default:              return GSP_PHYS_RMCALL_CLASS_COMPUTE; /* 0xc5c0 */
@@ -12195,14 +12199,14 @@ static inline u32 gsp_phys_rmcall_class_compute(void)
 
 /*
  * Object classes for the rm-call ladder / golden replay sites, which were
- * written against Turing and allocate the raw Turing classes. GA10x GSP-RM
- * rejects those (rpc_result 0x22), so GA10x takes its own class; every
+ * written against Turing and allocate the raw Turing classes. GA10x/AD10x
+ * GSP-RM rejects those (rpc_result 0x22), so they take their own class; every
  * other arch keeps the class it was validated with.
  */
 #define GSP_PHYS_RMCALL_LADDER_CLASS(name, turing)				\
 static inline u32 gsp_phys_rmcall_ladder_class_##name(void)		\
 {									\
-	return boot_stage.arch == VGSP_ARCH_GA102 ?			\
+	return vgsp_arch_is_ga10x_or_ada(boot_stage.arch) ?		\
 	       gsp_phys_rmcall_class_##name() : (turing);		\
 }
 
@@ -12217,10 +12221,10 @@ static inline u32 gsp_phys_rmcall_pdb_num_entries(void)
 	       GSP_PHYS_RMCALL_PDB_NUM_ENTRIES;
 }
 
-/* The GA10x table entry of the claimed board, NULL on other families. */
+/* The GA10x/AD10x table entry of the claimed board, NULL on other families. */
 static const struct vgsp_ga10x_variant *gsp_phys_ga10x(void)
 {
-	if (boot_stage.arch != VGSP_ARCH_GA102 || !boot_stage.pdev)
+	if (!vgsp_arch_is_ga10x_or_ada(boot_stage.arch) || !boot_stage.pdev)
 		return NULL;
 	return vgsp_ga10x_variant(boot_stage.pdev->device);
 }
@@ -64953,6 +64957,8 @@ void gsp_phys_gb10b_quiesce(void __iomem *bar0)
 
 #define GA102_FW_BOOTLOADER_PATH	"nvidia/ga102/gsp/bootloader-570.144.bin"
 #define GA102_FW_BOOTER_LOAD_PATH	"nvidia/ga102/gsp/booter_load-570.144.bin"
+#define AD102_FW_BOOTLOADER_PATH	"nvidia/ad102/gsp/bootloader-570.144.bin"
+#define AD102_FW_BOOTER_LOAD_PATH	"nvidia/ad102/gsp/booter_load-570.144.bin"
 #define GB202_FW_BOOTLOADER_PATH	"nvidia/gb202/gsp/bootloader-570.144.bin"
 #define GB202_FW_FMC_PATH		"nvidia/gb202/gsp/fmc-570.144.bin"
 
@@ -65073,36 +65079,42 @@ int gsp_phys_ga102_boot_prime(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 	u32 fuse_reg, fuse_val, fuse_ver = 0, bl_pages;
 	int ret;
 
+	enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(pdev->device);
+	const char *bl_path = vgsp_arch_is_ad102(arch) ?
+			      AD102_FW_BOOTLOADER_PATH : GA102_FW_BOOTLOADER_PATH;
+	const char *load_path = vgsp_arch_is_ad102(arch) ?
+				AD102_FW_BOOTER_LOAD_PATH : GA102_FW_BOOTER_LOAD_PATH;
+
 	if (!boot || !pdev || !bar0 || !src || !src->fw_image ||
 	    !src->fw_signature || !src->fw_image_size)
 		return -EINVAL;
 	if (!boot->initialized || !boot->wpr_meta_va || boot_stage.primed)
 		return boot_stage.primed ? -EBUSY : -EINVAL;
 
-	ret = request_firmware(&fw_bl, GA102_FW_BOOTLOADER_PATH, &pdev->dev);
+	ret = request_firmware(&fw_bl, bl_path, &pdev->dev);
 	if (ret) {
-		pr_err("vgsp-ga102: request_firmware(%s) failed: %d\n",
-		       GA102_FW_BOOTLOADER_PATH, ret);
+		pr_err("vgsp-%s: request_firmware(%s) failed: %d\n",
+		       vgsp_arch_name(arch), bl_path, ret);
 		return ret;
 	}
 	ret = vgsp_parse_riscv_bootloader(fw_bl->data, fw_bl->size, &bl);
 	if (ret) {
-		pr_err("vgsp-ga102: invalid bootloader %s (%d)\n",
-		       GA102_FW_BOOTLOADER_PATH, ret);
+		pr_err("vgsp-%s: invalid bootloader %s (%d)\n",
+		       vgsp_arch_name(arch), bl_path, ret);
 		goto err_fw;
 	}
 
-	ret = request_firmware(&fw_load, GA102_FW_BOOTER_LOAD_PATH, &pdev->dev);
+	ret = request_firmware(&fw_load, load_path, &pdev->dev);
 	if (ret) {
-		pr_err("vgsp-ga102: request_firmware(%s) failed: %d\n",
-		       GA102_FW_BOOTER_LOAD_PATH, ret);
+		pr_err("vgsp-%s: request_firmware(%s) failed: %d\n",
+		       vgsp_arch_name(arch), load_path, ret);
 		goto err_fw;
 	}
 	ret = gsp_phys_ga10x_parse_nvfw_booter(fw_load->data, fw_load->size,
 					       &load_b);
 	if (ret || load_b.ucode_id < 1u || load_b.ucode_id > 16u) {
-		pr_err("vgsp-ga102: invalid booter_load %s (%d)\n",
-		       GA102_FW_BOOTER_LOAD_PATH, ret);
+		pr_err("vgsp-%s: invalid booter_load %s (%d)\n",
+		       vgsp_arch_name(arch), load_path, ret);
 		ret = ret ? ret : -EINVAL;
 		goto err_fw;
 	}
@@ -65117,7 +65129,7 @@ int gsp_phys_ga102_boot_prime(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 	}
 
 	boot_stage.dryrun = dryrun;
-	boot_stage.arch = VGSP_ARCH_GA102;
+	boot_stage.arch = vgsp_arch_is_ad102(arch) ? VGSP_ARCH_AD102 : VGSP_ARCH_GA102;
 	boot_stage.is_gb10b = false;
 	boot_stage.pdev = pdev;
 	boot_stage.fb_size = boot->fb_size;
@@ -65272,7 +65284,7 @@ int gsp_phys_ga102_boot_run(struct gsp_phys_boot *boot, struct pci_dev *pdev,
 	int ret;
 
 	if (!boot || !pdev || !bar0 || !boot_stage.primed ||
-	    boot_stage.arch != VGSP_ARCH_GA102 || boot_stage.dryrun)
+	    !vgsp_arch_is_ga10x_or_ada(boot_stage.arch) || boot_stage.dryrun)
 		return -EINVAL;
 	if (!gsp_phys_fwsec_wpr2_up(bar0)) {
 		pr_err("vgsp-ga102: WPR2 not up; refusing Booter Load\n");
@@ -65807,7 +65819,7 @@ void gsp_phys_boot_quiesce(void __iomem *bar0)
 	if (!boot_stage.kicked)
 		return;
 
-	if (boot_stage.arch == VGSP_ARCH_GA102) {
+	if (vgsp_arch_is_ga10x_or_ada(boot_stage.arch)) {
 		u32 rv = readl(bar0 + 0x111388u);
 		u32 mb0 = readl(bar0 + GSP_PHYS_GSP_BASE + GSP_PHYS_FALCON_MAILBOX0);
 
@@ -66930,7 +66942,7 @@ enum vgsp_gpu_arch gsp_phys_hw_arch(void)
 
 bool gsp_phys_hw_is_ga102(void)
 {
-	return boot_stage.arch == VGSP_ARCH_GA102;
+	return vgsp_arch_is_ga10x_or_ada(boot_stage.arch);
 }
 
 bool gsp_phys_hw_is_gb202(void)
@@ -69404,12 +69416,23 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			goto err_rm;
 		rpc = 0;
 		status = 0;
-		ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
-					    out->h_channel, hb + 0x1cu,
-					    video->class_id, vp,
-					    sizeof(vp), false, NULL,
-					    "verbatim video engine object", true,
-					    &rpc, &status);
+		{
+			u32 vcls = video->class_id;
+
+			if (vgsp_arch_is_ad102(boot_stage.arch)) {
+				if (video->engine == GSP_PHYS_ENGINE_NVENC0)
+					vcls = GSP_PHYS_CLASS_NVENC_ADA;
+				else if (video->engine == GSP_PHYS_ENGINE_NVDEC0)
+					vcls = GSP_PHYS_CLASS_NVDEC_ADA;
+			}
+			ret = gsp_phys_rmcall_alloc(bar0,
+						    boot_stage.rmcall_client,
+						    out->h_channel, hb + 0x1cu,
+						    vcls, vp, sizeof(vp), false,
+						    NULL,
+						    "verbatim video engine object",
+						    true, &rpc, &status);
+		}
 	} else {
 		ce_p.version = cpu_to_le32(1u);
 		ce_p.engine_type = cpu_to_le32(cfg->ce_engine_type);
