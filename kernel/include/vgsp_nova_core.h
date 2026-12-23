@@ -38,20 +38,35 @@ const char *vgsp_nova_core_mode_name(void);
 bool vgsp_nova_core_is_bound(void);
 bool vgsp_nova_core_is_bound_for(const struct pci_dev *pdev);
 bool vgsp_nova_core_pdev_uses_nova(const struct pci_dev *pdev);
+bool vgsp_nova_core_active(void);
+void vgsp_nova_core_set_active(bool active);
 struct pci_dev *vgsp_nova_core_parent_pdev_get(void);
 enum vgsp_gpu_arch vgsp_nova_core_arch(void);
 enum vgsp_gpu_arch vgsp_nova_core_arch_from_spec(const struct nova_core_vgpu_spec *spec);
 
 int vgsp_nova_core_get_spec(struct nova_core_vgpu_spec *out);
 int vgsp_nova_core_get_static_info(struct nova_core_vgpu_static_info *out);
+u64 vgsp_nova_core_gsp_fw_rsvd_start(void);
+const char *vgsp_nova_core_fw_version(void);
 int vgsp_nova_core_vram_alloc(u64 size, u64 align, u64 *fb_off_out);
 void vgsp_nova_core_vram_free(u64 fb_off, u64 size);
 int vgsp_nova_core_gsp_rpc(u32 function, const void *req, size_t req_len,
 			   void *rsp, size_t *rsp_len);
+int vgsp_nova_core_gsp_rpc_raw(u32 function, const void *req, size_t req_len,
+			       void *rsp, size_t *rsp_len, u32 *rpc_result_out);
+void __iomem *vgsp_nova_core_bar0_iomem(u64 *size_out);
+void __iomem *vgsp_nova_core_doorbell_iomem(u64 *bar0_off_out, u64 *size_out);
+void __iomem *vgsp_nova_core_runlist_iomem(u64 *bar0_off_out, u64 *size_out);
 int vgsp_nova_core_bar0_read32(u32 offset, u32 *val_out);
 int vgsp_nova_core_bar0_write32(u32 offset, u32 val);
 int vgsp_nova_core_register_event_cb(nova_core_vgpu_event_fn cb, void *priv);
 void vgsp_nova_core_unregister_event_cb(void *priv);
+int vgsp_nova_core_register_nonstall_cb(u32 leaf0_mask,
+					nova_core_vgpu_nonstall_fn cb,
+					void *priv);
+void vgsp_nova_core_unregister_nonstall_cb(void *priv);
+void vgsp_nova_core_note_nonstall_irq(void);
+void vgsp_nova_core_note_event_irq(void);
 void vgsp_nova_core_state_show(struct seq_file *m);
 
 #else /* !CONFIG_VFIO_VGSP_NOVA_CORE */
@@ -90,6 +105,15 @@ static inline bool vgsp_nova_core_pdev_uses_nova(const struct pci_dev *pdev)
 	return false;
 }
 
+static inline bool vgsp_nova_core_active(void)
+{
+	return false;
+}
+
+static inline void vgsp_nova_core_set_active(bool active)
+{
+}
+
 static inline struct pci_dev *vgsp_nova_core_parent_pdev_get(void)
 {
 	return NULL;
@@ -117,6 +141,16 @@ vgsp_nova_core_get_static_info(struct nova_core_vgpu_static_info *out)
 	return -EOPNOTSUPP;
 }
 
+static inline u64 vgsp_nova_core_gsp_fw_rsvd_start(void)
+{
+	return 0;
+}
+
+static inline const char *vgsp_nova_core_fw_version(void)
+{
+	return "";
+}
+
 static inline int vgsp_nova_core_vram_alloc(u64 size, u64 align,
 					    u64 *fb_off_out)
 {
@@ -132,6 +166,31 @@ static inline int vgsp_nova_core_gsp_rpc(u32 function, const void *req,
 					 size_t *rsp_len)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline int vgsp_nova_core_gsp_rpc_raw(u32 function, const void *req,
+					     size_t req_len, void *rsp,
+					     size_t *rsp_len,
+					     u32 *rpc_result_out)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void __iomem *vgsp_nova_core_bar0_iomem(u64 *size_out)
+{
+	return NULL;
+}
+
+static inline void __iomem *vgsp_nova_core_doorbell_iomem(u64 *bar0_off_out,
+							  u64 *size_out)
+{
+	return NULL;
+}
+
+static inline void __iomem *vgsp_nova_core_runlist_iomem(u64 *bar0_off_out,
+							 u64 *size_out)
+{
+	return NULL;
 }
 
 static inline int vgsp_nova_core_bar0_read32(u32 offset, u32 *val_out)
@@ -151,6 +210,25 @@ static inline int vgsp_nova_core_register_event_cb(nova_core_vgpu_event_fn cb,
 }
 
 static inline void vgsp_nova_core_unregister_event_cb(void *priv)
+{
+}
+
+static inline int
+vgsp_nova_core_register_nonstall_cb(u32 leaf0_mask,
+				    nova_core_vgpu_nonstall_fn cb, void *priv)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void vgsp_nova_core_unregister_nonstall_cb(void *priv)
+{
+}
+
+static inline void vgsp_nova_core_note_nonstall_irq(void)
+{
+}
+
+static inline void vgsp_nova_core_note_event_irq(void)
 {
 }
 

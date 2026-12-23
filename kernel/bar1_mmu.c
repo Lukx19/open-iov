@@ -39,6 +39,7 @@
 #include <linux/atomic.h>
 
 #include "nvidia-vgpu-vfio.h"
+#include "vgsp_compat.h"
 #include "gsp_phys_gpu.h"
 #include "gsp_phys_verbatim.h"
 #include "vgsp_host_video.h"
@@ -351,8 +352,8 @@ void nv_vgpu_zap_vmas_locked_mm(struct nv_vgpu_device *vgpu,
 			if (vma->vm_ops == vm_ops &&
 			    vma->vm_private_data == vgpu &&
 			    (vma->vm_flags & VM_PFNMAP))
-				zap_vma_ptes(vma, vma->vm_start,
-					     vma->vm_end - vma->vm_start);
+				vgsp_zap_vma_ptes(vma, vma->vm_start,
+						  vma->vm_end - vma->vm_start);
 		}
 		mmap_write_unlock(mm);
 		mmput(mm);

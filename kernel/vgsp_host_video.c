@@ -5460,7 +5460,7 @@ int vgsp_host_video_start(struct pci_dev *phys_pdev)
 	hdev->vpdev = pci_get_slot(hdev->vbus, 0);
 	if (hdev->vpdev) {
 		dev_set_msi_domain(&hdev->vpdev->dev, hdev->msi_domain);
-		hdev->vpdev->dev.dma_ops = &vgsp_host_dma_ops;
+		set_dma_ops(&hdev->vpdev->dev, &vgsp_host_dma_ops);
 #ifdef CONFIG_ARCH_HAS_DMA_COHERENCE_CHECK
 		hdev->vpdev->dev.dma_coherent = phys_pdev->dev.dma_coherent;
 #elif defined(CONFIG_ARM64)

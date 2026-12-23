@@ -777,6 +777,8 @@ struct mock_nova_provider {
 
 static int mock_nova_event_hits;
 static uint32_t mock_nova_last_event_id;
+static int mock_nova_nonstall_hits;
+static uint32_t mock_nova_last_leaf0;
 
 static void mock_nova_on_event(void *priv, __u32 event_id,
 			       const void *payload, __u32 payload_len)
@@ -789,15 +791,26 @@ static void mock_nova_on_event(void *priv, __u32 event_id,
 	mock_nova_last_event_id = event_id;
 }
 
+static void mock_nova_on_nonstall(void *priv, __u32 leaf0_mask,
+				  __u32 leaf1_mask)
+{
+	int *hits = (int *)priv;
+
+	(void)leaf1_mask;
+	(*hits)++;
+	mock_nova_last_leaf0 = leaf0_mask;
+}
+
 static void test_nova_core_backend_contracts(void)
 {
 	struct mock_nova_provider prov;
 
 	/*
 	 * 1. Upstream include/uapi/drm/nova_drm.h enum constants and auxiliary
-	 *    device naming ("nova-core.vgsp") must match linux v7.4-rc7.
+	 *    device naming ("nova-core.vgsp") must match linux v7.4.
 	 */
-	assert(VGSP_NOVA_CORE_ABI_VERSION == 1u);
+	assert(VGSP_NOVA_CORE_ABI_V1 == 1u);
+	assert(VGSP_NOVA_CORE_ABI_VERSION == 2u);
 	assert(strcmp(VGSP_NOVA_CORE_MOD_NAME, "nova-core") == 0);
 	assert(strcmp(VGSP_NOVA_CORE_AUX_NAME, "vgsp") == 0);
 	assert(NOVA_VGPU_ARCH_TURING == 0x16);
@@ -811,7 +824,7 @@ static void test_nova_core_backend_contracts(void)
 	assert(NOVA_VGPU_CHIPID_GB202 == 0x1b2);
 
 	/*
-	 * 2. Spec -> vgsp_gpu_arch mapping covers all 4 supported GPU families.
+	 * 2. Spec -> vgsp_gpu_arch mapping covers all supported GPU families.
 	 */
 	memset(&prov, 0, sizeof(prov));
 	prov.spec.architecture = NOVA_VGPU_ARCH_TURING;
@@ -829,16 +842,17 @@ static void test_nova_core_backend_contracts(void)
 
 	/*
 	 * 3. ABI version negotiation rejects mismatched versions (fail-closed)
-	 *    and accepts exact VGSP_NOVA_CORE_ABI_VERSION.
+	 *    and accepts ABI v1 and ABI v2.
 	 */
 	prov.abi_version = VGSP_NOVA_CORE_ABI_VERSION + 1u;
-	assert(prov.abi_version != VGSP_NOVA_CORE_ABI_VERSION);
+	assert(prov.abi_version != VGSP_NOVA_CORE_ABI_V1 &&
+	       prov.abi_version != VGSP_NOVA_CORE_ABI_VERSION);
 	prov.abi_version = VGSP_NOVA_CORE_ABI_VERSION;
 	assert(prov.abi_version == VGSP_NOVA_CORE_ABI_VERSION);
 
 	/*
-	 * 4. Static info FB region bounds + disjoint per-mdev VRAM slicing
-	 *    backed by nova-core's GpuMm buddy allocator.
+	 * 4. Static info FB region bounds + ABI v2 gsp_fw_rsvd_start / fw_version
+	 *    + disjoint per-mdev VRAM slicing backed by nova-core GpuMm.
 	 */
 	prov.info.nr_fb_regions = 1u;
 	prov.info.fb_regions[0].start = 0x04000000ULL;
@@ -846,9 +860,14 @@ static void test_nova_core_backend_contracts(void)
 	prov.info.vram_size = prov.info.fb_regions[0].end -
 			      prov.info.fb_regions[0].start;
 	prov.info.total_fb_end = 0x200000000ULL;
+	prov.info.gsp_fw_rsvd_start = 0x1e4000000ULL;
+	prov.info.bar0_size = 16ULL << 20;
+	memcpy(prov.info.fw_version, "570.144", 8);
 	prov.vram_cursor = prov.info.fb_regions[0].start;
 	prov.vram_limit = prov.info.fb_regions[0].end;
 	assert(prov.info.nr_fb_regions <= VGSP_NOVA_CORE_MAX_FB_REGIONS);
+	assert(prov.info.gsp_fw_rsvd_start <= prov.info.total_fb_end);
+	assert(strcmp((const char *)prov.info.fw_version, "570.144") == 0);
 
 	uint64_t slice_a = prov.vram_cursor;
 	uint64_t sz_2g = 2048ULL << 20;
@@ -858,7 +877,7 @@ static void test_nova_core_backend_contracts(void)
 	assert(slice_b >= slice_a + sz_2g && slice_b + sz_2g <= prov.vram_limit);
 
 	/*
-	 * 5. Async GSP event callback subscription & delivery contract.
+	 * 5. Async GSP event + hard-IRQ non-stall GR0 callback contracts.
 	 */
 	mock_nova_event_hits = 0;
 	mock_nova_last_event_id = 0;
@@ -868,6 +887,12 @@ static void test_nova_core_backend_contracts(void)
 	assert(mock_nova_event_hits == 1 && mock_nova_last_event_id == 0x1001u);
 	prov.event_cb = NULL;
 	prov.event_priv = NULL;
+
+	mock_nova_nonstall_hits = 0;
+	mock_nova_last_leaf0 = 0;
+	nova_core_vgpu_nonstall_fn ns_cb = mock_nova_on_nonstall;
+	ns_cb(&mock_nova_nonstall_hits, 0x1u, 0u);
+	assert(mock_nova_nonstall_hits == 1 && mock_nova_last_leaf0 == 0x1u);
 }
 
 int main(void)

@@ -4,10 +4,14 @@
 
 use crate::EINVAL;
 
-/// Expected ABI version (`VGSP_NOVA_CORE_ABI_VERSION`).
-pub const NOVA_ABI_VERSION: u32 = 1;
+/// Supported legacy ABI version (`VGSP_NOVA_CORE_ABI_V1`).
+pub const NOVA_ABI_V1: u32 = 1;
+/// Current ABI version (`VGSP_NOVA_CORE_ABI_VERSION`).
+pub const NOVA_ABI_VERSION: u32 = 2;
 /// Maximum FB regions in `NovaCoreVgpuStaticInfo`.
 pub const MAX_FB_REGIONS: usize = 8;
+/// Length of `fw_version` buffer in `NovaCoreVgpuStaticInfo`.
+pub const FW_VER_LEN: usize = 32;
 
 /// `vgsp_gpu_arch` numeric equivalents.
 pub const VGSP_ARCH_TU104: u32 = 0;
@@ -70,11 +74,17 @@ pub struct NovaCoreVgpuStaticInfo {
     pub pad: u32,
     /// Usable physical FB regions.
     pub fb_regions: [NovaCoreVgpuFbRegion; MAX_FB_REGIONS],
+    /// ABI v2: start FB offset of GSP-RM reserved heap/WPR2.
+    pub gsp_fw_rsvd_start: u64,
+    /// ABI v2: PCI BAR0 MMIO aperture length in bytes.
+    pub bar0_size: u64,
+    /// ABI v2: NUL-terminated GSP firmware version string.
+    pub fw_version: [u8; FW_VER_LEN],
 }
 
 /// Validate a `NovaCoreVgpuSpec` and map it to `enum vgsp_gpu_arch`.
 pub fn validate_spec(abi_version: u32, spec: &NovaCoreVgpuSpec) -> Result<u32, i32> {
-    if abi_version != NOVA_ABI_VERSION {
+    if abi_version != NOVA_ABI_V1 && abi_version != NOVA_ABI_VERSION {
         return Err(EINVAL);
     }
     let arch = match spec.architecture {
@@ -91,6 +101,12 @@ pub fn validate_spec(abi_version: u32, spec: &NovaCoreVgpuSpec) -> Result<u32, i
 pub fn validate_static_info(info: &NovaCoreVgpuStaticInfo) -> Result<u64, i32> {
     let nr = info.nr_fb_regions as usize;
     if nr > MAX_FB_REGIONS {
+        return Err(EINVAL);
+    }
+    if info.gsp_fw_rsvd_start != 0
+        && info.total_fb_end != 0
+        && info.gsp_fw_rsvd_start > info.total_fb_end
+    {
         return Err(EINVAL);
     }
     let mut summed = 0u64;
@@ -170,6 +186,7 @@ mod tests {
             bar1_size: 256 << 20,
             ..Default::default()
         };
+        assert_eq!(validate_spec(NOVA_ABI_V1, &s), Ok(VGSP_ARCH_TU104));
         assert_eq!(validate_spec(NOVA_ABI_VERSION, &s), Ok(VGSP_ARCH_TU104));
         assert_eq!(validate_spec(NOVA_ABI_VERSION + 1, &s), Err(EINVAL));
         s.architecture = 0x1b;
@@ -190,12 +207,20 @@ mod tests {
             nr_fb_regions: 1,
             pad: 0,
             fb_regions: [NovaCoreVgpuFbRegion::default(); MAX_FB_REGIONS],
+            gsp_fw_rsvd_start: 0x1_e360_0000,
+            bar0_size: 16 << 20,
+            fw_version: [0; FW_VER_LEN],
         };
         info.fb_regions[0] = NovaCoreVgpuFbRegion {
             start: 0x0400_0000,
             end: 0x1_e360_0000,
         };
         assert_eq!(validate_static_info(&info), Ok(0x1_df60_0000));
+
+        // Reserved start past total_fb_end must fail.
+        info.gsp_fw_rsvd_start = 0x3_0000_0000;
+        assert_eq!(validate_static_info(&info), Err(EINVAL));
+        info.gsp_fw_rsvd_start = 0x1_e360_0000;
 
         // Inverted region must fail.
         info.fb_regions[0] = NovaCoreVgpuFbRegion {

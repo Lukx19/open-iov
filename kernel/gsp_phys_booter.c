@@ -60,6 +60,7 @@
 #include "gsp_phys_falcon.h"
 #include "gsp_phys_fwsec.h"
 #include "gsp_phys_gpu.h"
+#include "gsp_phys_verbatim.h"
 #include "gsp_sema_service.h"
 #include "gsp_phys_nvfw.h"
 
@@ -2935,6 +2936,8 @@ struct gsp_phys_radix3 {
 #define GSP_PHYS_LANE_ENGINES	7	/* COPY0..COPY4, NVENC0, NVDEC0 */
 #define GSP_PHYS_VIDEO_ENGINES	2	/* NVENC0, NVDEC0 */
 
+static atomic_t nova_gr_nonstall_pending = ATOMIC_INIT(0);
+
 static struct gsp_phys_boot_stage {
 	bool primed;
 	bool kicked;		/* a Booter Load STARTCPU was issued (may have run) */
@@ -2943,6 +2946,8 @@ static struct gsp_phys_boot_stage {
 	u64 gsp_fw_rsvd_start;	/* start of GSP-RM reserved heap/WPR2 at top of FB */
 	bool riscv_active;
 	bool dryrun;
+	bool nova_core_transport;	/* GSP-RM RPCs & GIN IRQs owned by nova-core */
+	char nova_fw_version[32];	/* firmware version reported by nova-core */
 	bool rm_init_done;		/* stage 3e saw 0x1001 with rpc_result 0 */
 	bool rm_unload_submitted;	/* UNLOADING_GUEST_DRIVER was published */
 	bool rm_probe_done;		/* debugfs rm-probe ran at least once */
@@ -9617,6 +9622,50 @@ static void gsp_phys_sci_decode(const u8 *p, u32 len)
  * fn65 reply) must not leave a previous successful decode's handles marked
  * valid for the rm-call stage-5 adoption.
  */
+/*
+ * Submit one uninterpreted GSP-RM RPC over upstream nova-core's Cmdq and
+ * wrap the raw response payload into a gsp_phys_rx_record so every caller
+ * (rm-probe, rm-call ladder, backend RPC, GDDR6 PMA, verbatim lane setup)
+ * executes identically across standalone and nova-core backends.
+ */
+static int gsp_phys_nova_rpc_into_rec(u32 function, const void *req,
+				      u32 req_len,
+				      struct gsp_phys_rx_record *rec)
+{
+	size_t max_rsp = max_t(size_t, req_len, (size_t)GSP_PHYS_MSG_PAYLOAD_MAX);
+	size_t rsp_len = max_rsp;
+	u32 rpc_result = 0;
+	u8 *buf;
+	int ret;
+
+	memset(rec, 0, sizeof(*rec));
+	buf = kzalloc(GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF + max_rsp, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	ret = vgsp_nova_core_gsp_rpc_raw(function, req, req_len,
+					 buf + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF,
+					 &rsp_len, &rpc_result);
+	if (ret) {
+		kfree(buf);
+		return ret;
+	}
+	if (rsp_len > max_rsp)
+		rsp_len = max_rsp;
+
+	rec->buf = buf;
+	rec->buf_len = (u32)(GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF + max_rsp);
+	rec->payload_len = (u32)rsp_len;
+	rec->record_len = (u32)(GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF + rsp_len);
+	rec->rpc_length = (u32)(32u + rsp_len);
+	rec->elem_count = DIV_ROUND_UP(rec->record_len, GSP_PHYS_MSG_SIZE);
+	rec->function = function;
+	rec->rpc_result = rpc_result;
+	rec->seq_num = ++boot_stage.tx_seq_num;
+	rec->checksum_ok = true;
+	return 0;
+}
+
 static void gsp_phys_rm_probe_internal_clear(void)
 {
 	boot_stage.rm_probe_h_internal_client = 0;
@@ -9645,6 +9694,17 @@ static int gsp_phys_rm_probe_fn65(void __iomem *bar0, bool after_fn1)
 	req = kvzalloc(req_sz, GFP_KERNEL);
 	if (!req)
 		return -ENOMEM;
+	if (boot_stage.nova_core_transport) {
+		ret = gsp_phys_nova_rpc_into_rec(GSP_PHYS_RPC_FUNC_GET_GSP_STATIC_INFO,
+						 req, req_sz, &rec);
+		kvfree(req);
+		if (ret) {
+			pr_err("vgsp-boot: rm-probe: nova-core GET_GSP_STATIC_INFO (65) failed: %d\n",
+			       ret);
+			return ret;
+		}
+		goto have_reply;
+	}
 	tx_seq = boot_stage.tx_seq_num;
 	ret = gsp_phys_queue_tx_submit(bar0,
 				       GSP_PHYS_RPC_FUNC_GET_GSP_STATIC_INFO,
@@ -9671,6 +9731,7 @@ static int gsp_phys_rm_probe_fn65(void __iomem *bar0, bool after_fn1)
 		return ret;
 	}
 
+have_reply:
 	pr_info("vgsp-boot: rm-probe: GET_GSP_STATIC_INFO (65) reply: rpc.length=%u payload=%u B elemCount=%u seqNum=%u rpc.seq=%u rpc_result=%u rpc_result_private=0x%x checksum=0x%08x%s\n",
 		rec.rpc_length, rec.payload_len, rec.elem_count, rec.seq_num,
 		rec.rpc_sequence, rec.rpc_result, rec.rpc_result_private,
@@ -9706,6 +9767,10 @@ static int gsp_phys_rm_probe_fn1(void __iomem *bar0)
 	struct gsp_phys_status_queue sq;
 	struct gsp_phys_rx_record rec;
 	int ret;
+
+	/* nova-core already sent SET_SYSTEM_INFO during GSP boot. */
+	if (boot_stage.nova_core_transport)
+		return 0;
 
 	req = kvzalloc(sizeof(*req), GFP_KERNEL);
 	if (!req)
@@ -9885,6 +9950,17 @@ int gsp_phys_backend_rpc(u32 function, const void *req, u32 req_len,
 		return -EAGAIN;
 	}
 
+	if (boot_stage.nova_core_transport) {
+		ret = gsp_phys_nova_rpc_into_rec(function, req, req_len, &rec);
+		if (ret) {
+			mutex_unlock(&gsp_phys_rm_lock);
+			pr_err("vgsp-boot: nova-core backend rpc fn%u failed: %d\n",
+			       function, ret);
+			return ret;
+		}
+		goto have_backend_reply;
+	}
+
 	gsp_phys_status_drain_quiet_locked();
 
 	ret = gsp_phys_queue_tx_submit(bar0, function, req, req_len);
@@ -9905,6 +9981,7 @@ int gsp_phys_backend_rpc(u32 function, const void *req, u32 req_len,
 		return ret;
 	}
 
+have_backend_reply:
 	pr_info("vgsp-boot: backend rpc fn%u reply: payload=%u B seqNum=%u rpc.seq=%u rpc_result=0x%x private=0x%x checksum=0x%08x\n",
 		function, rec.payload_len, rec.seq_num, rec.rpc_sequence,
 		rec.rpc_result, rec.rpc_result_private, rec.checksum);
@@ -10809,6 +10886,16 @@ static int gsp_phys_rmcall_rpc(void __iomem *bar0, u32 function,
 	int ret;
 
 	memset(rec, 0, sizeof(*rec));
+	if (boot_stage.nova_core_transport) {
+		ret = gsp_phys_nova_rpc_into_rec(function, req, req_len, rec);
+		if (ret) {
+			pr_err("vgsp-boot: rm-call: nova-core fn%u failed: %d\n",
+			       function, ret);
+			return ret;
+		}
+		boot_stage.rmcall_rpcs++;
+		goto have_rmcall_reply;
+	}
 	ret = gsp_phys_queue_tx_submit(bar0, function, req, first_len);
 	if (ret) {
 		pr_err("vgsp-boot: rm-call: fn%u submit refused: %d\n",
@@ -10873,6 +10960,7 @@ static int gsp_phys_rmcall_rpc(void __iomem *bar0, u32 function,
 		}
 	}
 
+have_rmcall_reply:
 	if (!boot_stage.rmcall_gr_exec_ok)
 		pr_info("vgsp-boot: rm-call: fn%u (txSeqNum=%u) reply: rpc.length=%u payload=%u seqNum=%u rpc.seq=%u rpc_result=0x%x private=0x%x checksum=0x%08x\n",
 			function, tx_seq, rec->rpc_length, rec->payload_len,
@@ -60808,6 +60896,16 @@ static int gsp_phys_state_show(struct seq_file *m, void *v)
 		   s14.ahesasc_booter_reload, s14.booter_reload_acr_unload,
 		   s14.acr_unload_booter_unload, s14.booter_binary_version);
 
+	if (boot_stage.nova_core_transport) {
+		seq_printf(m,
+			   "nova_transport: active=1 fw=%s gsp_fw_rsvd_start=0x%llx nonstall_pending=%d\n",
+			   boot_stage.nova_fw_version[0] ?
+			   boot_stage.nova_fw_version : "unknown",
+			   boot_stage.gsp_fw_rsvd_start,
+			   atomic_read(&nova_gr_nonstall_pending));
+		return 0;
+	}
+
 	cmd_tx = gsp_phys_chunk_page_va(q,
 			GSP_PHYS_QUEUE_CMD_OFF / GSP_PHYS_PAGE_SIZE);
 	stat_tx = gsp_phys_chunk_page_va(q,
@@ -66758,6 +66856,10 @@ static int gsp_phys_status_drain_quiet_locked(void)
 	u32 drained = 0;
 	int ret;
 
+	/* On nova-core transport, GSP events arrive via gsp_phys_nova_event_cb. */
+	if (boot_stage.nova_core_transport)
+		return 0;
+
 	mutex_lock(&gsp_phys_status_walk_lock);
 	gsp_phys_status_queue_init(&sq);
 	ret = gsp_phys_status_queue_link_ex(&sq, &boot_stage.queue, true);
@@ -68599,18 +68701,141 @@ static void gsp_phys_fecs_trace_off_locked(void)
 	pr_info("vgsp-boot: FECS trace buffer full; trace turned off (vgsp has no reader)\n");
 }
 
+static void gsp_phys_nova_nonstall_cb(void *priv, __u32 leaf0_mask,
+				      __u32 leaf1_mask)
+{
+	(void)priv;
+	(void)leaf1_mask;
+
+	if (leaf0_mask & GSP_PHYS_INTR_GR0_NONSTALL) {
+		atomic_inc(&nova_gr_nonstall_pending);
+		vgsp_nova_core_note_nonstall_irq();
+		gsp_phys_verbatim_wake_nonstall();
+	}
+}
+
+static void gsp_phys_nova_event_cb(void *priv, __u32 event_id,
+				   const void *payload, __u32 payload_len)
+{
+	struct gsp_phys_rx_record rec;
+	u8 *buf;
+
+	(void)priv;
+	vgsp_nova_core_note_event_irq();
+
+	if (event_id != GSP_PHYS_MSG_FUNC_GSP_POST_NOCAT_RECORD &&
+	    event_id != GSP_PHYS_MSG_FUNC_OS_ERROR_LOG &&
+	    event_id != GSP_PHYS_MSG_FUNC_FECS_ERROR)
+		return;
+	if (payload_len > GSP_PHYS_MSG_PAYLOAD_MAX)
+		payload_len = GSP_PHYS_MSG_PAYLOAD_MAX;
+
+	buf = kzalloc(GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF + payload_len,
+		      GFP_ATOMIC);
+	if (!buf)
+		return;
+	if (payload && payload_len)
+		memcpy(buf + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF,
+		       payload, payload_len);
+
+	memset(&rec, 0, sizeof(rec));
+	rec.buf = buf;
+	rec.buf_len = GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF + payload_len;
+	rec.payload_len = payload_len;
+	rec.function = event_id;
+	rec.checksum_ok = true;
+
+	if (event_id == GSP_PHYS_MSG_FUNC_GSP_POST_NOCAT_RECORD) {
+		gsp_phys_nocat_note(&rec);
+	} else if (event_id == GSP_PHYS_MSG_FUNC_OS_ERROR_LOG) {
+		struct gsp_phys_fault_info fi;
+
+		gsp_phys_fault_observe(&rec, &fi);
+		gsp_phys_fecs_fault_note(&fi);
+		gsp_phys_fault_log("nova-async", &fi);
+	} else if (event_id == GSP_PHYS_MSG_FUNC_FECS_ERROR) {
+		gsp_phys_fecs_error_note(&rec);
+	}
+	kfree(buf);
+}
+
+int gsp_phys_boot_adopt_nova_core(struct pci_dev *pdev,
+				  enum vgsp_gpu_arch arch,
+				  u64 fb_size, u64 gsp_fw_rsvd_start,
+				  const char *fw_version)
+{
+	int ret;
+
+	mutex_lock(&gsp_phys_rm_lock);
+	memset(&boot_stage, 0, sizeof(boot_stage));
+	boot_stage.pdev = pdev;
+	boot_stage.arch = arch;
+	boot_stage.is_gb10b = (arch == VGSP_ARCH_GB10B);
+	boot_stage.fb_size = fb_size;
+	boot_stage.gsp_fw_rsvd_start = gsp_fw_rsvd_start;
+	boot_stage.primed = true;
+	boot_stage.kicked = true;
+	boot_stage.ran = true;
+	boot_stage.riscv_active = true;
+	boot_stage.rm_init_done = true;
+	boot_stage.nova_core_transport = true;
+	if (fw_version && fw_version[0])
+		strscpy(boot_stage.nova_fw_version, fw_version,
+			sizeof(boot_stage.nova_fw_version));
+	gsp_phys_rmcall_reset();
+	atomic_set(&nova_gr_nonstall_pending, 0);
+	mutex_unlock(&gsp_phys_rm_lock);
+
+	ret = vgsp_nova_core_register_event_cb(gsp_phys_nova_event_cb,
+					       &boot_stage);
+	if (ret && ret != -EOPNOTSUPP)
+		pr_warn("vgsp-boot: nova-core event callback registration failed: %d\n",
+			ret);
+
+	ret = vgsp_nova_core_register_nonstall_cb(GSP_PHYS_INTR_GR0_NONSTALL,
+						  gsp_phys_nova_nonstall_cb,
+						  &boot_stage);
+	if (ret && ret != -EOPNOTSUPP)
+		pr_warn("vgsp-boot: nova-core non-stall IRQ callback registration failed: %d\n",
+			ret);
+
+	pr_info("vgsp-boot: adopted live GSP-RM session from nova-core (arch=%s fw=%s fb=%llu MiB rsvd=0x%llx)\n",
+		vgsp_arch_name(arch),
+		boot_stage.nova_fw_version[0] ? boot_stage.nova_fw_version : "unknown",
+		(unsigned long long)(fb_size >> 20),
+		(unsigned long long)gsp_fw_rsvd_start);
+	return 0;
+}
+
+void gsp_phys_boot_release_nova_core(void)
+{
+	vgsp_nova_core_unregister_nonstall_cb(&boot_stage);
+	vgsp_nova_core_unregister_event_cb(&boot_stage);
+	gsp_phys_gddr6_pool_teardown();
+
+	mutex_lock(&gsp_phys_rm_lock);
+	gsp_phys_rmcall_reset();
+	atomic_set(&nova_gr_nonstall_pending, 0);
+	memset(&boot_stage, 0, sizeof(boot_stage));
+	mutex_unlock(&gsp_phys_rm_lock);
+}
+
 /*
- * Take (read and clear) the latched non-stall interrupt of GR0. The host does
- * not enable CPU interrupts of the card, so nothing else consumes the bit.
- * The vector is 0 on TU10x and GA10x; other chips return false.
+ * Take (read and clear) the latched non-stall interrupt of GR0.
+ * On the standalone path, the host does not enable CPU interrupts of the card,
+ * so vgsp reads/clears CPU_INTR_LEAF(0) directly. On the nova-core path,
+ * nova-core owns the GIN interrupt tree and delivers GR0 non-stall interrupts
+ * via gsp_phys_nova_nonstall_cb(), so vgsp never touches CPU_INTR_LEAF(0).
  */
 bool gsp_phys_hw_take_gr_nonstall(void)
 {
 	void __iomem *leaf, *bar0 = gsp_phys_gpu_bar0();
 
-	if (!bar0 || !gsp_phys_boot_rm_ready() ||
-	    boot_stage.rm_unload_submitted ||
-	    vgsp_arch_is_blackwell(boot_stage.arch))
+	if (!gsp_phys_boot_rm_ready() || boot_stage.rm_unload_submitted)
+		return false;
+	if (boot_stage.nova_core_transport)
+		return atomic_xchg(&nova_gr_nonstall_pending, 0) != 0;
+	if (!bar0 || vgsp_arch_is_blackwell(boot_stage.arch))
 		return false;
 	leaf = bar0 + GSP_PHYS_CPU_INTR_LEAF0;
 	if (!(readl(leaf) & GSP_PHYS_INTR_GR0_NONSTALL))

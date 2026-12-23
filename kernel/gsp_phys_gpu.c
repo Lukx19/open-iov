@@ -1593,6 +1593,7 @@ struct gsp_phys_gpu {
 	bool regions;
 	bool drv_registered;
 	bool claimed;
+	bool nova_core_adopted;
 	enum vgsp_gpu_arch arch;
 	bool is_gb10b;
 	/*
@@ -1745,6 +1746,44 @@ bool gsp_phys_gpu_claimed(void)
 void __iomem *gsp_phys_gpu_bar0(void)
 {
 	return phys.bar0;
+}
+
+void __iomem *gsp_phys_gpu_doorbell_iomem(u64 *bar0_off_out, u64 *size_out)
+{
+	if (phys.nova_core_adopted) {
+		void __iomem *io = vgsp_nova_core_doorbell_iomem(bar0_off_out,
+								 size_out);
+
+		if (io)
+			return io;
+	}
+	if (!phys.bar0)
+		return NULL;
+	/* Standalone USERMODE doorbell window: BAR0 + 0x810000 (64 KiB). */
+	if (bar0_off_out)
+		*bar0_off_out = 0x00810000ULL;
+	if (size_out)
+		*size_out = 0x00010000ULL;
+	return phys.bar0 + 0x00810000u;
+}
+
+void __iomem *gsp_phys_gpu_runlist_iomem(u64 *bar0_off_out, u64 *size_out)
+{
+	if (phys.nova_core_adopted) {
+		void __iomem *io = vgsp_nova_core_runlist_iomem(bar0_off_out,
+								size_out);
+
+		if (io)
+			return io;
+	}
+	if (!phys.bar0)
+		return NULL;
+	/* Standalone FIFO runlist window: BAR0 + 0x002000 (16 KiB). */
+	if (bar0_off_out)
+		*bar0_off_out = 0x00002000ULL;
+	if (size_out)
+		*size_out = 0x00004000ULL;
+	return phys.bar0 + 0x00002000u;
 }
 
 /*
@@ -3694,6 +3733,97 @@ static void gsp_phys_fw_boot_sources(struct gsp_phys_boot_sources *src)
 	src->fw_signature_size = phys.fw_sig_size;
 }
 
+static int gsp_phys_gpu_adopt_nova_core(void)
+{
+	struct nova_core_vgpu_spec spec;
+	struct nova_core_vgpu_static_info info;
+	struct pci_dev *pdev;
+	void __iomem *bar0;
+	u64 bar0_len = 0, fb_size, rsvd_start;
+	enum vgsp_gpu_arch arch;
+	int ret;
+
+	ret = vgsp_nova_core_get_spec(&spec);
+	if (ret)
+		return ret;
+	ret = vgsp_nova_core_get_static_info(&info);
+	if (ret)
+		return ret;
+
+	arch = vgsp_nova_core_arch();
+	pdev = vgsp_nova_core_parent_pdev_get();
+	bar0 = vgsp_nova_core_bar0_iomem(&bar0_len);
+	fb_size = info.total_fb_end ? info.total_fb_end : info.vram_size;
+	rsvd_start = vgsp_nova_core_gsp_fw_rsvd_start();
+
+	phys.pdev = pdev;
+	phys.arch = arch;
+	phys.is_gb10b = (arch == VGSP_ARCH_GB10B);
+	phys.bar0 = bar0;
+	phys.bar0_len = bar0_len ? bar0_len : info.bar0_size;
+	phys.bar1_len = spec.bar1_size;
+	phys.nova_core_adopted = true;
+	phys.claimed = true;
+	vgsp_nova_core_set_active(true);
+
+	ret = gsp_phys_boot_adopt_nova_core(pdev, arch, fb_size, rsvd_start,
+					    (const char *)info.fw_version);
+	if (ret) {
+		vgsp_nova_core_set_active(false);
+		gsp_phys_set_unclaimed();
+		phys.bar0 = NULL;
+		phys.bar0_len = 0;
+		phys.bar1_len = 0;
+		phys.nova_core_adopted = false;
+		if (phys.pdev) {
+			pci_dev_put(phys.pdev);
+			phys.pdev = NULL;
+		}
+		return ret;
+	}
+
+	if (vgsp_exp_host_video_enabled() && pdev && bar0 &&
+	    gsp_phys_boot_rm_ready()) {
+		int hv_ret = vgsp_host_video_start(pdev);
+
+		if (hv_ret)
+			pr_warn("vgsp: host video start over nova-core failed: %d\n",
+				hv_ret);
+	}
+
+	pr_info("vgsp: adopted upstream nova-core physical backend (%s, arch=%s, bar0=%llu MiB, bar1=%llu MiB, fw=%s)\n",
+		pdev ? pci_name(pdev) : "auxdev", vgsp_arch_name(arch),
+		(unsigned long long)(phys.bar0_len >> 20),
+		(unsigned long long)(phys.bar1_len >> 20),
+		info.fw_version[0] ? (const char *)info.fw_version : "unknown");
+	return 0;
+}
+
+void gsp_phys_gpu_nova_detach(void)
+{
+	if (!phys.nova_core_adopted)
+		return;
+
+	vgsp_host_video_stop();
+	gsp_sema_service_work_quiesce();
+	gsp_phys_verbatim_quiesce_all();
+	gsp_phys_boot_release_nova_core();
+
+	vgsp_nova_core_set_active(false);
+	gsp_phys_set_unclaimed();
+	/* BAR0 and PCI device lifetime are owned by nova-core; do not unmap or disable. */
+	phys.bar0 = NULL;
+	phys.bar0_len = 0;
+	phys.bar1_len = 0;
+	phys.nova_core_adopted = false;
+	if (phys.pdev) {
+		pci_dev_put(phys.pdev);
+		phys.pdev = NULL;
+	}
+	gsp_phys_guest_ram_clear();
+	pr_info("vgsp: detached physical backend from upstream nova-core\n");
+}
+
 int gsp_phys_gpu_claim(void)
 {
 	struct pci_dev *pdev;
@@ -3703,13 +3833,15 @@ int gsp_phys_gpu_claim(void)
 		return 0;
 
 	if (vgsp_nova_core_mode() == VGSP_BACKEND_MODE_NOVA_CORE) {
-		if (vgsp_nova_core_is_bound()) {
-			pr_info("vgsp: using active upstream nova-core 2nd-level auxiliary backend\n");
-			return 0;
-		}
+		if (vgsp_nova_core_is_bound())
+			return gsp_phys_gpu_adopt_nova_core();
 		pr_err("vgsp: vgsp_phys_backend=nova-core requires an active nova-core.vgsp auxiliary device; refusing standalone PCI unbind\n");
 		return -ENODEV;
 	}
+
+	if (vgsp_nova_core_mode() == VGSP_BACKEND_MODE_AUTO &&
+	    vgsp_nova_core_is_bound())
+		return gsp_phys_gpu_adopt_nova_core();
 
 	if (!gsp_phys_hazard_ack) {
 		pr_err("vgsp: REFUSED: claiming the physical GPU unbinds the distribution NVIDIA driver; on this host that can leave the dGPU unresponsive and hard-freeze the system (observed 2026-09-30, no crash record). Pass gsp_phys_hazard_ack=1 only with a reviewed recovery plan and no other work on the host.\n");
@@ -3723,10 +3855,8 @@ int gsp_phys_gpu_claim(void)
 	}
 
 	if (vgsp_nova_core_is_bound_for(pdev)) {
-		pr_info("vgsp: %s already served via upstream nova-core auxiliary bus; skipping standalone PCI unbind\n",
-			pci_name(pdev));
 		pci_dev_put(pdev);
-		return 0;
+		return gsp_phys_gpu_adopt_nova_core();
 	}
 	if (vgsp_nova_core_pdev_uses_nova(pdev)) {
 		pr_err("vgsp: %s is bound to upstream nova-core without a nova-core.vgsp auxiliary device; refusing to unbind nova-core\n",
@@ -4152,6 +4282,11 @@ void gsp_phys_gpu_release(void)
 	struct device_driver *drv;
 	int ret, wpr2_ret = 0;
 	int i;
+
+	if (phys.nova_core_adopted) {
+		gsp_phys_gpu_nova_detach();
+		return;
+	}
 
 	if (!phys.drv_registered && !phys.claimed && !phys.nr_locks) {
 		/*

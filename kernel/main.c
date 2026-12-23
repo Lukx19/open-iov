@@ -21,6 +21,7 @@
 #include <linux/completion.h>
 
 #include "nvidia-vgpu-vfio.h"
+#include "vgsp_compat.h"
 #include "vgsp_debug.h"
 #include "include/mdev_compat.h"
 #include "bar_emulation.h"
@@ -997,7 +998,7 @@ static int nv_vgpu_vfio_dev_open(struct vfio_device *vdev)
 	vgpu->stall_vec_gsp = U32_MAX;
 	atomic_set(&vgpu->vfio_closing, 0);
 	atomic_inc(&vgpu->vfio_dev_open_count);
-	nv_vgpu_intr_view_open(vgpu, vdev->kvm);
+	nv_vgpu_intr_view_open(vgpu, vgsp_vfio_dev_kvm(vdev));
 	return 0;
 }
 

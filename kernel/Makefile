@@ -79,6 +79,13 @@ ccflags-y += -DVGSP_HAVE_DMA_MAP_PHYS=1
 endif
 endif
 
+ifneq ($(shell grep -qw "zap_special_vma_range" $(KDIR)/include/linux/mm.h 2>/dev/null && echo 1),)
+ccflags-y += -DVGSP_HAVE_ZAP_SPECIAL_VMA_RANGE=1
+endif
+ifneq ($(shell grep -q "struct file \*kvm;" $(KDIR)/include/linux/vfio.h 2>/dev/null && echo 1),)
+ccflags-y += -DVGSP_HAVE_VFIO_KVM_FILE=1
+endif
+
 ccflags-y += -I$(src)/include -I$(src)/architecture -I$(src)/version -DVGSP_DEBUG=$(VGSP_DEBUG) -Wall -Wextra -Wno-error -Wno-unused-parameter -Wno-unused-function
 
 # mdev dependencies

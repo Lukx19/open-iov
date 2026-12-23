@@ -16,6 +16,7 @@
 
 #define pr_fmt(fmt) "vgsp-nova: " fmt
 
+#include <linux/atomic.h>
 #include <linux/auxiliary_bus.h>
 #include <linux/device.h>
 #include <linux/errno.h>
@@ -38,15 +39,26 @@ struct vgsp_nova_core_client {
 	struct mutex lock; /* serializes auxdev bind/remove and ops calls */
 	bool drv_registered;
 	bool bound;
+	bool active;
 	struct auxiliary_device *adev;
 	struct pci_dev *pdev;
 	const struct nova_core_vgpu_ops *ops;
 	struct nova_core_vgpu_spec spec;
 	struct nova_core_vgpu_static_info static_info;
 	enum vgsp_gpu_arch arch;
+	void __iomem *bar0_iomem;
+	u64 bar0_size;
+	void __iomem *doorbell_iomem;
+	u64 doorbell_off;
+	u64 doorbell_size;
+	void __iomem *runlist_iomem;
+	u64 runlist_off;
+	u64 runlist_size;
 	u64 rpc_calls;
 	u64 vram_allocs;
 	u64 vram_frees;
+	atomic64_t nonstall_irqs;
+	atomic64_t event_irqs;
 };
 
 static struct vgsp_nova_core_client nova_client = {
@@ -155,6 +167,18 @@ bool vgsp_nova_core_is_bound_for(const struct pci_dev *pdev)
 	return match;
 }
 
+bool vgsp_nova_core_active(void)
+{
+	return READ_ONCE(nova_client.active);
+}
+
+void vgsp_nova_core_set_active(bool active)
+{
+	mutex_lock(&nova_client.lock);
+	WRITE_ONCE(nova_client.active, active && nova_client.bound);
+	mutex_unlock(&nova_client.lock);
+}
+
 struct pci_dev *vgsp_nova_core_parent_pdev_get(void)
 {
 	struct pci_dev *pdev = NULL;
@@ -204,6 +228,25 @@ int vgsp_nova_core_get_static_info(struct nova_core_vgpu_static_info *out)
 	}
 	mutex_unlock(&nova_client.lock);
 	return ret;
+}
+
+u64 vgsp_nova_core_gsp_fw_rsvd_start(void)
+{
+	u64 rsvd = 0;
+
+	mutex_lock(&nova_client.lock);
+	if (nova_client.bound) {
+		rsvd = nova_client.static_info.gsp_fw_rsvd_start;
+		if (!rsvd && nova_client.static_info.nr_fb_regions > 0)
+			rsvd = nova_client.static_info.fb_regions[0].end;
+	}
+	mutex_unlock(&nova_client.lock);
+	return rsvd;
+}
+
+const char *vgsp_nova_core_fw_version(void)
+{
+	return (const char *)nova_client.static_info.fw_version;
 }
 
 int vgsp_nova_core_vram_alloc(u64 size, u64 align, u64 *fb_off_out)
@@ -259,6 +302,92 @@ int vgsp_nova_core_gsp_rpc(u32 function, const void *req, size_t req_len,
 	}
 	mutex_unlock(&nova_client.lock);
 	return ret;
+}
+
+int vgsp_nova_core_gsp_rpc_raw(u32 function, const void *req, size_t req_len,
+			       void *rsp, size_t *rsp_len, u32 *rpc_result_out)
+{
+	int ret = -ENODEV;
+	__u32 res = 0;
+
+	mutex_lock(&nova_client.lock);
+	if (nova_client.bound && nova_client.ops) {
+		const struct nova_core_vgpu_ops *ops = nova_client.ops;
+
+		if (ops->abi_version >= VGSP_NOVA_CORE_ABI_VERSION &&
+		    ops->gsp_rpc_raw) {
+			ret = ops->gsp_rpc_raw(nova_client.adev, function,
+					       req, req_len, rsp, rsp_len,
+					       &res);
+			if (!ret)
+				nova_client.rpc_calls++;
+		} else if (ops->gsp_rpc) {
+			ret = ops->gsp_rpc(nova_client.adev, function,
+					   req, req_len, rsp, rsp_len);
+			if (!ret)
+				nova_client.rpc_calls++;
+		} else {
+			ret = -EOPNOTSUPP;
+		}
+	}
+	mutex_unlock(&nova_client.lock);
+	if (rpc_result_out)
+		*rpc_result_out = res;
+	return ret;
+}
+
+void __iomem *vgsp_nova_core_bar0_iomem(u64 *size_out)
+{
+	void __iomem *io = NULL;
+	u64 sz = 0;
+
+	mutex_lock(&nova_client.lock);
+	if (nova_client.bound) {
+		io = nova_client.bar0_iomem;
+		sz = nova_client.bar0_size;
+	}
+	mutex_unlock(&nova_client.lock);
+	if (size_out)
+		*size_out = sz;
+	return io;
+}
+
+void __iomem *vgsp_nova_core_doorbell_iomem(u64 *bar0_off_out, u64 *size_out)
+{
+	void __iomem *io = NULL;
+	u64 off = 0, sz = 0;
+
+	mutex_lock(&nova_client.lock);
+	if (nova_client.bound) {
+		io = nova_client.doorbell_iomem;
+		off = nova_client.doorbell_off;
+		sz = nova_client.doorbell_size;
+	}
+	mutex_unlock(&nova_client.lock);
+	if (bar0_off_out)
+		*bar0_off_out = off;
+	if (size_out)
+		*size_out = sz;
+	return io;
+}
+
+void __iomem *vgsp_nova_core_runlist_iomem(u64 *bar0_off_out, u64 *size_out)
+{
+	void __iomem *io = NULL;
+	u64 off = 0, sz = 0;
+
+	mutex_lock(&nova_client.lock);
+	if (nova_client.bound) {
+		io = nova_client.runlist_iomem;
+		off = nova_client.runlist_off;
+		sz = nova_client.runlist_size;
+	}
+	mutex_unlock(&nova_client.lock);
+	if (bar0_off_out)
+		*bar0_off_out = off;
+	if (size_out)
+		*size_out = sz;
+	return io;
 }
 
 int vgsp_nova_core_bar0_read32(u32 offset, u32 *val_out)
@@ -324,20 +453,73 @@ void vgsp_nova_core_unregister_event_cb(void *priv)
 	mutex_unlock(&nova_client.lock);
 }
 
+int vgsp_nova_core_register_nonstall_cb(u32 leaf0_mask,
+					nova_core_vgpu_nonstall_fn cb,
+					void *priv)
+{
+	int ret = -ENODEV;
+
+	if (!cb)
+		return -EINVAL;
+	mutex_lock(&nova_client.lock);
+	if (nova_client.bound && nova_client.ops) {
+		const struct nova_core_vgpu_ops *ops = nova_client.ops;
+
+		if (ops->abi_version < VGSP_NOVA_CORE_ABI_VERSION ||
+		    !ops->register_nonstall_cb)
+			ret = -EOPNOTSUPP;
+		else
+			ret = ops->register_nonstall_cb(nova_client.adev,
+							leaf0_mask, cb, priv);
+	}
+	mutex_unlock(&nova_client.lock);
+	return ret;
+}
+
+void vgsp_nova_core_unregister_nonstall_cb(void *priv)
+{
+	mutex_lock(&nova_client.lock);
+	if (nova_client.bound && nova_client.ops &&
+	    nova_client.ops->abi_version >= VGSP_NOVA_CORE_ABI_VERSION &&
+	    nova_client.ops->unregister_nonstall_cb)
+		nova_client.ops->unregister_nonstall_cb(nova_client.adev, priv);
+	mutex_unlock(&nova_client.lock);
+}
+
+void vgsp_nova_core_note_nonstall_irq(void)
+{
+	atomic64_inc(&nova_client.nonstall_irqs);
+}
+
+void vgsp_nova_core_note_event_irq(void)
+{
+	atomic64_inc(&nova_client.event_irqs);
+}
+
 void vgsp_nova_core_state_show(struct seq_file *m)
 {
 	mutex_lock(&nova_client.lock);
 	if (nova_client.bound) {
+		const char *fw = (const char *)nova_client.static_info.fw_version;
+
 		seq_printf(m,
-			   "backend: mode=%s active=nova-core nova_core_bound=1 abi=%u rust_iso=%u chipid=0x%x arch=%s vram_mb=%llu bar1_mb=%llu rpcs=%llu vram_alloc=%llu/%llu\n",
+			   "backend: mode=%s active=%s nova_core_bound=1 abi=%u rust_iso=%u chipid=0x%x arch=%s fw=%s vram_mb=%llu rsvd=0x%llx bar0_mb=%llu bar1_mb=%llu db_off=0x%llx rl_off=0x%llx rpcs=%llu nonstall_irqs=%lld event_irqs=%lld vram_alloc=%llu/%llu\n",
 			   vgsp_nova_core_mode_name(),
+			   nova_client.active ? "nova-core" : "nova-core-idle",
 			   nova_client.ops->abi_version,
 			   vgsp_rust_iso_enabled() ? 1u : 0u,
 			   nova_client.spec.chipid,
 			   vgsp_arch_name(nova_client.arch),
+			   fw[0] ? fw : "unknown",
 			   (unsigned long long)(nova_client.static_info.vram_size >> 20),
+			   (unsigned long long)nova_client.static_info.gsp_fw_rsvd_start,
+			   (unsigned long long)(nova_client.bar0_size >> 20),
 			   (unsigned long long)(nova_client.spec.bar1_size >> 20),
+			   (unsigned long long)nova_client.doorbell_off,
+			   (unsigned long long)nova_client.runlist_off,
 			   (unsigned long long)nova_client.rpc_calls,
+			   (long long)atomic64_read(&nova_client.nonstall_irqs),
+			   (long long)atomic64_read(&nova_client.event_irqs),
 			   (unsigned long long)nova_client.vram_allocs,
 			   (unsigned long long)nova_client.vram_frees);
 	} else {
@@ -360,13 +542,16 @@ static int vgsp_nova_core_probe(struct auxiliary_device *adev,
 	struct nova_core_vgpu_spec spec;
 	struct nova_core_vgpu_static_info info;
 	struct pci_dev *pdev = NULL;
+	void __iomem *bar0_io = NULL, *db_io = NULL, *rl_io = NULL;
+	u64 bar0_sz = 0, db_off = 0, db_sz = 0, rl_off = 0, rl_sz = 0;
 	int ret;
 
-	if (!ops || ops->abi_version != VGSP_NOVA_CORE_ABI_VERSION) {
+	if (!ops || (ops->abi_version != VGSP_NOVA_CORE_ABI_V1 &&
+		     ops->abi_version != VGSP_NOVA_CORE_ABI_VERSION)) {
 		dev_err(&adev->dev,
-			"incompatible nova-core vGPU ABI (got %u, expected %u)\n",
+			"incompatible nova-core vGPU ABI (got %u, supported %u..%u)\n",
 			ops ? ops->abi_version : 0u,
-			VGSP_NOVA_CORE_ABI_VERSION);
+			VGSP_NOVA_CORE_ABI_V1, VGSP_NOVA_CORE_ABI_VERSION);
 		return -EINVAL;
 	}
 	if (!ops->get_spec || !ops->get_static_info) {
@@ -414,6 +599,31 @@ static int vgsp_nova_core_probe(struct auxiliary_device *adev,
 		info.nr_fb_regions = VGSP_NOVA_CORE_MAX_FB_REGIONS;
 	info.gpu_name[sizeof(info.gpu_name) - 1] = '\0';
 	info.gpu_short_name[sizeof(info.gpu_short_name) - 1] = '\0';
+	info.fw_version[sizeof(info.fw_version) - 1] = '\0';
+	if (!info.gsp_fw_rsvd_start && info.nr_fb_regions > 0)
+		info.gsp_fw_rsvd_start = info.fb_regions[0].end;
+
+	if (ops->abi_version >= VGSP_NOVA_CORE_ABI_VERSION) {
+		if (ops->get_bar0_iomem &&
+		    ops->get_bar0_iomem(adev, &bar0_io, &bar0_sz)) {
+			bar0_io = NULL;
+			bar0_sz = 0;
+		}
+		if (ops->get_doorbell_iomem &&
+		    ops->get_doorbell_iomem(adev, &db_off, &db_io, &db_sz)) {
+			db_io = NULL;
+			db_off = 0;
+			db_sz = 0;
+		}
+		if (ops->get_runlist_iomem &&
+		    ops->get_runlist_iomem(adev, &rl_off, &rl_io, &rl_sz)) {
+			rl_io = NULL;
+			rl_off = 0;
+			rl_sz = 0;
+		}
+	}
+	if (!bar0_sz)
+		bar0_sz = info.bar0_size;
 
 	mutex_lock(&nova_client.lock);
 	if (nova_client.bound) {
@@ -429,17 +639,32 @@ static int vgsp_nova_core_probe(struct auxiliary_device *adev,
 	nova_client.spec = spec;
 	nova_client.static_info = info;
 	nova_client.arch = vgsp_nova_core_arch_from_spec(&spec);
+	nova_client.bar0_iomem = bar0_io;
+	nova_client.bar0_size = bar0_sz;
+	nova_client.doorbell_iomem = db_io;
+	nova_client.doorbell_off = db_off;
+	nova_client.doorbell_size = db_sz;
+	nova_client.runlist_iomem = rl_io;
+	nova_client.runlist_off = rl_off;
+	nova_client.runlist_size = rl_sz;
 	nova_client.rpc_calls = 0;
 	nova_client.vram_allocs = 0;
 	nova_client.vram_frees = 0;
+	atomic64_set(&nova_client.nonstall_irqs, 0);
+	atomic64_set(&nova_client.event_irqs, 0);
 	nova_client.bound = true;
+	nova_client.active = false;
 	mutex_unlock(&nova_client.lock);
 
 	dev_info(&adev->dev,
-		 "attached to upstream nova-core (%s, chipid=0x%x arch=%s vram=%llu MiB bar1=%llu MiB sriov_vfs=%u)\n",
+		 "attached to upstream nova-core ABI v%u (%s, chipid=0x%x arch=%s fw=%s vram=%llu MiB rsvd=0x%llx bar0=%llu MiB bar1=%llu MiB sriov_vfs=%u)\n",
+		 ops->abi_version,
 		 info.gpu_name[0] ? (const char *)info.gpu_name : "NVIDIA GPU",
 		 spec.chipid, vgsp_arch_name(nova_client.arch),
+		 info.fw_version[0] ? (const char *)info.fw_version : "unknown",
 		 (unsigned long long)(info.vram_size >> 20),
+		 (unsigned long long)info.gsp_fw_rsvd_start,
+		 (unsigned long long)(bar0_sz >> 20),
 		 (unsigned long long)(spec.bar1_size >> 20),
 		 spec.sriov_total_vfs);
 	return 0;
@@ -448,14 +673,32 @@ static int vgsp_nova_core_probe(struct auxiliary_device *adev,
 static void vgsp_nova_core_remove(struct auxiliary_device *adev)
 {
 	struct pci_dev *old_pdev = NULL;
+	bool was_active = false;
+
+	mutex_lock(&nova_client.lock);
+	if (nova_client.bound && nova_client.adev == adev)
+		was_active = nova_client.active;
+	mutex_unlock(&nova_client.lock);
+
+	if (was_active)
+		gsp_phys_gpu_nova_detach();
 
 	mutex_lock(&nova_client.lock);
 	if (nova_client.bound && nova_client.adev == adev) {
 		old_pdev = nova_client.pdev;
+		WRITE_ONCE(nova_client.active, false);
 		nova_client.bound = false;
 		nova_client.adev = NULL;
 		nova_client.pdev = NULL;
 		nova_client.ops = NULL;
+		nova_client.bar0_iomem = NULL;
+		nova_client.bar0_size = 0;
+		nova_client.doorbell_iomem = NULL;
+		nova_client.doorbell_off = 0;
+		nova_client.doorbell_size = 0;
+		nova_client.runlist_iomem = NULL;
+		nova_client.runlist_off = 0;
+		nova_client.runlist_size = 0;
 		memset(&nova_client.spec, 0, sizeof(nova_client.spec));
 		memset(&nova_client.static_info, 0,
 		       sizeof(nova_client.static_info));

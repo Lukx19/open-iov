@@ -1030,6 +1030,12 @@ int gsp_phys_hw_tlb_invalidate(u32 h_vas);
 int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 			    const struct gsp_phys_gp_entry *entries, u32 count,
 			    u32 *host_put_io, u32 tail_seq, bool append_tail);
+int gsp_phys_boot_adopt_nova_core(struct pci_dev *pdev,
+				  enum vgsp_gpu_arch arch,
+				  u64 fb_size, u64 gsp_fw_rsvd_start,
+				  const char *fw_version);
+void gsp_phys_boot_release_nova_core(void);
+
 bool gsp_phys_hw_take_gr_nonstall(void);
 u32 gsp_phys_hw_gb10b_tail_slots(void);
 void gsp_phys_status_drain_tick(void);

@@ -13,10 +13,13 @@
 #define pr_fmt(fmt) "nova-core-mock: " fmt
 
 #include <linux/auxiliary_bus.h>
+#include <linux/debugfs.h>
 #include <linux/errno.h>
+#include <linux/io.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 
 #include "vgsp_nova_core_abi.h"
@@ -27,6 +30,13 @@ struct mock_nova_state {
 	u64 vram_end;
 	u32 bar0_regs[64];
 	u64 rpc_count;
+	spinlock_t cb_lock; /* protects event_cb and nonstall_cb slots */
+	nova_core_vgpu_event_fn event_cb;
+	void *event_priv;
+	nova_core_vgpu_nonstall_fn nonstall_cb;
+	void *nonstall_priv;
+	u32 nonstall_mask;
+	struct dentry *dbg_dir;
 };
 
 static struct platform_device *mock_parent;
@@ -68,6 +78,9 @@ static int mock_get_static_info(struct auxiliary_device *adev,
 	out->fb_regions[0].start = 0x04000000ULL;
 	out->fb_regions[0].end = 0x1e3600000ULL;
 	out->vram_size = out->fb_regions[0].end - out->fb_regions[0].start;
+	out->gsp_fw_rsvd_start = 0x1e3600000ULL;
+	out->bar0_size = 16ULL << 20;
+	strscpy((char *)out->fw_version, "570.144", sizeof(out->fw_version));
 	return 0;
 }
 
@@ -142,6 +155,160 @@ static int mock_bar0_write32(struct auxiliary_device *adev,
 	return 0;
 }
 
+static int mock_gsp_rpc_raw(struct auxiliary_device *adev,
+			    __u32 function, const void *req, size_t req_len,
+			    void *rsp, size_t *rsp_len, __u32 *rpc_result_out)
+{
+	struct nova_core_vgpu_auxdev *nadev = to_nova_core_vgpu_auxdev(adev);
+	struct mock_nova_state *st = nadev->nova_priv;
+
+	if (!st)
+		return -ENODEV;
+	st->rpc_count++;
+	if (rpc_result_out)
+		*rpc_result_out = 0;
+	if (rsp && rsp_len) {
+		size_t copy_n = min_t(size_t, req_len, *rsp_len);
+
+		if (req && copy_n) {
+			memcpy(rsp, req, copy_n);
+		} else if (*rsp_len >= sizeof(__u32)) {
+			*(__u32 *)rsp = function;
+			copy_n = sizeof(__u32);
+		}
+		*rsp_len = copy_n;
+	}
+	return 0;
+}
+
+static int mock_get_bar0_iomem(struct auxiliary_device *adev,
+			       void __iomem **iomem_out, __u64 *size_out)
+{
+	(void)adev;
+	/* Mock device has no real MMIO BAR0; report size only. */
+	if (iomem_out)
+		*iomem_out = NULL;
+	if (size_out)
+		*size_out = 16ULL << 20;
+	return 0;
+}
+
+static int mock_get_doorbell_iomem(struct auxiliary_device *adev,
+				   __u64 *bar0_off_out,
+				   void __iomem **iomem_out, __u64 *size_out)
+{
+	(void)adev;
+	if (bar0_off_out)
+		*bar0_off_out = 0x00810000ULL;
+	if (iomem_out)
+		*iomem_out = NULL;
+	if (size_out)
+		*size_out = 0x00010000ULL;
+	return 0;
+}
+
+static int mock_get_runlist_iomem(struct auxiliary_device *adev,
+				  __u64 *bar0_off_out,
+				  void __iomem **iomem_out, __u64 *size_out)
+{
+	(void)adev;
+	if (bar0_off_out)
+		*bar0_off_out = 0x00002000ULL;
+	if (iomem_out)
+		*iomem_out = NULL;
+	if (size_out)
+		*size_out = 0x00004000ULL;
+	return 0;
+}
+
+static int mock_register_event_cb(struct auxiliary_device *adev,
+				  nova_core_vgpu_event_fn cb, void *priv)
+{
+	struct nova_core_vgpu_auxdev *nadev = to_nova_core_vgpu_auxdev(adev);
+	struct mock_nova_state *st = nadev->nova_priv;
+	unsigned long flags;
+
+	if (!st || !cb)
+		return -EINVAL;
+	spin_lock_irqsave(&st->cb_lock, flags);
+	st->event_cb = cb;
+	st->event_priv = priv;
+	spin_unlock_irqrestore(&st->cb_lock, flags);
+	return 0;
+}
+
+static void mock_unregister_event_cb(struct auxiliary_device *adev, void *priv)
+{
+	struct nova_core_vgpu_auxdev *nadev = to_nova_core_vgpu_auxdev(adev);
+	struct mock_nova_state *st = nadev->nova_priv;
+	unsigned long flags;
+
+	if (!st)
+		return;
+	spin_lock_irqsave(&st->cb_lock, flags);
+	if (!priv || st->event_priv == priv) {
+		st->event_cb = NULL;
+		st->event_priv = NULL;
+	}
+	spin_unlock_irqrestore(&st->cb_lock, flags);
+}
+
+static int mock_register_nonstall_cb(struct auxiliary_device *adev,
+				     __u32 leaf0_mask,
+				     nova_core_vgpu_nonstall_fn cb, void *priv)
+{
+	struct nova_core_vgpu_auxdev *nadev = to_nova_core_vgpu_auxdev(adev);
+	struct mock_nova_state *st = nadev->nova_priv;
+	unsigned long flags;
+
+	if (!st || !cb)
+		return -EINVAL;
+	spin_lock_irqsave(&st->cb_lock, flags);
+	st->nonstall_mask = leaf0_mask;
+	st->nonstall_cb = cb;
+	st->nonstall_priv = priv;
+	spin_unlock_irqrestore(&st->cb_lock, flags);
+	return 0;
+}
+
+static void mock_unregister_nonstall_cb(struct auxiliary_device *adev,
+					void *priv)
+{
+	struct nova_core_vgpu_auxdev *nadev = to_nova_core_vgpu_auxdev(adev);
+	struct mock_nova_state *st = nadev->nova_priv;
+	unsigned long flags;
+
+	if (!st)
+		return;
+	spin_lock_irqsave(&st->cb_lock, flags);
+	if (!priv || st->nonstall_priv == priv) {
+		st->nonstall_cb = NULL;
+		st->nonstall_priv = NULL;
+		st->nonstall_mask = 0;
+	}
+	spin_unlock_irqrestore(&st->cb_lock, flags);
+}
+
+static int mock_trigger_nonstall_set(void *data, u64 val)
+{
+	struct mock_nova_state *st = data;
+	nova_core_vgpu_nonstall_fn cb;
+	void *priv;
+	unsigned long flags;
+	u32 mask = (u32)(val ? val : 1u);
+
+	spin_lock_irqsave(&st->cb_lock, flags);
+	cb = st->nonstall_cb;
+	priv = st->nonstall_priv;
+	if (cb)
+		cb(priv, mask & (st->nonstall_mask ? st->nonstall_mask : mask),
+		   0);
+	spin_unlock_irqrestore(&st->cb_lock, flags);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(mock_trigger_nonstall_fops, NULL,
+			 mock_trigger_nonstall_set, "%llu\n");
+
 static const struct nova_core_vgpu_ops mock_ops = {
 	.abi_version = VGSP_NOVA_CORE_ABI_VERSION,
 	.get_spec = mock_get_spec,
@@ -151,6 +318,14 @@ static const struct nova_core_vgpu_ops mock_ops = {
 	.gsp_rpc = mock_gsp_rpc,
 	.bar0_read32 = mock_bar0_read32,
 	.bar0_write32 = mock_bar0_write32,
+	.register_event_cb = mock_register_event_cb,
+	.unregister_event_cb = mock_unregister_event_cb,
+	.gsp_rpc_raw = mock_gsp_rpc_raw,
+	.get_bar0_iomem = mock_get_bar0_iomem,
+	.get_doorbell_iomem = mock_get_doorbell_iomem,
+	.get_runlist_iomem = mock_get_runlist_iomem,
+	.register_nonstall_cb = mock_register_nonstall_cb,
+	.unregister_nonstall_cb = mock_unregister_nonstall_cb,
 };
 
 static void mock_aux_release(struct device *dev)
@@ -183,6 +358,7 @@ static int __init nova_core_mock_init(void)
 		return -ENOMEM;
 	}
 
+	spin_lock_init(&st->cb_lock);
 	st->vram_cursor = 0x04000000ULL;
 	st->vram_end = 0x1e3600000ULL;
 	st->aux.ops = &mock_ops;
@@ -208,15 +384,22 @@ static int __init nova_core_mock_init(void)
 		return ret;
 	}
 
+	st->dbg_dir = debugfs_create_dir("nova-core-mock", NULL);
+	if (!IS_ERR_OR_NULL(st->dbg_dir))
+		debugfs_create_file("trigger_nonstall", 0200, st->dbg_dir, st,
+				    &mock_trigger_nonstall_fops);
+
 	mock_state = st;
-	pr_info("registered mock auxiliary device %s.%s.0\n",
-		VGSP_NOVA_CORE_MOD_NAME, VGSP_NOVA_CORE_AUX_NAME);
+	pr_info("registered mock auxiliary device %s.%s.0 (ABI v%u)\n",
+		VGSP_NOVA_CORE_MOD_NAME, VGSP_NOVA_CORE_AUX_NAME,
+		VGSP_NOVA_CORE_ABI_VERSION);
 	return 0;
 }
 
 static void __exit nova_core_mock_exit(void)
 {
 	if (mock_state) {
+		debugfs_remove_recursive(mock_state->dbg_dir);
 		auxiliary_device_delete(&mock_state->aux.adev);
 		auxiliary_device_uninit(&mock_state->aux.adev);
 		mock_state = NULL;

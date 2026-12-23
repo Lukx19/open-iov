@@ -15,10 +15,12 @@
 #include <linux/auxiliary_bus.h>
 #endif
 
-#define VGSP_NOVA_CORE_ABI_VERSION	1u
+#define VGSP_NOVA_CORE_ABI_V1		1u
+#define VGSP_NOVA_CORE_ABI_VERSION	2u
 #define VGSP_NOVA_CORE_MOD_NAME		"nova-core"
 #define VGSP_NOVA_CORE_AUX_NAME		"vgsp"
 #define VGSP_NOVA_CORE_MAX_FB_REGIONS	8u
+#define VGSP_NOVA_CORE_FW_VER_LEN	32u
 
 /*
  * Architecture IDs matching upstream include/uapi/drm/nova_drm.h
@@ -105,6 +107,9 @@ struct nova_core_vgpu_fb_region {
  * @nr_fb_regions: Number of valid entries in @fb_regions (<= 8).
  * @pad: Reserved alignment padding, must be zero.
  * @fb_regions: Usable FB ranges excluding GSP WPR2/carveout regions.
+ * @gsp_fw_rsvd_start: ABI v2: start FB offset of GSP-RM reserved heap/WPR2.
+ * @bar0_size: ABI v2: PCI BAR0 MMIO aperture length in bytes.
+ * @fw_version: ABI v2: NUL-terminated booted GSP firmware version string.
  */
 struct nova_core_vgpu_static_info {
 	__u8 gpu_name[64];
@@ -116,12 +121,16 @@ struct nova_core_vgpu_static_info {
 	__u32 nr_fb_regions;
 	__u32 pad;
 	struct nova_core_vgpu_fb_region fb_regions[VGSP_NOVA_CORE_MAX_FB_REGIONS];
+	/* ABI v2 extensions (zero-initialized on ABI v1 providers): */
+	__u64 gsp_fw_rsvd_start;
+	__u64 bar0_size;
+	__u8 fw_version[VGSP_NOVA_CORE_FW_VER_LEN];
 };
 
 /**
  * typedef nova_core_vgpu_event_fn - Async GSP event callback from nova-core.
  * @priv: Caller-supplied private context pointer.
- * @event_id: Firmware-independent event identifier.
+ * @event_id: Firmware-independent event identifier (or raw GSP msg function).
  * @payload: Optional event payload bytes (read-only during callback).
  * @payload_len: Byte length of @payload.
  */
@@ -129,10 +138,23 @@ typedef void (*nova_core_vgpu_event_fn)(void *priv, __u32 event_id,
 					const void *payload,
 					__u32 payload_len);
 
+/**
+ * typedef nova_core_vgpu_nonstall_fn - Hard-IRQ non-stall GR/CE callback.
+ * @priv: Caller-supplied private context pointer.
+ * @leaf0_mask: Latched non-stall vector bitmask cleared from CPU_INTR_LEAF(0).
+ * @leaf1_mask: Latched non-stall vector bitmask cleared from CPU_INTR_LEAF(1).
+ *
+ * Invoked directly from nova-core's GIN subtree-0 hard-IRQ handler after
+ * clearing the leaf pending bits and before rearming the PCI vector. Must not
+ * sleep.
+ */
+typedef void (*nova_core_vgpu_nonstall_fn)(void *priv, __u32 leaf0_mask,
+					   __u32 leaf1_mask);
+
 #ifdef __KERNEL__
 /**
  * struct nova_core_vgpu_ops - C operations table exposed by nova-core.
- * @abi_version: Must equal VGSP_NOVA_CORE_ABI_VERSION.
+ * @abi_version: Must equal VGSP_NOVA_CORE_ABI_V1 or VGSP_NOVA_CORE_ABI_VERSION.
  * @get_spec: Query GPU chipset/arch/BAR1 metadata (required).
  * @get_static_info: Query GSP static info & usable FB regions (required).
  * @vram_alloc: Allocate a disjoint VRAM slice from nova-core GpuMm (optional).
@@ -142,11 +164,18 @@ typedef void (*nova_core_vgpu_event_fn)(void *priv, __u32 event_id,
  * @bar0_write32: Mediated 32-bit BAR0 register write (optional).
  * @register_event_cb: Subscribe to async GSP notifications (optional).
  * @unregister_event_cb: Unsubscribe from async GSP notifications (optional).
+ * @gsp_rpc_raw: ABI v2: uninterpreted raw GSP-RM RPC pass-through supporting
+ *               multi-page continuation records and raw @rpc_result_out.
+ * @get_bar0_iomem: ABI v2: borrow nova-core's BAR0 __iomem mapping.
+ * @get_doorbell_iomem: ABI v2: borrow USERMODE doorbell __iomem window.
+ * @get_runlist_iomem: ABI v2: borrow FIFO runlist __iomem window.
+ * @register_nonstall_cb: ABI v2: register hard-IRQ non-stall GIN callback.
+ * @unregister_nonstall_cb: ABI v2: unregister & sync non-stall GIN callback.
  *
  * Locking & lifetime: ops remain valid for the entire probe..remove lifetime
  * of the owning auxiliary_device. Callers must not invoke ops after remove()
  * returns. Sleeping is permitted in get_spec, get_static_info, vram_alloc,
- * vram_free, and gsp_rpc.
+ * vram_free, gsp_rpc, and gsp_rpc_raw.
  */
 struct nova_core_vgpu_ops {
 	__u32 abi_version;
@@ -169,6 +198,26 @@ struct nova_core_vgpu_ops {
 	int (*register_event_cb)(struct auxiliary_device *adev,
 				 nova_core_vgpu_event_fn cb, void *priv);
 	void (*unregister_event_cb)(struct auxiliary_device *adev, void *priv);
+	/* ABI v2 extensions (present only when abi_version >= 2): */
+	int (*gsp_rpc_raw)(struct auxiliary_device *adev,
+			   __u32 function,
+			   const void *req, size_t req_len,
+			   void *rsp, size_t *rsp_len,
+			   __u32 *rpc_result_out);
+	int (*get_bar0_iomem)(struct auxiliary_device *adev,
+			      void __iomem **iomem_out, __u64 *size_out);
+	int (*get_doorbell_iomem)(struct auxiliary_device *adev,
+				  __u64 *bar0_off_out,
+				  void __iomem **iomem_out, __u64 *size_out);
+	int (*get_runlist_iomem)(struct auxiliary_device *adev,
+				 __u64 *bar0_off_out,
+				 void __iomem **iomem_out, __u64 *size_out);
+	int (*register_nonstall_cb)(struct auxiliary_device *adev,
+				    __u32 leaf0_mask,
+				    nova_core_vgpu_nonstall_fn cb,
+				    void *priv);
+	void (*unregister_nonstall_cb)(struct auxiliary_device *adev,
+				       void *priv);
 };
 
 /**

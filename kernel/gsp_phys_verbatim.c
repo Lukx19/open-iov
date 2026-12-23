@@ -12735,6 +12735,12 @@ static int verbatim_kthread_fn(void *data)
 	return 0;
 }
 
+void gsp_phys_verbatim_wake_nonstall(void)
+{
+	atomic64_inc(&verbatim_doorbell_pokes);
+	wake_up_interruptible(&verbatim_wq);
+}
+
 static void verbatim_thread_ensure(void)
 {
 	struct task_struct *t;

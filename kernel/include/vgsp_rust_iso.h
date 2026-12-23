@@ -107,7 +107,8 @@ static inline int vgsp_iso_nova_validate_spec(u32 abi_version,
 {
 	u32 arch;
 
-	if (!spec || abi_version != VGSP_NOVA_CORE_ABI_VERSION)
+	if (!spec || (abi_version != VGSP_NOVA_CORE_ABI_V1 &&
+		      abi_version != VGSP_NOVA_CORE_ABI_VERSION))
 		return -EINVAL;
 	switch (spec->architecture) {
 	case NOVA_VGPU_ARCH_TURING:
@@ -138,6 +139,9 @@ vgsp_iso_nova_validate_static_info(const struct nova_core_vgpu_static_info *info
 	u32 i;
 
 	if (!info || info->nr_fb_regions > VGSP_NOVA_CORE_MAX_FB_REGIONS)
+		return -EINVAL;
+	if (info->gsp_fw_rsvd_start && info->total_fb_end &&
+	    info->gsp_fw_rsvd_start > info->total_fb_end)
 		return -EINVAL;
 	for (i = 0; i < info->nr_fb_regions; i++) {
 		u64 start = info->fb_regions[i].start;

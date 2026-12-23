@@ -17,7 +17,10 @@ const char *gsp_phys_bdf_filter(void);
 bool gsp_phys_bdf_matches(const struct pci_dev *pdev);
 int gsp_phys_gpu_claim(void);
 void gsp_phys_gpu_release(void);
+void gsp_phys_gpu_nova_detach(void);
 void __iomem *gsp_phys_gpu_bar0(void);
+void __iomem *gsp_phys_gpu_doorbell_iomem(u64 *bar0_off_out, u64 *size_out);
+void __iomem *gsp_phys_gpu_runlist_iomem(u64 *bar0_off_out, u64 *size_out);
 u32 gsp_phys_gpu_fw_crc32(void);
 
 /* L2 cache maintenance a guest asks for (see gsp_phys_gpu_l2_invalidate). */
