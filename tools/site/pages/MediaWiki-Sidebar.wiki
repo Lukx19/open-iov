@@ -51,10 +51,12 @@
 ** Open-IOV:About|About Open-IOV
 * Community
 ** Community|Community
+** Community and Events|Community and Events
 ** https://github.com/arthurrasmusson/open-iov|GitHub
 ** https://git.vgpu.io/open-iov.git/|Git Mirror
 ** https://vgpu.io/blog/open-iov-vgsp/|Launch Blog
 ** https://discord.gg/Rb9K9DYxKK|Discord
+** https://youtube.com/@open-iov-dn9db|YouTube
 * SEARCH
 * TOOLBOX
 * LANGUAGES

@@ -28,12 +28,21 @@
  },
  "Community": {
   "file": "Community.wiki",
-  "new_revid": 24500,
-  "old_revid": 24443,
-  "source_sha": "89edf21ef41d16b2",
-  "summary": "Invite reproducible board, firmware and guest reports (cde6f1e)",
-  "timestamp": "2026-12-17T03:22:34Z",
+  "new_revid": 24569,
+  "old_revid": 24500,
+  "source_sha": "312caf7308bfc6b6",
+  "summary": "Link Community and Events, YouTube recordings, and wiki edit access contacts",
+  "timestamp": "2026-12-23T02:40:39Z",
   "title": "Community"
+ },
+ "Community and Events": {
+  "file": "Community-and-Events.wiki",
+  "new_revid": 24567,
+  "old_revid": null,
+  "source_sha": "6c162da11b10b6a1",
+  "summary": "Add Community and Events page (monthly calls, YouTube, Discord, wiki access & GitHub)",
+  "timestamp": "2026-12-23T02:40:36Z",
+  "title": "Community and Events"
  },
  "Developer Onboarding and Contributing": {
   "file": "Developer-Onboarding.wiki",
@@ -262,20 +271,20 @@
  },
  "Main Page": {
   "file": "Main-Page.wiki",
-  "new_revid": 24541,
-  "old_revid": 24539,
-  "source_sha": "9efc2a828bae137a",
-  "summary": "Update Main Page for Open-IOV vGSP v1.0.5",
-  "timestamp": "2026-12-18T04:28:38Z",
+  "new_revid": 24568,
+  "old_revid": 24566,
+  "source_sha": "524f310d52e14038",
+  "summary": "Add top community callout (Discord, YouTube, Community and Events) and v1.0.7 release note",
+  "timestamp": "2026-12-23T02:40:37Z",
   "title": "Main Page"
  },
  "MediaWiki:Sidebar": {
   "file": "MediaWiki-Sidebar.wiki",
-  "new_revid": 24502,
-  "old_revid": 24452,
-  "source_sha": "03a1ea9561f99999",
-  "summary": "Link deployment, host and GMMU guides from navigation (cde6f1e)",
-  "timestamp": "2026-12-17T03:22:37Z",
+  "new_revid": 24570,
+  "old_revid": 24502,
+  "source_sha": "5ec222caad5ad9cc",
+  "summary": "Add Community and Events and YouTube to sidebar",
+  "timestamp": "2026-12-23T02:40:41Z",
   "title": "MediaWiki:Sidebar"
  },
  "Migration Protocol": {
@@ -466,6 +475,15 @@
   "summary": "Refresh 1.0.4 guidance, link design to implementation and separate measurements from development status (cde6f1e)",
   "timestamp": "2026-12-17T03:22:17Z",
   "title": "UVM in the Guest"
+ },
+ "Upstream Readiness": {
+  "file": "Upstream-Readiness.wiki",
+  "new_revid": 24563,
+  "old_revid": 24560,
+  "source_sha": "72c48fbe408150ff",
+  "summary": "Remove em dashes, update MAINTAINERS addresses and Option 3 PR #12/#13 links",
+  "timestamp": "2026-12-18T07:54:46Z",
+  "title": "Upstream Readiness"
  },
  "VGPU-IO Integration Guide": {
   "file": "vGPU-IO-Integration-Guide.wiki",

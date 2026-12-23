@@ -6,6 +6,8 @@ An especially useful contribution is a reproducible result on a new GPU or a new
 * '''GitHub (code, issues &amp; PRs):''' [https://github.com/arthurrasmusson/open-iov github.com/arthurrasmusson/open-iov]
 * '''Self-hosted Git mirror:''' [https://git.vgpu.io/open-iov.git/ git.vgpu.io/open-iov]
 * '''Discord chat:''' [https://discord.gg/Rb9K9DYxKK Open-IOV Discord]
+* '''Community Call recordings (YouTube):''' [https://youtube.com/@open-iov-dn9db youtube.com/@open-iov-dn9db]
+* '''Monthly calls &amp; wiki accounts:''' [[Community and Events]]
 * '''Technical launch blog:''' [https://vgpu.io/blog/open-iov-vgsp/ vgpu.io/blog/open-iov-vgsp]
 
 == Where to Start Contributing ==
@@ -16,4 +18,4 @@ The most valuable contribution is reproducible evidence: a hardware or software 
 * '''[[Projects]]''': companion ecosystem projects (Looking Glass KVMFR, LIME, hypervisors, AI serving stacks).
 * '''[[risc-v-gsp-rm-debugger]]''': host-side RISC-V firmware runtime workbench for off-hardware GSP analysis.
 
-'''Editorial policy for this wiki:''' account creation and direct web editing are disabled to prevent spam. The wiki is published directly from the project's tracked repository sources; submit corrections and additions via pull requests or issues on GitHub.
+'''Editorial policy for this wiki:''' open self-registration is disabled to prevent spam. To request an Open-IOV wiki account for direct editing, email [mailto:hanson.rasmusson@gmail.com hanson.rasmusson@gmail.com] (or [mailto:arthur@open-iov.org arthur@open-iov.org] if you do not receive a response). You can also contribute pages and edits via pull requests or issues on [https://github.com/arthurrasmusson/open-iov GitHub]; see [[Community and Events]] for details.
