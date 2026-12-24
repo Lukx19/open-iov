@@ -11557,14 +11557,17 @@ static int gsp_phys_rmcall_rpc(void __iomem *bar0, u32 function,
 /*
  * One GSP_RM_ALLOC (103). The reply echoes the fixed struct and params, so the
  * server status at payload+16 and (for NV01_ROOT) the chosen client handle at
- * params[0] (payload+32) are read back from it.
+ * params[0] (payload+32) are read back from it. @held: the caller's
+ * gsp_phys_rpc_txn_begin() result. @answered (optional) is set when a reply
+ * was taken, whatever its result.
  */
-static int gsp_phys_rmcall_alloc(void __iomem *bar0, u32 h_client,
-				 u32 h_parent, u32 h_object, u32 h_class,
-				 const void *params, u32 params_len,
-				 bool object_is_out, u32 *out_object,
-				 const char *what, bool dump_on_fail,
-				 u32 *out_rpc_result, u32 *out_status)
+static int gsp_phys_rmcall_alloc_txn(void __iomem *bar0, bool held,
+				     u32 h_client, u32 h_parent, u32 h_object,
+				     u32 h_class, const void *params,
+				     u32 params_len, bool object_is_out,
+				     u32 *out_object, const char *what,
+				     bool dump_on_fail, u32 *out_rpc_result,
+				     u32 *out_status, bool *answered)
 {
 	struct gsp_phys_rmcall_rm_alloc_req *req;
 	struct gsp_phys_rx_record rec;
@@ -11572,6 +11575,8 @@ static int gsp_phys_rmcall_alloc(void __iomem *bar0, u32 h_client,
 	u32 status;
 	int ret;
 
+	if (answered)
+		*answered = false;
 	req = kvzalloc(req_len, GFP_KERNEL);
 	if (!req)
 		return -ENOMEM;
@@ -11584,10 +11589,13 @@ static int gsp_phys_rmcall_alloc(void __iomem *bar0, u32 h_client,
 	if (params_len)
 		memcpy(req->params, params, params_len);
 
-	ret = gsp_phys_rmcall_rpc(bar0, GSP_PHYS_RMCALL_FUNC_GSP_RM_ALLOC,
-				  req, req_len, 20, &rec, dump_on_fail,
-				  out_rpc_result);
+	ret = gsp_phys_rmcall_rpc_txn(bar0, held,
+				      GSP_PHYS_RMCALL_FUNC_GSP_RM_ALLOC, req,
+				      req_len, 20, &rec, dump_on_fail,
+				      out_rpc_result);
 	kvfree(req);
+	if (answered)
+		*answered = !!rec.buf;
 	if (ret) {
 		pr_err("vgsp-boot: rm-call: %s (hClass=0x%x) RPC failed: %d\n",
 		       what, h_class, ret);
@@ -11625,6 +11633,27 @@ static int gsp_phys_rmcall_alloc(void __iomem *bar0, u32 h_client,
 		return -EIO;
 	}
 	return 0;
+}
+
+static int gsp_phys_rmcall_alloc(void __iomem *bar0, u32 h_client,
+				 u32 h_parent, u32 h_object, u32 h_class,
+				 const void *params, u32 params_len,
+				 bool object_is_out, u32 *out_object,
+				 const char *what, bool dump_on_fail,
+				 u32 *out_rpc_result, u32 *out_status)
+{
+	bool held = false;
+	int ret;
+
+	if (!boot_stage.nova_core_transport)
+		held = gsp_phys_rpc_txn_begin();
+	ret = gsp_phys_rmcall_alloc_txn(bar0, held, h_client, h_parent,
+					h_object, h_class, params, params_len,
+					object_is_out, out_object, what,
+					dump_on_fail, out_rpc_result, out_status,
+					NULL);
+	gsp_phys_rpc_txn_end(held);
+	return ret;
 }
 
 /* Register one stage-2 DMA chunk with ALLOC_MEMORY (4). */
@@ -12174,13 +12203,15 @@ static int gsp_phys_rmcall_alloc_fb_mem(void __iomem *bar0, u32 handle,
  * receives the server control status even when it is nonzero; the echoed
  * params are copied into out before that status is checked, so a caller can
  * still recover server-written output (the work-submit token) from a failed
- * reply.
+ * reply. @held: the caller's gsp_phys_rpc_txn_begin() result. @answered
+ * (optional) is set when a reply was taken, whatever its result.
  */
-static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
-				   const void *params, u32 params_len,
-				   u32 reply_min, void *out, u32 out_len,
-				   u32 *out_rpc_result, u32 *out_status,
-				   const char *what)
+static int gsp_phys_rmcall_control_txn(void __iomem *bar0, bool held,
+				       u32 h_object, u32 cmd,
+				       const void *params, u32 params_len,
+				       u32 reply_min, void *out, u32 out_len,
+				       u32 *out_rpc_result, u32 *out_status,
+				       const char *what, bool *answered)
 {
 	u32 hdr_sz = boot_stage.is_gb10b ? 40u : sizeof(struct gsp_phys_rmcall_rm_control_req);
 	u8 *req_buf;
@@ -12195,6 +12226,8 @@ static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 		eff_reply_min += 16u;
 	if (out_status)
 		*out_status = 0;
+	if (answered)
+		*answered = false;
 	req_buf = kvzalloc(req_len, GFP_KERNEL);
 	if (!req_buf)
 		return -ENOMEM;
@@ -12207,10 +12240,13 @@ static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 	if (params_len)
 		memcpy(req_buf + hdr_sz, params, params_len);
 
-	ret = gsp_phys_rmcall_rpc(bar0, GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
-				  req_buf, req_len, eff_reply_min, &rec, true,
-				  out_rpc_result);
+	ret = gsp_phys_rmcall_rpc_txn(bar0, held,
+				      GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
+				      req_buf, req_len, eff_reply_min, &rec,
+				      true, out_rpc_result);
 	kvfree(req_buf);
+	if (answered)
+		*answered = !!rec.buf;
 	if (ret) {
 		pr_err("vgsp-boot: rm-call: %s ctrl 0x%x (hObject=0x%x) RPC failed: %d\n",
 		       what, cmd, h_object, ret);
@@ -12244,6 +12280,25 @@ static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 		return -EIO;
 	}
 	return 0;
+}
+
+static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
+				   const void *params, u32 params_len,
+				   u32 reply_min, void *out, u32 out_len,
+				   u32 *out_rpc_result, u32 *out_status,
+				   const char *what)
+{
+	bool held = false;
+	int ret;
+
+	if (!boot_stage.nova_core_transport)
+		held = gsp_phys_rpc_txn_begin();
+	ret = gsp_phys_rmcall_control_txn(bar0, held, h_object, cmd, params,
+					  params_len, reply_min, out, out_len,
+					  out_rpc_result, out_status, what,
+					  NULL);
+	gsp_phys_rpc_txn_end(held);
+	return ret;
 }
 
 static u16 gsp_phys_read_lnksta(void)
