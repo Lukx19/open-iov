@@ -8681,7 +8681,7 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 			       u32 h_obj_old)
 {
 	struct gsp_verbatim_vas *vas, *vtmp;
-	bool client_free;
+	bool client_free, dep_free;
 	u32 i;
 
 	if (!vgpu || (!h_root && !h_obj_old))
@@ -8712,6 +8712,16 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 	if (vgpu->is_wddm_guest && h_root && h_obj_old == 0xff000850u)
 		h_obj_old ^= h_root;
 	client_free = h_root && h_obj_old == h_root;
+	/*
+	 * The RM frees a group's context shares and channels with the group,
+	 * and a context share's channels with it (refAddDependant in
+	 * kernel_channel.c): no channel FREE may come for them. A WDDM guest
+	 * that joins its groups loses those channels here; a lane kept would
+	 * go on reading a freed ring and match a recycled handle. Linux guests
+	 * keep their lanes until a channel, VAS or client FREE, as before.
+	 */
+	dep_free = !client_free && h_obj_old &&
+		   gsp_phys_verbatim_wddm_join(vgpu);
 
 	/* Drop matching pre-promotion candidates. */
 	for (i = 0; i < GSP_VERBATIM_MAX_CANDS; i++) {
@@ -8723,7 +8733,8 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 		    (!client_free &&
 		     (!h_root || c->h_client == h_root) &&
 		     (c->h_channel == h_obj_old || c->h_tsg == h_obj_old ||
-		      c->h_vaspace == h_obj_old))) {
+		      c->h_vaspace == h_obj_old ||
+		      (dep_free && c->h_ctxshare == h_obj_old)))) {
 			verbatim_cand_exempt_clear(i);
 			memset(c, 0, sizeof(*c));
 			atomic_dec(&verbatim_state_refs);
@@ -8739,7 +8750,9 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 		if ((client_free && l->h_client == h_root) ||
 		    (!client_free &&
 		     (!h_root || l->h_client == h_root) &&
-		     (l->h_channel == h_obj_old || l->h_vaspace == h_obj_old)))
+		     (l->h_channel == h_obj_old || l->h_vaspace == h_obj_old ||
+		      (dep_free && (l->h_tsg == h_obj_old ||
+				    l->h_ctxshare == h_obj_old)))))
 			verbatim_lane_teardown_locked(l);
 		else if (!client_free && (!h_root || l->h_client == h_root) &&
 			 l->h_gr3d && l->h_gr3d == h_obj_old)
