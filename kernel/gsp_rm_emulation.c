@@ -2059,6 +2059,7 @@ static void gsp_rm_handle_set_guest_system_info(struct gsp_emu_context *ctx,
 				     gver, gtitle);
 		}
 	}
+	gsp_phys_verbatim_guest_connect(ctx->vgpu);
 
 	reply = kzalloc(GSPRM_SET_GUEST_INFO_SIZE, GFP_KERNEL);
 	if (!reply)

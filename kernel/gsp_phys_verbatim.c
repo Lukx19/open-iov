@@ -99,7 +99,7 @@ MODULE_PARM_DESC(gsp_phys_verb_pte_settle_ms,
 static int gsp_phys_verb_join_tsg = -1;
 module_param_named(gsp_phys_verb_join_tsg, gsp_phys_verb_join_tsg, int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_join_tsg,
-		 "Put compute queues into the host channel group of the graphics queue when the guest does, so that the GPU needs no context switch between them (0 = off, 1 = on; default -1 = on for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS; Windows guests join only with 1, on boards with VGSP_CAP_WDDM_JOIN_TSG)");
+		 "Put compute queues into the host channel group of the graphics queue when the guest does, so that the GPU needs no context switch between them (0 = off, 1 = on; default -1 = on for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS; Windows guests join only with 1, on boards with VGSP_CAP_WDDM_JOIN_TSG, and take the value that is set when they connect)");
 
 static bool gsp_phys_verb_hw_nonstall = true;
 module_param_named(gsp_phys_verb_hw_nonstall, gsp_phys_verb_hw_nonstall,
@@ -11926,8 +11926,26 @@ static bool verbatim_wddm_join_board(const struct nv_vgpu_device *vgpu)
  */
 bool gsp_phys_verbatim_wddm_join(const struct nv_vgpu_device *vgpu)
 {
-	return verbatim_wddm_join_board(vgpu) &&
-	       READ_ONCE(gsp_phys_verb_join_tsg) == 1;
+	return verbatim_wddm_join_board(vgpu) && READ_ONCE(vgpu->wddm_join_tsg);
+}
+
+/*
+ * SET_GUEST_SYSTEM_INFO: take gsp_phys_verb_join_tsg for a WDDM guest's whole
+ * session. Its VEID records, lanes and groups then follow one setting; a
+ * write to the parameter reaches the next guest that connects. Linux guests
+ * keep reading the parameter as before.
+ */
+void gsp_phys_verbatim_guest_connect(struct nv_vgpu_device *vgpu)
+{
+	bool join;
+
+	if (!vgpu)
+		return;
+	join = READ_ONCE(gsp_phys_verb_join_tsg) == 1 &&
+	       vgsp_has_cap(vgpu, VGSP_CAP_WDDM_JOIN_TSG);
+	WRITE_ONCE(vgpu->wddm_join_tsg, join);
+	if (join && vgpu->is_wddm_guest)
+		pr_info("vgsp-verbatim: WDDM guest connected: joins its channel groups (gsp_phys_verb_join_tsg=1)\n");
 }
 
 /* True if @lane is a compute queue that may join the group of a graphics queue. */
