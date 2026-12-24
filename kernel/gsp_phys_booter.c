@@ -61554,6 +61554,42 @@ static const struct file_operations gsp_phys_mme_dump_fops = {
 #endif /* VGSP_DEBUG */
 
 /*
+ * The rpc_corr line of gsp-phys-state, from one snapshot. On a board with
+ * VGSP_CAP_RPC_SEQ_MATCH every change to boot_stage.rpc_corr within a
+ * GSP-RM session happens under gsp_phys_status_walk_lock (in a transaction
+ * or a wait), so the fields are copied together under it; only the reset of
+ * the whole boot_stage between sessions is outside it, as for every other
+ * line of this file. That mutex, unlike gsp_phys_rm_lock, is held for at
+ * most one RPC transaction, so the read cannot hang behind a long ladder
+ * step. Only the printed fields are copied, to keep the stack small.
+ */
+static void gsp_phys_rpc_corr_show(struct seq_file *m)
+{
+	const struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+	u32 probe_seq, probe_reply_seq, stale_fn, stale_seq, stale_want;
+	u64 next, stale, unechoed;
+	u8 state;
+
+	mutex_lock(&gsp_phys_status_walk_lock);
+	state = c->state;
+	probe_seq = c->probe_seq;
+	probe_reply_seq = c->probe_reply_seq;
+	next = c->next ? c->next : 1;
+	stale = c->stale;
+	unechoed = c->unechoed;
+	stale_fn = c->last_stale_fn;
+	stale_seq = c->last_stale_seq;
+	stale_want = c->last_stale_want;
+	mutex_unlock(&gsp_phys_status_walk_lock);
+
+	seq_printf(m,
+		   "rpc_corr: state=%s probe_seq=%u probe_reply_seq=%u next_seq=%llu stale_dropped=%llu unechoed=%llu last_stale=fn%u/seq%u/want%u\n",
+		   gsp_phys_rpc_corr_state_name(state), probe_seq,
+		   probe_reply_seq, next, stale, unechoed, stale_fn, stale_seq,
+		   stale_want);
+}
+
+/*
  * Read-only snapshot for /sys/kernel/debug/vgsp/gsp-phys-state.
  * Touches the device only when the boot/claim is live AND the stage-3d
  * staging is primed; otherwise it returns a one-line status and no hardware
@@ -61605,17 +61641,8 @@ static int gsp_phys_state_show(struct seq_file *m, void *v)
 		   boot_stage.rm_unload_submitted, boot_stage.dryrun,
 		   boot_stage.tx_seq_num);
 	/* Only boards with the capability print it (others byte-identical). */
-	if (gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH)) {
-		const struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
-
-		seq_printf(m,
-			   "rpc_corr: state=%s probe_seq=%u probe_reply_seq=%u next_seq=%llu stale_dropped=%llu unechoed=%llu last_stale=fn%u/seq%u/want%u\n",
-			   gsp_phys_rpc_corr_state_name(READ_ONCE(c->state)),
-			   c->probe_seq, c->probe_reply_seq, READ_ONCE(c->next),
-			   READ_ONCE(c->stale), READ_ONCE(c->unechoed),
-			   c->last_stale_fn, c->last_stale_seq,
-			   c->last_stale_want);
-	}
+	if (gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH))
+		gsp_phys_rpc_corr_show(m);
 	seq_printf(m,
 		   "rm_probe: attempted=%u last_ret=%d last_function=%u last_payload_len=%u (0 function = no reply; 1 = SET_GUEST_SYSTEM_INFO, 65 = GET_GSP_STATIC_INFO)\n",
 		   boot_stage.rm_probe_attempts, boot_stage.rm_probe_last_ret,
