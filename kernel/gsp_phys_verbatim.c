@@ -12442,10 +12442,19 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 							sc, sd & 3u);
 					}
 				}
-				/* The diagnostic drain may have contained it. */
+				/*
+				 * The diagnostic drain may have contained it:
+				 * fail it as the tick does, and keep its
+				 * batches charged as in flight.
+				 */
 				if (gsp_phys_hw_lane_contained(&lane->hw,
-							       &rc_except))
-					lane->rc_except = rc_except;
+							       &rc_except)) {
+					verbatim_lane_contain_locked(lane,
+								     rc_except,
+								     true);
+					mutex_unlock(&verbatim_lock);
+					goto post_unlock;
+				}
 				WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 				/*
 				 * RTX A4000: the stalled batch may still run;
@@ -12846,10 +12855,19 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				       lane->host_put, tmo_ms,
 				       fi.valid ? fi.except_type : 0u,
 				       fi.valid ? fi.err : "none");
-				/* The diagnostic drain may have contained it. */
+				/*
+				 * The diagnostic drain may have contained it:
+				 * fail it as the tick does, and keep its
+				 * batches charged as in flight.
+				 */
 				if (gsp_phys_hw_lane_contained(&lane->hw,
-							       &rc_except))
-					lane->rc_except = rc_except;
+							       &rc_except)) {
+					verbatim_lane_contain_locked(lane,
+								     rc_except,
+								     true);
+					mutex_unlock(&verbatim_lock);
+					goto post_unlock;
+				}
 				WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 				WRITE_ONCE(lane->burst_active, false);
 				/*
