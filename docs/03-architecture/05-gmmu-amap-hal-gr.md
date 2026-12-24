@@ -80,9 +80,11 @@ on silicon; not vendor-guaranteed stable across future architectures):
   logged (`vgsp-compr: guest is told ...`). A torn down VAS mirror logs how
   many 4 KiB host PTE writes for guest video memory went into GDDR6 and how
   many onto the sysmem shadow, how many guest PTEs had a compressible kind,
-  and how many PTEs later moved into GDDR6 or back onto the shadow. A host
-  query that gets no reply at all stops the remaining diagnostic and ZBC
-  queries.
+  and how many PTEs later moved into GDDR6 or back onto the shadow. When a
+  host query of these diagnostics (or of the ZBC tables below) gets no
+  reply within the RPC timeout, stage 3 waits up to 10 s more for the late
+  reply and drops it, so the next RPC does not take it for its own, and
+  sends no further diagnostic query; if none comes, stage 3 is aborted.
 * **ZBC tables from the host (`VGSP_CAP_ZBC_TABLE`, RTX A4000 only,
   `gsp_phys_zbc_table=1`, default 0):** the guest's
   `GET_ZBC_CLEAR_TABLE_SIZE` (`0x90960106`) and `GET_ZBC_CLEAR_TABLE_ENTRY`

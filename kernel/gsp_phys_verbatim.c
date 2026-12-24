@@ -1055,6 +1055,9 @@ static bool verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
  * Flip any mirrored host GDDR6 PTEs in [b0..b1] back to SYSMEM inside one
  * already-locked VAS (caller holds L2 vas->mirror_lock).
  */
+static bool verbatim_diag_on(struct gsp_verbatim_vas *vas);
+static void verbatim_diag_move(struct gsp_verbatim_vas *vas, bool to_gddr6);
+
 static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 					    u32 b0, u32 b1)
 {
@@ -1105,6 +1108,7 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 				((u64)kind << 56));
 			w->pinned[s] = pg;
 			w->pinned_ap[s] = (u8)GSP_VERBATIM_AP_FB;
+			verbatim_diag_move(vas, false);
 			win_dirty = true;
 		}
 		if (win_dirty) {
@@ -1134,8 +1138,6 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
  */
 static inline u32 verbatim_sanitize_kind_v3(u32 kind);
 static inline u64 verbatim_gb10b_pte_low12(u64 guest_pte, bool is_huge);
-static bool verbatim_diag_on(struct gsp_verbatim_vas *vas);
-static void verbatim_diag_move(struct gsp_verbatim_vas *vas, bool to_gddr6);
 
 static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 {

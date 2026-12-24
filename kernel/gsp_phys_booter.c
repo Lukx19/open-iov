@@ -18805,11 +18805,40 @@ static void gsp_phys_compr_info_log_gr(void)
 }
 
 /*
+ * A diagnostic or ZBC RPC (getters only) of stage 3 got no reply within
+ * GSP_PHYS_RMCALL_TIMEOUT_MS. The ladder matches replies by RPC function
+ * only, so the late reply would be taken for the next RPC of that function.
+ * Wait once more for it and drop it. Returns -EPIPE when it was dropped
+ * (the caller then sends no further diagnostic query) or -ETIMEDOUT when
+ * none came (stage 3 stops: the RM call stream may be out of step).
+ */
+#define GSP_PHYS_DIAG_DRAIN_MS	10000u
+
+static int gsp_phys_diag_reply_lost(u32 function, const char *what)
+{
+	struct gsp_phys_status_queue sq;
+	struct gsp_phys_rx_record rec;
+
+	memset(&rec, 0, sizeof(rec));
+	gsp_phys_status_queue_init(&sq);
+	if (gsp_phys_status_wait(&sq, function, false, 0,
+				 GSP_PHYS_DIAG_DRAIN_MS, &rec)) {
+		pr_err("vgsp-boot: rm-call: %s got no reply, not even %u ms later; the RM call stream may be out of step\n",
+		       what, GSP_PHYS_DIAG_DRAIN_MS);
+		return -ETIMEDOUT;
+	}
+	gsp_phys_rx_record_free(&rec);
+	pr_info("vgsp-boot: rm-call: %s: its late reply was dropped; no further diagnostic query is sent\n",
+		what);
+	return -EPIPE;
+}
+
+/*
  * NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO on the device. The R620 layout
  * is 88 bytes; older RMs end before cbcCoveragePerSlice (72 bytes), so an
- * 88-byte request the server refuses is sent again with 72. A failed RPC
- * (no server status) is not retried: a late reply could be taken for the
- * retry's.
+ * 88-byte request the server refuses is sent again with 72. A request
+ * without a server status is not retried. Returns 0, or what
+ * gsp_phys_diag_reply_lost() returns after a lost reply.
  */
 static int gsp_phys_compr_info_log_cbc(void __iomem *bar0)
 {
@@ -18835,7 +18864,9 @@ static int gsp_phys_compr_info_log_cbc(void __iomem *bar0)
 	if (ret) {
 		pr_info("vgsp-compr: host compbit store: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
 			ret, rpc, st);
-		return st ? 0 : -EPIPE;
+		return ret == -ETIMEDOUT ?
+		       gsp_phys_diag_reply_lost(GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
+						"FB_GET_COMPBIT_STORE_INFO") : 0;
 	}
 	policy = get_unaligned_le32(buf + 56);
 	if (sizes[i] >= 88u)
@@ -18895,7 +18926,9 @@ static int gsp_phys_compr_info_log_fb(void __iomem *bar0)
 	if (ret) {
 		pr_info("vgsp-compr: host FB info: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
 			ret, rpc, st);
-		return st ? 0 : -EPIPE;
+		return ret == -ETIMEDOUT ?
+		       gsp_phys_diag_reply_lost(GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
+						"FB_GET_INFO_V2") : 0;
 	}
 	pr_info("vgsp-compr: host FB info: compression size 0x%x B, %u partitions, %u-bit bus, %u FBPs (mask 0x%x), L2 0x%x B, %u LTCs (mask 0x%x), %u LTS\n",
 		v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[8], v[7]);
@@ -18906,9 +18939,9 @@ static int gsp_phys_compr_info_log_fb(void __iomem *bar0)
  * VGSP_CAP_COMPR_INFO: log what the physical RM reports about compression,
  * the L2 and the ROPs, once per load, so a hardware session shows what a
  * guest would need to use compressed memory. Read-only getters, under
- * gsp_phys_rm_lock; a failed query only logs. Returns -EPIPE when a query
- * got no server status: no further query is sent then, since a late reply
- * could be taken for the next one's.
+ * gsp_phys_rm_lock; a failed query only logs. After a lost reply no
+ * further query is sent, and what gsp_phys_diag_reply_lost() returned is
+ * returned.
  */
 static int gsp_phys_rmcall_compr_info_log(void __iomem *bar0)
 {
@@ -18925,8 +18958,9 @@ static int gsp_phys_rmcall_compr_info_log(void __iomem *bar0)
 	if (ret) {
 		pr_info("vgsp-compr: host MEMSYS static config: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
 			ret, rpc, st);
-		if (!st)
-			return -EPIPE;
+		if (ret == -ETIMEDOUT)
+			return gsp_phys_diag_reply_lost(GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
+							"MEMSYS_GET_STATIC_CONFIG");
 	} else {
 		pr_info("vgsp-compr: host MEMSYS static config: 1to1 %u, 1to4 %u, raw %u, disableCbc %u, disablePlc %u, eccFbpa %u, l2PreFill %u, L2 0x%llx B, fbpa %u, compression page 0x%x (shift %u), RAM type 0x%x, %u LTCs x %u LTS\n",
 			cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6],
@@ -18937,9 +18971,11 @@ static int gsp_phys_rmcall_compr_info_log(void __iomem *bar0)
 			get_unaligned_le32(cfg + 32),
 			get_unaligned_le32(cfg + 36));
 	}
-	if (gsp_phys_compr_info_log_cbc(bar0) ||
-	    gsp_phys_compr_info_log_fb(bar0))
-		return -EPIPE;
+	ret = gsp_phys_compr_info_log_cbc(bar0);
+	if (!ret)
+		ret = gsp_phys_compr_info_log_fb(bar0);
+	if (ret)
+		return ret;
 	gsp_phys_compr_info_log_gr();
 	return 0;
 }
@@ -18973,12 +19009,9 @@ static void gsp_phys_zbc_log_entry(u32 type, u32 index, const u8 *e)
 /*
  * Read one ZBC table through the stage-3 GF100_ZBC_CLEAR object: its index
  * range (0x90960106), then every entry in it (0x90960107). Returns 0 when
- * the table was stored. *rpc_failed is set when a query got no server
- * status at all; no further query is then sent, since a late reply could be
- * taken for the next one's.
+ * the table was stored, -ETIMEDOUT when a query got no reply.
  */
-static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type,
-				   bool *rpc_failed)
+static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type)
 {
 	struct gsp_phys_zbc_table *t = &gsp_phys_zbc.table[type - 1];
 	const char *name = gsp_phys_zbc_type_str[type - 1];
@@ -18986,7 +19019,6 @@ static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type,
 	u32 rpc = 0, st = 0, first, last, i;
 	int ret;
 
-	*rpc_failed = false;
 	memset(size, 0, sizeof(size));
 	put_unaligned_le32(type, size + 8);
 	ret = gsp_phys_rmcall_control(bar0, GSP_PHYS_RMCALL_HANDLE_ZBC,
@@ -18996,7 +19028,6 @@ static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type,
 	if (ret) {
 		pr_info("vgsp-zbc: host %s table size: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
 			name, ret, rpc, st);
-		*rpc_failed = !st;
 		return ret;
 	}
 	first = get_unaligned_le32(size + 0);
@@ -19011,7 +19042,6 @@ static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type,
 		u8 *e = t->entry[i];
 
 		memset(e, 0, GSP_PHYS_ZBC_ENTRY_SIZE);
-		st = 0;
 		put_unaligned_le32(first + i, e + GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
 		put_unaligned_le32(type, e + GSP_PHYS_ZBC_ENTRY_TYPE_OFF);
 		ret = gsp_phys_rmcall_control(bar0, GSP_PHYS_RMCALL_HANDLE_ZBC,
@@ -19023,7 +19053,6 @@ static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type,
 		if (ret) {
 			pr_info("vgsp-zbc: host %s table [%u]: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
 				name, first + i, ret, rpc, st);
-			*rpc_failed = !st;
 			return ret;
 		}
 		gsp_phys_zbc_log_entry(type, first + i, e);
@@ -19041,14 +19070,14 @@ static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type,
  * depth and stencil ZBC tables once per load through a short-lived
  * GF100_ZBC_CLEAR object on the stage-3 subdevice. Getters only; nothing
  * is added to the tables. Under gsp_phys_rm_lock. A failure leaves the
- * guest on the fixed reply.
+ * guest on the fixed reply. Returns 0, or -ETIMEDOUT when a lost reply did
+ * not come even late (see gsp_phys_diag_reply_lost()).
  */
-static void gsp_phys_rmcall_zbc_table_read(void __iomem *bar0)
+static int gsp_phys_rmcall_zbc_table_read(void __iomem *bar0)
 {
 	u32 rpc = 0, st = 0, type;
 	unsigned int stored = 0;
-	bool rpc_failed = false;
-	int ret;
+	int ret, lost = 0;
 
 	memset(&gsp_phys_zbc, 0, sizeof(gsp_phys_zbc));
 	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
@@ -19059,31 +19088,42 @@ static void gsp_phys_rmcall_zbc_table_read(void __iomem *bar0)
 	if (ret) {
 		pr_info("vgsp-zbc: host ZBC object alloc failed (ret %d, rpc 0x%x, status 0x%x); guests keep the fixed reply\n",
 			ret, rpc, st);
-		return;
+		if (ret != -ETIMEDOUT)
+			return 0;
+		lost = gsp_phys_diag_reply_lost(GSP_PHYS_RMCALL_FUNC_GSP_RM_ALLOC,
+						"GF100_ZBC_CLEAR alloc");
+		return lost == -ETIMEDOUT ? lost : 0;
 	}
-	for (type = GSP_PHYS_ZBC_TYPE_COLOR;
-	     type <= GSP_PHYS_ZBC_TYPE_STENCIL && !rpc_failed; type++)
-		if (!gsp_phys_zbc_read_table(bar0, type, &rpc_failed))
+	for (type = GSP_PHYS_ZBC_TYPE_COLOR; type <= GSP_PHYS_ZBC_TYPE_STENCIL;
+	     type++) {
+		ret = gsp_phys_zbc_read_table(bar0, type);
+		if (!ret) {
 			stored++;
-	if (rpc_failed) {
-		/* No free either: its reply could be a late query reply. */
-		pr_info("vgsp-zbc: a host ZBC query got no reply; the ZBC object stays allocated and guests keep the fixed reply\n");
-		return;
+		} else if (ret == -ETIMEDOUT) {
+			lost = gsp_phys_diag_reply_lost(GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
+							"ZBC table query");
+			stored = 0;
+			break;
+		}
 	}
+	/* FREE replies are matched by function and object, so it is safe. */
 	ret = gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_subdevice,
 					  GSP_PHYS_RMCALL_HANDLE_ZBC,
 					  "GF100_ZBC_CLEAR");
 	if (ret)
 		pr_info("vgsp-zbc: host ZBC object free failed (%d); it stays allocated in the stage-3 client\n",
 			ret);
+	if (lost == -ETIMEDOUT)
+		return lost;
 	if (!stored) {
 		pr_info("vgsp-zbc: no host ZBC table read; guests keep the fixed reply\n");
-		return;
+		return 0;
 	}
 	gsp_phys_zbc.generation = gsp_phys_backend_generation();
 	gsp_phys_zbc.valid = true;
 	pr_info("vgsp-zbc: %u of 3 host ZBC tables stored for generation %u; guest ZBC table queries are answered from them\n",
 		stored, gsp_phys_zbc.generation);
+	return 0;
 }
 
 /*
@@ -19108,6 +19148,8 @@ int gsp_phys_zbc_table_size(u32 type, u32 *first, u32 *last)
 
 	if (!first || !last)
 		return -EINVAL;
+	if (!gsp_phys_zbc_table)
+		return -ENODATA;
 	if (gsp_phys_backend_state() != GSP_PHYS_BACKEND_READY)
 		return -EAGAIN;
 
@@ -19129,6 +19171,8 @@ int gsp_phys_zbc_table_entry(u32 type, u32 index, u8 *dst)
 
 	if (!dst)
 		return -EINVAL;
+	if (!gsp_phys_zbc_table)
+		return -ENODATA;
 	if (gsp_phys_backend_state() != GSP_PHYS_BACKEND_READY)
 		return -EAGAIN;
 
@@ -19924,7 +19968,11 @@ static int gsp_phys_rmcall_stage3(void __iomem *bar0)
 			dret = gsp_phys_rmcall_compr_info_log(bar0);
 		if (!dret && gsp_phys_zbc_table &&
 		    gsp_phys_has_cap(VGSP_CAP_ZBC_TABLE))
-			gsp_phys_rmcall_zbc_table_read(bar0);
+			dret = gsp_phys_rmcall_zbc_table_read(bar0);
+		if (dret == -ETIMEDOUT) {
+			pr_err("vgsp-boot: rm-call: stage 3 aborted: a host diagnostic query got no reply\n");
+			return dret;
+		}
 	}
 
 	/*

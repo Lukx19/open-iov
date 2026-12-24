@@ -7155,7 +7155,9 @@ vgsp_dbg_param_desc(wall2_9096_ent_flag, "0x90960107 entry flag byte at +0x30 (d
  * NV9096_CTRL_GET_ZBC_CLEAR_TABLE_SIZE_PARAMS {indexStart, indexEnd,
  * tableType} and the 56-byte NV9096_CTRL_GET_ZBC_CLEAR_TABLE_ENTRY_PARAMS
  * (index at 0x2c, bIndexValid at 0x30, tableType at 0x34). @p holds the
- * guest's request params and is answered in place. Each returns false,
+ * guest's request params, of which @have bytes came from the guest, and is
+ * answered in place. A request shorter than its struct is not answered
+ * from the host table. Each returns false,
  * leaving @p for the fixed reply, when the board lacks the capability or
  * the host has no table of that type. GA10x guests reach them through
  * gsp_rm_gb10b_handle_rm_control().
@@ -7169,11 +7171,12 @@ static void gsp_rm_zbc_host_log_once(struct gsp_emu_context *ctx)
 		     "vgsp-zbc: guest ZBC table queries are answered from the host ZBC tables");
 }
 
-static bool gsp_rm_zbc_host_size(struct gsp_emu_context *ctx, u8 *p)
+static bool gsp_rm_zbc_host_size(struct gsp_emu_context *ctx, u8 *p, u32 have)
 {
 	u32 type = get_unaligned_le32(p + 8), first, last;
 
 	if (!ctx->vgpu || !vgsp_has_cap(ctx->vgpu, VGSP_CAP_ZBC_TABLE) ||
+	    have < GSP_PHYS_ZBC_SIZE_PARAMS ||
 	    gsp_phys_zbc_table_size(type, &first, &last))
 		return false;
 	put_unaligned_le32(first, p + 0);
@@ -7186,14 +7189,16 @@ static bool gsp_rm_zbc_host_size(struct gsp_emu_context *ctx, u8 *p)
 	return true;
 }
 
-static bool gsp_rm_zbc_host_entry(struct gsp_emu_context *ctx, u8 *p)
+static bool gsp_rm_zbc_host_entry(struct gsp_emu_context *ctx, u8 *p,
+				  u32 have)
 {
 	u32 type = get_unaligned_le32(p + GSP_PHYS_ZBC_ENTRY_TYPE_OFF);
 	u32 index = get_unaligned_le32(p + GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
 	u8 e[GSP_PHYS_ZBC_ENTRY_SIZE];
 	int ret;
 
-	if (!ctx->vgpu || !vgsp_has_cap(ctx->vgpu, VGSP_CAP_ZBC_TABLE))
+	if (!ctx->vgpu || !vgsp_has_cap(ctx->vgpu, VGSP_CAP_ZBC_TABLE) ||
+	    have < GSP_PHYS_ZBC_ENTRY_SIZE)
 		return false;
 	ret = gsp_phys_zbc_table_entry(type, index, e);
 	if (ret && ret != -ENOENT)
@@ -7222,7 +7227,8 @@ static bool gsp_rm_zbc_host_entry(struct gsp_emu_context *ctx, u8 *p)
  * VGSP_CAP_COMPR_INFO: once per guest, log the compression and L2 values a
  * GA10x guest is told. Its MEMSYS_GET_STATIC_CONFIG (0x20800a1c, 40 bytes)
  * is forwarded to the physical RM; FB_GET_INFO_V2 is answered from the
- * TU104 table ({count, {index, data}[]}).
+ * TU104 table ({count, {index, data}[]}) and logged from the first reply
+ * that holds all four values.
  */
 static void gsp_rm_compr_log_memsys(struct gsp_emu_context *ctx,
 				    const u8 *p, u32 len)
@@ -7240,7 +7246,7 @@ static void gsp_rm_compr_log_memsys(struct gsp_emu_context *ctx,
 static void gsp_rm_compr_log_fb_info(struct gsp_emu_context *ctx,
 				     const u8 *p, u32 len)
 {
-	u32 n, i, compr = 0, l2 = 0, ltc = 0, lts = 0;
+	u32 n, i, compr = 0, l2 = 0, ltc = 0, lts = 0, found = 0;
 
 	if (len < 4u || ctx->compr_fb_logged)
 		return;
@@ -7249,16 +7255,21 @@ static void gsp_rm_compr_log_fb_info(struct gsp_emu_context *ctx,
 		u32 idx = get_unaligned_le32(p + 4u + i * 8u);
 		u32 val = get_unaligned_le32(p + 8u + i * 8u);
 
-		if (idx == TU104_FB_INFO_IDX_COMPRESSION_SIZE)
+		if (idx == TU104_FB_INFO_IDX_COMPRESSION_SIZE) {
 			compr = val;
-		else if (idx == TU104_FB_INFO_IDX_L2CACHE_SIZE)
+			found |= 1u;
+		} else if (idx == TU104_FB_INFO_IDX_L2CACHE_SIZE) {
 			l2 = val;
-		else if (idx == TU104_FB_INFO_IDX_LTC_COUNT)
+			found |= 2u;
+		} else if (idx == TU104_FB_INFO_IDX_LTC_COUNT) {
 			ltc = val;
-		else if (idx == TU104_FB_INFO_IDX_LTS_COUNT)
+			found |= 4u;
+		} else if (idx == TU104_FB_INFO_IDX_LTS_COUNT) {
 			lts = val;
+			found |= 8u;
+		}
 	}
-	if (!compr && !l2 && !ltc && !lts)
+	if (found != 0xfu)
 		return;
 	ctx->compr_fb_logged = true;
 	nv_vgpu_info(ctx->vgpu,
@@ -9154,14 +9165,15 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			reply[hdr_sz + 1] = (rep >> 8) & 0xffu;
 		} else if (req.cmd == 0x90960106u && out_params_size >= 12) {
 			/* GF100_ZBC_CLEAR / table index range (matches Turing). */
-			if (!gsp_rm_zbc_host_size(ctx, reply + hdr_sz)) {
+			if (!gsp_rm_zbc_host_size(ctx, reply + hdr_sz,
+						  copy_in)) {
 				*(u32 *)(reply + hdr_sz + 0) = gsp_rm_9096_lo;
 				*(u32 *)(reply + hdr_sz + 4) = gsp_rm_9096_hi;
 			}
 		} else if (req.cmd == 0x90960107u && out_params_size >= 56) {
 			u8 *ep = reply + hdr_sz;
 
-			if (!gsp_rm_zbc_host_entry(ctx, ep)) {
+			if (!gsp_rm_zbc_host_entry(ctx, ep, copy_in)) {
 				*(u64 *)(ep + 0x00) = (u64)gsp_rm_9096_ent_addr;
 				*(u64 *)(ep + 0x08) = (u64)gsp_rm_9096_ent_size;
 				*(u32 *)(ep + 0x28) = gsp_rm_9096_ent_type;
@@ -10819,10 +10831,13 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case 0x90960106: { /* ZBC GET_ZBC_CLEAR_TABLE_SIZE (m112b) */
 		u8 *rp = reply + ctrl_hdr;
 		const u8 *pp = req_data + ctrl_hdr;
+		u32 req_have = avail_req > ctrl_hdr ?
+			       min(avail_req - ctrl_hdr, req.paramsSize) : 0u;
 
 		if (req.paramsSize >= 12)
 			memcpy(rp, pp, req.paramsSize);
-		if (req.paramsSize >= 12 && !gsp_rm_zbc_host_size(ctx, rp)) {
+		if (req.paramsSize >= 12 &&
+		    !gsp_rm_zbc_host_size(ctx, rp, req_have)) {
 			*(u32 *)(rp + 0) = gsp_rm_9096_lo;
 			*(u32 *)(rp + 4) = gsp_rm_9096_hi;
 			if (gsp_sema_dbg)
@@ -10838,10 +10853,13 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 	case 0x90960107: { /* ZBC GET_ZBC_CLEAR_TABLE_ENTRY (m112b) */
 		u8 *rp = reply + ctrl_hdr;
 		const u8 *pp = req_data + ctrl_hdr;
+		u32 req_have = avail_req > ctrl_hdr ?
+			       min(avail_req - ctrl_hdr, req.paramsSize) : 0u;
 
 		if (req.paramsSize >= 56)
 			memcpy(rp, pp, req.paramsSize);
-		if (req.paramsSize >= 56 && !gsp_rm_zbc_host_entry(ctx, rp)) {
+		if (req.paramsSize >= 56 &&
+		    !gsp_rm_zbc_host_entry(ctx, rp, req_have)) {
 			*(u64 *)(rp + 0x00) = (u64)gsp_rm_9096_ent_addr;
 			*(u64 *)(rp + 0x08) = (u64)gsp_rm_9096_ent_size;
 			*(u32 *)(rp + 0x28) = gsp_rm_9096_ent_type;
