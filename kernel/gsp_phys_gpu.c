@@ -1817,6 +1817,8 @@ void __iomem *gsp_phys_gpu_runlist_iomem(u64 *bar0_off_out, u64 *size_out)
 #define GSP_PHYS_VF_L2_PEERMEM_INVALIDATE	0x00000f04u
 #define GSP_PHYS_L2_INVAL_PENDING		BIT(0)
 #define GSP_PHYS_L2_INVAL_OUTSTANDING		BIT(1)
+#define GSP_PHYS_L2_INVAL_BUSY \
+	(GSP_PHYS_L2_INVAL_PENDING | GSP_PHYS_L2_INVAL_OUTSTANDING)
 #define GSP_PHYS_L2_INVAL_TIMEOUT_US		10000u
 /*
  * An invalidate normally completes within a few microseconds, and the
@@ -1825,6 +1827,9 @@ void __iomem *gsp_phys_gpu_runlist_iomem(u64 *bar0_off_out, u64 *size_out)
  * doubled the round trip of small guest jobs. Longer waits sleep.
  */
 #define GSP_PHYS_L2_INVAL_SPIN_US		50u
+/* The sleeping poll waits 3 to 10 us between reads (as readl_poll_timeout). */
+#define GSP_PHYS_L2_INVAL_SLEEP_MIN_US		3u
+#define GSP_PHYS_L2_INVAL_SLEEP_MAX_US		10u
 /* After a timeout, invalidates that may back off fail at once this long. */
 #define GSP_PHYS_L2_INVAL_BACKOFF_MS		100u
 #define GSP_PHYS_L2_INVAL_DOMAINS		2
@@ -1895,10 +1900,44 @@ static void gsp_phys_set_unclaimed(void)
 	mutex_unlock(&gsp_phys_l2_lock);
 }
 
+/*
+ * Polls an invalidate register until the request is done or @deadline has
+ * passed. @deadline is absolute (taken when the trigger was written) and
+ * covers both stages, so neither a preempted spin nor a delay between the
+ * stages extends the limit. The stages are those of the earlier
+ * readl_poll_timeout_atomic() and readl_poll_timeout() pair. Before
+ * reporting a timeout the register is read once more after the deadline
+ * has passed, so a request that finished while the thread was not running
+ * is not reported as timed out.
+ */
+static int gsp_phys_l2_poll(void __iomem *reg, ktime_t deadline, u32 *val)
+{
+	bool expired;
+	u32 v;
+
+	if (!readl_poll_timeout_atomic(reg, v, !(v & GSP_PHYS_L2_INVAL_BUSY),
+				       1, GSP_PHYS_L2_INVAL_SPIN_US))
+		goto out;
+	for (;;) {
+		expired = ktime_after(ktime_get(), deadline);
+		/* The read below must not move before the deadline check. */
+		barrier();
+		v = readl(reg);
+		if (!(v & GSP_PHYS_L2_INVAL_BUSY) || expired)
+			break;
+		usleep_range(GSP_PHYS_L2_INVAL_SLEEP_MIN_US,
+			     GSP_PHYS_L2_INVAL_SLEEP_MAX_US);
+	}
+out:
+	*val = v;
+	return v & GSP_PHYS_L2_INVAL_BUSY ? -ETIMEDOUT : 0;
+}
+
 int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 {
 	unsigned int d = what == GSP_PHYS_L2_INVAL_PEERMEM ? 1 : 0;
 	void __iomem *reg;
+	ktime_t deadline;
 	u32 off, val = 0;
 	int ret;
 
@@ -1922,16 +1961,9 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 	}
 	reg = phys.bar0 + GSP_PHYS_VF_FULL_PHYS_OFFSET + off;
 	iowrite32(GSP_PHYS_L2_INVAL_PENDING, reg);
-	ret = readl_poll_timeout_atomic(reg, val,
-					!(val & (GSP_PHYS_L2_INVAL_PENDING |
-						 GSP_PHYS_L2_INVAL_OUTSTANDING)),
-					1, GSP_PHYS_L2_INVAL_SPIN_US);
-	if (ret)
-		ret = readl_poll_timeout(reg, val,
-					 !(val & (GSP_PHYS_L2_INVAL_PENDING |
-						  GSP_PHYS_L2_INVAL_OUTSTANDING)),
-					 10, GSP_PHYS_L2_INVAL_TIMEOUT_US -
-					 GSP_PHYS_L2_INVAL_SPIN_US);
+	deadline = ktime_add_us(ktime_get(), GSP_PHYS_L2_INVAL_TIMEOUT_US);
+	ret = gsp_phys_l2_poll(reg, deadline, &val);
+	/* The backoff below follows the result after fault injection. */
 	ret = gsp_phys_l2_inval_injected(ret);
 	if (!ret) {
 		gsp_phys_l2_stuck[d] = false;
