@@ -68778,9 +68778,16 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 					 "channel") ||
 	     gsp_phys_hw_chan_free_inject(hw->h_channel)))
 		hw->stuck = true;
-	if ((!hw->shared_tsg || hw->own_ctxshare) && hw->h_ctxshare)
-		gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_ctxshare,
-					    "ctxshare");
+	/*
+	 * A joined ContextShare that the RM did not free keeps its handle and
+	 * its subcontext in the other lane's group. With strict_join the lane
+	 * is stuck then, so that neither the handle nor the slot is reused.
+	 */
+	if ((!hw->shared_tsg || hw->own_ctxshare) && hw->h_ctxshare &&
+	    gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_ctxshare,
+					"ctxshare") &&
+	    hw->strict_join)
+		hw->stuck = true;
 	if (!hw->shared_tsg && hw->h_tsg)
 		gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
 					    hw->h_tsg, "tsg");
@@ -68837,6 +68844,36 @@ int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
 	return stuck ? -EIO : 0;
 }
 
+/*
+ * Give up a lane without freeing anything: a channel of its group was not
+ * freed, and the RM may still use the group's context and every page of the
+ * lane. Its memory and handles stay allocated. Returns -EIO, as for a stuck
+ * lane.
+ */
+int gsp_phys_hw_lane_keep(struct gsp_phys_hw_lane *hw)
+{
+	mutex_lock(&gsp_phys_rm_lock);
+	gsp_phys_hw_lane_unregister(hw);
+	mutex_unlock(&gsp_phys_rm_lock);
+	pr_err("vgsp-verbatim: host group 0x%x keeps hChan=0x%x and its memory: a channel of the group was not freed\n",
+	       hw->h_tsg, hw->h_channel);
+	memset(hw, 0, sizeof(*hw));
+	return -EIO;
+}
+
+/* Move a built lane to other storage; @src is empty afterwards. */
+void gsp_phys_hw_lane_move(struct gsp_phys_hw_lane *dst,
+			   struct gsp_phys_hw_lane *src)
+{
+	mutex_lock(&gsp_phys_rm_lock);
+	gsp_phys_hw_lane_unregister(src);
+	*dst = *src;
+	memset(src, 0, sizeof(*src));
+	if (dst->ready)
+		gsp_phys_hw_lane_register(dst);
+	mutex_unlock(&gsp_phys_rm_lock);
+}
+
 static int gsp_phys_runlist_token(void __iomem *bar0, u32 engine, u32 *token);
 
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
@@ -68854,7 +68891,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	u32 sched_len = boot_stage.is_gb10b ? 3u : 2u;
 	u32 bind = GSP_PHYS_RMCALL_ENGINE_GR0;
 	u32 notif_index = GSP_PHYS_RMCALL_NOTIF_INDEX;
-	u32 hb, i, rpc = 0, status = 0, token = 0, aspace;
+	u32 hb, i, rpc = 0, status = 0, token = 0, aspace, sent;
 	u32 entries, ch_flags, int_flags;
 	u64 first_va, last_va;
 	bool notif_sys = vgsp_arch_is_blackwell(boot_stage.arch) ||
@@ -68873,6 +68910,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	out->lane_slot = cfg->lane_slot;
 	out->is_ce = false;
 	out->shared_tsg = shared_tsg;
+	out->strict_join = shared_tsg && cfg->strict_join;
 	out->engine_type = GSP_PHYS_RMCALL_ENGINE_GR0;
 	out->h_vas = cfg->h_vas;
 	entries = cfg->gp_fifo_entries ? cfg->gp_fifo_entries : 4096u;
@@ -69031,6 +69069,7 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			cs.h_va_space = cpu_to_le32(cfg->h_vas);
 			cs.flags = cpu_to_le32(2u); /* SUBCONTEXT_SPECIFIED */
 			cs.subctx_id = cpu_to_le32(cfg->join_subctx);
+			sent = boot_stage.rmcall_rpcs;
 			ret = gsp_phys_rmcall_alloc(bar0,
 						    boot_stage.rmcall_client,
 						    out->h_tsg, hb + 0x08u,
@@ -69038,6 +69077,15 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 						    &cs, sizeof(cs), false, NULL,
 						    "verbatim async FERMI_CONTEXT_SHARE_A",
 						    true, &rpc, &status);
+			/*
+			 * Sent, but no reply: the RM may have made it. Free
+			 * it as ours; if that fails too, the lane is stuck.
+			 */
+			if (ret && out->strict_join &&
+			    boot_stage.rmcall_rpcs != sent && !rpc && !status) {
+				out->h_ctxshare = hb + 0x08u;
+				out->own_ctxshare = true;
+			}
 			if (ret)
 				goto err_rm;
 			out->h_ctxshare = hb + 0x08u;

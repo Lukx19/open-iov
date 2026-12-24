@@ -973,6 +973,7 @@ struct gsp_phys_hw_lane_cfg {
 	u32 ce_engine_type;	/* COPYn, NVENC0 or NVDEC0 on shared async slots */
 	u32 gp_fifo_entries;	/* 4096 (8-page ring = 32 KiB; 512 fallback) */
 	bool user_auth;		/* true -> USER privilege + DENY_PHYS_CE */
+	bool strict_join;	/* an unresolved join ContextShare is kept */
 };
 
 enum gsp_phys_hw_lane_chunk_id {
@@ -995,6 +996,7 @@ struct gsp_phys_hw_lane {
 	bool is_ce;
 	bool shared_tsg;	/* joined another lane's h_tsg */
 	bool own_ctxshare;	/* h_ctxshare is ours although h_tsg is not */
+	bool strict_join;	/* a failed FREE of that ContextShare: stuck */
 	u32 engine_type;	/* GR0, COPYn, NVENC0 or NVDEC0 */
 	u32 h_vas, h_tsg, h_ctxshare, h_channel;
 	u32 h_obj_2d, h_obj_ce, h_obj_i2m, h_obj_3d, h_obj_compute;
@@ -1055,6 +1057,9 @@ bool gsp_phys_hw_vas_slot_dead(u32 vas_slot);
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			   struct gsp_phys_hw_lane *out);
 int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw);
+int gsp_phys_hw_lane_keep(struct gsp_phys_hw_lane *hw);
+void gsp_phys_hw_lane_move(struct gsp_phys_hw_lane *dst,
+			   struct gsp_phys_hw_lane *src);
 void gsp_phys_hw_vas_abandon(struct gsp_phys_hw_vas *vas);
 u32 gsp_phys_hw_ce_va_slots(void);
 u64 gsp_phys_hw_va_ext_end(void);
