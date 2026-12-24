@@ -5420,6 +5420,11 @@ static const char *gsp_phys_rpc_corr_state_name(u8 state)
 	}
 }
 
+static bool gsp_phys_rpc_corr_strict(void)
+{
+	return boot_stage.rpc_corr.state == GSP_PHYS_RPC_CORR_STRICT;
+}
+
 /* PROBING and STRICT stamp requests; every other state sends 0. */
 static bool gsp_phys_rpc_corr_stamping(void)
 {
@@ -11449,8 +11454,9 @@ static int gsp_phys_rmcall_rpc_txn(void __iomem *bar0, bool held,
 	}
 	boot_stage.rmcall_rpcs++;
 
+	/* The head of the reply carries N, as in R620 (rpc.c:2423). */
 	gsp_phys_status_queue_init(&sq);
-	ret = gsp_phys_status_wait_txn(held, &sq, function, rpc_seq, frames,
+	ret = gsp_phys_status_wait_txn(held, &sq, function, rpc_seq, 1,
 				       GSP_PHYS_RMCALL_TIMEOUT_MS, rec);
 	if (ret) {
 		pr_err("vgsp-boot: rm-call: fn%u no reply within %u ms (%d)\n",
@@ -11458,32 +11464,48 @@ static int gsp_phys_rmcall_rpc_txn(void __iomem *bar0, bool held,
 		return ret;
 	}
 	rec->req_sequence = rpc_seq;
-	rec->req_span = frames;
+	rec->req_span = 1;
 
 	/*
 	 * Bidirectional large RPCs (> 64 KiB) echo continuation frames back
 	 * on the status queue even on non-zero rpc_result once GSP-RM
 	 * allocated a continuation buffer; drain them to keep slots aligned.
+	 * A strict session takes frame i only with rpc.sequence N + i, as
+	 * R620 does (rpc.c:2471), and a reply that misses a frame fails;
+	 * other sessions drain what comes, as before.
 	 */
 	if (req_len > (u32)GSP_PHYS_MSG_PAYLOAD_MAX &&
 	    rec->payload_len >= (u32)GSP_PHYS_MSG_PAYLOAD_MAX) {
 		u32 rx_rem = req_len - rec->payload_len;
+		bool strict = gsp_phys_rpc_corr_strict();
+		u32 frame;
 
-		while (rx_rem > 0) {
+		for (frame = 1; rx_rem > 0; frame++) {
+			const u32 cfn = GSP_PHYS_RMCALL_FUNC_CONTINUATION_RECORD;
 			struct gsp_phys_rx_record crec;
+			int cret = -EPROTO;
 
 			memset(&crec, 0, sizeof(crec));
-			if (gsp_phys_status_wait_txn(held, &sq,
-						     GSP_PHYS_RMCALL_FUNC_CONTINUATION_RECORD,
-						     rpc_seq, frames,
-						     GSP_PHYS_RMCALL_TIMEOUT_MS,
-						     &crec)) {
-				pr_warn("vgsp-boot: rm-call: fn%u continuation RX drain ended early (rem=%u)\n",
-					function, rx_rem);
+			/* The reply has no more frames than the request. */
+			if (!strict || frame < frames)
+				cret = gsp_phys_status_wait_txn(held, &sq, cfn,
+								rpc_seq + frame,
+								1,
+								GSP_PHYS_RMCALL_TIMEOUT_MS,
+								&crec);
+			if (!cret && !crec.payload_len)
+				cret = -ENODATA;
+			if (cret && strict) {
 				gsp_phys_rx_record_free(&crec);
-				break;
+				pr_err("vgsp-boot: rm-call: fn%u reply incomplete: continuation frame %u (rpc.seq %u) not received (%d), %u B missing\n",
+				       function, frame, rpc_seq + frame, cret,
+				       rx_rem);
+				return -EIO;
 			}
-			if (!crec.payload_len) {
+			if (cret) {
+				if (cret != -ENODATA)
+					pr_warn("vgsp-boot: rm-call: fn%u continuation RX drain ended early (rem=%u)\n",
+						function, rx_rem);
 				gsp_phys_rx_record_free(&crec);
 				break;
 			}
