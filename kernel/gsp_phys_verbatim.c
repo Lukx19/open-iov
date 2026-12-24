@@ -734,7 +734,7 @@ struct gsp_verbatim_lane {
 	u32 perf_host_put;		/* host ring put after submit */
 	unsigned long pb_wait_since;	/* bounded wait for unmapped PB VA */
 	bool pb_retry_walk;		/* next pre-submit sync takes no shortcut */
-	bool frozen_noted;		/* holding work back: its VAS is frozen */
+	bool frozen_held;		/* new work held back: its VAS is frozen */
 	unsigned long l2_wait_since;	/* holding a batch for its L2 invalidate */
 	unsigned long open_pb_wait_since; /* bounded wait for open WDDM method */
 	struct gsp_phys_gp_entry *batch_buf; /* GSP_VERBATIM_BATCH_MAX */
@@ -2937,6 +2937,19 @@ bool gsp_phys_verbatim_active(void)
 	return atomic_read(&verbatim_active_lanes) > 0;
 }
 
+/*
+ * @lane has a burst left to submit: not one waiting for the guest to close
+ * its method run (tail_deferred), nor one held back because its VAS is
+ * frozen (frozen_held), which may never go on. Batches already on the
+ * hardware count through inflight.
+ */
+static bool verbatim_lane_burst_pending(const struct gsp_verbatim_lane *lane)
+{
+	return READ_ONCE(lane->burst_active) &&
+	       !READ_ONCE(lane->tail_deferred) &&
+	       !READ_ONCE(lane->frozen_held);
+}
+
 bool gsp_phys_verbatim_has_inflight(struct nv_vgpu_device *vgpu)
 {
 	u32 i;
@@ -2952,8 +2965,7 @@ bool gsp_phys_verbatim_has_inflight(struct nv_vgpu_device *vgpu)
 		if (vgpu && READ_ONCE(lane->vgpu) != vgpu)
 			continue;
 		if (READ_ONCE(lane->inflight) ||
-		    (READ_ONCE(lane->burst_active) &&
-		     !READ_ONCE(lane->tail_deferred)))
+		    verbatim_lane_burst_pending(lane))
 			return true;
 	}
 	return false;
@@ -2970,7 +2982,7 @@ static bool verbatim_any_inflight_locked(struct nv_vgpu_device *vgpu)
 			continue;
 		if (vgpu && l->vgpu != vgpu)
 			continue;
-		if (l->inflight || (l->burst_active && !l->tail_deferred))
+		if (l->inflight || verbatim_lane_burst_pending(l))
 			return true;
 	}
 	return false;
@@ -2994,8 +3006,7 @@ bool gsp_phys_verbatim_busy_ms(struct nv_vgpu_device *vgpu, u32 window_ms)
 		if (vgpu && READ_ONCE(lane->vgpu) != vgpu)
 			continue;
 		if (READ_ONCE(lane->inflight) ||
-		    (READ_ONCE(lane->burst_active) &&
-		     !READ_ONCE(lane->tail_deferred)))
+		    verbatim_lane_burst_pending(lane))
 			return true;
 		last_ns = READ_ONCE(lane->last_activity_ns);
 		if (!last_ns || !win_ns)
@@ -11814,14 +11825,16 @@ static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
 /*
  * Keep the new work of a lane of a frozen VAS back on the other boards: the
  * burst state stays as it is, and the lane is still polled at its usual
- * cadence, so batches already issued keep retiring. Caller holds
- * verbatim_lock.
+ * cadence, so batches already issued keep retiring and stay in flight until
+ * then. The held burst no longer counts as pending work
+ * (verbatim_lane_burst_pending()), so it keeps no lane from being scheduled.
+ * The VAS stays frozen for the life of the lane. Caller holds verbatim_lock.
  */
 static void verbatim_lane_hold_frozen_locked(struct gsp_verbatim_lane *lane)
 {
-	if (lane->frozen_noted)
+	if (lane->frozen_held)
 		return;
-	lane->frozen_noted = true;
+	WRITE_ONCE(lane->frozen_held, true);
 	pr_warn("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x: its VAS mirror is frozen (a channel was not freed); holding its new work\n",
 		lane->slot, lane->h_client, lane->h_channel);
 }
