@@ -57,6 +57,7 @@
 #include <linux/io.h>
 #include <linux/ktime.h>
 #include <linux/jiffies.h>
+#include <linux/preempt.h>
 #include <linux/slab.h>
 #include <linux/elf.h>
 #include <linux/crc32.h>
@@ -1991,8 +1992,16 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 		not_written = true;
 		ret = -ETIMEDOUT;
 	} else {
+		/*
+		 * The deadline starts with the request: no preemption between
+		 * the clock sample and the write, so a just-written request is
+		 * not timed out for time the thread spent descheduled before
+		 * it. The poll may sleep, so it runs preemptible again.
+		 */
+		preempt_disable();
 		start = ktime_get();
 		iowrite32(GSP_PHYS_L2_INVAL_PENDING, reg);
+		preempt_enable();
 		ret = gsp_phys_l2_poll(reg, start,
 				       GSP_PHYS_L2_INVAL_TIMEOUT_US, &val);
 		/* What the hardware did, before fault injection. */
