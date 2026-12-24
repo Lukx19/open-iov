@@ -9059,6 +9059,15 @@ static bool verbatim_patch_emit(struct gsp_phys_gp_entry **out_p,
  * NV_PPBDMA_INTR_0_DEVICE (intr 0x00800000, except=0x20) on subch-5 packets.
  * Split GPFIFO entries around subch-5 (and subch-6 SET_OBJECT) packets without
  * modifying guest memory.
+ *
+ * With VGSP_CAP_WDDM_SW_STRIP (RTX A4000) every software method on subch 5
+ * and 6, where the guest binds NV50_DEFERRED_API_CLASS, is cut in every batch:
+ * SET_OBJECT and every method from 0x100 up. The guest KMD writes them long
+ * after the first batches too (subch-6 method 0x200 around the first wrap of a
+ * user ring). Host methods below 0x100 (WFI 0x78, FB_FLUSH 0x24, MEM_OP_A-D
+ * 0x28-0x34, semaphores) are executed by the PBDMA on any subchannel and are
+ * kept, and subch 7 is left alone. The side effects of the cut methods are not
+ * emulated, as for the methods cut before.
  */
 static struct gsp_phys_gp_entry *
 verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
@@ -9071,17 +9080,20 @@ verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
 	u32 out_n = 0, out_cap = 0;
 	u32 cur_left = 0, cur_subch = 0, cur_mthd = 0, cur_dw0 = 0;
 	bool pkt_in_entry = false, sync_lost = false;
+	bool all_sw;
 	u32 i;
 
 	*out_n_p = in_n;
 	if (!lane->vgpu || !lane->vgpu->is_wddm_guest || !in_n ||
 	    lane->pb_run_left)
 		return NULL;
+	all_sw = vgsp_has_cap(lane->vgpu, VGSP_CAP_WDDM_SW_STRIP);
 	/*
-	 * Subch 5/6 SW methods only appear on KMD VAS (0xff000870) channels and
-	 * user-channel init preambles; skip scanning steady-state 3D app draws.
+	 * Subch 5/6 SET_OBJECT appears on KMD VAS (0xff000870) channels and in
+	 * user-channel init preambles; without VGSP_CAP_WDDM_SW_STRIP the
+	 * steady-state 3D app draws are not scanned.
 	 */
-	if (lane->vas && lane->vas->h_vaspace != 0xff000870u &&
+	if (!all_sw && lane->vas && lane->vas->h_vaspace != 0xff000870u &&
 	    lane->batches_submitted >= 4u)
 		return NULL;
 
@@ -9203,7 +9215,11 @@ verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
 					continue;
 
 				if (pkt_in_entry &&
-				    ((cur_subch == 5u &&
+				    ((all_sw && (cur_subch == 5u ||
+						 cur_subch == 6u) &&
+				      (cur_mthd == 0x0000u ||
+				       cur_mthd >= 0x0100u)) ||
+				     (cur_subch == 5u &&
 				      (cur_mthd == 0x0000u ||
 				       cur_mthd == 0x0200u)) ||
 				     (cur_subch == 6u && cur_mthd == 0x0000u))) {
@@ -11694,9 +11710,9 @@ static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
 /*
  * VGSP_CAP_CHAN_CONTAIN diagnostics: the packets on subchannels 5-7 in the
  * lane's batch buffer. A host lane binds no object there, so PBDMA raises
- * NV_PPBDMA_INTR_0_DEVICE (intr 0x00800000, except=0x20) on them, and the
- * WDDM strip (verbatim_strip_wddm_sw_methods()) only scans the first
- * batches of a user channel. Best effort: the buffer holds the last batch
+ * NV_PPBDMA_INTR_0_DEVICE (intr 0x00800000, except=0x20) on them; without
+ * VGSP_CAP_WDDM_SW_STRIP the WDDM strip (verbatim_strip_wddm_sw_methods())
+ * only scans the first batches of a user channel. Best effort: the buffer holds the last batch
  * prepared, which is the last one submitted unless a later one was being
  * prepared, and only pushbuffer pages already pinned in the host mirror
  * are read, so the scan never walks guest page tables, migrates memory or

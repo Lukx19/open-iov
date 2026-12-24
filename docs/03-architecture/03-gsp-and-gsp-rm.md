@@ -233,6 +233,28 @@ only), and one per `RC_TRIGGERED` record. The debugfs line `contain:`
 counts contained lanes, errors that named no one lane, and `RC_TRIGGERED`
 records. Other boards only log the error, as before.
 
+### 3.3 Software subchannels of Windows guests (`VGSP_CAP_WDDM_SW_STRIP`, RTX A4000)
+
+A Windows guest's KMD binds its software class `NV50_DEFERRED_API_CLASS`
+(`0x5080`) on subchannels 5 and 6 and writes software methods (from `0x100`
+up) there. It does this not only in a channel's init preamble: on the 3D queue
+of a Vulkan process it also writes subchannel 6 method `0x200` around the
+first wrap of the 32768-entry guest ring. The host lane binds no software
+object, so such a method raises `NV_PPBDMA_INTR_0_DEVICE` (`except=0x20`,
+Xid 32) and GSP-RM resets the channel; the guest sees DEVICE_LOST.
+
+`verbatim_strip_wddm_sw_methods()` splits GPFIFO entries around such packets
+without changing guest memory. With this capability it cuts, in every batch
+of every lane of a Windows guest, `SET_OBJECT` and every method from `0x100`
+up on subchannels 5 and 6. Host methods below `0x100` (WFI, FB_FLUSH,
+MEM_OP_A-D, semaphores) are executed by the PBDMA on any subchannel and stay,
+and subchannel 7 is left alone: cutting its host methods (seen: `0x24`,
+`0x28`-`0x34`, `0x78`) drops flushes and waits and makes the 3D class fault
+(Xid 69). The side effects of the cut software methods are not emulated, as
+for the packets cut before. Without the capability, as on the other boards,
+it cuts only `SET_OBJECT` on subchannels 5 and 6 and subchannel 5 method
+`0x200`, and stops scanning a user channel after its first four batches.
+
 ## 4. RMCore, RM API and the resource server
 
 Three concepts from the RM show up constantly in traces and in the guest's

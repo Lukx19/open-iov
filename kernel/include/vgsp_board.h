@@ -129,6 +129,15 @@ enum vgsp_gpu_arch {
  *	has already reset the channel itself. RC_TRIGGERED records are
  *	logged. Without it the error is only logged and the lane keeps
  *	running, as on the other boards. Written for the RTX A4000 only.
+ * VGSP_CAP_WDDM_SW_STRIP: on a Windows (WDDM) guest, every software
+ *	method on subchannels 5 and 6 (SET_OBJECT and methods from 0x100 up,
+ *	where the guest binds its software class) is cut out of every batch
+ *	of every lane before the host PBDMA sees it; host methods below 0x100
+ *	stay. The host binds no software object there, so such a method
+ *	raises PBDMA DEVICE (Xid 32) and GSP-RM resets the channel. Without it
+ *	only SET_OBJECT and subchannel 5 method 0x200 are cut, and only in the
+ *	first four batches of a user channel, as on the other boards. Written
+ *	for the RTX A4000 only.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -146,6 +155,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_FROZEN_FAULT		BIT(13)
 #define VGSP_CAP_RPC_SEQ_MATCH		BIT(17)
 #define VGSP_CAP_CHAN_CONTAIN		BIT(18)
+#define VGSP_CAP_WDDM_SW_STRIP		BIT(19)
 
 #define VGSP_GA10X_FULL_CAPS ( \
 	VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | \
@@ -286,7 +296,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vbios_fw = "ga104_vbios.bin",
 			.caps = VGSP_GA10X_FULL_CAPS | VGSP_CAP_EMU_KICK |
 				VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
-				VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN,
+				VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN |
+				VGSP_CAP_WDDM_SW_STRIP,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},
