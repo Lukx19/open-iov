@@ -11,7 +11,8 @@
 # Linux run.sh: every program runs with its fast defaults under a timeout;
 # exit 0 is "ok", 77 is "SKIP", anything else is "not ok"; CHECK and SKIP
 # lines are echoed as TAP comments; -Bench collects "TEST KEY value unit"
-# lines. Exit status: 0 when no test failed, 1 otherwise.
+# lines of the tests that passed (exit 0). Exit status: 0 when no test
+# failed, 1 otherwise.
 
 param(
     [string]$Only = "",
@@ -113,15 +114,16 @@ foreach ($test in $tests) {
             Write-Output "# $line"
         }
     }
-    if ($testBench -ne "" -and (Test-Path $testBench)) {
-        Get-Content -Path $testBench | ForEach-Object { "$name $_" } |
-            Add-Content -Path $Bench -Encoding Ascii
-    }
     if ($null -eq $rc) {
         Write-Output "not ok $n - $name (timeout ${TimeoutSec}s)"
         $failed = 1
     } elseif ($rc -eq 0) {
         Write-Output "ok $n - $name"
+        # Only a test that passed publishes its numbers.
+        if ($testBench -ne "" -and (Test-Path $testBench)) {
+            Get-Content -Path $testBench | ForEach-Object { "$name $_" } |
+                Add-Content -Path $Bench -Encoding Ascii
+        }
     } elseif ($rc -eq 77) {
         $reason = ($lines | Where-Object { $_ -match "^SKIP " } | Select-Object -First 1)
         if ($null -eq $reason) {
