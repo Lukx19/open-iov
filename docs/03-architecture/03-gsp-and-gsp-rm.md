@@ -122,6 +122,41 @@ Observations worth knowing (all verified on live hardware):
   the driver runs a reply-matching state machine, and a slow reply is
   indistinguishable from a hang.
 
+### 3.1 How `vgsp.ko` matches the replies to its own RM requests
+
+Each host request waits on the status queue for a reply with the same RPC
+`function`. Records of other functions (async events such as `0x1006` or
+`0x1020`) are handled and consumed on the way, so they never block a reply.
+
+* **Function only (all boards by default).** The 570.144 client sends
+  `sequence` 0 and takes the first reply of the right function
+  (`kernel_gsp.c:1735`). A reply that arrives after its request timed out can
+  therefore be taken by the next request of the same function. Paths that
+  can see this check the reply against their request: FREE compares the
+  echoed handle, and other paths have their own checks.
+* **GB10B (580 GSP-RM).** Every frame carries `rpc.sequence =` the transport
+  seqNum, because 580+ GSP-RM checks that `CONTINUATION_RECORD` frames run
+  N, N+1, .... Replies are still matched by function.
+* **RTX A4000 (`VGSP_CAP_RPC_SEQ_MATCH`), decided at run time.** R620's
+  client stamps every RPC and requires the reply to echo the sequence
+  (`_kgspRpcDrainOneEvent`); nothing in the 570 sources shows whether the
+  570.144 GSP-RM echoes it. When the rm-call ladder has a client and a
+  subdevice (stage 1 or stage 5), one read-only `PERF_GET_CURRENT_PSTATE`
+  control is sent with a sequence:
+  * If its reply echoes it, the session becomes `strict`. Every request
+    takes its own non-zero sequences, one per frame (N, N+1, ...). A reply
+    is taken only by the request whose range holds its sequence. A reply of
+    the right function with another sequence is a late reply of an earlier
+    request: it is dropped, logged (rate-limited) and counted, so no later
+    wait can take it. A function that answers without a sequence keeps
+    function-only matching (logged once).
+  * If not, the session becomes `no-echo`. Requests carry 0 again and
+    replies are matched by function, as before. If the probe got no reply,
+    a late reply carrying the probe's sequence is dropped.
+
+  The debugfs `gsp-phys-state` line `rpc_corr:` shows the state, the probe
+  sequences and the count of dropped stale replies.
+
 ## 4. RMCore, RM API and the resource server
 
 Three concepts from the RM show up constantly in traces and in the guest's

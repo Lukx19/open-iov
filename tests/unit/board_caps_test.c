@@ -33,11 +33,12 @@ typedef uint64_t u64;
      VGSP_CAP_SHARED_NOTIF | VGSP_CAP_FB_ORIGIN_2M | VGSP_CAP_PERF_DEFAULTS)
 // The RTX A4000 also wakes the emulation thread on guest register kicks, may
 // do the L2 invalidates of a dropped MEM_OP_D entry the faster way, faults
-// the lanes of a frozen VA space mirror and may map guest video memory in
-// GDDR6 with 64 KiB host PTEs.
+// the lanes of a frozen VA space mirror, may map guest video memory in
+// GDDR6 with 64 KiB host PTEs and matches RM replies to their request once
+// the firmware is seen to echo rpc.sequence.
 #define A4000_CAPS                                                                                 \
     (FULL_CAPS | VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |              \
-     VGSP_CAP_BIG_PAGES)
+     VGSP_CAP_BIG_PAGES | VGSP_CAP_RPC_SEQ_MATCH)
 // Boards outside the GA10x table (vgsp_arch_caps()).
 #define TU104_CAPS                                                                                 \
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT | VGSP_CAP_SCRUB_EXEC |                        \
@@ -187,6 +188,26 @@ static void check_big_pages(void) {
     }
 }
 
+// VGSP_CAP_RPC_SEQ_MATCH was written for the RTX A4000 only; every other
+// board, GB10B included, keeps its own rpc.sequence handling.
+static void check_rpc_seq_match(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+        bool match = vgsp_guest_has_cap(arch, b->dev, VGSP_CAP_RPC_SEQ_MATCH);
+
+        snprintf(what, sizeof(what), "%s: RM replies matched by sequence", b->name);
+        expect_true(what, match == (b->dev == 0x24b0));
+    }
+    // A new bit: no other capability shares it.
+    expect_u64("sequence matching has a bit of its own",
+               VGSP_CAP_RPC_SEQ_MATCH & (FULL_CAPS | VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST |
+                                         VGSP_CAP_FROZEN_FAULT | VGSP_CAP_BIG_PAGES),
+               0);
+}
+
 // The GA10x and AD10x table: identity registers and topology.
 struct identity_case {
     u16 dev;
@@ -253,6 +274,7 @@ static void check_guests(void) {
         VGSP_CAP_SCRUB_EXEC,     VGSP_CAP_DIE_GR,        VGSP_CAP_SHARED_NOTIF,
         VGSP_CAP_FB_ORIGIN_2M,   VGSP_CAP_PERF_DEFAULTS, VGSP_CAP_EMU_KICK,
         VGSP_CAP_L2_INVAL_FAST,  VGSP_CAP_FROZEN_FAULT,  VGSP_CAP_BIG_PAGES,
+        VGSP_CAP_RPC_SEQ_MATCH,
     };
     char what[128];
 
@@ -289,9 +311,11 @@ static const struct complete_case completes[] = {
                     VGSP_CAP_EXACT_CHANNELS)},
     {"independent capabilities kept",
      VGSP_CAP_WINDOWS | VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR | VGSP_CAP_PERF_DEFAULTS |
-         VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_BIG_PAGES,
+         VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_BIG_PAGES |
+         VGSP_CAP_RPC_SEQ_MATCH,
      VGSP_CAP_WINDOWS | VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR | VGSP_CAP_PERF_DEFAULTS |
-         VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_BIG_PAGES},
+         VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_BIG_PAGES |
+         VGSP_CAP_RPC_SEQ_MATCH},
     {"A4000 set", A4000_CAPS, A4000_CAPS},
     {"full set", FULL_CAPS, FULL_CAPS},
 };
@@ -414,6 +438,7 @@ int main(void) {
     check_l2_inval_fast();
     check_frozen_fault();
     check_big_pages();
+    check_rpc_seq_match();
     check_identity();
     check_guests();
     check_complete();

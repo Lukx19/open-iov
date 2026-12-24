@@ -2942,6 +2942,42 @@ struct gsp_phys_radix3 {
 
 static atomic_t nova_gr_nonstall_pending = ATOMIC_INIT(0);
 
+/*
+ * RM reply correlation (VGSP_CAP_RPC_SEQ_MATCH, RTX A4000 only). A session
+ * starts UNPROVEN: requests carry rpc.sequence 0 and replies are matched by
+ * RPC function, as on every other board. gsp_phys_rpc_corr_probe_locked()
+ * sends one harmless control with a sequence (PROBING) and moves to STRICT
+ * when the reply echoes it, or to NO_ECHO, which is UNPROVEN plus dropping a
+ * late reply to the probe itself. See gsp_phys_rpc_corr_accept().
+ */
+enum gsp_phys_rpc_corr_state {
+	GSP_PHYS_RPC_CORR_UNPROVEN = 0,
+	GSP_PHYS_RPC_CORR_PROBING,
+	GSP_PHYS_RPC_CORR_STRICT,
+	GSP_PHYS_RPC_CORR_NO_ECHO,
+};
+
+/* RPC functions whose echo is tracked one by one; higher ones never echo. */
+#define GSP_PHYS_RPC_CORR_FN_MAX	256u
+
+struct gsp_phys_rpc_corr {
+	u8 state;			/* enum gsp_phys_rpc_corr_state */
+	bool probe_seen;		/* the probe got a reply */
+	bool probe_pending;		/* the probe timed out; its reply may come */
+	u32 next;			/* next rpc.sequence to stamp; 0 means 1 */
+	u32 probe_seq;			/* rpc.sequence of the probe */
+	u32 probe_reply_seq;		/* rpc.sequence of the probe's reply */
+	u64 stale;			/* stale replies dropped by a wait */
+	u64 unechoed;			/* STRICT replies without a sequence */
+	u32 last_stale_fn;
+	u32 last_stale_seq;
+	u32 last_stale_want;
+	/* Functions with a reply that echoed its request's sequence. */
+	DECLARE_BITMAP(echoed, GSP_PHYS_RPC_CORR_FN_MAX);
+	/* Functions whose first reply without a sequence was logged. */
+	DECLARE_BITMAP(unechoed_logged, GSP_PHYS_RPC_CORR_FN_MAX);
+};
+
 static struct gsp_phys_boot_stage {
 	bool primed;
 	bool kicked;		/* a Booter Load STARTCPU was issued (may have run) */
@@ -2971,6 +3007,7 @@ static struct gsp_phys_boot_stage {
 	bool seq_dump_logged;		/* 0x1002 hex/opcode dump done this boot */
 	bool preinit_submitted;		/* fn 72/73 queued before the booter kick */
 	u32 tx_seq_num;		/* next command-queue element seqNum */
+	struct gsp_phys_rpc_corr rpc_corr;	/* cleared with boot_stage */
 	u32 status_read_ptr;	/* next status-queue slot to consume (persists
 				 * across stage 3e and debugfs probe walks)
 				 */
@@ -5338,12 +5375,149 @@ struct gsp_phys_rx_record {
 	u32 rpc_sequence;
 	u32 checksum;
 	bool checksum_ok;
+	/*
+	 * Set by gsp_phys_rmcall_rpc() on a reply: the rpc.sequence range of
+	 * the request it answers, for a caller that waits again for the same
+	 * request (gsp_phys_status_wait()). 0 when requests are not stamped.
+	 */
+	u32 req_sequence;
+	u32 req_span;
 };
 
 static void gsp_phys_rx_record_free(struct gsp_phys_rx_record *rec)
 {
 	kfree(rec->buf);
 	memset(rec, 0, sizeof(*rec));
+}
+
+static const char *gsp_phys_rpc_corr_state_name(u8 state)
+{
+	switch (state) {
+	case GSP_PHYS_RPC_CORR_UNPROVEN:
+		return "unproven";
+	case GSP_PHYS_RPC_CORR_PROBING:
+		return "probing";
+	case GSP_PHYS_RPC_CORR_STRICT:
+		return "strict";
+	case GSP_PHYS_RPC_CORR_NO_ECHO:
+		return "no-echo";
+	default:
+		return "?";
+	}
+}
+
+/* PROBING and STRICT stamp requests; every other state sends 0. */
+static bool gsp_phys_rpc_corr_stamping(void)
+{
+	u8 state = boot_stage.rpc_corr.state;
+
+	return state == GSP_PHYS_RPC_CORR_PROBING ||
+	       state == GSP_PHYS_RPC_CORR_STRICT;
+}
+
+/*
+ * Reserve @frames consecutive rpc.sequence values for one request, frame 0
+ * and its CONTINUATION_RECORD frames (N, N+1, ...), and return N, or 0 when
+ * requests are not stamped. The range never holds 0 and never wraps. The
+ * values are taken by the next @frames gsp_phys_queue_tx_submit() calls, so
+ * the caller holds gsp_phys_rm_lock from here to its last frame.
+ */
+static u32 gsp_phys_rpc_seq_reserve(u32 frames)
+{
+	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+
+	if (boot_stage.is_gb10b || !gsp_phys_rpc_corr_stamping() || !frames)
+		return 0;
+	if (!c->next || c->next > U32_MAX - (frames - 1))
+		c->next = 1;
+	return c->next;
+}
+
+/*
+ * rpc.sequence of the next command-queue record. GB10B keeps the transport
+ * seqNum (580+ GSP-RM checks the continuity of CONTINUATION_RECORD frames);
+ * a stamping RTX A4000 session takes the next value of its own counter;
+ * every other board and state sends 0.
+ */
+static u32 gsp_phys_rpc_seq_stamp(void)
+{
+	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+
+	if (boot_stage.is_gb10b)
+		return boot_stage.tx_seq_num;
+	if (!gsp_phys_rpc_corr_stamping())
+		return 0;
+	if (!c->next)
+		c->next = 1;
+	return c->next++;
+}
+
+/*
+ * Whether a status-queue wait takes @rec, a record with the function it
+ * waits for, as the reply to the request stamped with rpc.sequence
+ * [@first, @first + @span). @span 0 is a wait that is not for a stamped
+ * request: the function alone decides, as before. Otherwise by state:
+ *
+ *  - UNPROVEN, PROBING: the function decides (PROBING notes the sequence
+ *    of the reply for the probe).
+ *  - NO_ECHO: the function decides, but a reply that carries the sequence
+ *    of a probe that timed out is that probe's late reply and is dropped.
+ *  - STRICT: a sequence in the range is this request's reply. A reply
+ *    without a sequence is taken only while its function has never echoed
+ *    (that function keeps function-only matching; logged once). Anything
+ *    else is the late reply of an earlier request: it is dropped and
+ *    counted, so it can never be taken by this or any later wait.
+ *
+ * Called with gsp_phys_status_walk_lock held.
+ */
+static bool gsp_phys_rpc_corr_accept(const struct gsp_phys_rx_record *rec,
+				     u32 first, u32 span)
+{
+	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+	u32 fn = rec->function;
+	u32 got = rec->rpc_sequence;
+	bool tracked = fn < GSP_PHYS_RPC_CORR_FN_MAX;
+
+	if (!span)
+		return true;
+
+	switch (c->state) {
+	case GSP_PHYS_RPC_CORR_PROBING:
+		c->probe_seen = true;
+		c->probe_reply_seq = got;
+		return true;
+	case GSP_PHYS_RPC_CORR_NO_ECHO:
+		if (!c->probe_pending || !c->probe_seq || got != c->probe_seq)
+			return true;
+		c->probe_pending = false;
+		break;
+	case GSP_PHYS_RPC_CORR_STRICT:
+		if (got - first < span) {
+			if (tracked)
+				set_bit(fn, c->echoed);
+			return true;
+		}
+		if (!got && (!tracked || !test_bit(fn, c->echoed))) {
+			c->unechoed++;
+			if (tracked &&
+			    !test_and_set_bit(fn, c->unechoed_logged))
+				pr_warn("vgsp-boot: rpc-corr: fn%u reply carries no rpc.sequence (request %u); fn%u replies stay matched by function until one echoes\n",
+					fn, first, fn);
+			return true;
+		}
+		break;
+	default:
+		return true;
+	}
+
+	c->stale++;
+	c->last_stale_fn = fn;
+	c->last_stale_seq = got;
+	c->last_stale_want = first;
+	pr_warn_ratelimited("vgsp-boot: rpc-corr: dropped stale fn%u reply rpc.seq=%u (waiting for %u..%u) rpc_result=0x%x seqNum=%u slot=%u; %llu stale replies dropped\n",
+			    fn, got, first, first + span - 1, rec->rpc_result,
+			    rec->seq_num, rec->first_slot, c->stale);
+	return false;
 }
 
 /*
@@ -5883,6 +6057,8 @@ static int gsp_phys_status_queue_next(struct gsp_phys_status_queue *sq,
 	rec->rpc_sequence = le32_to_cpu(READ_ONCE(e->rpc_sequence));
 	rec->checksum = gsp_phys_msgq_checksum(buf, aligned_len);
 	rec->checksum_ok = rec->checksum == 0;
+	rec->req_sequence = 0;
+	rec->req_span = 0;
 
 	new_read = sq->read_ptr + elem_count;
 	if (new_read >= sq->msg_count)
@@ -5895,19 +6071,23 @@ static int gsp_phys_status_queue_next(struct gsp_phys_status_queue *sq,
 
 /*
  * Bounded wait for a status-queue record whose rpc.function equals
- * `function`, optionally also matching rpc.sequence. Every other record is
- * logged and consumed (its readPtr advances) so it cannot block the matching
- * reply. GSP-RM's own client receive matches the function only
- * (kernel_gsp.c:1735 `pMsgHdr->function == expectedFunc`), so the debugfs
- * probe uses match_sequence=false; the parameter covers variants that carry
- * a meaningful rpc.sequence. Returns 0 with rec filled on a match,
- * -ETIMEDOUT on the bound, or a negative transport error. The caller owns
- * rec->buf. The walk holds the status-walk mutex for its whole duration, so
- * it can never race the drains over the shared read pointer.
+ * `function`. Every other record is logged and consumed (its readPtr
+ * advances) so it cannot block the matching reply. A wait for the reply to
+ * a request passes the rpc.sequence range the request was stamped with
+ * (`sequence`, `seq_span` values, from gsp_phys_rpc_seq_reserve()), and
+ * gsp_phys_rpc_corr_accept() decides whether a record of that function is
+ * this request's reply or a stale one, which is consumed and dropped.
+ * `seq_span` 0, and every board but a proven RTX A4000 session, matches the
+ * function only, as the 570 client does (kernel_gsp.c:1735
+ * `pMsgHdr->function == expectedFunc`; R620's _kgspRpcDrainOneEvent also
+ * compares the sequence). Returns 0 with rec filled on a match, -ETIMEDOUT
+ * on the bound, or a negative transport error. The caller owns rec->buf. The
+ * walk holds the status-walk mutex for its whole duration, so it can never
+ * race the drains over the shared read pointer.
  */
 static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
-				       u32 function, bool match_sequence,
-				       u32 sequence, u32 timeout_ms,
+				       u32 function, u32 sequence, u32 seq_span,
+				       u32 timeout_ms,
 				       struct gsp_phys_rx_record *rec)
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
@@ -5977,7 +6157,7 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 		 * everything else stays debug-only (no unbounded logs).
 		 */
 		if (one.function == function &&
-		    (!match_sequence || one.rpc_sequence == sequence)) {
+		    gsp_phys_rpc_corr_accept(&one, sequence, seq_span)) {
 			if (one.function == GSP_PHYS_MSG_FUNC_OS_ERROR_LOG) {
 				struct gsp_phys_fault_info fi;
 
@@ -5985,6 +6165,11 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 			}
 			*rec = one;
 			return 0;
+		}
+		if (one.function == function) {
+			/* A stale reply: dropped, counted and logged. */
+			gsp_phys_rx_record_free(&one);
+			continue;
 		}
 		if (one.function == GSP_PHYS_MSG_FUNC_GSP_POST_NOCAT_RECORD) {
 			gsp_phys_nocat_note(&one);
@@ -6008,14 +6193,14 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 }
 
 static int gsp_phys_status_wait(struct gsp_phys_status_queue *sq,
-				u32 function, bool match_sequence, u32 sequence,
+				u32 function, u32 sequence, u32 seq_span,
 				u32 timeout_ms, struct gsp_phys_rx_record *rec)
 {
 	int ret;
 
 	mutex_lock(&gsp_phys_status_walk_lock);
-	ret = gsp_phys_status_wait_locked(sq, function, match_sequence,
-					  sequence, timeout_ms, rec);
+	ret = gsp_phys_status_wait_locked(sq, function, sequence, seq_span,
+					  timeout_ms, rec);
 	mutex_unlock(&gsp_phys_status_walk_lock);
 	return ret;
 }
@@ -8583,10 +8768,10 @@ int gsp_phys_queue_tx_submit(void __iomem *bar0, u32 function,
 	e->rpc_result_private = cpu_to_le32(GSP_PHYS_RPC_RESULT_PENDING);
 	/*
 	 * 580+ GSP-RM validates rpc_sequence continuity across multi-frame
-	 * CONTINUATION_RECORD RPCs (frame 0 = N, frame 1 = N+1, ...).
+	 * CONTINUATION_RECORD RPCs (frame 0 = N, frame 1 = N+1, ...); a
+	 * stamping RTX A4000 session follows the same rule.
 	 */
-	e->rpc_sequence = cpu_to_le32(boot_stage.is_gb10b ?
-				      boot_stage.tx_seq_num : 0);
+	e->rpc_sequence = cpu_to_le32(gsp_phys_rpc_seq_stamp());
 	e->rpc_union = cpu_to_le32(0);
 	if (payload_len)
 		memcpy(elem + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF, payload,
@@ -9457,7 +9642,7 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 	struct gsp_phys_rpc_unloading_guest_driver params;
 	struct gsp_phys_scratch14 s14;
 	unsigned long start, deadline;
-	u32 mailbox;
+	u32 mailbox, unload_seq;
 	bool all_done;
 	int ret;
 
@@ -9520,6 +9705,7 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 
 	pr_info("vgsp-boot: sending UNLOADING_GUEST_DRIVER (function %u): bInPMTransition=0 bGc6Entering=0 newLevel=0\n",
 		GSP_PHYS_RPC_FUNC_UNLOADING_GUEST_DRIVER);
+	unload_seq = gsp_phys_rpc_seq_reserve(1);
 	ret = gsp_phys_queue_tx_submit(bar0,
 				       GSP_PHYS_RPC_FUNC_UNLOADING_GUEST_DRIVER,
 				       &params, sizeof(params));
@@ -9545,7 +9731,7 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 		memset(&rec, 0, sizeof(rec));
 		wret = gsp_phys_status_wait(&sq,
 					    GSP_PHYS_RPC_FUNC_UNLOADING_GUEST_DRIVER,
-					    false, 0, 5000, &rec);
+					    unload_seq, 1, 5000, &rec);
 		if (!wret) {
 			pr_info("vgsp-boot: %s UNLOADING_GUEST_DRIVER reply: rpc_result=%u seqNum=%u\n",
 				vgsp_arch_name(boot_stage.arch),
@@ -9931,15 +10117,16 @@ static void gsp_phys_rm_probe_internal_clear(void)
  * One GET_GSP_STATIC_INFO attempt: submit a GSP_PHYS_SCI_MIN_SIZE-byte
  * zeroed request (the declared reply budget, as the reference sender does),
  * wait up to ~10 s for the matching reply and decode it. Matching is by
- * rpc.function only, as the reference client does (kernel_gsp.c:1735); the
- * reply's rpc.sequence and transport seqNum are logged.
+ * rpc.function only, as the reference client does (kernel_gsp.c:1735),
+ * unless a proven RTX A4000 session also matches rpc.sequence; the reply's
+ * rpc.sequence and transport seqNum are logged.
  */
 static int gsp_phys_rm_probe_fn65(void __iomem *bar0, bool after_fn1)
 {
 	void *req;
 	struct gsp_phys_status_queue sq;
 	struct gsp_phys_rx_record rec;
-	u32 tx_seq;
+	u32 tx_seq, rpc_seq;
 	int ret;
 
 	u32 req_sz = boot_stage.is_gb10b ? 1792u : GSP_PHYS_SCI_MIN_SIZE;
@@ -9959,6 +10146,7 @@ static int gsp_phys_rm_probe_fn65(void __iomem *bar0, bool after_fn1)
 		goto have_reply;
 	}
 	tx_seq = boot_stage.tx_seq_num;
+	rpc_seq = gsp_phys_rpc_seq_reserve(1);
 	ret = gsp_phys_queue_tx_submit(bar0,
 				       GSP_PHYS_RPC_FUNC_GET_GSP_STATIC_INFO,
 				       req, req_sz);
@@ -9968,15 +10156,15 @@ static int gsp_phys_rm_probe_fn65(void __iomem *bar0, bool after_fn1)
 		       ret);
 		return ret;
 	}
-	pr_info("vgsp-boot: rm-probe: GET_GSP_STATIC_INFO (65) request submitted (payload %u B, rpc.sequence=0, txSeqNum=%u%s); waiting up to %u ms for the reply\n",
-		req_sz, tx_seq,
+	pr_info("vgsp-boot: rm-probe: GET_GSP_STATIC_INFO (65) request submitted (payload %u B, rpc.sequence=%u, txSeqNum=%u%s); waiting up to %u ms for the reply\n",
+		req_sz, rpc_seq, tx_seq,
 		after_fn1 ? ", after SET_GUEST_SYSTEM_INFO" : "",
 		GSP_PHYS_RM_PROBE_TIMEOUT_MS);
 
 	gsp_phys_status_queue_init(&sq);
 	memset(&rec, 0, sizeof(rec));
 	ret = gsp_phys_status_wait(&sq, GSP_PHYS_RPC_FUNC_GET_GSP_STATIC_INFO,
-				   false, 0, GSP_PHYS_RM_PROBE_TIMEOUT_MS,
+				   rpc_seq, 1, GSP_PHYS_RM_PROBE_TIMEOUT_MS,
 				   &rec);
 	if (ret) {
 		pr_err("vgsp-boot: rm-probe: GET_GSP_STATIC_INFO (65) no reply within %u ms (%d)\n",
@@ -10019,6 +10207,7 @@ static int gsp_phys_rm_probe_fn1(void __iomem *bar0)
 	struct gsp_phys_rpc_set_guest_system_info *req;
 	struct gsp_phys_status_queue sq;
 	struct gsp_phys_rx_record rec;
+	u32 rpc_seq;
 	int ret;
 
 	/* nova-core already sent SET_SYSTEM_INFO during GSP boot. */
@@ -10057,6 +10246,7 @@ static int gsp_phys_rm_probe_fn1(void __iomem *bar0)
 			sizeof(req->guest_title));
 	}
 
+	rpc_seq = gsp_phys_rpc_seq_reserve(1);
 	ret = gsp_phys_queue_tx_submit(bar0,
 				       GSP_PHYS_RPC_FUNC_SET_GUEST_SYSTEM_INFO,
 				       req, sizeof(*req));
@@ -10072,7 +10262,7 @@ static int gsp_phys_rm_probe_fn1(void __iomem *bar0)
 	gsp_phys_status_queue_init(&sq);
 	memset(&rec, 0, sizeof(rec));
 	ret = gsp_phys_status_wait(&sq, GSP_PHYS_RPC_FUNC_SET_GUEST_SYSTEM_INFO,
-				   false, 0, GSP_PHYS_RM_PROBE_FN1_TIMEOUT_MS,
+				   rpc_seq, 1, GSP_PHYS_RM_PROBE_FN1_TIMEOUT_MS,
 				   &rec);
 	if (ret) {
 		pr_err("vgsp-boot: rm-probe: SET_GUEST_SYSTEM_INFO (1) no reply within %u ms (%d)\n",
@@ -10158,7 +10348,7 @@ int gsp_phys_backend_rpc(u32 function, const void *req, u32 req_len,
 	struct gsp_phys_rx_record rec;
 	void __iomem *bar0;
 	void *payload = NULL;
-	u32 generation;
+	u32 generation, rpc_seq;
 	int ret;
 
 	if (reply)
@@ -10216,6 +10406,7 @@ int gsp_phys_backend_rpc(u32 function, const void *req, u32 req_len,
 
 	gsp_phys_status_drain_quiet_locked();
 
+	rpc_seq = gsp_phys_rpc_seq_reserve(1);
 	ret = gsp_phys_queue_tx_submit(bar0, function, req, req_len);
 	if (ret) {
 		mutex_unlock(&gsp_phys_rm_lock);
@@ -10226,7 +10417,7 @@ int gsp_phys_backend_rpc(u32 function, const void *req, u32 req_len,
 
 	gsp_phys_status_queue_init(&sq);
 	memset(&rec, 0, sizeof(rec));
-	ret = gsp_phys_status_wait(&sq, function, false, 0, timeout_ms, &rec);
+	ret = gsp_phys_status_wait(&sq, function, rpc_seq, 1, timeout_ms, &rec);
 	if (ret) {
 		mutex_unlock(&gsp_phys_rm_lock);
 		pr_err("vgsp-boot: backend rpc fn%u no reply within %u ms (%d)\n",
@@ -10355,6 +10546,7 @@ void gsp_phys_backend_static_invalidate(void)
  */
 static int gsp_phys_gb10b_golden_init(void);
 static int gsp_phys_rmcall_stage1(void __iomem *bar0);
+static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0);
 static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 				   const void *params, u32 params_len,
 				   u32 reply_min, void *out, u32 out_len,
@@ -11121,7 +11313,8 @@ gsp_phys_rmcall_dump_failed_reply(const struct gsp_phys_rx_record *rec)
 
 /*
  * One ladder RPC: submit, then wait up to GSP_PHYS_RMCALL_TIMEOUT_MS for the
- * reply with the same function id. rec is always owned by the caller (freed
+ * reply with the same function id (and, in a proven RTX A4000 session, a
+ * sequence of this request). rec is always owned by the caller (freed
  * with gsp_phys_rx_record_free(); zeroed when nothing arrived). Aborts on the
  * first nonzero rpc_result or a short reply. dump_on_fail=false keeps the
  * bounded payload dump for the channel-alloc variant walk; out_rpc_result (if
@@ -11135,7 +11328,7 @@ static int gsp_phys_rmcall_rpc(void __iomem *bar0, u32 function,
 	struct gsp_phys_status_queue sq;
 	u32 tx_seq = boot_stage.tx_seq_num;
 	u32 first_len = min_t(u32, req_len, (u32)GSP_PHYS_MSG_PAYLOAD_MAX);
-	u32 off;
+	u32 frames, rpc_seq, off;
 	int ret;
 
 	memset(rec, 0, sizeof(*rec));
@@ -11149,6 +11342,10 @@ static int gsp_phys_rmcall_rpc(void __iomem *bar0, u32 function,
 		boot_stage.rmcall_rpcs++;
 		goto have_rmcall_reply;
 	}
+	/* Frame 0 and its CONTINUATION_RECORD frames take N, N+1, ... */
+	frames = 1 + DIV_ROUND_UP(req_len - first_len,
+				  (u32)GSP_PHYS_MSG_PAYLOAD_MAX);
+	rpc_seq = gsp_phys_rpc_seq_reserve(frames);
 	ret = gsp_phys_queue_tx_submit(bar0, function, req, first_len);
 	if (ret) {
 		pr_err("vgsp-boot: rm-call: fn%u submit refused: %d\n",
@@ -11172,13 +11369,15 @@ static int gsp_phys_rmcall_rpc(void __iomem *bar0, u32 function,
 	boot_stage.rmcall_rpcs++;
 
 	gsp_phys_status_queue_init(&sq);
-	ret = gsp_phys_status_wait(&sq, function, false, 0,
+	ret = gsp_phys_status_wait(&sq, function, rpc_seq, frames,
 				   GSP_PHYS_RMCALL_TIMEOUT_MS, rec);
 	if (ret) {
 		pr_err("vgsp-boot: rm-call: fn%u no reply within %u ms (%d)\n",
 		       function, GSP_PHYS_RMCALL_TIMEOUT_MS, ret);
 		return ret;
 	}
+	rec->req_sequence = rpc_seq;
+	rec->req_span = frames;
 
 	/*
 	 * Bidirectional large RPCs (> 64 KiB) echo continuation frames back
@@ -11195,7 +11394,7 @@ static int gsp_phys_rmcall_rpc(void __iomem *bar0, u32 function,
 			memset(&crec, 0, sizeof(crec));
 			if (gsp_phys_status_wait(&sq,
 						 GSP_PHYS_RMCALL_FUNC_CONTINUATION_RECORD,
-						 false, 0,
+						 rpc_seq, frames,
 						 GSP_PHYS_RMCALL_TIMEOUT_MS,
 						 &crec)) {
 				pr_warn("vgsp-boot: rm-call: fn%u continuation RX drain ended early (rem=%u)\n",
@@ -12397,6 +12596,7 @@ static int gsp_phys_rmcall_stage1(void __iomem *bar0)
 	pr_info("vgsp-boot: rm-call: stage 1 complete: hClient=0x%x hDevice=0x%x hSubdevice=0x%x\n",
 		boot_stage.rmcall_client, boot_stage.rmcall_device,
 		boot_stage.rmcall_subdevice);
+	gsp_phys_rpc_corr_probe_locked(bar0);
 	return 0;
 }
 
@@ -12488,6 +12688,66 @@ static bool gsp_phys_has_cap(u32 cap)
 	u16 dev_id = boot_stage.pdev ? boot_stage.pdev->device : 0;
 
 	return !!(vgsp_arch_caps(boot_stage.arch, dev_id) & cap);
+}
+
+/*
+ * Prove once per GSP-RM session whether GSP-RM echoes rpc.sequence, on a
+ * board with VGSP_CAP_RPC_SEQ_MATCH, as soon as the rm-call ladder has a
+ * client and a subdevice (stage 1 or stage 5). 570.144's own client sends
+ * rpc.sequence 0 and matches replies by function only (kernel_gsp.c:1735);
+ * R620's client stamps every RPC and requires the echo
+ * (_kgspRpcDrainOneEvent). Whether the 570.144 GSP-RM that the RTX A4000
+ * runs echoes it is not known, so it is tested here with the read-only
+ * PERF_GET_CURRENT_PSTATE, which the ladder also sends. A successful reply
+ * that carries the probe's sequence moves the session to STRICT: from then
+ * on every request is stamped and only its own reply is taken. Anything
+ * else (no reply, another sequence, a failed control) moves it to NO_ECHO:
+ * requests carry 0 again and replies stay matched by function, as before.
+ * Called with gsp_phys_rm_lock held.
+ */
+static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0)
+{
+	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+	__le32 pstate = 0;
+	u32 rpc_result = 0, status = 0;
+	int ret;
+
+	if (c->state != GSP_PHYS_RPC_CORR_UNPROVEN || !bar0 ||
+	    boot_stage.is_gb10b || boot_stage.nova_core_transport ||
+	    !gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH) ||
+	    !boot_stage.rmcall_client || !boot_stage.rmcall_subdevice)
+		return;
+
+	c->state = GSP_PHYS_RPC_CORR_PROBING;
+	c->probe_seen = false;
+	c->probe_reply_seq = 0;
+	c->probe_seq = gsp_phys_rpc_seq_reserve(1);
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				      GSP_PHYS_RMCALL_CTRL_PERF_GET_CURRENT_PSTATE,
+				      &pstate, sizeof(pstate), 16,
+				      &pstate, sizeof(pstate),
+				      &rpc_result, &status,
+				      "rpc-corr probe PERF_GET_CURRENT_PSTATE");
+
+	if (!ret && c->probe_seen && c->probe_seq &&
+	    c->probe_reply_seq == c->probe_seq) {
+		c->state = GSP_PHYS_RPC_CORR_STRICT;
+		set_bit(GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL, c->echoed);
+		pr_info("vgsp-boot: rpc-corr: GSP-RM echoes rpc.sequence (probe fn%u rpc.seq=%u, reply rpc.seq=%u); RM replies are matched to their request from now on\n",
+			GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL, c->probe_seq,
+			c->probe_reply_seq);
+		return;
+	}
+
+	c->state = GSP_PHYS_RPC_CORR_NO_ECHO;
+	c->probe_pending = !c->probe_seen;
+	if (c->probe_seen)
+		pr_info("vgsp-boot: rpc-corr: GSP-RM does not echo rpc.sequence (probe fn%u rpc.seq=%u, reply rpc.seq=%u, ret %d rpc_result=0x%x status=0x%x); RM replies stay matched by function, requests carry rpc.sequence 0\n",
+			GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL, c->probe_seq,
+			c->probe_reply_seq, ret, rpc_result, status);
+	else
+		pr_info("vgsp-boot: rpc-corr: echo of rpc.sequence not proven (probe fn%u rpc.seq=%u got no reply: %d); RM replies stay matched by function, requests carry rpc.sequence 0, a late probe reply is dropped\n",
+			GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL, c->probe_seq, ret);
 }
 
 /*
@@ -57923,6 +58183,7 @@ static int gsp_phys_rmcall_stage5(void __iomem *bar0)
 	pr_info("vgsp-boot: rm-call: stage 5: adopted server internal handles: hClient=0x%x hDevice=0x%x hSubdevice=0x%x (stage 1 satisfied by adoption; write 4 to run stages 2-4 with them)\n",
 		boot_stage.rmcall_client, boot_stage.rmcall_device,
 		boot_stage.rmcall_subdevice);
+	gsp_phys_rpc_corr_probe_locked(bar0);
 	return 0;
 }
 
@@ -61103,6 +61364,18 @@ static int gsp_phys_state_show(struct seq_file *m, void *v)
 		   boot_stage.riscv_active, boot_stage.rm_init_done,
 		   boot_stage.rm_unload_submitted, boot_stage.dryrun,
 		   boot_stage.tx_seq_num);
+	/* Only boards with the capability print it (others byte-identical). */
+	if (gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH)) {
+		const struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+
+		seq_printf(m,
+			   "rpc_corr: state=%s probe_seq=%u probe_reply_seq=%u next_seq=%u stale_dropped=%llu unechoed=%llu last_stale=fn%u/seq%u/want%u\n",
+			   gsp_phys_rpc_corr_state_name(READ_ONCE(c->state)),
+			   c->probe_seq, c->probe_reply_seq, READ_ONCE(c->next),
+			   READ_ONCE(c->stale), READ_ONCE(c->unechoed),
+			   c->last_stale_fn, c->last_stale_seq,
+			   c->last_stale_want);
+	}
 	seq_printf(m,
 		   "rm_probe: attempted=%u last_ret=%d last_function=%u last_payload_len=%u (0 function = no reply; 1 = SET_GUEST_SYSTEM_INFO, 65 = GET_GSP_STATIC_INFO)\n",
 		   boot_stage.rm_probe_attempts, boot_stage.rm_probe_last_ret,
@@ -67406,6 +67679,7 @@ static int gsp_phys_rmcall_free_locked(void __iomem *bar0, u32 h_parent,
 	struct gsp_phys_rx_record rec;
 	struct gsp_phys_status_queue sq;
 	u32 rpc_result = 0, status = 0, tries = 0;
+	u32 req_seq, req_span;
 	bool got;
 	int ret;
 
@@ -67421,12 +67695,16 @@ static int gsp_phys_rmcall_free_locked(void __iomem *bar0, u32 h_parent,
 				  sizeof(req), sizeof(req), &rec, false,
 				  &rpc_result);
 	/*
-	 * Replies are matched by function only, so a late reply of an earlier
-	 * FREE that timed out can come first, with any status or length. Such
-	 * a reply is skipped and this FREE's own reply, which follows, is
-	 * taken; without it the FREE is unresolved.
+	 * Unless a proven RTX A4000 session matches rpc.sequence too, replies
+	 * are matched by function only, so a late reply of an earlier FREE
+	 * that timed out can come first, with any status or length. Such a
+	 * reply is skipped and this FREE's own reply, which follows, is taken;
+	 * without it the FREE is unresolved. The waits below keep this FREE's
+	 * sequence.
 	 */
 	got = !ret || rec.buf;
+	req_seq = rec.req_sequence;
+	req_span = rec.req_span;
 	while (got && gsp_phys_rmcall_free_foreign(&rec, h_object)) {
 		pr_warn("vgsp-verbatim: FREE %s h=0x%x got the reply for h=0x%x\n",
 			what, h_object, gsp_phys_rmcall_reply_u32(&rec, 8));
@@ -67436,8 +67714,8 @@ static int gsp_phys_rmcall_free_locked(void __iomem *bar0, u32 h_parent,
 			break;
 		}
 		gsp_phys_status_queue_init(&sq);
-		ret = gsp_phys_status_wait(&sq, GSP_PHYS_HW_FUNC_FREE, false,
-					   0, GSP_PHYS_RMCALL_TIMEOUT_MS,
+		ret = gsp_phys_status_wait(&sq, GSP_PHYS_HW_FUNC_FREE, req_seq,
+					   req_span, GSP_PHYS_RMCALL_TIMEOUT_MS,
 					   &rec);
 		got = !ret;
 		/* The checks gsp_phys_rmcall_rpc() made on the first reply. */
