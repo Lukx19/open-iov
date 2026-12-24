@@ -917,19 +917,6 @@ struct gsp_phys_hw_pde2_op {
 	bool done;		/* set true when DMA_UPDATE_PDE_2 succeeds */
 };
 
-/*
- * VER2 only, one per gsp_phys_hw_pde2_op of gsp_phys_hw_vas_commit_ptes_big():
- * a 64 KiB PT for DMA_UPDATE_PDE_2 to name next to the op's 4 KiB PT. The
- * caller writes its final 64 KiB PTEs before the call (no PDE names it yet),
- * so a range with a valid one never reaches the 4 KiB PTEs written after.
- */
-struct gsp_phys_hw_big_op {
-	dma_addr_t pt_dma;	/* 0 = name the 4 KiB PT only */
-	bool done;		/* the installed PDE names the 64 KiB PT */
-	bool refused;		/* the RM rejected it and took the 4 KiB PT only */
-	bool unknown;		/* no trusted answer: the RM may have taken it */
-};
-
 struct gsp_phys_hw_vas {
 	u32 vas_slot;		/* 0..GSP_PHYS_VERBATIM_MAX_VAS-1 */
 	u32 h_vas;		/* 0xcaf12000 + vas_slot * 0x10 */
@@ -1030,25 +1017,6 @@ bool gsp_phys_hw_is_blackwell(void);
 struct device *gsp_phys_hw_dma_dev(void);
 int gsp_phys_hw_pt_alloc(struct gsp_phys_hw_pt *pt);
 void gsp_phys_hw_pt_free(struct gsp_phys_hw_pt *pt);
-void gsp_phys_hw_pt_free_dev(struct device *dev, struct gsp_phys_hw_pt *pt);
-
-/*
- * Memory that an RM session may still reach after a failed VAS FREE or a
- * channel that was not freed: the GPU and session it belongs to, and what
- * releases it once that session is confirmed gone on that GPU. The caller
- * embeds it, so parking needs no memory.
- */
-struct gsp_phys_hw_keep {
-	struct list_head list;
-	struct device *dev;	/* referenced GPU device, or NULL */
-	u32 rm_gen;		/* RM session that may reach the memory */
-	void (*release)(struct gsp_phys_hw_keep *k);
-};
-
-void gsp_phys_hw_keep_init(struct gsp_phys_hw_keep *k);
-void gsp_phys_hw_keep_drop(struct gsp_phys_hw_keep *k);
-void gsp_phys_hw_keep_park(struct gsp_phys_hw_keep *k,
-			   void (*release)(struct gsp_phys_hw_keep *k));
 int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out);
 int gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas);
 bool gsp_phys_hw_vas_slot_dead(u32 vas_slot);
@@ -1063,9 +1031,6 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 int gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw);
 int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 				u32 n_ops, bool tlb_inval);
-int gsp_phys_hw_vas_commit_ptes_big(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
-				    struct gsp_phys_hw_big_op *big, u32 n_ops,
-				    bool tlb_inval);
 int gsp_phys_hw_tlb_invalidate(u32 h_vas);
 int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 			    const struct gsp_phys_gp_entry *entries, u32 count,

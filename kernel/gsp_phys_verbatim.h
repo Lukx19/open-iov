@@ -74,12 +74,8 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 			       u32 h_obj_old);
 
-/*
- * Synchronous guest MMU_INVALIDATE hook (called before clearing TRIGGER).
- * Returns false while a VAS with 64 KiB host PTEs still waits for a host
- * TLB invalidate: TRIGGER then stays set and the next pass tries again.
- */
-bool gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
+/* Synchronous guest MMU_INVALIDATE hook (called before clearing TRIGGER). */
+void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 					 u64 pdb_gpa, bool pdb_sys,
 					 bool all_pdb);
 /* Mark guest page tables potentially modified (UFLUSH / UVM CE vidmem write). */
