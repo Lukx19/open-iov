@@ -150,8 +150,12 @@ Each host request waits on the status queue for a reply with the same RPC
     is taken only by the request whose range holds its sequence. A reply of
     the right function with another sequence is a late reply of an earlier
     request: it is dropped, logged (rate-limited) and counted, so no later
-    wait can take it. A function that answers without a sequence keeps
-    function-only matching (logged once).
+    wait can take it. A reply without a sequence is taken only if its
+    function has never echoed and no earlier request of that function is
+    unanswered (its wait timed out or failed): GSP-RM answers one
+    function's requests in order, so the reply is this request's (logged
+    once per function). Otherwise it is dropped as stale, it settles one
+    unanswered request, and the wait goes on for its own reply.
   * If not, the session becomes `no-echo`. Requests carry 0 again and
     replies are matched by function, as before. A late reply to the probe
     (its handles and command, and its sequence, or any sequence if the
