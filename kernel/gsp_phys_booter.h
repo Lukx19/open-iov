@@ -926,7 +926,8 @@ struct gsp_phys_hw_pde2_op {
 struct gsp_phys_hw_big_op {
 	dma_addr_t pt_dma;	/* 0 = name the 4 KiB PT only */
 	bool done;		/* the installed PDE names the 64 KiB PT */
-	bool refused;		/* the RM took the 4 KiB PT only instead */
+	bool refused;		/* the RM rejected it and took the 4 KiB PT only */
+	bool unknown;		/* no trusted answer: the RM may have taken it */
 };
 
 struct gsp_phys_hw_vas {

@@ -67611,16 +67611,23 @@ static int gsp_phys_hw_pde2_locked(void __iomem *bar0, u32 h_vas,
 /*
  * VER2 dual PDE naming a 4 KiB PT and a 64 KiB PT, both in coherent system
  * memory: the MMU uses a valid 64 KiB PTE and the 4 KiB PTEs below a zero one.
+ * *@rejected is set when the RM answered with an error status: it did not
+ * take the PDE. Any other failure (no reply in time, a transport error)
+ * leaves open whether it did.
  */
 static int gsp_phys_hw_pde2_dual_locked(void __iomem *bar0, u32 h_vas,
 					u32 pde_index, u64 pt_pa, u64 big_pa,
-					const char *what)
+					const char *what, bool *rejected)
 {
 	struct gsp_phys_rmcall_update_pde2_params p;
 	u32 rpc = 0, status = 0;
+	int ret;
 
-	if (vgsp_arch_is_blackwell(boot_stage.arch) || !big_pa)
+	*rejected = false;
+	if (vgsp_arch_is_blackwell(boot_stage.arch) || !big_pa) {
+		*rejected = true;	/* nothing was sent */
 		return -EINVAL;
+	}
 
 	memset(&p, 0, sizeof(p));
 	p.pde_index = cpu_to_le32(pde_index);
@@ -67630,10 +67637,12 @@ static int gsp_phys_hw_pde2_dual_locked(void __iomem *bar0, u32 h_vas,
 	p.pt[1].phys_addr = cpu_to_le64(big_pa);
 	p.pt[1].aperture = cpu_to_le32(GSP_PHYS_RMCALL_PDE2_APERTURE_SYS_COH);
 	p.h_va_space = cpu_to_le32(h_vas);
-	return gsp_phys_rmcall_control(bar0, boot_stage.rmcall_device,
-				       GSP_PHYS_RMCALL_CTRL_DMA_UPDATE_PDE_2,
-				       &p, sizeof(p), sizeof(p), &p, sizeof(p),
-				       &rpc, &status, what);
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_device,
+				      GSP_PHYS_RMCALL_CTRL_DMA_UPDATE_PDE_2,
+				      &p, sizeof(p), sizeof(p), &p, sizeof(p),
+				      &rpc, &status, what);
+	*rejected = ret && (rpc || status);
+	return ret;
 }
 
 static int gsp_phys_hw_inval_tlb_locked(void __iomem *bar0, u32 h_vas,
@@ -69601,8 +69610,11 @@ err_chunks:
 /*
  * Install @n_ops windows with DMA_UPDATE_PDE_2. With @big (VER2), an op whose
  * big[i].pt_dma is set names that 64 KiB PT next to its 4 KiB PT. When the RM
- * refuses that PDE but takes the 4 KiB PT alone, big[i].refused is set and
- * the rest of the call names 4 KiB PTs only. Without @big this is
+ * answers that PDE with an error and takes the 4 KiB PT alone, big[i].refused
+ * is set and the rest of the call names 4 KiB PTs only. When it gives no
+ * answer, big[i].unknown is set and the call stops there, with nothing else
+ * sent for that window. Replies are matched by function only, so a late
+ * answer could still be taken for a later control's. Without @big this is
  * gsp_phys_hw_vas_commit_ptes().
  */
 int gsp_phys_hw_vas_commit_ptes_big(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
@@ -69633,6 +69645,7 @@ int gsp_phys_hw_vas_commit_ptes_big(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 		if (big) {
 			big[i].done = false;
 			big[i].refused = false;
+			big[i].unknown = false;
 		}
 		if (bw && !ops[i].huge_pte &&
 		    ops[i].pt_va && ops[i].leaf_ptes) {
@@ -69643,16 +69656,30 @@ int gsp_phys_hw_vas_commit_ptes_big(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 		scnprintf(what, sizeof(what), "verbatim PDE_2 win=%u",
 			  ops[i].pde_index);
 		if (dual && big[i].pt_dma && ops[i].pt_dma) {
+			bool rejected;
+
 			/* The caller's 64 KiB PTEs before the MMU can walk them. */
 			dma_wmb();
 			dual_ret = gsp_phys_hw_pde2_dual_locked(bar0, h_vas,
 								ops[i].pde_index,
 								(u64)ops[i].pt_dma,
 								(u64)big[i].pt_dma,
-								what);
+								what, &rejected);
 			big[i].done = !dual_ret;
+			if (dual_ret && !rejected) {
+				/*
+				 * The RM may have taken it: send nothing else
+				 * for this window, so the PDE it ends with is
+				 * either the old one or this one.
+				 */
+				big[i].unknown = true;
+				ret = dual_ret;
+				pr_err("vgsp-verbatim: PDE_2 win=%u with a 64 KiB PT got no answer (%d); its install state is unknown\n",
+				       ops[i].pde_index, dual_ret);
+				break;
+			}
 			if (dual_ret)
-				pr_warn_ratelimited("vgsp-verbatim: PDE_2 win=%u with a 64 KiB PT failed (%d); installing the 4 KiB PT only\n",
+				pr_warn_ratelimited("vgsp-verbatim: PDE_2 win=%u with a 64 KiB PT refused (%d); installing the 4 KiB PT only\n",
 						    ops[i].pde_index, dual_ret);
 		}
 		if (big && big[i].done)
