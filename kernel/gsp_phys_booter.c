@@ -11863,11 +11863,41 @@ static int gsp_phys_rmcall_alloc_fb_mem(void __iomem *bar0, u32 handle,
  * still recover server-written output (the work-submit token) from a failed
  * reply.
  */
-static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
-				   const void *params, u32 params_len,
-				   u32 reply_min, void *out, u32 out_len,
-				   u32 *out_rpc_result, u32 *out_status,
-				   const char *what)
+/*
+ * What a GSP_RM_CONTROL reply echoed of its request: hClient, hObject and cmd
+ * at payload+0, +4 and +8. replied is false when no reply was taken off the
+ * queue (submit refused, or no reply within the timeout).
+ */
+struct gsp_phys_rmcall_ctrl_echo {
+	bool replied;
+	u32 h_client;
+	u32 h_object;
+	u32 cmd;
+};
+
+static void gsp_phys_rmcall_ctrl_echo_fill(const struct gsp_phys_rx_record *rec,
+					   struct gsp_phys_rmcall_ctrl_echo *echo)
+{
+	if (!echo)
+		return;
+	echo->replied = rec->buf && rec->payload_len;
+	echo->h_client = gsp_phys_rmcall_reply_u32(rec, 0);
+	echo->h_object = gsp_phys_rmcall_reply_u32(rec, 4);
+	echo->cmd = gsp_phys_rmcall_reply_u32(rec, 8);
+}
+
+/*
+ * gsp_phys_rmcall_control() that also returns what the reply echoed in @echo
+ * (may be NULL). The reply is matched by function as for every other
+ * control; only the caller decides what a foreign echo means.
+ */
+static int gsp_phys_rmcall_control_echo(void __iomem *bar0, u32 h_object,
+					u32 cmd, const void *params,
+					u32 params_len, u32 reply_min,
+					void *out, u32 out_len,
+					u32 *out_rpc_result, u32 *out_status,
+					const char *what,
+					struct gsp_phys_rmcall_ctrl_echo *echo)
 {
 	u32 hdr_sz = boot_stage.is_gb10b ? 40u : sizeof(struct gsp_phys_rmcall_rm_control_req);
 	u8 *req_buf;
@@ -11882,6 +11912,8 @@ static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 		eff_reply_min += 16u;
 	if (out_status)
 		*out_status = 0;
+	if (echo)
+		memset(echo, 0, sizeof(*echo));
 	req_buf = kvzalloc(req_len, GFP_KERNEL);
 	if (!req_buf)
 		return -ENOMEM;
@@ -11898,6 +11930,7 @@ static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 				  req_buf, req_len, eff_reply_min, &rec, true,
 				  out_rpc_result);
 	kvfree(req_buf);
+	gsp_phys_rmcall_ctrl_echo_fill(&rec, echo);
 	if (ret) {
 		pr_err("vgsp-boot: rm-call: %s ctrl 0x%x (hObject=0x%x) RPC failed: %d\n",
 		       what, cmd, h_object, ret);
@@ -11931,6 +11964,18 @@ static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 		return -EIO;
 	}
 	return 0;
+}
+
+static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
+				   const void *params, u32 params_len,
+				   u32 reply_min, void *out, u32 out_len,
+				   u32 *out_rpc_result, u32 *out_status,
+				   const char *what)
+{
+	return gsp_phys_rmcall_control_echo(bar0, h_object, cmd, params,
+					    params_len, reply_min, out, out_len,
+					    out_rpc_result, out_status, what,
+					    NULL);
 }
 
 static u16 gsp_phys_read_lnksta(void)
@@ -68888,27 +68933,98 @@ struct gsp_phys_rmcall_ctxsw_modes_params {
 	__le32 gfxp_preempt_mode;
 };
 
-/*
- * NV2080_CTRL_CMD_GR_GET_CTXSW_MODES on a host channel: gfxp and cilp, or
- * -1 for both when the server does not answer.
- */
-static int gsp_phys_hw_lane_get_modes_locked(void __iomem *bar0, u32 h_chan,
-					     int *gfxp, int *cilp, u32 *status)
-{
-	struct gsp_phys_rmcall_ctxsw_modes_params mp;
-	u32 rpc = 0;
+/* What became of one preemption control of gsp_phys_verb_wddm_preempt. */
+enum gsp_phys_hw_preempt_rpc {
+	GSP_PHYS_HW_PREEMPT_RPC_OK,
+	GSP_PHYS_HW_PREEMPT_RPC_REJECTED,	/* answered, but not done */
+	GSP_PHYS_HW_PREEMPT_RPC_LOST,		/* no reply, or another's */
+};
+
+/* The modes one GET_CTXSW_MODES read: -1 when it did not answer. */
+struct gsp_phys_hw_preempt_modes {
+	int gfxp;
+	int cilp;
 	int ret;
+	u32 status;
+};
+
+/*
+ * A control takes the next GSP_RM_CONTROL reply, whatever it answers. A reply
+ * that echoes another client, object or command (a word that is set and
+ * differs, as gsp_phys_rmcall_free_foreign() takes it) is a late answer to
+ * an earlier control, and the answer to this one may still come; no reply
+ * at all leaves the same doubt. Both are LOST.
+ */
+static enum gsp_phys_hw_preempt_rpc
+gsp_phys_hw_preempt_rpc_result(int ret, u32 h_object, u32 cmd,
+			       const struct gsp_phys_rmcall_ctrl_echo *echo)
+{
+	if (!echo->replied ||
+	    (echo->h_client && echo->h_client != boot_stage.rmcall_client) ||
+	    (echo->h_object && echo->h_object != h_object) ||
+	    (echo->cmd && echo->cmd != cmd))
+		return GSP_PHYS_HW_PREEMPT_RPC_LOST;
+	return ret ? GSP_PHYS_HW_PREEMPT_RPC_REJECTED : GSP_PHYS_HW_PREEMPT_RPC_OK;
+}
+
+/*
+ * NV2080_CTRL_CMD_GR_GET_CTXSW_MODES on a host channel. The reply must also
+ * echo that channel; the modes are only taken from an OK reply.
+ */
+static enum gsp_phys_hw_preempt_rpc
+gsp_phys_hw_lane_get_modes_locked(void __iomem *bar0, u32 h_chan,
+				  struct gsp_phys_hw_preempt_modes *m)
+{
+	const u32 cmd = GSP_PHYS_RMCALL_CTRL_GR_GET_CTXSW_MODES;
+	const u32 h_sub = boot_stage.rmcall_subdevice;
+	struct gsp_phys_rmcall_ctxsw_modes_params mp;
+	struct gsp_phys_rmcall_ctrl_echo echo;
+	enum gsp_phys_hw_preempt_rpc res;
+	u32 rpc = 0, echo_chan;
 
 	memset(&mp, 0, sizeof(mp));
 	mp.h_channel = cpu_to_le32(h_chan);
-	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
-				      GSP_PHYS_RMCALL_CTRL_GR_GET_CTXSW_MODES,
-				      &mp, sizeof(mp), 24 + sizeof(mp),
-				      &mp, sizeof(mp), &rpc, status,
-				      "verbatim WDDM GR_GET_CTXSW_MODES");
-	*gfxp = ret ? -1 : (int)le32_to_cpu(mp.gfxp_preempt_mode);
-	*cilp = ret ? -1 : (int)le32_to_cpu(mp.cilp_preempt_mode);
-	return ret;
+	m->ret = gsp_phys_rmcall_control_echo(bar0, h_sub, cmd, &mp,
+					      sizeof(mp), 24 + sizeof(mp),
+					      &mp, sizeof(mp), &rpc,
+					      &m->status,
+					      "verbatim WDDM GR_GET_CTXSW_MODES",
+					      &echo);
+	res = gsp_phys_hw_preempt_rpc_result(m->ret, h_sub, cmd, &echo);
+	echo_chan = le32_to_cpu(mp.h_channel);
+	if (res != GSP_PHYS_HW_PREEMPT_RPC_LOST && echo_chan &&
+	    echo_chan != h_chan)
+		res = GSP_PHYS_HW_PREEMPT_RPC_LOST;
+	m->gfxp = -1;
+	m->cilp = -1;
+	if (res == GSP_PHYS_HW_PREEMPT_RPC_OK) {
+		m->gfxp = (int)le32_to_cpu(mp.gfxp_preempt_mode);
+		m->cilp = (int)le32_to_cpu(mp.cilp_preempt_mode);
+	}
+	return res;
+}
+
+/* SET_CTXSW_PREEMPTION_MODE compute CILP on the host channel group @h_tsg. */
+static enum gsp_phys_hw_preempt_rpc
+gsp_phys_hw_lane_set_cilp_locked(void __iomem *bar0, u32 h_tsg, int *ret,
+				 u32 *status)
+{
+	const u32 cmd = GSP_PHYS_RMCALL_CTRL_GR_SET_CTXSW_PREEMPTION_MODE;
+	const u32 h_sub = boot_stage.rmcall_subdevice;
+	struct gsp_phys_rmcall_preemption_params pp;
+	struct gsp_phys_rmcall_ctrl_echo echo;
+	u32 rpc = 0;
+
+	memset(&pp, 0, sizeof(pp));
+	pp.flags = cpu_to_le32(GSP_PHYS_RMCALL_PREEMPT_FLAG_CILP_SET);
+	pp.h_channel_group = cpu_to_le32(h_tsg);
+	pp.cilp_ctxsw_preempt_mode =
+		cpu_to_le32(GSP_PHYS_RMCALL_PREEMPT_MODE_CILP);
+	*ret = gsp_phys_rmcall_control_echo(bar0, h_sub, cmd, &pp, sizeof(pp),
+					    16, NULL, 0, &rpc, status,
+					    "verbatim WDDM GR_SET_CTXSW_PREEMPTION_MODE (CILP)",
+					    &echo);
+	return gsp_phys_hw_preempt_rpc_result(*ret, h_sub, cmd, &echo);
 }
 
 /*
@@ -68920,44 +69036,57 @@ static int gsp_phys_hw_lane_get_modes_locked(void __iomem *bar0, u32 h_chan,
  * channel and log one line per channel. With GSP_PHYS_HW_PREEMPT_CILP the
  * lane that owns the host group then sets compute CILP on it, as the mode
  * 35 lane does (#1059), and reads the modes again; graphics stays as it is,
- * GFXP needs buffers. The S0 lane once saw CILP latch FE_0=0x42 with 3D, so
- * this is opt-in. Best effort: the lane is built either way.
+ * GFXP needs buffers. Only a readback of CILP counts as "CILP confirmed"; a
+ * lane in another lane's group reports the mode it reads. The S0 lane once
+ * saw CILP latch FE_0=0x42 with 3D, so this is opt-in. A rejected control
+ * is best effort: the lane is built either way. A LOST one sets
+ * *cfg->preempt_lost and no further preemption control is sent here; its
+ * late reply can still meet a later control of the lane build.
  */
 static void gsp_phys_hw_lane_preempt_locked(void __iomem *bar0,
 					    const struct gsp_phys_hw_lane_cfg *cfg,
 					    const struct gsp_phys_hw_lane *out)
 {
-	const u32 set_cmd = GSP_PHYS_RMCALL_CTRL_GR_SET_CTXSW_PREEMPTION_MODE;
-	struct gsp_phys_rmcall_preemption_params pp;
-	u32 rpc = 0, set_status = 0, get_status = 0, after_status = 0;
-	int gfxp, cilp, gfxp_after = -1, cilp_after = -1;
+	struct gsp_phys_hw_preempt_modes before, after = { -1, -1, 0, 0 };
+	const int cilp = (int)GSP_PHYS_RMCALL_PREEMPT_MODE_CILP;
+	bool set = cfg->preempt == GSP_PHYS_HW_PREEMPT_CILP;
+	enum gsp_phys_hw_preempt_rpc res;
 	const char *action = "report";
+	u32 set_status = 0;
 	int set_ret = 0;
 
-	gsp_phys_hw_lane_get_modes_locked(bar0, out->h_channel, &gfxp, &cilp,
-					  &get_status);
-	if (cfg->preempt == GSP_PHYS_HW_PREEMPT_CILP && out->shared_tsg) {
-		action = "joined (group mode set by its owner)";
-	} else if (cfg->preempt == GSP_PHYS_HW_PREEMPT_CILP) {
-		memset(&pp, 0, sizeof(pp));
-		pp.flags = cpu_to_le32(GSP_PHYS_RMCALL_PREEMPT_FLAG_CILP_SET);
-		pp.h_channel_group = cpu_to_le32(out->h_tsg);
-		pp.cilp_ctxsw_preempt_mode =
-			cpu_to_le32(GSP_PHYS_RMCALL_PREEMPT_MODE_CILP);
-		set_ret = gsp_phys_rmcall_control(bar0,
-						  boot_stage.rmcall_subdevice,
-						  set_cmd, &pp, sizeof(pp), 16,
-						  NULL, 0, &rpc, &set_status,
-						  "verbatim WDDM GR_SET_CTXSW_PREEMPTION_MODE (CILP)");
-		action = set_ret ? "set CILP FAILED" : "set CILP";
-		gsp_phys_hw_lane_get_modes_locked(bar0, out->h_channel,
-						  &gfxp_after, &cilp_after,
-						  &after_status);
+	res = gsp_phys_hw_lane_get_modes_locked(bar0, out->h_channel, &before);
+	if (res == GSP_PHYS_HW_PREEMPT_RPC_LOST) {
+		action = "read lost, no more preemption controls";
+	} else if (set && out->shared_tsg) {
+		action = before.cilp == cilp ? "joined, CILP confirmed" :
+			 "joined, CILP not confirmed";
+	} else if (set) {
+		res = gsp_phys_hw_lane_set_cilp_locked(bar0, out->h_tsg,
+						       &set_ret, &set_status);
+		if (res == GSP_PHYS_HW_PREEMPT_RPC_LOST) {
+			action = "set CILP lost, no more preemption controls";
+		} else if (res == GSP_PHYS_HW_PREEMPT_RPC_REJECTED) {
+			action = "set CILP FAILED";
+		} else {
+			res = gsp_phys_hw_lane_get_modes_locked(bar0,
+								out->h_channel,
+								&after);
+			if (res == GSP_PHYS_HW_PREEMPT_RPC_LOST)
+				action = "set CILP, readback lost, no more preemption controls";
+			else if (after.cilp == cilp)
+				action = "set CILP, CILP confirmed";
+			else
+				action = "set CILP, CILP not confirmed";
+		}
 	}
-	pr_info("vgsp-verbatim: WDDM preempt slot=%u hTsg=0x%x hChan=0x%x modes gfxp=%d cilp=%d (status=0x%x); %s (ret=%d status=0x%x); now gfxp=%d cilp=%d (status=0x%x) [-1 unknown, 0 WFI, gfxp 1 GFXP, cilp 1 CTA, 2 CILP]\n",
-		cfg->lane_slot, out->h_tsg, out->h_channel, gfxp, cilp,
-		get_status, action, set_ret, set_status, gfxp_after,
-		cilp_after, after_status);
+	if (res == GSP_PHYS_HW_PREEMPT_RPC_LOST && cfg->preempt_lost)
+		*cfg->preempt_lost = true;
+	pr_info("vgsp-verbatim: WDDM preempt slot=%u hTsg=0x%x hChan=0x%x%s modes gfxp=%d cilp=%d (ret=%d status=0x%x); %s (ret=%d status=0x%x); readback gfxp=%d cilp=%d (ret=%d status=0x%x) [-1 unknown, 0 WFI, gfxp 1 GFXP, cilp 1 CTA, 2 CILP]\n",
+		cfg->lane_slot, out->h_tsg, out->h_channel,
+		out->shared_tsg ? " joined" : "", before.gfxp, before.cilp,
+		before.ret, before.status, action, set_ret, set_status,
+		after.gfxp, after.cilp, after.ret, after.status);
 }
 
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,

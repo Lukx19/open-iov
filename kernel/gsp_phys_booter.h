@@ -975,6 +975,7 @@ struct gsp_phys_hw_lane_cfg {
 	bool user_auth;		/* true -> USER privilege + DENY_PHYS_CE */
 	bool strict_join;	/* an unresolved join ContextShare is kept */
 	u8 preempt;		/* GSP_PHYS_HW_PREEMPT_*, GR lanes only */
+	bool *preempt_lost;	/* set when a preemption control went unanswered */
 };
 
 /*

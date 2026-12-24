@@ -105,7 +105,7 @@ static int gsp_phys_verb_wddm_preempt;
 module_param_named(gsp_phys_verb_wddm_preempt, gsp_phys_verb_wddm_preempt,
 		   int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_wddm_preempt,
-		 "Experiment for the CTX SWITCH TIMEOUT (except 0x6d) of Windows guests, on boards with VGSP_CAP_WDDM_PREEMPT (RTX A4000) only: 0 = off (default); 1 = log the guest's preemption binds and channel group timeslices, and the preemption modes each host GR channel of the guest has (one 'WDDM preempt' line per channel); 2 = as 1, and set compute preemption CILP on each host channel group first. Any other value = 0. A Windows guest takes the value that is set when it connects; Linux guests ignore it");
+		 "Experiment for the CTX SWITCH TIMEOUT (except 0x6d) of Windows guests, on boards with VGSP_CAP_WDDM_PREEMPT (RTX A4000) only: 0 = off (default); 1 = log the guest's preemption binds and channel group timeslices, and the preemption modes each host GR channel of the guest has (one 'WDDM preempt' line per channel); 2 = as 1, and set compute preemption CILP on each host channel group first (experimental: RM takes CILP there without a GFXP buffer bind, unproven on WDDM lanes, so only a channel whose readback is CILP logs 'CILP confirmed'). Any other value = 0. A Windows guest takes the value that is set when it first connects in an RM session; Linux guests ignore it. After a preemption control goes unanswered, the session sends no more");
 
 static bool gsp_phys_verb_hw_nonstall = true;
 module_param_named(gsp_phys_verb_hw_nonstall, gsp_phys_verb_hw_nonstall,
@@ -11949,11 +11949,41 @@ u8 gsp_phys_verbatim_wddm_preempt(const struct nv_vgpu_device *vgpu)
 }
 
 /*
+ * The lane build lost a preemption control (no reply, or a reply to another
+ * control): its answer may still be queued, so the session sends no more.
+ */
+void gsp_phys_verbatim_wddm_preempt_stop(struct nv_vgpu_device *vgpu)
+{
+	if (vgpu && !atomic_xchg(&vgpu->wddm_preempt_lost, 1))
+		pr_warn("vgsp-verbatim: WDDM preempt: a preemption control FAILED without its reply; no more preemption controls in this RM session\n");
+}
+
+/* The preemption experiment of the lane builds: off once a control is lost. */
+static u8 verbatim_wddm_preempt_rpcs(const struct nv_vgpu_device *vgpu)
+{
+	if (vgpu && atomic_read(&vgpu->wddm_preempt_lost))
+		return GSP_PHYS_HW_PREEMPT_OFF;
+	return gsp_phys_verbatim_wddm_preempt(vgpu);
+}
+
+/* RM session teardown (emulated GSP reset, VFIO close): the latch goes. */
+void gsp_phys_verbatim_wddm_preempt_reset(struct nv_vgpu_device *vgpu)
+{
+	if (!vgpu)
+		return;
+	WRITE_ONCE(vgpu->wddm_preempt, GSP_PHYS_HW_PREEMPT_OFF);
+	WRITE_ONCE(vgpu->wddm_preempt_latched, false);
+	atomic_set(&vgpu->wddm_preempt_lost, 0);
+	atomic_set(&vgpu->wddm_preempt_notes, 0);
+}
+
+/*
  * SET_GUEST_SYSTEM_INFO: take gsp_phys_verb_join_tsg and
  * gsp_phys_verb_wddm_preempt for a WDDM guest's whole session. Its VEID
  * records, lanes and groups then follow one setting; a write to a parameter
- * reaches the next guest that connects. Linux guests keep reading
- * gsp_phys_verb_join_tsg as before.
+ * reaches the next guest that connects. gsp_phys_verb_wddm_preempt is taken
+ * once per RM session, until gsp_phys_verbatim_wddm_preempt_reset(). Linux
+ * guests keep reading gsp_phys_verb_join_tsg as before.
  */
 void gsp_phys_verbatim_guest_connect(struct nv_vgpu_device *vgpu)
 {
@@ -11968,6 +11998,9 @@ void gsp_phys_verbatim_guest_connect(struct nv_vgpu_device *vgpu)
 	if (join && vgpu->is_wddm_guest)
 		pr_info("vgsp-verbatim: WDDM guest connected: joins its channel groups (gsp_phys_verb_join_tsg=1)\n");
 
+	if (READ_ONCE(vgpu->wddm_preempt_latched))
+		return;
+	WRITE_ONCE(vgpu->wddm_preempt_latched, true);
 	preempt = READ_ONCE(gsp_phys_verb_wddm_preempt);
 	if (preempt != GSP_PHYS_HW_PREEMPT_REPORT &&
 	    preempt != GSP_PHYS_HW_PREEMPT_CILP)
@@ -12111,6 +12144,7 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 {
 	struct gsp_verbatim_vas *vas;
 	struct gsp_phys_hw_lane_cfg cfg;
+	bool preempt_lost = false;
 	int ret;
 
 	if (lane->state == VERBATIM_LANE_READY)
@@ -12439,8 +12473,10 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		verbatim_wddm_parked_join_locked(lane, &cfg);
 	cfg.strict_join = cfg.join_subctx &&
 			  gsp_phys_verbatim_wddm_join(lane->vgpu);
-	if (!lane->is_ce)
-		cfg.preempt = gsp_phys_verbatim_wddm_preempt(lane->vgpu);
+	if (!lane->is_ce) {
+		cfg.preempt = verbatim_wddm_preempt_rpcs(lane->vgpu);
+		cfg.preempt_lost = &preempt_lost;
+	}
 
 	ret = lane->is_ce ? gsp_phys_hw_ce_lane_build(&cfg, &lane->hw) :
 			    gsp_phys_hw_lane_build(&cfg, &lane->hw);
@@ -12452,8 +12488,12 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		cfg.join_ch_flags = 0;
 		cfg.strict_join = false;
 		cfg.child_mask = lane->child_mask;
+		if (preempt_lost)
+			cfg.preempt = GSP_PHYS_HW_PREEMPT_OFF;
 		ret = gsp_phys_hw_lane_build(&cfg, &lane->hw);
 	}
+	if (preempt_lost)
+		gsp_phys_verbatim_wddm_preempt_stop(lane->vgpu);
 	if (!ret && cfg.shared_h_tsg && gsp_phys_verbatim_wddm_join(lane->vgpu))
 		verbatim_wddm_group_mark_locked(lane, cfg.shared_h_tsg);
 	/* The hardware run has to see that the guest's group stayed one. */

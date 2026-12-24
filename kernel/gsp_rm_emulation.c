@@ -8653,7 +8653,7 @@ static void gsp_rm_intr_vec(struct nv_vgpu_device *vgpu,
  * VGSP_CAP_WDDM_PREEMPT): log what the guest asks of the preemption and the
  * timeslice of its channel groups. The host answers both controls without
  * applying them, and the 64-byte dump of vgsp_rm_log_all stops before the
- * mode words. At most 256 lines per load.
+ * mode words. At most 256 lines per RM session.
  *   0x20801211 CTXSW_PREEMPTION_BIND (ctrl2080gr.h:921-929): flags at 0,
  *	hClient 4, hChannel 8, vMemPtrs[9] from 16 (MAIN, SPILL, PAGEPOOL,
  *	BETACB, RTV, ...), gfxpPreemptMode 88, cilpPreemptMode 92.
@@ -8663,13 +8663,12 @@ static void gsp_rm_wddm_preempt_note(struct gsp_emu_context *ctx,
 				     const struct gsp_rm_control_req *req,
 				     const u8 *p, u32 n)
 {
-	static atomic_t notes = ATOMIC_INIT(0);
 	u32 w[24];
 	u64 ts;
 
 	if (req->cmd != 0x20801211u && req->cmd != 0xa06c0103u)
 		return;
-	if (atomic_inc_return(&notes) > 256)
+	if (atomic_inc_return(&ctx->vgpu->wddm_preempt_notes) > 256)
 		return;
 	if (req->cmd == 0xa06c0103u && n >= sizeof(ts)) {
 		memcpy(&ts, p, sizeof(ts));
@@ -12680,6 +12679,7 @@ void gsp_rm_emu_reset(struct gsp_emu_context *ctx)
 	if (ctx->vgpu) {
 		gsp_rm_vas_tab_cleanup_vgpu(ctx->vgpu);
 		gsp_phys_verbatim_vgpu_cleanup(ctx->vgpu);
+		gsp_phys_verbatim_wddm_preempt_reset(ctx->vgpu);
 		nv_vgpu_bar1_reset(ctx->vgpu);
 	}
 

@@ -67,6 +67,8 @@ void gsp_phys_verbatim_vas_alias(struct nv_vgpu_device *vgpu,
 bool gsp_phys_verbatim_wddm_join(const struct nv_vgpu_device *vgpu);
 /* gsp_phys_verb_wddm_preempt of this WDDM guest: GSP_PHYS_HW_PREEMPT_*. */
 u8 gsp_phys_verbatim_wddm_preempt(const struct nv_vgpu_device *vgpu);
+void gsp_phys_verbatim_wddm_preempt_stop(struct nv_vgpu_device *vgpu);
+void gsp_phys_verbatim_wddm_preempt_reset(struct nv_vgpu_device *vgpu);
 void gsp_phys_verbatim_guest_connect(struct nv_vgpu_device *vgpu);
 /* Returns true when the channel has a lane or is tracked as a candidate. */
 bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc);
