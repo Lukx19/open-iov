@@ -8995,13 +8995,29 @@ static bool verbatim_entry_is_memop_d_inval(struct gsp_verbatim_lane *lane,
  */
 
 /*
+ * RTX A4000 (VGSP_CAP_L2_INVAL_FAST) with a Linux guest: a batch whose L2
+ * invalidate failed is not submitted. Its part of the burst is replayed from
+ * the same guest entry on the next tick, invalidates first; past
+ * GSP_VERBATIM_L2_HOLD_MS of failures the lane is faulted, and
+ * verbatim_tell_faulted_lanes() tells the guest. A WDDM guest (or the host
+ * client) would not be told, and its fence would hang, so its batch is
+ * submitted anyway, as on the other boards.
+ */
+#define GSP_VERBATIM_L2_HOLD_MS		1000u
+
+static bool verbatim_l2_holds(const struct nv_vgpu_device *vgpu)
+{
+	return vgsp_has_cap(vgpu, VGSP_CAP_L2_INVAL_FAST) &&
+	       vgsp_exact_channels(vgpu);
+}
+
+/*
  * The dropped entry cannot wait in the stream (it would park the PBDMA), and
  * this runs under verbatim_lock, so the invalidate is polled once (no
- * backoff: a batch needs it). A failure is an error. On boards with
- * VGSP_CAP_L2_INVAL_FAST the batch is held and its invalidates are done again
- * on the next tick, for up to GSP_VERBATIM_L2_HOLD_MS (see
- * verbatim_l2_holds()); elsewhere the batch is not held for it and may read
- * stale lines, as before.
+ * backoff: a batch needs it). A failure is an error. Where
+ * verbatim_l2_holds(), the batch is held and its invalidates are done again
+ * on the next tick, for up to GSP_VERBATIM_L2_HOLD_MS; elsewhere the batch is
+ * not held for it and may read stale lines, as before.
  */
 static int verbatim_l2_invalidate(const struct gsp_verbatim_lane *lane,
 				  enum gsp_phys_l2_inval what)
@@ -9013,8 +9029,7 @@ static int verbatim_l2_invalidate(const struct gsp_verbatim_lane *lane,
 				   lane->slot, lane->h_client, lane->h_channel,
 				   what == GSP_PHYS_L2_INVAL_PEERMEM ?
 				   "peermem" : "sysmem", ret,
-				   vgsp_has_cap(lane->vgpu,
-						VGSP_CAP_L2_INVAL_FAST) ?
+				   verbatim_l2_holds(lane->vgpu) ?
 				   "the batch is held" :
 				   "the batch is not held for it");
 	return ret;
@@ -9058,19 +9073,6 @@ static int verbatim_memop_d_do_invalidates(const struct gsp_verbatim_lane *lane,
 		ret = ret ? ret : r;
 	}
 	return ret;
-}
-
-/*
- * RTX A4000 (VGSP_CAP_L2_INVAL_FAST): a batch whose L2 invalidate failed is
- * not submitted. Its part of the burst is replayed from the same guest entry
- * on the next tick, invalidates first; past GSP_VERBATIM_L2_HOLD_MS of
- * failures the lane is faulted. Other boards submit it anyway, as before.
- */
-#define GSP_VERBATIM_L2_HOLD_MS		1000u
-
-static bool verbatim_l2_holds(const struct nv_vgpu_device *vgpu)
-{
-	return vgsp_has_cap(vgpu, VGSP_CAP_L2_INVAL_FAST);
 }
 
 /* Tail guard state that one part of a burst advances before its doorbell. */
