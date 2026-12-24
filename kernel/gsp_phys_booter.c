@@ -2052,6 +2052,11 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_RMCALL_HANDLE_CE_TSG			0xcaf000c8u
 #define GSP_PHYS_RMCALL_HANDLE_CE_CHANNEL		0xcaf000ccu
 /*
+ * VGSP_CAP_ZBC_TABLE: the GF100_ZBC_CLEAR (0x9096) object that reads the
+ * physical ZBC clear tables at stage 3; freed again right after the reads.
+ */
+#define GSP_PHYS_RMCALL_HANDLE_ZBC			0xcaf000d0u
+/*
  * Mode 35, graphics-execution plan §F first experiment: the TURING_A
  * (0xc597, GR_OBJECT_TYPE_3D) class object constructed on the V7
  * user-lane channel AFTER its promote - the missing half the mode-35
@@ -10565,6 +10570,33 @@ struct gsp_phys_kgr_snap {
 static struct gsp_phys_kgr_snap gsp_phys_kgr_snaps[GSP_PHYS_KGR_SNAP_ENTRIES];
 
 /*
+ * VGSP_CAP_ZBC_TABLE: the physical ZBC clear tables, read at stage 3 when
+ * gsp_phys_zbc_table=1. Index t - 1 holds table type t (color 1, depth 2,
+ * stencil 3); entry i holds index first + i. Written and read under
+ * gsp_phys_rm_lock and keyed by the backend generation like the KGR
+ * snapshots.
+ */
+static bool gsp_phys_zbc_table;
+module_param_named(gsp_phys_zbc_table, gsp_phys_zbc_table, bool, 0444);
+MODULE_PARM_DESC(gsp_phys_zbc_table,
+		 "RTX A4000 (VGSP_CAP_ZBC_TABLE): answer guest ZBC table queries from the physical tables read at load (default 0: fixed reply)");
+
+struct gsp_phys_zbc_table {
+	bool valid;
+	u32 first;
+	u32 last;
+	u8 entry[GSP_PHYS_ZBC_MAX_ENTRIES][GSP_PHYS_ZBC_ENTRY_SIZE];
+};
+
+struct gsp_phys_zbc_snap {
+	bool valid;
+	u32 generation;
+	struct gsp_phys_zbc_table table[GSP_PHYS_ZBC_TABLE_TYPES];
+};
+
+static struct gsp_phys_zbc_snap gsp_phys_zbc;
+
+/*
  * Drop the cached static-config snapshot. Called when the backend session
  * leaves READY (or a new claim starts): the cache generation key is bumped
  * past the current backend generation so a concurrent getter cannot serve the
@@ -10580,6 +10612,7 @@ void gsp_phys_backend_static_invalidate(void)
 	gsp_phys_backend_static.generation = gsp_phys_backend_generation() + 1;
 	for (i = 0; i < ARRAY_SIZE(gsp_phys_kgr_snaps); i++)
 		gsp_phys_kgr_snaps[i].valid = false;
+	gsp_phys_zbc.valid = false;
 	mutex_unlock(&gsp_phys_rm_lock);
 }
 
@@ -18899,6 +18932,191 @@ static void gsp_phys_rmcall_compr_info_log(void __iomem *bar0)
 	gsp_phys_compr_info_log_gr();
 }
 
+static const char *const gsp_phys_zbc_type_str[GSP_PHYS_ZBC_TABLE_TYPES] = {
+	"color", "depth", "stencil",
+};
+
+/* Log one captured ZBC entry; e points at the 56-byte reply. */
+static void gsp_phys_zbc_log_entry(u32 type, u32 index, const u8 *e)
+{
+	if (!e[GSP_PHYS_ZBC_ENTRY_VALID_OFF]) {
+		pr_info("vgsp-zbc: host %s table [%u]: not in use\n",
+			gsp_phys_zbc_type_str[type - 1], index);
+		return;
+	}
+	if (type == GSP_PHYS_ZBC_TYPE_COLOR)
+		pr_info("vgsp-zbc: host color table [%u]: FB 0x%08x 0x%08x 0x%08x 0x%08x, format %u\n",
+			index, get_unaligned_le32(e + 0),
+			get_unaligned_le32(e + 4), get_unaligned_le32(e + 8),
+			get_unaligned_le32(e + 12),
+			get_unaligned_le32(e + GSP_PHYS_ZBC_ENTRY_FORMAT_OFF));
+	else
+		pr_info("vgsp-zbc: host %s table [%u]: value 0x%08x, format %u\n",
+			gsp_phys_zbc_type_str[type - 1], index,
+			get_unaligned_le32(e + (type == GSP_PHYS_ZBC_TYPE_DEPTH ?
+						32 : 36)),
+			get_unaligned_le32(e + GSP_PHYS_ZBC_ENTRY_FORMAT_OFF));
+}
+
+/*
+ * Read one ZBC table through the stage-3 GF100_ZBC_CLEAR object: its index
+ * range (0x90960106), then every entry in it (0x90960107). Returns 0 when
+ * the table was stored.
+ */
+static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type)
+{
+	struct gsp_phys_zbc_table *t = &gsp_phys_zbc.table[type - 1];
+	const char *name = gsp_phys_zbc_type_str[type - 1];
+	u8 size[GSP_PHYS_ZBC_SIZE_PARAMS];
+	u32 rpc = 0, st = 0, first, last, i;
+	int ret;
+
+	memset(size, 0, sizeof(size));
+	put_unaligned_le32(type, size + 8);
+	ret = gsp_phys_rmcall_control(bar0, GSP_PHYS_RMCALL_HANDLE_ZBC,
+				      0x90960106u, size, sizeof(size),
+				      sizeof(size) + 24u, size, sizeof(size),
+				      &rpc, &st, "ZBC GET_TABLE_SIZE");
+	if (ret) {
+		pr_info("vgsp-zbc: host %s table size: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
+			name, ret, rpc, st);
+		return ret;
+	}
+	first = get_unaligned_le32(size + 0);
+	last = get_unaligned_le32(size + 4);
+	if (last < first || last - first >= GSP_PHYS_ZBC_MAX_ENTRIES) {
+		pr_info("vgsp-zbc: host %s table: index range [%u..%u] not usable (at most %u entries kept)\n",
+			name, first, last, GSP_PHYS_ZBC_MAX_ENTRIES);
+		return -ERANGE;
+	}
+
+	for (i = 0; i <= last - first; i++) {
+		u8 *e = t->entry[i];
+
+		memset(e, 0, GSP_PHYS_ZBC_ENTRY_SIZE);
+		put_unaligned_le32(first + i, e + GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
+		put_unaligned_le32(type, e + GSP_PHYS_ZBC_ENTRY_TYPE_OFF);
+		ret = gsp_phys_rmcall_control(bar0, GSP_PHYS_RMCALL_HANDLE_ZBC,
+					      0x90960107u, e,
+					      GSP_PHYS_ZBC_ENTRY_SIZE,
+					      GSP_PHYS_ZBC_ENTRY_SIZE + 24u, e,
+					      GSP_PHYS_ZBC_ENTRY_SIZE, &rpc,
+					      &st, "ZBC GET_TABLE_ENTRY");
+		if (ret) {
+			pr_info("vgsp-zbc: host %s table [%u]: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
+				name, first + i, ret, rpc, st);
+			return ret;
+		}
+		gsp_phys_zbc_log_entry(type, first + i, e);
+	}
+	t->first = first;
+	t->last = last;
+	t->valid = true;
+	pr_info("vgsp-zbc: host %s table: indexes [%u..%u] stored\n",
+		name, first, last);
+	return 0;
+}
+
+/*
+ * VGSP_CAP_ZBC_TABLE with gsp_phys_zbc_table=1: read the physical color,
+ * depth and stencil ZBC tables once per load through a short-lived
+ * GF100_ZBC_CLEAR object on the stage-3 subdevice. Getters only; nothing
+ * is added to the tables. Under gsp_phys_rm_lock. A failure leaves the
+ * guest on the fixed reply.
+ */
+static void gsp_phys_rmcall_zbc_table_read(void __iomem *bar0)
+{
+	u32 rpc = 0, st = 0, type;
+	unsigned int stored = 0;
+	int ret;
+
+	memset(&gsp_phys_zbc, 0, sizeof(gsp_phys_zbc));
+	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
+				    boot_stage.rmcall_subdevice,
+				    GSP_PHYS_RMCALL_HANDLE_ZBC, 0x9096u, NULL, 0,
+				    false, NULL, "GF100_ZBC_CLEAR", false, &rpc,
+				    &st);
+	if (ret) {
+		pr_info("vgsp-zbc: host ZBC object alloc failed (ret %d, rpc 0x%x, status 0x%x); guests keep the fixed reply\n",
+			ret, rpc, st);
+		return;
+	}
+	for (type = GSP_PHYS_ZBC_TYPE_COLOR; type <= GSP_PHYS_ZBC_TYPE_STENCIL;
+	     type++)
+		if (!gsp_phys_zbc_read_table(bar0, type))
+			stored++;
+	gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_subdevice,
+				    GSP_PHYS_RMCALL_HANDLE_ZBC,
+				    "GF100_ZBC_CLEAR");
+	if (!stored) {
+		pr_info("vgsp-zbc: no host ZBC table read; guests keep the fixed reply\n");
+		return;
+	}
+	gsp_phys_zbc.generation = gsp_phys_backend_generation();
+	gsp_phys_zbc.valid = true;
+	pr_info("vgsp-zbc: %u of 3 host ZBC tables stored for generation %u; guest ZBC table queries are answered from them\n",
+		stored, gsp_phys_zbc.generation);
+}
+
+/*
+ * Look up the stored table for type under gsp_phys_rm_lock. Returns it, or
+ * NULL when nothing is stored for the current backend generation.
+ */
+static const struct gsp_phys_zbc_table *gsp_phys_zbc_table_locked(u32 type)
+{
+	if (type < GSP_PHYS_ZBC_TYPE_COLOR || type > GSP_PHYS_ZBC_TYPE_STENCIL)
+		return NULL;
+	if (!gsp_phys_zbc.valid ||
+	    gsp_phys_zbc.generation != gsp_phys_backend_generation() ||
+	    !gsp_phys_zbc.table[type - 1].valid)
+		return NULL;
+	return &gsp_phys_zbc.table[type - 1];
+}
+
+int gsp_phys_zbc_table_size(u32 type, u32 *first, u32 *last)
+{
+	const struct gsp_phys_zbc_table *t;
+	int ret = -ENODATA;
+
+	if (!first || !last)
+		return -EINVAL;
+	if (gsp_phys_backend_state() != GSP_PHYS_BACKEND_READY)
+		return -EAGAIN;
+
+	mutex_lock(&gsp_phys_rm_lock);
+	t = gsp_phys_zbc_table_locked(type);
+	if (t) {
+		*first = t->first;
+		*last = t->last;
+		ret = 0;
+	}
+	mutex_unlock(&gsp_phys_rm_lock);
+	return ret;
+}
+
+int gsp_phys_zbc_table_entry(u32 type, u32 index, u8 *dst)
+{
+	const struct gsp_phys_zbc_table *t;
+	int ret = -ENODATA;
+
+	if (!dst)
+		return -EINVAL;
+	if (gsp_phys_backend_state() != GSP_PHYS_BACKEND_READY)
+		return -EAGAIN;
+
+	mutex_lock(&gsp_phys_rm_lock);
+	t = gsp_phys_zbc_table_locked(type);
+	if (t && (index < t->first || index > t->last)) {
+		ret = -ENOENT;
+	} else if (t) {
+		memcpy(dst, t->entry[index - t->first],
+		       GSP_PHYS_ZBC_ENTRY_SIZE);
+		ret = 0;
+	}
+	mutex_unlock(&gsp_phys_rm_lock);
+	return ret;
+}
+
 /*
  * Mode 35 step 4b: the V7 real-client user-lane channel (0xcaf000a0). Every
  * captured #825 field is carried: class 0xc46f, hParent = ladder TSG,
@@ -19674,6 +19892,9 @@ static int gsp_phys_rmcall_stage3(void __iomem *bar0)
 		gsp_phys_rmcall_user_lane_kgr_queries(bar0);
 		if (gsp_phys_has_cap(VGSP_CAP_COMPR_INFO))
 			gsp_phys_rmcall_compr_info_log(bar0);
+		if (gsp_phys_zbc_table &&
+		    gsp_phys_has_cap(VGSP_CAP_ZBC_TABLE))
+			gsp_phys_rmcall_zbc_table_read(bar0);
 	}
 
 	/*

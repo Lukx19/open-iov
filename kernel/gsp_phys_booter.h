@@ -203,6 +203,33 @@ void gsp_phys_backend_static_invalidate(void);
 int gsp_phys_kgr_snap_get(u32 cmd, void *dst, u32 dst_len, u32 *out_len);
 
 /*
+ * VGSP_CAP_ZBC_TABLE (gsp_phys_zbc_table=1): the physical ZBC clear tables
+ * read at backend boot. Types follow NV9096_CTRL_ZBC_CLEAR_TABLE_TYPE (color
+ * 1, depth 2, stencil 3). An entry is the 56-byte
+ * NV9096_CTRL_GET_ZBC_CLEAR_TABLE_ENTRY_PARAMS reply.
+ * gsp_phys_zbc_table_size() gives the inclusive index range of a table;
+ * gsp_phys_zbc_table_entry() copies GSP_PHYS_ZBC_ENTRY_SIZE bytes to dst.
+ * Both return -ENODATA when no table is stored for the current backend
+ * generation and -EAGAIN when the backend is not READY;
+ * gsp_phys_zbc_table_entry() returns -ENOENT for an index outside the
+ * table. They take gsp_phys_rm_lock.
+ */
+#define GSP_PHYS_ZBC_TYPE_COLOR		1u
+#define GSP_PHYS_ZBC_TYPE_DEPTH		2u
+#define GSP_PHYS_ZBC_TYPE_STENCIL	3u
+#define GSP_PHYS_ZBC_TABLE_TYPES	3u
+#define GSP_PHYS_ZBC_MAX_ENTRIES	32u
+#define GSP_PHYS_ZBC_SIZE_PARAMS	12u
+#define GSP_PHYS_ZBC_ENTRY_SIZE		56u
+#define GSP_PHYS_ZBC_ENTRY_FORMAT_OFF	0x28u
+#define GSP_PHYS_ZBC_ENTRY_INDEX_OFF	0x2cu
+#define GSP_PHYS_ZBC_ENTRY_VALID_OFF	0x30u
+#define GSP_PHYS_ZBC_ENTRY_TYPE_OFF	0x34u
+
+int gsp_phys_zbc_table_size(u32 type, u32 *first, u32 *last);
+int gsp_phys_zbc_table_entry(u32 type, u32 index, u8 *dst);
+
+/*
  * Run one fn1+fn65 probe on a READY backend to fill the static snapshot
  * cache. Takes gsp_phys_rm_lock inside (via gsp_phys_rm_probe), so it must
  * run on a work item, never inline under a caller-held rm lock or on the mdev

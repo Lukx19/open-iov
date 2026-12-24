@@ -243,6 +243,9 @@ struct gsp_emu_context {
 	int poll_count;
 	u64 gb10b_last_rm_ns;
 	size_t bar0_size;
+
+	/* VGSP_CAP_ZBC_TABLE: the first host-table ZBC reply was logged. */
+	bool zbc_table_logged;
 };
 
 /* Shadow accessors shared with gsp_rm_emulation.c */

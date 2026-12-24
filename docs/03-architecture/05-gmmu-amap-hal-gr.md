@@ -78,6 +78,20 @@ on silicon; not vendor-guaranteed stable across future architectures):
   logs how many 4 KiB host PTE writes for guest video memory went into GDDR6
   and how many onto the sysmem shadow, and how many guest PTEs had a
   compressible kind.
+* **ZBC tables from the host (`VGSP_CAP_ZBC_TABLE`, RTX A4000 only,
+  `gsp_phys_zbc_table=1`, default 0):** the guest's
+  `GET_ZBC_CLEAR_TABLE_SIZE` (`0x90960106`) and `GET_ZBC_CLEAR_TABLE_ENTRY`
+  (`0x90960107`) normally get a fixed reply (index range `[0..1]`, every
+  index in use with one fixed color), which `libnvidia-eglcore` needs to
+  see a non-empty table. With the parameter set, stage 3 allocates a short-lived
+  `GF100_ZBC_CLEAR` object (`0x9096`, handle `0xcaf000d0`) on the host
+  subdevice, reads the physical color, depth and stencil tables (getters
+  only; `vgsp-zbc:` lines list every entry), frees the object, and answers
+  the guest from those tables, as the RM's own vGPU guests get them. An
+  index outside a host table is answered as an unused entry. A table that
+  could not be read keeps the fixed reply. This changes no rendering while
+  guest compression is off; it is the table a compressed guest surface's
+  ZBC clears would have to match.
 
 ### 1.2 Blackwell VER3 (5-Level, 57-bit VA: Observed on DGX Spark GB10 / `580.178.04`–`580.196.07`)
 

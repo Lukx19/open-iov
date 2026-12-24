@@ -27,6 +27,7 @@
 #include "gsp_phys_verbatim.h"
 #include "gsp_display_engine.h"
 #include "vgsp_host_video.h"
+#include "vgsp_compat.h"
 
 /* Debug: log every RM alloc and forwarded control, not just the first ones. */
 static bool vgsp_rm_log_all;
@@ -7159,6 +7160,78 @@ static uint gsp_rm_9096_ent_flag = 1;	/* entry +0x30 (u8) */
 vgsp_dbg_param_named(wall2_9096_ent_flag, gsp_rm_9096_ent_flag, uint, 0644);
 vgsp_dbg_param_desc(wall2_9096_ent_flag, "0x90960107 entry flag byte at +0x30 (default 1)");
 
+/*
+ * VGSP_CAP_ZBC_TABLE (gsp_phys_zbc_table=1): answer the two ZBC table
+ * queries from the physical tables the host read at load, as the RM's own
+ * vGPU guests get them (zbc_api.c takes the index range from the host's
+ * static info; entries go to the host). The layouts are
+ * NV9096_CTRL_GET_ZBC_CLEAR_TABLE_SIZE_PARAMS {indexStart, indexEnd,
+ * tableType} and the 56-byte NV9096_CTRL_GET_ZBC_CLEAR_TABLE_ENTRY_PARAMS
+ * (index at 0x2c, bIndexValid at 0x30, tableType at 0x34). Each returns
+ * false, leaving the fixed reply, when the board lacks the capability or
+ * the host has no table of that type.
+ */
+static void gsp_rm_zbc_host_log_once(struct gsp_emu_context *ctx)
+{
+	if (ctx->zbc_table_logged)
+		return;
+	ctx->zbc_table_logged = true;
+	nv_vgpu_info(ctx->vgpu,
+		     "vgsp-zbc: guest ZBC table queries are answered from the host ZBC tables");
+}
+
+static bool gsp_rm_zbc_host_size(struct gsp_emu_context *ctx, const u8 *pp,
+				 u8 *rp, u32 len)
+{
+	u32 type = get_unaligned_le32(pp + 8), first, last;
+
+	if (!ctx->vgpu || !vgsp_has_cap(ctx->vgpu, VGSP_CAP_ZBC_TABLE) ||
+	    gsp_phys_zbc_table_size(type, &first, &last))
+		return false;
+	memcpy(rp, pp, len);
+	put_unaligned_le32(first, rp + 0);
+	put_unaligned_le32(last, rp + 4);
+	gsp_rm_zbc_host_log_once(ctx);
+	if (gsp_sema_dbg)
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-zbc: ctrl 0x90960106 type %u -> host indexes [%u..%u]",
+			     type, first, last);
+	return true;
+}
+
+static bool gsp_rm_zbc_host_entry(struct gsp_emu_context *ctx, const u8 *pp,
+				  u8 *rp, u32 len)
+{
+	u32 type = get_unaligned_le32(pp + GSP_PHYS_ZBC_ENTRY_TYPE_OFF);
+	u32 index = get_unaligned_le32(pp + GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
+	u8 e[GSP_PHYS_ZBC_ENTRY_SIZE];
+	int ret;
+
+	if (!ctx->vgpu || !vgsp_has_cap(ctx->vgpu, VGSP_CAP_ZBC_TABLE))
+		return false;
+	ret = gsp_phys_zbc_table_entry(type, index, e);
+	if (ret && ret != -ENOENT)
+		return false;
+	memcpy(rp, pp, len);
+	if (ret) {
+		/* Outside the host table: an unused entry. */
+		memset(rp, 0, GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
+		rp[GSP_PHYS_ZBC_ENTRY_VALID_OFF] = 0;
+	} else {
+		memcpy(rp, e, GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
+		rp[GSP_PHYS_ZBC_ENTRY_VALID_OFF] =
+			e[GSP_PHYS_ZBC_ENTRY_VALID_OFF];
+	}
+	gsp_rm_zbc_host_log_once(ctx);
+	if (gsp_sema_dbg)
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-zbc: ctrl 0x90960107 type %u index %u -> host entry %s",
+			     type, index,
+			     ret ? "outside the table" :
+			     rp[GSP_PHYS_ZBC_ENTRY_VALID_OFF] ? "in use" :
+			     "not in use");
+	return true;
+}
 
 /*
  * The live session's oracle client/object for the 0x20810107 experiment,
@@ -10700,7 +10773,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u8 *rp = reply + ctrl_hdr;
 		const u8 *pp = req_data + ctrl_hdr;
 
-		if (req.paramsSize >= 12) {
+		if (req.paramsSize >= 12 &&
+		    !gsp_rm_zbc_host_size(ctx, pp, rp, req.paramsSize)) {
 			memcpy(rp, pp, req.paramsSize);
 			*(u32 *)(rp + 0) = gsp_rm_9096_lo;
 			*(u32 *)(rp + 4) = gsp_rm_9096_hi;
@@ -10718,7 +10792,8 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		u8 *rp = reply + ctrl_hdr;
 		const u8 *pp = req_data + ctrl_hdr;
 
-		if (req.paramsSize >= 56) {
+		if (req.paramsSize >= 56 &&
+		    !gsp_rm_zbc_host_entry(ctx, pp, rp, req.paramsSize)) {
 			memcpy(rp, pp, req.paramsSize);
 			*(u64 *)(rp + 0x00) = (u64)gsp_rm_9096_ent_addr;
 			*(u64 *)(rp + 0x08) = (u64)gsp_rm_9096_ent_size;

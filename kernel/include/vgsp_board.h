@@ -128,6 +128,11 @@ enum vgsp_gpu_arch {
  *	down VA space logs where its guest video memory PTEs went (GDDR6 or
  *	the sysmem shadow) and how many asked for a compressible kind.
  *	Written for the RTX A4000 only.
+ * VGSP_CAP_ZBC_TABLE: with gsp_phys_zbc_table=1, the host reads the
+ *	physical ZBC clear tables (color, depth, stencil) at load and answers
+ *	a guest's GET_ZBC_CLEAR_TABLE_SIZE and GET_ZBC_CLEAR_TABLE_ENTRY
+ *	(0x90960106, 0x90960107) from them (default: the fixed reply, as on
+ *	the other boards). Written for the RTX A4000 only.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -144,6 +149,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_L2_INVAL_FAST		BIT(12)
 #define VGSP_CAP_FROZEN_FAULT		BIT(13)
 #define VGSP_CAP_COMPR_INFO		BIT(15)
+#define VGSP_CAP_ZBC_TABLE		BIT(16)
 #define VGSP_CAP_RPC_SEQ_MATCH		BIT(17)
 
 #define VGSP_GA10X_FULL_CAPS ( \
@@ -285,7 +291,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vbios_fw = "ga104_vbios.bin",
 			.caps = VGSP_GA10X_FULL_CAPS | VGSP_CAP_EMU_KICK |
 				VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
-				VGSP_CAP_COMPR_INFO | VGSP_CAP_RPC_SEQ_MATCH,
+				VGSP_CAP_COMPR_INFO | VGSP_CAP_ZBC_TABLE |
+				VGSP_CAP_RPC_SEQ_MATCH,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},
