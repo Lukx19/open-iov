@@ -19092,7 +19092,13 @@ static int gsp_phys_rmcall_zbc_table_read(void __iomem *bar0)
 			return 0;
 		lost = gsp_phys_diag_reply_lost(GSP_PHYS_RMCALL_FUNC_GSP_RM_ALLOC,
 						"GF100_ZBC_CLEAR alloc");
-		return lost == -ETIMEDOUT ? lost : 0;
+		if (lost == -ETIMEDOUT)
+			return lost;
+		/* The late alloc may have succeeded: free the object. */
+		gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_subdevice,
+					    GSP_PHYS_RMCALL_HANDLE_ZBC,
+					    "GF100_ZBC_CLEAR");
+		return 0;
 	}
 	for (type = GSP_PHYS_ZBC_TYPE_COLOR; type <= GSP_PHYS_ZBC_TYPE_STENCIL;
 	     type++) {
