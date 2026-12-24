@@ -119,6 +119,11 @@ enum vgsp_gpu_arch {
  *	guest video memory that the host mirror maps into GDDR6 also gets one
  *	64 KiB host PTE next to its sixteen 4 KiB PTEs (default: 4 KiB PTEs
  *	only, as on the other boards). Written for the RTX A4000 only.
+ * VGSP_CAP_WDDM_JOIN_TSG: with gsp_phys_verb_join_tsg=1, the compute channel
+ *	of a Windows (WDDM) guest channel group joins the host channel group of
+ *	its graphics channel on its own subcontext, as the Linux join does
+ *	(default: one host group per channel, as on the other boards). Written
+ *	for the RTX A4000 only.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -135,6 +140,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_L2_INVAL_FAST		BIT(12)
 #define VGSP_CAP_FROZEN_FAULT		BIT(13)
 #define VGSP_CAP_BIG_PAGES		BIT(14)
+#define VGSP_CAP_WDDM_JOIN_TSG		BIT(15)
 
 #define VGSP_GA10X_FULL_CAPS ( \
 	VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | \
@@ -275,7 +281,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vbios_fw = "ga104_vbios.bin",
 			.caps = VGSP_GA10X_FULL_CAPS | VGSP_CAP_EMU_KICK |
 				VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
-				VGSP_CAP_BIG_PAGES,
+				VGSP_CAP_BIG_PAGES | VGSP_CAP_WDDM_JOIN_TSG,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},

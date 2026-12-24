@@ -99,7 +99,7 @@ MODULE_PARM_DESC(gsp_phys_verb_pte_settle_ms,
 static int gsp_phys_verb_join_tsg = -1;
 module_param_named(gsp_phys_verb_join_tsg, gsp_phys_verb_join_tsg, int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_join_tsg,
-		 "Put compute queues into the host channel group of the graphics queue when the guest does, so that the GPU needs no context switch between them (0 = off, 1 = on; default -1 = on for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS)");
+		 "Put compute queues into the host channel group of the graphics queue when the guest does, so that the GPU needs no context switch between them (0 = off, 1 = on; default -1 = on for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS; Windows guests join only with 1, on boards with VGSP_CAP_WDDM_JOIN_TSG)");
 
 static bool gsp_phys_verb_hw_nonstall = true;
 module_param_named(gsp_phys_verb_hw_nonstall, gsp_phys_verb_hw_nonstall,
@@ -11706,15 +11706,39 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 /* GROUP_CHANNEL_RUNQUEUE 4:4 and GROUP_CHANNEL_THREAD 29:28 of NVOS04_FLAGS */
 #define GSP_VERBATIM_CH_FLAGS_JOIN	0x30000010u
 
+static bool verbatim_wddm_join_board(const struct nv_vgpu_device *vgpu)
+{
+	return vgpu && vgpu->is_wddm_guest &&
+	       vgsp_has_cap(vgpu, VGSP_CAP_WDDM_JOIN_TSG);
+}
+
+/*
+ * A WDDM guest groups its graphics queue (VEID 0) and the driver's compute
+ * queue (an async VEID) in one channel group, as the Linux driver does. Not
+ * yet proven on hardware, so only an explicit gsp_phys_verb_join_tsg=1 joins.
+ */
+bool gsp_phys_verbatim_wddm_join(const struct nv_vgpu_device *vgpu)
+{
+	return verbatim_wddm_join_board(vgpu) &&
+	       READ_ONCE(gsp_phys_verb_join_tsg) == 1;
+}
+
 /* True if @lane is a compute queue that may join the group of a graphics queue. */
 static bool verbatim_join_tsg(const struct gsp_verbatim_lane *lane)
 {
 	int mode = READ_ONCE(gsp_phys_verb_join_tsg);
 
-	if (lane->vgpu && vgsp_arch_is_blackwell(lane->vgpu->arch) && mode <= 0)
-		return false;
-	if (!(mode < 0 ? vgsp_perf_defaults(lane->vgpu) : mode))
-		return false;
+	if (verbatim_wddm_join_board(lane->vgpu)) {
+		if (!gsp_phys_verbatim_wddm_join(lane->vgpu))
+			return false;
+	} else {
+		if (lane->vgpu && vgsp_arch_is_blackwell(lane->vgpu->arch) &&
+		    mode <= 0)
+			return false;
+		if (!(mode < 0 ? vgsp_perf_defaults(lane->vgpu) : mode))
+			return false;
+	}
+	/* Only VEID 0 runs graphics: the joining channel must have no 3D. */
 	return lane->subctx_id && lane->subctx_id < 64u &&
 	       (lane->guest_mask & GSP_PHYS_HW_CHILD_COMPUTE) &&
 	       !(lane->guest_mask & GSP_PHYS_HW_CHILD_GR3D);
@@ -12080,6 +12104,12 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		cfg.child_mask = lane->child_mask;
 		ret = gsp_phys_hw_lane_build(&cfg, &lane->hw);
 	}
+	/* The hardware run has to see that the guest's group stayed one. */
+	if (!ret && cfg.join_subctx && lane->vgpu->is_wddm_guest)
+		pr_info("vgsp-verbatim: WDDM lane slot=%u joins host group 0x%x subctx=%u hw_slot=%u hc=0x%x hTsg=0x%x hCtx=0x%x hChan=0x%x\n",
+			lane->slot, cfg.shared_h_tsg, cfg.join_subctx,
+			lane->hw_slot, lane->h_client, lane->h_tsg,
+			lane->h_ctxshare, lane->h_channel);
 	if (ret) {
 		pr_err("vgsp-verbatim: host %s lane build failed slot=%u hw_slot=%u eng=%u hc=0x%x hChan=0x%x ret=%d\n",
 		       lane->is_ce ? "CE" : "GR", lane->slot, lane->hw_slot,
