@@ -31,9 +31,10 @@ typedef uint64_t u64;
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | VGSP_CAP_HW_VIDEO | VGSP_CAP_RUNLIST_TOKEN |     \
      VGSP_CAP_LANE_VA_EXT | VGSP_CAP_COHERENT_LADDER | VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR |     \
      VGSP_CAP_SHARED_NOTIF | VGSP_CAP_FB_ORIGIN_2M | VGSP_CAP_PERF_DEFAULTS)
-// The RTX A4000 also wakes the emulation thread on guest register kicks and
-// may do the L2 invalidates of a dropped MEM_OP_D entry the faster way.
-#define A4000_CAPS (FULL_CAPS | VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST)
+// The RTX A4000 also wakes the emulation thread on guest register kicks, may
+// do the L2 invalidates of a dropped MEM_OP_D entry the faster way and faults
+// the lanes of a frozen VA space mirror.
+#define A4000_CAPS (FULL_CAPS | VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT)
 // Boards outside the GA10x table (vgsp_arch_caps()).
 #define TU104_CAPS                                                                                 \
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT | VGSP_CAP_SCRUB_EXEC |                        \
@@ -155,6 +156,20 @@ static void check_l2_inval_fast(void) {
     }
 }
 
+// VGSP_CAP_FROZEN_FAULT was written for the RTX A4000 only.
+static void check_frozen_fault(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+        bool fault = vgsp_guest_has_cap(arch, b->dev, VGSP_CAP_FROZEN_FAULT);
+
+        snprintf(what, sizeof(what), "%s: frozen VAS lanes fault", b->name);
+        expect_true(what, fault == (b->dev == 0x24b0));
+    }
+}
+
 // The GA10x and AD10x table: identity registers and topology.
 struct identity_case {
     u16 dev;
@@ -220,7 +235,7 @@ static void check_guests(void) {
         VGSP_CAP_RUNLIST_TOKEN,  VGSP_CAP_LANE_VA_EXT,   VGSP_CAP_COHERENT_LADDER,
         VGSP_CAP_SCRUB_EXEC,     VGSP_CAP_DIE_GR,        VGSP_CAP_SHARED_NOTIF,
         VGSP_CAP_FB_ORIGIN_2M,   VGSP_CAP_PERF_DEFAULTS, VGSP_CAP_EMU_KICK,
-        VGSP_CAP_L2_INVAL_FAST,
+        VGSP_CAP_L2_INVAL_FAST,  VGSP_CAP_FROZEN_FAULT,
     };
     char what[128];
 
@@ -257,9 +272,9 @@ static const struct complete_case completes[] = {
                     VGSP_CAP_EXACT_CHANNELS)},
     {"independent capabilities kept",
      VGSP_CAP_WINDOWS | VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR | VGSP_CAP_PERF_DEFAULTS |
-         VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST,
+         VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT,
      VGSP_CAP_WINDOWS | VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR | VGSP_CAP_PERF_DEFAULTS |
-         VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST},
+         VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT},
     {"A4000 set", A4000_CAPS, A4000_CAPS},
     {"full set", FULL_CAPS, FULL_CAPS},
 };
@@ -380,6 +395,7 @@ int main(void) {
     check_boards();
     check_emu_kick();
     check_l2_inval_fast();
+    check_frozen_fault();
     check_identity();
     check_guests();
     check_complete();

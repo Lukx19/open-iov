@@ -11557,15 +11557,25 @@ static void verbatim_lane_hw_wait_locked(struct gsp_verbatim_lane *lane)
 }
 
 /*
- * RTX A4000, Linux guest: the VAS of @lane is frozen
- * (verbatim_vas_mark_stuck_locked()): a channel on it was not freed, and its
- * mirror no longer follows the guest. No new entry of the lane may reach the
- * hardware, so fault the lane. verbatim_tell_faulted_lanes() then writes the
- * channel's error notifier and only after that posts its event, so the
- * caller wakes nobody. Earlier batches stay in flight until the channel is
- * freed. Other guests keep the lane and submit nothing (see the callers).
- * The caller holds verbatim_lock and found hw_stuck set under mirror_lock;
- * it stays set while verbatim_lock is held.
+ * The VAS of @lane is frozen (verbatim_vas_mark_stuck_locked()): a channel on
+ * it was not freed, and its mirror no longer follows the guest, so no new
+ * entry of the lane may reach the hardware. On the RTX A4000 with a Linux
+ * guest the lane is faulted: verbatim_tell_faulted_lanes() writes the
+ * channel's error notifier and only then posts its event. Other boards and
+ * guests have no such report (WDDM) or may have a tail queued (pipelining),
+ * so their lanes keep the work back and stay polled.
+ */
+static bool verbatim_frozen_faults(const struct nv_vgpu_device *vgpu)
+{
+	return vgsp_has_cap(vgpu, VGSP_CAP_FROZEN_FAULT) &&
+	       vgsp_exact_channels(vgpu);
+}
+
+/*
+ * Fault a lane of a frozen VAS (verbatim_frozen_faults()). The caller wakes
+ * nobody. Earlier batches stay in flight until the channel is freed. The
+ * caller holds verbatim_lock and found hw_stuck set under mirror_lock; it
+ * stays set while verbatim_lock is held.
  */
 static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
 {
@@ -12298,7 +12308,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 
 			/* Pre-submission incremental VAS mirror sync. */
 			mutex_lock(&lane->vas->mirror_lock);
-			if (lane->vas->hw_stuck && vgsp_exact_channels(vgpu)) {
+			if (lane->vas->hw_stuck && verbatim_frozen_faults(vgpu)) {
 				/* Its sync would fail for good. */
 				mutex_unlock(&lane->vas->mirror_lock);
 				verbatim_lane_fault_frozen_locked(lane);
@@ -12832,7 +12842,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			 */
 			if (lane->vas->hw_stuck) {
 				mutex_unlock(&lane->vas->mirror_lock);
-				if (whole) {
+				if (verbatim_frozen_faults(vgpu)) {
 					verbatim_lane_fault_frozen_locked(lane);
 				} else {
 					/*

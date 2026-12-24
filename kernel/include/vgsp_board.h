@@ -111,6 +111,10 @@ enum vgsp_gpu_arch {
  *	guest's dropped MEM_OP_D entry may skip peermem, as
  *	gsp_phys_verb_l2_mode selects (default: both, as on the other boards).
  *	Written for the RTX A4000 only.
+ * VGSP_CAP_FROZEN_FAULT: with VGSP_CAP_EXACT_CHANNELS, a lane whose VA space
+ *	mirror is frozen (a channel on it was not freed) is faulted when it has
+ *	new work, and its channel is failed in the guest. Without it the lane
+ *	keeps its work back and is still polled. Written for the RTX A4000.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -125,6 +129,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_PERF_DEFAULTS		BIT(10)
 #define VGSP_CAP_EMU_KICK		BIT(11)
 #define VGSP_CAP_L2_INVAL_FAST		BIT(12)
+#define VGSP_CAP_FROZEN_FAULT		BIT(13)
 
 #define VGSP_GA10X_FULL_CAPS ( \
 	VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | \
@@ -264,7 +269,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.name = "NVIDIA RTX A4000",
 			.vbios_fw = "ga104_vbios.bin",
 			.caps = VGSP_GA10X_FULL_CAPS | VGSP_CAP_EMU_KICK |
-				VGSP_CAP_L2_INVAL_FAST,
+				VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},
