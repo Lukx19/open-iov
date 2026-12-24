@@ -22,7 +22,6 @@
 #include <linux/atomic.h>
 #include "vgsp_debug.h"
 #include <linux/bitmap.h>
-#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/hashtable.h>
@@ -702,7 +701,7 @@ struct gsp_verbatim_lane {
 	unsigned long open_pb_wait_since; /* bounded wait for open WDDM method */
 	struct gsp_phys_gp_entry *batch_buf; /* GSP_VERBATIM_BATCH_MAX */
 	struct work_struct build_work;
-	struct completion build_done;
+	bool build_inflight;
 	bool build_cancel;
 };
 
@@ -1321,7 +1320,8 @@ static void verbatim_fb_reconcile_all_vas_locked(struct nv_vgpu_device *vgpu)
 		return;
 	ggen = (u64)atomic64_read(&vgpu->gddr6_state_gen);
 	list_for_each_entry(vas, &verbatim_vas_list, list) {
-		if (vas->dead || vas->vgpu != vgpu || !vas->hw_vas.active)
+		if (vas->dead || vas->vgpu != vgpu ||
+		    !READ_ONCE(vas->hw_vas.active))
 			continue;
 		if (READ_ONCE(vas->synced_gddr6_gen) == ggen)
 			continue;
@@ -1343,7 +1343,7 @@ static void verbatim_fb_flip_ptes_to_sysmem_locked(
 	struct gsp_verbatim_vas *vas;
 
 	list_for_each_entry(vas, &verbatim_vas_list, list) {
-		if (vas->vgpu != vgpu || !vas->hw_vas.active)
+		if (vas->vgpu != vgpu || !READ_ONCE(vas->hw_vas.active))
 			continue;
 		mutex_lock(&vas->mirror_lock);
 		verbatim_fb_flip_one_vas_locked(vas, b0, b1);
@@ -2098,6 +2098,15 @@ flush_run:
 	}
 	mutex_unlock(&verbatim_gddr6_lock);
 	return skipped;
+}
+
+static bool verbatim_prepromote(struct gsp_verbatim_vas *vas,
+				const u64 *eff_pte, bool allow_promote,
+				u32 *promote_budget)
+{
+	return verbatim_fb_prepromote_win_locked(vas, eff_pte, allow_promote,
+						 promote_budget) ||
+	       !allow_promote;
 }
 
 bool gsp_phys_verbatim_fb_needs_sysmem_epoch(struct nv_vgpu_device *vgpu,
@@ -3011,6 +3020,7 @@ static DEFINE_MUTEX(verbatim_thread_lock);
 static DECLARE_RWSEM(verbatim_vgpu_rwsem);
 static struct task_struct *verbatim_kthread;
 static struct workqueue_struct *verbatim_build_wq;
+static DECLARE_WAIT_QUEUE_HEAD(verbatim_build_waitq);
 static DECLARE_WAIT_QUEUE_HEAD(verbatim_wq);
 static atomic_t verbatim_kthread_stop = ATOMIC_INIT(0);
 static atomic_t verbatim_kthread_live = ATOMIC_INIT(0);
@@ -4684,13 +4694,14 @@ verbatim_host_vas_demote_unshared_gddr6(struct nv_vgpu_device *vgpu,
 
 /*
  * Tear down heavy host VAS state and unpin every mirrored SYS/VID page.
- * Caller holds only vas->mirror_lock (L2) and owns @hw_vas_detached (detached
- * from vas->hw_vas before dropping L1 so concurrent L1 walkers skip this VAS
- * immediately without waiting on mirror_lock).
+ * Caller holds vas->mirror_lock (L2) and has already cleared vas->hw_vas.active
+ * under L1+L2 so concurrent L1 walkers skip this VAS immediately without
+ * waiting on mirror_lock. vas->hw_vas stays in place because its embedded
+ * v3_pages list_head and hw_vas_slots[] registration are address-sensitive.
  */
 static void
 verbatim_vas_mirror_teardown_nol1(struct gsp_verbatim_vas *vas,
-				  struct gsp_phys_hw_vas *hw_vas_detached,
+				  bool destroy_hw,
 				  struct verbatim_host_demote_range *demote_out)
 {
 	struct gsp_verbatim_win *w;
@@ -4704,8 +4715,8 @@ verbatim_vas_mirror_teardown_nol1(struct gsp_verbatim_vas *vas,
 				gsp_phys_gddr6_enabled();
 #endif
 
-	if (hw_vas_detached && hw_vas_detached->active)
-		gsp_phys_hw_vas_destroy(hw_vas_detached);
+	if (destroy_hw)
+		gsp_phys_hw_vas_destroy(&vas->hw_vas);
 
 	hash_for_each_safe(vas->win_ht, bkt, tmp, w, node) {
 		hash_del(&w->node);
@@ -4768,12 +4779,12 @@ verbatim_vas_mirror_teardown_nol1(struct gsp_verbatim_vas *vas,
 }
 
 static u32
-verbatim_vas_mirror_detach_hw_locked(struct gsp_verbatim_vas *vas,
-				     struct gsp_phys_hw_vas *hw_out)
+verbatim_vas_mirror_prepare_teardown_locked(struct gsp_verbatim_vas *vas,
+					    bool *destroy_hw_out)
 {
 	u32 vslot = GSP_VERBATIM_MAX_VAS;
 
-	memset(hw_out, 0, sizeof(*hw_out));
+	*destroy_hw_out = false;
 	if (vas->hw_stuck) {
 		pr_err("vgsp-verbatim: VAS mirror kept hc=0x%x hVas=0x%x (wins=%u): the GPU may still use it\n",
 		       vas->h_client, vas->h_vaspace, vas->nwins);
@@ -4784,9 +4795,9 @@ verbatim_vas_mirror_detach_hw_locked(struct gsp_verbatim_vas *vas,
 		vas->hw_stuck = false;
 	}
 	if (vas->hw_vas.active) {
-		*hw_out = vas->hw_vas;
-		vslot = hw_out->vas_slot;
-		memset(&vas->hw_vas, 0, sizeof(vas->hw_vas));
+		vslot = vas->hw_vas.vas_slot;
+		WRITE_ONCE(vas->hw_vas.active, false);
+		*destroy_hw_out = true;
 	}
 	return vslot;
 }
@@ -4798,11 +4809,11 @@ static void
 verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas,
 				    struct verbatim_host_demote_range *demote_out)
 {
-	struct gsp_phys_hw_vas hw_tmp;
+	bool destroy_hw = false;
 	u32 vslot;
 
-	vslot = verbatim_vas_mirror_detach_hw_locked(vas, &hw_tmp);
-	verbatim_vas_mirror_teardown_nol1(vas, &hw_tmp, demote_out);
+	vslot = verbatim_vas_mirror_prepare_teardown_locked(vas, &destroy_hw);
+	verbatim_vas_mirror_teardown_nol1(vas, destroy_hw, demote_out);
 	if (vslot < GSP_VERBATIM_MAX_VAS)
 		clear_bit(vslot, verbatim_vas_slots);
 }
@@ -4816,12 +4827,12 @@ static void
 verbatim_vas_mirror_teardown_drop_l1(struct gsp_verbatim_vas *vas,
 				     struct verbatim_host_demote_range *demote_out)
 {
-	struct gsp_phys_hw_vas hw_tmp;
+	bool destroy_hw = false;
 	u32 vslot;
 
-	vslot = verbatim_vas_mirror_detach_hw_locked(vas, &hw_tmp);
+	vslot = verbatim_vas_mirror_prepare_teardown_locked(vas, &destroy_hw);
 	mutex_unlock(&verbatim_lock);
-	verbatim_vas_mirror_teardown_nol1(vas, &hw_tmp, demote_out);
+	verbatim_vas_mirror_teardown_nol1(vas, destroy_hw, demote_out);
 	mutex_unlock(&vas->mirror_lock);
 	mutex_lock(&verbatim_lock);
 	if (vslot < GSP_VERBATIM_MAX_VAS)
@@ -5671,11 +5682,9 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					 * is 0FB coherent unified memory).
 					 */
 					promote_later = !is_gb10b &&
-						(verbatim_fb_prepromote_win_locked(vas,
-										   sc->eff_pte,
-										   allow_promote,
-										   &promote_budget) ||
-						 !allow_promote);
+						verbatim_prepromote(vas, sc->eff_pte,
+								    allow_promote,
+								    &promote_budget);
 
 					if (is_gb10b && w->gb10b_batch_pinned &&
 					    verbatim_gb10b_convert_batch_pins_to_4k_locked(
@@ -6601,7 +6610,7 @@ static bool verbatim_vas_slot_quota_ok_locked(struct nv_vgpu_device *vgpu)
 	if (nv <= 1u)
 		return true;
 	list_for_each_entry(vas, &verbatim_vas_list, list)
-		if (vas->vgpu == vgpu && vas->hw_vas.active)
+		if (vas->vgpu == vgpu && READ_ONCE(vas->hw_vas.active))
 			used++;
 	quota = max_t(u32, 4u, GSP_VERBATIM_MAX_VAS / nv);
 	if (used < quota)
@@ -6950,14 +6959,15 @@ verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane,
 	 * cancel it (if not yet started) and wait for completion outside
 	 * verbatim_lock so teardown owns lane->hw exclusively.
 	 */
-	if (READ_ONCE(lane->state) == VERBATIM_LANE_BUILDING) {
+	if (READ_ONCE(lane->build_inflight)) {
 		struct nv_vgpu_device *bvgpu = lane->vgpu;
 		u32 bhc = lane->h_client;
 		u32 bhch = lane->h_channel;
 
 		WRITE_ONCE(lane->build_cancel, true);
 		mutex_unlock(&verbatim_lock);
-		wait_for_completion(&lane->build_done);
+		wait_event(verbatim_build_waitq,
+			   !READ_ONCE(lane->build_inflight));
 		mutex_lock(&verbatim_lock);
 		if (verbatim_lane_inactive(lane->state) ||
 		    lane->vgpu != bvgpu || lane->h_client != bhc ||
@@ -7103,8 +7113,18 @@ verbatim_teardown_vas_lanes_locked(struct gsp_verbatim_vas *vas,
 		restart = false;
 		for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++) {
 			struct gsp_verbatim_lane *l = &verbatim_lanes[i];
+			bool match;
 
-			if (!verbatim_lane_inactive(l->state) && l->vas == vas) {
+			if (verbatim_lane_inactive(l->state))
+				continue;
+			match = (l->vas == vas);
+			if (!match && READ_ONCE(l->build_inflight) &&
+			    !l->vas && l->vgpu == vas->vgpu &&
+			    (l->h_vaspace == vas->h_vaspace ||
+			     verbatim_vas_find_locked(l->vgpu, l->h_client,
+						      l->h_vaspace) == vas))
+				match = true;
+			if (match) {
 				verbatim_lane_teardown_locked(l, demote);
 				restart = true;
 				break;
@@ -11592,18 +11612,20 @@ static void verbatim_lane_build_work_fn(struct work_struct *work)
 		if (ret == -EAGAIN || ret == -ENOSPC)
 			WRITE_ONCE(lane->state, VERBATIM_LANE_PROMOTED);
 	}
+	WRITE_ONCE(lane->build_inflight, false);
 	mutex_unlock(&verbatim_lock);
-	complete_all(&lane->build_done);
+	wake_up_all(&verbatim_build_waitq);
 	atomic64_inc(&verbatim_doorbell_pokes);
 	wake_up_interruptible(&verbatim_wq);
 }
 
 static void verbatim_lane_queue_one_async_locked(struct gsp_verbatim_lane *lane)
 {
-	if (!verbatim_build_wq || lane->state != VERBATIM_LANE_PROMOTED)
+	if (!verbatim_build_wq || lane->state != VERBATIM_LANE_PROMOTED ||
+	    READ_ONCE(lane->build_inflight))
 		return;
 	WRITE_ONCE(lane->build_cancel, false);
-	init_completion(&lane->build_done);
+	WRITE_ONCE(lane->build_inflight, true);
 	INIT_WORK(&lane->build_work, verbatim_lane_build_work_fn);
 	WRITE_ONCE(lane->state, VERBATIM_LANE_BUILDING);
 	queue_work(verbatim_build_wq, &lane->build_work);
@@ -13435,6 +13457,13 @@ bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
  * ============================================================
  */
 
+static bool verbatim_kthread_wake(s64 last_pokes)
+{
+	return atomic_read(&verbatim_kthread_stop) ||
+	       kthread_should_stop() ||
+	       atomic64_read(&verbatim_doorbell_pokes) != last_pokes;
+}
+
 static int verbatim_kthread_fn(void *data)
 {
 	struct nv_vgpu_device *vgpus[32];
@@ -13548,17 +13577,11 @@ static int verbatim_kthread_fn(void *data)
 		 */
 		if (any_host) {
 			wait_event_interruptible_hrtimeout(verbatim_wq,
-							   atomic_read(&verbatim_kthread_stop) ||
-							   kthread_should_stop() ||
-							   atomic64_read(&verbatim_doorbell_pokes) !=
-							   last_pokes,
+							   verbatim_kthread_wake(last_pokes),
 							   ns_to_ktime(250000ULL));
 		} else {
 			wait_event_interruptible_timeout(verbatim_wq,
-							 atomic_read(&verbatim_kthread_stop) ||
-							 kthread_should_stop() ||
-							 atomic64_read(&verbatim_doorbell_pokes) !=
-							 last_pokes,
+							 verbatim_kthread_wake(last_pokes),
 							 msecs_to_jiffies(4));
 		}
 		if (atomic64_read(&verbatim_doorbell_pokes) != last_pokes)
