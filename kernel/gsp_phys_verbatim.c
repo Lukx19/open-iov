@@ -11516,13 +11516,15 @@ static void verbatim_lane_hw_wait_locked(struct gsp_verbatim_lane *lane)
 }
 
 /*
- * The VAS of @lane is frozen (verbatim_vas_mark_stuck_locked()): a channel
- * on it was not freed, and its mirror no longer follows the guest. No new
- * entry of the lane may reach the hardware, also not the rest of a burst
- * or one that skipped the mirror sync. Fault the lane; the guest is told as
- * for any other lane fault. Its earlier batches stay in flight until the
- * channel is freed. The caller holds verbatim_lock and found hw_stuck set
- * under mirror_lock; it stays set while verbatim_lock is held.
+ * RTX A4000, Linux guest: the VAS of @lane is frozen
+ * (verbatim_vas_mark_stuck_locked()): a channel on it was not freed, and its
+ * mirror no longer follows the guest. No new entry of the lane may reach the
+ * hardware, so fault the lane. verbatim_tell_faulted_lanes() then writes the
+ * channel's error notifier and only after that posts its event, so the
+ * caller wakes nobody. Earlier batches stay in flight until the channel is
+ * freed. Other guests keep the lane and submit nothing (see the callers).
+ * The caller holds verbatim_lock and found hw_stuck set under mirror_lock;
+ * it stays set while verbatim_lock is held.
  */
 static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
 {
@@ -12255,14 +12257,10 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 
 			/* Pre-submission incremental VAS mirror sync. */
 			mutex_lock(&lane->vas->mirror_lock);
-			if (lane->vas->hw_stuck) {
+			if (lane->vas->hw_stuck && vgsp_exact_channels(vgpu)) {
 				/* Its sync would fail for good. */
 				mutex_unlock(&lane->vas->mirror_lock);
 				verbatim_lane_fault_frozen_locked(lane);
-				do_wake_event = true;
-				wake_client = lane->h_client;
-				wake_chan = lane->h_channel;
-				wake_gr3d = lane->h_gr3d;
 				mutex_unlock(&verbatim_lock);
 				goto post_unlock;
 			}
@@ -12272,6 +12270,12 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 								      deb_ms,
 								      smart,
 								      &check_skip);
+			/*
+			 * Frozen, other guests: no shortcut, so the sync fails
+			 * with -EIO and nothing is submitted.
+			 */
+			if (lane->vas->hw_stuck)
+				skip_mirror = false;
 			if (!skip_mirror) {
 				verbatim_vas_rebase_if_stale(lane);
 				/*
@@ -12776,11 +12780,19 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			 */
 			if (lane->vas->hw_stuck) {
 				mutex_unlock(&lane->vas->mirror_lock);
-				verbatim_lane_fault_frozen_locked(lane);
-				do_wake_event = true;
-				wake_client = lane->h_client;
-				wake_chan = lane->h_channel;
-				wake_gr3d = lane->h_gr3d;
+				if (whole) {
+					verbatim_lane_fault_frozen_locked(lane);
+				} else {
+					/*
+					 * Hold the rest of the burst, as a
+					 * failed sync holds a new one. The lane
+					 * is still polled, so batches already
+					 * issued keep retiring.
+					 */
+					pr_warn_ratelimited("vgsp-verbatim: slot=%u: VAS mirror frozen; holding the rest of the burst\n",
+							    lane->slot);
+					active_work = true;
+				}
 				mutex_unlock(&verbatim_lock);
 				goto post_unlock;
 			}
