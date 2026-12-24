@@ -187,12 +187,13 @@ On the RTX A4000 `vgsp.ko` contains the one host lane that such an error
 names:
 
 * Only an `OS_ERROR_LOG` record that passed its checksum, carries runlist
-  and channel, and has a channel-fatal Xid (13, 31, 32, 43, 44, 45, 69,
-  109, copy and video engine errors) names a lane, by runlist and channel.
-  A copy engine Xid only names a copy lane; one with runlist 0 names the
-  copy lane with that channel on any runlist (seen: `except=0x27 runlist=0
-  chid=72`). Errors with channel `0xffffffff` (the FECS "Logging error"
-  stream) name nothing.
+  and channel (its errString starts where the decoded layout puts it),
+  and has a channel-fatal Xid (13, 31, 32, 43, 44, 45, 69, 109, copy and
+  video engine errors) names a lane, by runlist and channel.
+  A copy engine Xid (`CEn_ERROR`) only names a copy lane; with runlist 0
+  it also names the lane of copy engine n with that channel on another
+  runlist (seen: `except=0x27 runlist=0 chid=72`). Errors with channel
+  `0xffffffff` (the FECS "Logging error" stream) name nothing.
 * The record must name exactly one lane, or nothing is contained.
 * Other channels that GSP-RM removes with the faulting one get their own
   record (Xid 45, `PREEMPTIVE_REMOVAL`, with the first Xid in
@@ -209,10 +210,15 @@ into the channel's error notifier and post its event. A Windows guest
 has no notifier here: its fence stops and its own TDR recovers. The lane
 keeps its host slot, and its batches in flight keep their VAS pinned,
 until the guest frees the channel, because `vgsp.ko` cannot see when the
-engine is done with them. Status records already queued are consumed
-before a lane is unregistered, so its preempt then goes with
-`bWait=0`, followed by the usual FREEs. A new lane does not join the TSG
-of a contained lane.
+engine is done with them. Until then a forced unmap of that VAS waits, so
+other lanes of the same guest VA space that need one wait too. When the
+guest frees a channel that owns a host TSG, the lanes that joined that
+TSG are torn down with it, as before. Status records already queued are consumed
+before the preempt of a lane's teardown, so an error already queued for
+it is seen and the preempt goes with `bWait=0`, followed by the usual
+FREEs. The lane stays registered until the FREEs are done. A new lane
+does not join the TSG of a contained lane; one that joined just before
+gets its own Xid 45 record if GSP-RM removes it.
 
 The kernel log gets rate-limited `vgsp-contain:` lines: one per contained
 host lane, one per failed guest lane, a best-effort scan of that lane's

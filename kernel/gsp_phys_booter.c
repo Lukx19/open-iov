@@ -6326,6 +6326,28 @@ static __printf(2, 3) void gsp_phys_status_emit(struct seq_file *m,
 }
 
 /*
+ * The layout of rpc_os_error_log_v17_00 is guessed from two bytes (see
+ * below). A channel error contains a lane only if four printable bytes
+ * start the errString where the chosen layout puts it. Read as the old
+ * layout, an R580 record has its chid there, below 0x1000, so its upper
+ * two bytes are zero; read as the R580 layout, an old record yields a
+ * chid of four text bytes, above 0xfff, which gsp_phys_hw_lane_contain()
+ * rejects. Either way a record read in the wrong layout names no lane.
+ */
+static bool gsp_phys_oserr_text_at(const u8 *p, u32 len, u32 off)
+{
+	u32 i;
+
+	if (len < off + 4u)
+		return false;
+	for (i = off; i < off + 4u; i++) {
+		if (p[i] < 0x20u || p[i] > 0x7eu)
+			return false;
+	}
+	return true;
+}
+
+/*
  * Pure 0x1006 decode: every field read is bounded by the received payload and
  * the errString is copied into a terminated buffer. Used by the print decoder
  * and by the C3 fault observation path; it never prints.
@@ -6361,7 +6383,7 @@ static void gsp_phys_oserr_decode(const struct gsp_phys_rx_record *rec,
 			out->runlist_id = get_unaligned_le32(p + 8u);
 		if (len >= 16u) {
 			out->chid = get_unaligned_le32(p + 12u);
-			out->chan_valid = true;
+			out->chan_valid = gsp_phys_oserr_text_at(p, len, 16u);
 		}
 		gsp_phys_nocat_copy_str(out->err, sizeof(out->err), p, len,
 					16u, GSP_PHYS_OSERR_LEN_ERRSTRING);
@@ -6372,7 +6394,8 @@ static void gsp_phys_oserr_decode(const struct gsp_phys_rx_record *rec,
 		if (len >= GSP_PHYS_OSERR_OFF_CHID + 4) {
 			out->chid = get_unaligned_le32(p +
 						GSP_PHYS_OSERR_OFF_CHID);
-			out->chan_valid = true;
+			out->chan_valid = gsp_phys_oserr_text_at(p, len,
+								 GSP_PHYS_OSERR_OFF_ERRSTRING);
 		}
 		if (len >= GSP_PHYS_OSERR_OFF_PREVXID + 4)
 			out->prev_xid = get_unaligned_le32(p +
@@ -7905,16 +7928,32 @@ static void gsp_phys_hw_lane_by_chid(u32 chid,
  * before. RC_TRIGGERED is only logged: it names an engine, which maps to a
  * channel only through RM's chid managers, and a channel or TSG scope.
  *
- * A copy engine error has been seen with runlist 0 (except=0x27 runlist=0
- * chid=72), so a copy Xid with runlist 0 names the copy lane with that chid
- * on any runlist. A copy Xid never names a graphics lane. A record that
- * names no lane, or more than one, contains nothing.
+ * A copy Xid (CEn_ERROR) names only a copy lane. One has been seen with
+ * runlist 0 (except=0x27 runlist=0 chid=72), so a copy Xid with runlist 0
+ * also names the lane of copy engine n with that chid on another runlist.
+ * A record that names no lane, or more than one, contains nothing.
  */
 
-/* ROBUST_CHANNEL_* (nverror.h) errors after which RM resets the channel. */
-static bool gsp_phys_contain_fatal(u32 except, bool *ce)
+#define GSP_PHYS_CONTAIN_NOT_CE		~0u
+#define GSP_PHYS_NV2080_ENGINE_COPY0	0x9u	/* NV2080_ENGINE_TYPE_COPY0 */
+#define GSP_PHYS_NV2080_ENGINE_COPY9	0x12u
+
+/*
+ * ROBUST_CHANNEL_* (nverror.h) errors after which RM resets the channel.
+ * *ce_idx is the copy engine of a CEn_ERROR, else GSP_PHYS_CONTAIN_NOT_CE.
+ */
+static bool gsp_phys_contain_fatal(u32 except, u32 *ce_idx)
 {
-	*ce = false;
+	static const u8 ce_xid[] = { 39, 40, 41, 70, 71, 72, 75, 76, 77, 85 };
+	u32 i;
+
+	*ce_idx = GSP_PHYS_CONTAIN_NOT_CE;
+	for (i = 0; i < ARRAY_SIZE(ce_xid); i++) {
+		if (except == ce_xid[i]) {	/* CE0..CE9_ERROR */
+			*ce_idx = i;
+			return true;
+		}
+	}
 	switch (except) {
 	case 13:	/* GR_EXCEPTION */
 	case 31:	/* FIFO_ERROR_MMU_ERR_FLT */
@@ -7931,18 +7970,6 @@ static bool gsp_phys_contain_fatal(u32 except, bool *ce)
 	case 84:	/* NVDEC2_ERROR */
 	case 109:	/* "CTX SWITCH TIMEOUT" */
 		return true;
-	case 39:	/* CE0_ERROR */
-	case 40:	/* CE1_ERROR */
-	case 41:	/* CE2_ERROR */
-	case 70:	/* CE3_ERROR */
-	case 71:	/* CE4_ERROR */
-	case 72:	/* CE5_ERROR */
-	case 75:	/* CE6_ERROR */
-	case 76:	/* CE7_ERROR */
-	case 77:	/* CE8_ERROR */
-	case 85:	/* CE9_ERROR */
-		*ce = true;
-		return true;
 	default:
 		return false;
 	}
@@ -7957,9 +7984,10 @@ static void gsp_phys_hw_lane_contain(u32 except, u32 runlist, u32 chid,
 	struct gsp_phys_hw_lane_snap snap = { };
 	u32 i, matches = 0, slot = 0, token = 0, h_tsg = 0;
 	unsigned long flags;
-	bool ce, already = false;
+	bool already = false;
+	u32 ce_idx;
 
-	if (!gsp_phys_contain_fatal(except, &ce))
+	if (!gsp_phys_contain_fatal(except, &ce_idx))
 		return;
 	if (chid > 0xfffu || runlist > 0x7fu)
 		return;	/* not on a channel ("Logging error" storms) */
@@ -7967,12 +7995,21 @@ static void gsp_phys_hw_lane_contain(u32 except, u32 runlist, u32 chid,
 	spin_lock_irqsave(&gsp_phys_hw_lane_reg_lock, flags);
 	for (i = 0; i < GSP_PHYS_HW_LANE_REG_MAX; i++) {
 		struct gsp_phys_hw_lane *hw = gsp_phys_hw_lane_reg[i].hw;
+		bool copy;
 		u32 rl;
 
-		if (!hw || (hw->token & 0xfffu) != chid || (ce && !hw->is_ce))
+		if (!hw || (hw->token & 0xfffu) != chid)
+			continue;
+		copy = hw->is_ce &&
+		       hw->engine_type >= GSP_PHYS_NV2080_ENGINE_COPY0 &&
+		       hw->engine_type <= GSP_PHYS_NV2080_ENGINE_COPY9;
+		if (ce_idx != GSP_PHYS_CONTAIN_NOT_CE && !copy)
 			continue;
 		rl = (hw->token >> 16) & 0x7fu;
-		if (rl != runlist && !(ce && runlist == 0))
+		/* Runlist 0 on a copy lane: only that copy engine's lane. */
+		if (rl != runlist &&
+		    (ce_idx == GSP_PHYS_CONTAIN_NOT_CE || runlist != 0 ||
+		     hw->engine_type != GSP_PHYS_NV2080_ENGINE_COPY0 + ce_idx))
 			continue;
 		found = hw;
 		matches++;
@@ -69490,15 +69527,21 @@ int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
 	mutex_lock(&gsp_phys_rm_lock);
 	bar0 = gsp_phys_gpu_bar0();
 	/*
-	 * VGSP_CAP_CHAN_CONTAIN: consume the status records already queued
-	 * while the lane is still registered, so an error on it marks it
-	 * before the preempt chooses whether to wait.
+	 * VGSP_CAP_CHAN_CONTAIN: consume the status records already queued,
+	 * so an error on the lane marks it before the preempt chooses whether
+	 * to wait. The lane stays registered until its FREEs are done, so a
+	 * record that comes during them still finds it (and only marks it):
+	 * its chid cannot be reused before the channel FREE returns.
 	 */
-	if (gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN) && hw->ready &&
-	    bar0 && gsp_phys_boot_rm_ready())
-		gsp_phys_status_drain_quiet_locked();
-	gsp_phys_hw_lane_unregister(hw);
-	gsp_phys_hw_lane_destroy_rm_locked(bar0, hw);
+	if (gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN)) {
+		if (hw->ready && bar0 && gsp_phys_boot_rm_ready())
+			gsp_phys_status_drain_quiet_locked();
+		gsp_phys_hw_lane_destroy_rm_locked(bar0, hw);
+		gsp_phys_hw_lane_unregister(hw);
+	} else {
+		gsp_phys_hw_lane_unregister(hw);
+		gsp_phys_hw_lane_destroy_rm_locked(bar0, hw);
+	}
 	mutex_unlock(&gsp_phys_rm_lock);
 
 	stuck = hw->stuck;
