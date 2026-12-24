@@ -124,6 +124,11 @@ enum vgsp_gpu_arch {
  *	its graphics channel on its own subcontext, as the Linux join does
  *	(default: one host group per channel, as on the other boards). Written
  *	for the RTX A4000 only.
+ * VGSP_CAP_WDDM_PREEMPT: gsp_phys_verb_wddm_preempt may log the preemption
+ *	and timeslice requests of a Windows (WDDM) guest and the preemption
+ *	modes of its host GR channels, and may set compute preemption CILP on
+ *	their host channel groups (default: off, the host keeps its default
+ *	mode, as on the other boards). An experiment for the RTX A4000 only.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -141,6 +146,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_FROZEN_FAULT		BIT(13)
 #define VGSP_CAP_BIG_PAGES		BIT(14)
 #define VGSP_CAP_WDDM_JOIN_TSG		BIT(15)
+#define VGSP_CAP_WDDM_PREEMPT		BIT(16)
 
 #define VGSP_GA10X_FULL_CAPS ( \
 	VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | \
@@ -281,7 +287,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vbios_fw = "ga104_vbios.bin",
 			.caps = VGSP_GA10X_FULL_CAPS | VGSP_CAP_EMU_KICK |
 				VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
-				VGSP_CAP_BIG_PAGES | VGSP_CAP_WDDM_JOIN_TSG,
+				VGSP_CAP_BIG_PAGES | VGSP_CAP_WDDM_JOIN_TSG |
+				VGSP_CAP_WDDM_PREEMPT,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},

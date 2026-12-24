@@ -8648,6 +8648,49 @@ static void gsp_rm_intr_vec(struct nv_vgpu_device *vgpu,
 	}
 }
 
+/*
+ * gsp_phys_verb_wddm_preempt >= 1 (WDDM guests on boards with
+ * VGSP_CAP_WDDM_PREEMPT): log what the guest asks of the preemption and the
+ * timeslice of its channel groups. The host answers both controls without
+ * applying them, and the 64-byte dump of vgsp_rm_log_all stops before the
+ * mode words. At most 256 lines per load.
+ *   0x20801211 CTXSW_PREEMPTION_BIND (ctrl2080gr.h:921-929): flags at 0,
+ *	hClient 4, hChannel 8, vMemPtrs[9] from 16 (MAIN, SPILL, PAGEPOOL,
+ *	BETACB, RTV, ...), gfxpPreemptMode 88, cilpPreemptMode 92.
+ *   0xa06c0103 SET_TIMESLICE (ctrla06c.h:146-150): timesliceUs, a u64.
+ */
+static void gsp_rm_wddm_preempt_note(struct gsp_emu_context *ctx,
+				     const struct gsp_rm_control_req *req,
+				     const u8 *p, u32 n)
+{
+	static atomic_t notes = ATOMIC_INIT(0);
+	u32 w[24];
+	u64 ts;
+
+	if (req->cmd != 0x20801211u && req->cmd != 0xa06c0103u)
+		return;
+	if (atomic_inc_return(&notes) > 256)
+		return;
+	if (req->cmd == 0xa06c0103u && n >= sizeof(ts)) {
+		memcpy(&ts, p, sizeof(ts));
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-rm: WDDM timeslice hc=0x%x hTsg=0x%x timesliceUs=%llu (answered locally; host lanes use %u us)",
+			     req->hClient, req->hObject, ts, 0x800u);
+	} else if (req->cmd == 0x20801211u && n >= sizeof(w)) {
+		memcpy(w, p, sizeof(w));
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-rm: WDDM preemption bind hc=0x%x client=0x%x hChan=0x%x flags=0x%x gfxp=%u cilp=%u main=0x%llx spill=0x%llx pagepool=0x%llx betacb=0x%llx rtv=0x%llx (answered locally)",
+			     req->hClient, w[1], w[2], w[0], w[22], w[23],
+			     (u64)w[5] << 32 | w[4], (u64)w[7] << 32 | w[6],
+			     (u64)w[9] << 32 | w[8], (u64)w[11] << 32 | w[10],
+			     (u64)w[13] << 32 | w[12]);
+	} else {
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-rm: WDDM cmd=0x%08x hc=0x%x: %u params bytes, too short to log",
+			     req->cmd, req->hClient, n);
+	}
+}
+
 static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 					   const u8 *elem, size_t elem_bytes,
 					   u32 sequence)
@@ -8719,6 +8762,9 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			     req.paramsSize, avail_params, hdr_sz, host_hdr,
 			     req.flags);
 	}
+
+	if (gsp_phys_verbatim_wddm_preempt(ctx->vgpu))
+		gsp_rm_wddm_preempt_note(ctx, &req, req_data + hdr_sz, copy_in);
 
 	if (vgsp_is_host_client(ctx->vgpu) &&
 	    vgsp_host_disp_is_display_ctrl(req.cmd) &&

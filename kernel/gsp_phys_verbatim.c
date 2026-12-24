@@ -101,6 +101,12 @@ module_param_named(gsp_phys_verb_join_tsg, gsp_phys_verb_join_tsg, int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_join_tsg,
 		 "Put compute queues into the host channel group of the graphics queue when the guest does, so that the GPU needs no context switch between them (0 = off, 1 = on; default -1 = on for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS; Windows guests join only with 1, on boards with VGSP_CAP_WDDM_JOIN_TSG, and take the value that is set when they connect)");
 
+static int gsp_phys_verb_wddm_preempt;
+module_param_named(gsp_phys_verb_wddm_preempt, gsp_phys_verb_wddm_preempt,
+		   int, 0644);
+MODULE_PARM_DESC(gsp_phys_verb_wddm_preempt,
+		 "Experiment for the CTX SWITCH TIMEOUT (except 0x6d) of Windows guests, on boards with VGSP_CAP_WDDM_PREEMPT (RTX A4000) only: 0 = off (default); 1 = log the guest's preemption binds and channel group timeslices, and the preemption modes each host GR channel of the guest has (one 'WDDM preempt' line per channel); 2 = as 1, and set compute preemption CILP on each host channel group first. Any other value = 0. A Windows guest takes the value that is set when it connects; Linux guests ignore it");
+
 static bool gsp_phys_verb_hw_nonstall = true;
 module_param_named(gsp_phys_verb_hw_nonstall, gsp_phys_verb_hw_nonstall,
 		   bool, 0644);
@@ -11930,13 +11936,28 @@ bool gsp_phys_verbatim_wddm_join(const struct nv_vgpu_device *vgpu)
 }
 
 /*
- * SET_GUEST_SYSTEM_INFO: take gsp_phys_verb_join_tsg for a WDDM guest's whole
- * session. Its VEID records, lanes and groups then follow one setting; a
- * write to the parameter reaches the next guest that connects. Linux guests
- * keep reading the parameter as before.
+ * The gsp_phys_verb_wddm_preempt experiment of a WDDM guest on a board with
+ * VGSP_CAP_WDDM_PREEMPT, as the guest took it when it connected; else
+ * GSP_PHYS_HW_PREEMPT_OFF.
+ */
+u8 gsp_phys_verbatim_wddm_preempt(const struct nv_vgpu_device *vgpu)
+{
+	if (!vgpu || !vgpu->is_wddm_guest ||
+	    !vgsp_has_cap(vgpu, VGSP_CAP_WDDM_PREEMPT))
+		return GSP_PHYS_HW_PREEMPT_OFF;
+	return READ_ONCE(vgpu->wddm_preempt);
+}
+
+/*
+ * SET_GUEST_SYSTEM_INFO: take gsp_phys_verb_join_tsg and
+ * gsp_phys_verb_wddm_preempt for a WDDM guest's whole session. Its VEID
+ * records, lanes and groups then follow one setting; a write to a parameter
+ * reaches the next guest that connects. Linux guests keep reading
+ * gsp_phys_verb_join_tsg as before.
  */
 void gsp_phys_verbatim_guest_connect(struct nv_vgpu_device *vgpu)
 {
+	int preempt;
 	bool join;
 
 	if (!vgpu)
@@ -11946,6 +11967,19 @@ void gsp_phys_verbatim_guest_connect(struct nv_vgpu_device *vgpu)
 	WRITE_ONCE(vgpu->wddm_join_tsg, join);
 	if (join && vgpu->is_wddm_guest)
 		pr_info("vgsp-verbatim: WDDM guest connected: joins its channel groups (gsp_phys_verb_join_tsg=1)\n");
+
+	preempt = READ_ONCE(gsp_phys_verb_wddm_preempt);
+	if (preempt != GSP_PHYS_HW_PREEMPT_REPORT &&
+	    preempt != GSP_PHYS_HW_PREEMPT_CILP)
+		preempt = GSP_PHYS_HW_PREEMPT_OFF;
+	if (!vgsp_has_cap(vgpu, VGSP_CAP_WDDM_PREEMPT))
+		preempt = GSP_PHYS_HW_PREEMPT_OFF;
+	WRITE_ONCE(vgpu->wddm_preempt, preempt);
+	if (preempt && vgpu->is_wddm_guest)
+		pr_info("vgsp-verbatim: WDDM guest connected: preemption experiment gsp_phys_verb_wddm_preempt=%d (%s)\n",
+			preempt, preempt == GSP_PHYS_HW_PREEMPT_CILP ?
+			"sets compute CILP on its host channel groups" :
+			"reports only");
 }
 
 /* True if @lane is a compute queue that may join the group of a graphics queue. */
@@ -12405,6 +12439,8 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		verbatim_wddm_parked_join_locked(lane, &cfg);
 	cfg.strict_join = cfg.join_subctx &&
 			  gsp_phys_verbatim_wddm_join(lane->vgpu);
+	if (!lane->is_ce)
+		cfg.preempt = gsp_phys_verbatim_wddm_preempt(lane->vgpu);
 
 	ret = lane->is_ce ? gsp_phys_hw_ce_lane_build(&cfg, &lane->hw) :
 			    gsp_phys_hw_lane_build(&cfg, &lane->hw);

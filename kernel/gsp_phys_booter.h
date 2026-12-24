@@ -974,7 +974,16 @@ struct gsp_phys_hw_lane_cfg {
 	u32 gp_fifo_entries;	/* 4096 (8-page ring = 32 KiB; 512 fallback) */
 	bool user_auth;		/* true -> USER privilege + DENY_PHYS_CE */
 	bool strict_join;	/* an unresolved join ContextShare is kept */
+	u8 preempt;		/* GSP_PHYS_HW_PREEMPT_*, GR lanes only */
 };
+
+/*
+ * gsp_phys_verb_wddm_preempt experiment (VGSP_CAP_WDDM_PREEMPT): what the
+ * GR lane build does about the preemption mode of its host context.
+ */
+#define GSP_PHYS_HW_PREEMPT_OFF		0u	/* nothing, as before */
+#define GSP_PHYS_HW_PREEMPT_REPORT	1u	/* read the modes back, log them */
+#define GSP_PHYS_HW_PREEMPT_CILP	2u	/* set compute CILP first */
 
 enum gsp_phys_hw_lane_chunk_id {
 	GSP_PHYS_HW_C_CTLPT = 0,

@@ -162,6 +162,7 @@ struct nv_vgpu_device {
 	bool is_gb10b;
 	bool is_wddm_guest;
 	bool wddm_join_tsg;	/* gsp_phys_verb_join_tsg=1 at guest connect */
+	u8 wddm_preempt;	/* gsp_phys_verb_wddm_preempt at guest connect */
 #ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
 	bool is_host_client;
 	void *host_priv;

@@ -944,6 +944,8 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_RMCALL_PERF_BOOST_CMD_MAX	0x02u
 #define GSP_PHYS_RMCALL_PERF_BOOST_INF		0xffffffffu
 #define GSP_PHYS_RMCALL_CTRL_GR_SET_CTXSW_PREEMPTION_MODE	0x20801210u
+/* NV2080_CTRL_CMD_GR_GET_CTXSW_MODES (ctrl2080gr.h:1832-1843) */
+#define GSP_PHYS_RMCALL_CTRL_GR_GET_CTXSW_MODES	0x20801235u
 #define GSP_PHYS_RMCALL_CTRL_DEVICE_SCHED	0x00802009u
 /*
  * NVA06C_CTRL_CMD_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS (0xa06c010a,
@@ -68876,6 +68878,88 @@ void gsp_phys_hw_lane_move(struct gsp_phys_hw_lane *dst,
 
 static int gsp_phys_runlist_token(void __iomem *bar0, u32 engine, u32 *token);
 
+/* NV2080_CTRL_GR_GET_CTXSW_MODES_PARAMS (ctrl2080gr.h:1836-1843), 24 B */
+struct gsp_phys_rmcall_ctxsw_modes_params {
+	__le32 h_channel;
+	__le32 zcull_mode;
+	__le32 pm_mode;
+	__le32 smpc_mode;
+	__le32 cilp_preempt_mode;
+	__le32 gfxp_preempt_mode;
+};
+
+/*
+ * NV2080_CTRL_CMD_GR_GET_CTXSW_MODES on a host channel: gfxp and cilp, or
+ * -1 for both when the server does not answer.
+ */
+static int gsp_phys_hw_lane_get_modes_locked(void __iomem *bar0, u32 h_chan,
+					     int *gfxp, int *cilp, u32 *status)
+{
+	struct gsp_phys_rmcall_ctxsw_modes_params mp;
+	u32 rpc = 0;
+	int ret;
+
+	memset(&mp, 0, sizeof(mp));
+	mp.h_channel = cpu_to_le32(h_chan);
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				      GSP_PHYS_RMCALL_CTRL_GR_GET_CTXSW_MODES,
+				      &mp, sizeof(mp), 24 + sizeof(mp),
+				      &mp, sizeof(mp), &rpc, status,
+				      "verbatim WDDM GR_GET_CTXSW_MODES");
+	*gfxp = ret ? -1 : (int)le32_to_cpu(mp.gfxp_preempt_mode);
+	*cilp = ret ? -1 : (int)le32_to_cpu(mp.cilp_preempt_mode);
+	return ret;
+}
+
+/*
+ * gsp_phys_verb_wddm_preempt (VGSP_CAP_WDDM_PREEMPT, WDDM guests only): the
+ * guest binds GFXP with buffers of its own and then a compute mode for each
+ * channel group (0x20801211 with GFXP_SET, then CILP_SET), and the host
+ * answers both locally. The RM starts a context at WFI/WFI
+ * (kernel_graphics_context.c:3621-3622). Both modes read the modes of the
+ * channel and log one line per channel. With GSP_PHYS_HW_PREEMPT_CILP the
+ * lane that owns the host group then sets compute CILP on it, as the mode
+ * 35 lane does (#1059), and reads the modes again; graphics stays as it is,
+ * GFXP needs buffers. The S0 lane once saw CILP latch FE_0=0x42 with 3D, so
+ * this is opt-in. Best effort: the lane is built either way.
+ */
+static void gsp_phys_hw_lane_preempt_locked(void __iomem *bar0,
+					    const struct gsp_phys_hw_lane_cfg *cfg,
+					    const struct gsp_phys_hw_lane *out)
+{
+	const u32 set_cmd = GSP_PHYS_RMCALL_CTRL_GR_SET_CTXSW_PREEMPTION_MODE;
+	struct gsp_phys_rmcall_preemption_params pp;
+	u32 rpc = 0, set_status = 0, get_status = 0, after_status = 0;
+	int gfxp, cilp, gfxp_after = -1, cilp_after = -1;
+	const char *action = "report";
+	int set_ret = 0;
+
+	gsp_phys_hw_lane_get_modes_locked(bar0, out->h_channel, &gfxp, &cilp,
+					  &get_status);
+	if (cfg->preempt == GSP_PHYS_HW_PREEMPT_CILP && out->shared_tsg) {
+		action = "joined (group mode set by its owner)";
+	} else if (cfg->preempt == GSP_PHYS_HW_PREEMPT_CILP) {
+		memset(&pp, 0, sizeof(pp));
+		pp.flags = cpu_to_le32(GSP_PHYS_RMCALL_PREEMPT_FLAG_CILP_SET);
+		pp.h_channel_group = cpu_to_le32(out->h_tsg);
+		pp.cilp_ctxsw_preempt_mode =
+			cpu_to_le32(GSP_PHYS_RMCALL_PREEMPT_MODE_CILP);
+		set_ret = gsp_phys_rmcall_control(bar0,
+						  boot_stage.rmcall_subdevice,
+						  set_cmd, &pp, sizeof(pp), 16,
+						  NULL, 0, &rpc, &set_status,
+						  "verbatim WDDM GR_SET_CTXSW_PREEMPTION_MODE (CILP)");
+		action = set_ret ? "set CILP FAILED" : "set CILP";
+		gsp_phys_hw_lane_get_modes_locked(bar0, out->h_channel,
+						  &gfxp_after, &cilp_after,
+						  &after_status);
+	}
+	pr_info("vgsp-verbatim: WDDM preempt slot=%u hTsg=0x%x hChan=0x%x modes gfxp=%d cilp=%d (status=0x%x); %s (ret=%d status=0x%x); now gfxp=%d cilp=%d (status=0x%x) [-1 unknown, 0 WFI, gfxp 1 GFXP, cilp 1 CTA, 2 CILP]\n",
+		cfg->lane_slot, out->h_tsg, out->h_channel, gfxp, cilp,
+		get_status, action, set_ret, set_status, gfxp_after,
+		cilp_after, after_status);
+}
+
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			   struct gsp_phys_hw_lane *out)
 {
@@ -69614,6 +69698,8 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 					sizeof(ts), 16, NULL, 0, &rpc, &status,
 					"verbatim SET_TIMESLICE");
 	}
+	if (cfg->preempt)
+		gsp_phys_hw_lane_preempt_locked(bar0, cfg, out);
 
 	/* (15) Work-submit token */
 	rpc = 0;
