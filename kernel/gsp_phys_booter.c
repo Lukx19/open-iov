@@ -69537,10 +69537,19 @@ err_chunks:
 	return ret;
 }
 
-int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
-				u32 n_ops, bool tlb_inval)
+/*
+ * Install @n_ops windows with DMA_UPDATE_PDE_2. With @big (VER2), an op whose
+ * big[i].pt_dma is set names that 64 KiB PT next to its 4 KiB PT. When the RM
+ * refuses that PDE but takes the 4 KiB PT alone, big[i].refused is set and
+ * the rest of the call names 4 KiB PTs only. Without @big this is
+ * gsp_phys_hw_vas_commit_ptes().
+ */
+int gsp_phys_hw_vas_commit_ptes_big(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
+				    struct gsp_phys_hw_big_op *big, u32 n_ops,
+				    bool tlb_inval)
 {
 	void __iomem *bar0;
+	bool dual = big && !vgsp_arch_is_blackwell(boot_stage.arch);
 	u32 i;
 	int ret = 0;
 
@@ -69557,9 +69566,13 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 	for (i = 0; i < n_ops; i++) {
 		char what[48];
 		bool bw = vgsp_arch_is_blackwell(boot_stage.arch);
+		int dual_ret = 0;
 
 		ops[i].done = false;
-		ops[i].big_done = false;
+		if (big) {
+			big[i].done = false;
+			big[i].refused = false;
+		}
 		if (bw && !ops[i].huge_pte &&
 		    ops[i].pt_va && ops[i].leaf_ptes) {
 			memcpy(ops[i].pt_va, ops[i].leaf_ptes,
@@ -69568,27 +69581,31 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 		}
 		scnprintf(what, sizeof(what), "verbatim PDE_2 win=%u",
 			  ops[i].pde_index);
-		ret = -EINVAL;
-		if (!bw && ops[i].big_pt_dma && ops[i].big_pt_va &&
-		    ops[i].pt_dma) {
-			memset(ops[i].big_pt_va, 0, GSP_PHYS_PAGE_SIZE);
+		if (dual && big[i].pt_dma && ops[i].pt_dma) {
+			/* The caller's 64 KiB PTEs before the MMU can walk them. */
 			dma_wmb();
-			ret = gsp_phys_hw_pde2_dual_locked(bar0, h_vas,
-							   ops[i].pde_index,
-							   (u64)ops[i].pt_dma,
-							   (u64)ops[i].big_pt_dma,
-							   what);
-			if (!ret)
-				ops[i].big_done = true;
-			else
+			dual_ret = gsp_phys_hw_pde2_dual_locked(bar0, h_vas,
+								ops[i].pde_index,
+								(u64)ops[i].pt_dma,
+								(u64)big[i].pt_dma,
+								what);
+			big[i].done = !dual_ret;
+			if (dual_ret)
 				pr_warn_ratelimited("vgsp-verbatim: PDE_2 win=%u with a 64 KiB PT failed (%d); installing the 4 KiB PT only\n",
-						    ops[i].pde_index, ret);
+						    ops[i].pde_index, dual_ret);
 		}
-		if (!ops[i].big_done)
+		if (big && big[i].done)
+			ret = 0;
+		else
 			ret = gsp_phys_hw_pde2_locked(bar0, h_vas,
 						      ops[i].pde_index,
 						      (u64)ops[i].pt_dma,
 						      ops[i].huge_pte, what);
+		if (!ret && dual_ret) {
+			/* The RM took this window without the 64 KiB PT. */
+			big[i].refused = true;
+			dual = false;
+		}
 		if (ret) {
 			pr_err("vgsp-verbatim: DMA_UPDATE_PDE_2 failed hVas=0x%x pdeIndex=%u ret=%d\n",
 			       h_vas, ops[i].pde_index, ret);
@@ -69598,12 +69615,6 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 		if (!bw && ops[i].pt_va && ops[i].leaf_ptes)
 			memcpy(ops[i].pt_va, ops[i].leaf_ptes,
 			       GSP_PHYS_PAGE_SIZE);
-		/* The 64 KiB PTEs after the 4 KiB ones they repeat. */
-		if (ops[i].big_done && ops[i].big_ptes) {
-			dma_wmb();
-			memcpy(ops[i].big_pt_va, ops[i].big_ptes,
-			       32u * sizeof(u64));
-		}
 		ops[i].done = true;
 	}
 	dma_wmb();
@@ -69617,6 +69628,13 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 	}
 	mutex_unlock(&gsp_phys_rm_lock);
 	return ret;
+}
+
+int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
+				u32 n_ops, bool tlb_inval)
+{
+	return gsp_phys_hw_vas_commit_ptes_big(h_vas, ops, NULL, n_ops,
+					       tlb_inval);
 }
 
 int gsp_phys_hw_tlb_invalidate(u32 h_vas)

@@ -914,16 +914,18 @@ struct gsp_phys_hw_pde2_op {
 	void *pt_va;		/* leaf PT CPU VA; populated AFTER PDE_2 */
 	const u64 *leaf_ptes;	/* 512 little-endian 4 KiB PTEs written post-PDE_2 */
 	u64 huge_pte;		/* GB10B direct 2 MiB leaf PTE in PD0.big (0 = 4K PT) */
-	/*
-	 * VER2 only: a 64 KiB PT that the PDE names next to the 4 KiB PT
-	 * (0 = none). It is zeroed before DMA_UPDATE_PDE_2 and gets the 32
-	 * big_ptes after it; a zero entry makes the MMU use the 4 KiB PTEs.
-	 */
-	dma_addr_t big_pt_dma;
-	void *big_pt_va;
-	const u64 *big_ptes;
-	bool big_done; /* the installed PDE names the 64 KiB PT */
 	bool done;		/* set true when DMA_UPDATE_PDE_2 succeeds */
+};
+
+/*
+ * VER2 only, one per gsp_phys_hw_pde2_op of gsp_phys_hw_vas_commit_ptes_big():
+ * a 64 KiB PT for DMA_UPDATE_PDE_2 to name next to the op's 4 KiB PT. It is
+ * zero when no PDE names it; the caller fills it once done is set.
+ */
+struct gsp_phys_hw_big_op {
+	dma_addr_t pt_dma;	/* 0 = name the 4 KiB PT only */
+	bool done;		/* the installed PDE names the 64 KiB PT */
+	bool refused;		/* the RM took the 4 KiB PT only instead */
 };
 
 struct gsp_phys_hw_vas {
@@ -1040,6 +1042,9 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 int gsp_phys_hw_ce_lane_destroy(struct gsp_phys_hw_lane *hw);
 int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 				u32 n_ops, bool tlb_inval);
+int gsp_phys_hw_vas_commit_ptes_big(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
+				    struct gsp_phys_hw_big_op *big, u32 n_ops,
+				    bool tlb_inval);
 int gsp_phys_hw_tlb_invalidate(u32 h_vas);
 int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 			    const struct gsp_phys_gp_entry *entries, u32 count,
