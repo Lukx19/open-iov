@@ -322,10 +322,12 @@ grep -q 'gsp_phys_verbatim_fb_all_gddr6' "$REPO/kernel/gsp_phys_verbatim.c" && \
 # Dedicated vgsp-disp kthread, sub-ms host hrtimeout, lock-dropped lane teardown, chunked demote/promote & separate critical event burst.
 grep -q 'vgsp_host_disp_thread_running' "$REPO/kernel/vgsp_host_video.c" && \
     grep -q 'VERBATIM_LANE_TEARING_DOWN' "$REPO/kernel/gsp_phys_verbatim.c" && \
+    grep -q 'VERBATIM_LANE_BUILDING' "$REPO/kernel/gsp_phys_verbatim.c" && \
+    grep -q 'verbatim_vas_mirror_teardown_drop_l1' "$REPO/kernel/gsp_phys_verbatim.c" && \
     grep -q 'wait_event_interruptible_hrtimeout' "$REPO/kernel/gsp_phys_verbatim.c" && \
     grep -q 'event_burst_crit' "$REPO/kernel/gsp_rm_emulation.c" && \
-    t_ok "Host-video vgsp-disp kthread, sub-ms host verbatim wakeup, lock-dropped teardown & chunked GDDR6 migration present" || \
-    t_not_ok "Host-video vgsp-disp kthread, sub-ms host verbatim wakeup, lock-dropped teardown & chunked GDDR6 migration present" "missing"
+    t_ok "Host-video vgsp-disp kthread, sub-ms host verbatim wakeup, async build/teardown & chunked GDDR6 migration present" || \
+    t_not_ok "Host-video vgsp-disp kthread, sub-ms host verbatim wakeup, async build/teardown & chunked GDDR6 migration present" "missing"
 
 rm -rf "$REPO/scripts/__pycache__" "$REPO/tools/guest-diag/__pycache__" 2>/dev/null || true
 t_finish
