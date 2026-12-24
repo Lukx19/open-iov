@@ -3055,6 +3055,11 @@ static struct gsp_phys_boot_stage {
 	int rmcall_last_ret;		/* last run status (0 = success) */
 	u32 rmcall_rpcs;		/* RPCs submitted by the ladder */
 	u32 rmcall_client;		/* NV01_ROOT handle (server-chosen) */
+	/*
+	 * VGSP_CAP_ZBC_TABLE: the stage-3 GF100_ZBC_CLEAR object may exist on
+	 * the host (its alloc was sent, and no FREE of it succeeded since).
+	 */
+	bool rmcall_zbc_held;
 	u32 rmcall_device;
 	u32 rmcall_subdevice;
 	u32 rmcall_vas;			/* explicit FERMI_VASPACE_A handle */
@@ -9823,6 +9828,9 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 					    "Blackwell host rm-call client pre-unload");
 		boot_stage.rmcall_client = 0;
 	}
+	if (boot_stage.rmcall_zbc_held)
+		pr_info("vgsp-zbc: ZBC object 0x%x was never freed; the unload releases it with its RM client\n",
+			GSP_PHYS_RMCALL_HANDLE_ZBC);
 
 	/* Normal unload: bInPMTransition=0, bGc6Entering=0, newLevel=0. */
 	memset(&params, 0, sizeof(params));
@@ -19332,13 +19340,20 @@ static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type)
 	return 0;
 }
 
+/* What the GF100_ZBC_CLEAR alloc left on the host. */
+enum gsp_phys_zbc_obj {
+	GSP_PHYS_ZBC_OBJ_NONE,		/* not sent, or refused by the server */
+	GSP_PHYS_ZBC_OBJ_LIVE,		/* its reply confirms the object */
+	GSP_PHYS_ZBC_OBJ_UNKNOWN,	/* sent; no reply, or one that tells nothing */
+};
+
 /*
  * The GF100_ZBC_CLEAR alloc as one diagnostic transaction. Its reply must
- * echo hClient, hParent, hObject and hClass. @lost is set when it was sent
- * and took no reply.
+ * echo hClient, hParent, hObject and hClass. Returns what it left on the
+ * host; @ret receives gsp_phys_rmcall_alloc_txn()'s result.
  */
-static int gsp_phys_zbc_alloc(void __iomem *bar0, u32 *rpc, u32 *st,
-			      bool *lost)
+static enum gsp_phys_zbc_obj gsp_phys_zbc_alloc(void __iomem *bar0, u32 *rpc,
+						u32 *st, int *ret)
 {
 	struct gsp_phys_rpc_echo e = {
 		.function = GSP_PHYS_RMCALL_FUNC_GSP_RM_ALLOC,
@@ -19350,19 +19365,25 @@ static int gsp_phys_zbc_alloc(void __iomem *bar0, u32 *rpc, u32 *st,
 			 GSP_PHYS_RMCALL_HANDLE_ZBC, 0x9096u },
 	};
 	u32 tx_before = boot_stage.tx_seq_num;
-	bool held, answered = false;
-	int ret;
+	bool held, answered = false, lost;
 
 	held = gsp_phys_diag_begin(&e);
-	ret = gsp_phys_rmcall_alloc_txn(bar0, held, boot_stage.rmcall_client,
-					boot_stage.rmcall_subdevice,
-					GSP_PHYS_RMCALL_HANDLE_ZBC, 0x9096u,
-					NULL, 0, false, NULL,
-					"GF100_ZBC_CLEAR", false, rpc, st,
-					&answered);
-	*lost = gsp_phys_diag_end(held, tx_before, answered,
-				  "GF100_ZBC_CLEAR alloc");
-	return ret;
+	*ret = gsp_phys_rmcall_alloc_txn(bar0, held, boot_stage.rmcall_client,
+					 boot_stage.rmcall_subdevice,
+					 GSP_PHYS_RMCALL_HANDLE_ZBC, 0x9096u,
+					 NULL, 0, false, NULL,
+					 "GF100_ZBC_CLEAR", false, rpc, st,
+					 &answered);
+	lost = gsp_phys_diag_end(held, tx_before, answered,
+				 "GF100_ZBC_CLEAR alloc");
+	if (!*ret)
+		return GSP_PHYS_ZBC_OBJ_LIVE;
+	if (lost)
+		return GSP_PHYS_ZBC_OBJ_UNKNOWN;
+	/* A reply without an rpc_result or status (too short) tells nothing. */
+	if (answered && !*rpc && !*st)
+		return GSP_PHYS_ZBC_OBJ_UNKNOWN;
+	return GSP_PHYS_ZBC_OBJ_NONE;
 }
 
 /*
@@ -19373,12 +19394,22 @@ static int gsp_phys_zbc_alloc(void __iomem *bar0, u32 *rpc, u32 *st,
  * diagnostic transaction (see gsp_phys_diag_begin()). A failure leaves the
  * guest on the fixed reply; after a lost reply no further query is sent
  * and nothing is stored.
+ *
+ * The object is freed whenever its alloc was sent and not refused: also
+ * after a lost or unreadable alloc reply, since the alloc may have
+ * succeeded. FREE replies are matched by function and object, so the FREE
+ * is safe after a lost reply. Only a FREE that succeeds clears
+ * boot_stage.rmcall_zbc_held. Otherwise the object may stay in the stage-3
+ * RM client, which vgsp.ko never frees on this board: it is released with
+ * every other ladder object when the GSP-RM session ends
+ * (UNLOADING_GUEST_DRIVER and the GSP reset, or nova-core's own teardown),
+ * and the handle is not allocated again before that.
  */
 static void gsp_phys_rmcall_zbc_table_read(void __iomem *bar0)
 {
 	u32 rpc = 0, st = 0, type;
+	enum gsp_phys_zbc_obj obj;
 	unsigned int stored = 0;
-	bool lost = false;
 	int ret;
 
 	memset(&gsp_phys_zbc, 0, sizeof(gsp_phys_zbc));
@@ -19386,19 +19417,23 @@ static void gsp_phys_rmcall_zbc_table_read(void __iomem *bar0)
 		pr_info("vgsp-zbc: host ZBC tables not read: an earlier diagnostic query got no reply; guests keep the fixed reply\n");
 		return;
 	}
-	ret = gsp_phys_zbc_alloc(bar0, &rpc, &st, &lost);
-	if (ret) {
-		pr_info("vgsp-zbc: host ZBC object alloc failed (ret %d, rpc 0x%x, status 0x%x); guests keep the fixed reply\n",
-			ret, rpc, st);
-		if (!lost)
-			return;
-		/* The late alloc may have succeeded: free the object. */
-		gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_subdevice,
-					    GSP_PHYS_RMCALL_HANDLE_ZBC,
-					    "GF100_ZBC_CLEAR");
+	if (boot_stage.rmcall_zbc_held) {
+		pr_info("vgsp-zbc: host ZBC tables not read: ZBC object 0x%x of this GSP-RM session was never freed; guests keep the fixed reply\n",
+			GSP_PHYS_RMCALL_HANDLE_ZBC);
 		return;
 	}
-	for (type = GSP_PHYS_ZBC_TYPE_COLOR; type <= GSP_PHYS_ZBC_TYPE_STENCIL;
+	obj = gsp_phys_zbc_alloc(bar0, &rpc, &st, &ret);
+	if (obj == GSP_PHYS_ZBC_OBJ_NONE) {
+		pr_info("vgsp-zbc: host ZBC object alloc failed (ret %d, rpc 0x%x, status 0x%x); guests keep the fixed reply\n",
+			ret, rpc, st);
+		return;
+	}
+	boot_stage.rmcall_zbc_held = true;
+	if (obj == GSP_PHYS_ZBC_OBJ_UNKNOWN)
+		pr_info("vgsp-zbc: host ZBC object alloc got no usable reply (ret %d, rpc 0x%x, status 0x%x); freeing the object in case it exists; guests keep the fixed reply\n",
+			ret, rpc, st);
+	for (type = GSP_PHYS_ZBC_TYPE_COLOR;
+	     obj == GSP_PHYS_ZBC_OBJ_LIVE && type <= GSP_PHYS_ZBC_TYPE_STENCIL;
 	     type++) {
 		ret = gsp_phys_zbc_read_table(bar0, type);
 		if (!ret) {
@@ -19408,13 +19443,16 @@ static void gsp_phys_rmcall_zbc_table_read(void __iomem *bar0)
 			break;
 		}
 	}
-	/* FREE replies are matched by function and object, so it is safe. */
 	ret = gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_subdevice,
 					  GSP_PHYS_RMCALL_HANDLE_ZBC,
 					  "GF100_ZBC_CLEAR");
-	if (ret)
-		pr_info("vgsp-zbc: host ZBC object free failed (%d); it stays allocated in the stage-3 client\n",
-			ret);
+	if (!ret)
+		boot_stage.rmcall_zbc_held = false;
+	else
+		pr_info("vgsp-zbc: host ZBC object 0x%x free failed (%d); it may stay in the stage-3 RM client until the GSP-RM session ends, which releases it\n",
+			GSP_PHYS_RMCALL_HANDLE_ZBC, ret);
+	if (obj != GSP_PHYS_ZBC_OBJ_LIVE)
+		return;
 	if (!stored) {
 		pr_info("vgsp-zbc: no host ZBC table read; guests keep the fixed reply\n");
 		return;

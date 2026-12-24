@@ -102,7 +102,11 @@ on silicon; not vendor-guaranteed stable across future architectures):
   `GF100_ZBC_CLEAR` object (`0x9096`, handle `0xcaf000d0`) on the host
   subdevice, reads the physical color, depth and stencil tables (getters
   only; `vgsp-zbc:` lines list every entry), frees the object, and answers
-  the guest from those tables, as the RM's own vGPU guests get them. An
+  the guest from those tables, as the RM's own vGPU guests get them. The
+  object is freed whenever its alloc was sent and not refused, also after a
+  lost alloc reply; if that FREE fails, the object stays in the stage-3 RM
+  client until the GSP-RM session ends, which releases it, and the tables
+  are not read again in that session. An
   index outside a host table is answered as an unused entry. A table that
   could not be read keeps the fixed reply. This changes no rendering while
   guest compression is off; it is the table a compressed guest surface's
