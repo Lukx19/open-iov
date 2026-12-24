@@ -11538,14 +11538,15 @@ static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
 	lane->pb_run_unknown = false;
 }
 
-/* Mirror the VAS again while a partial burst waits for its pushbuffer. */
-static void verbatim_pb_remirror(struct gsp_verbatim_lane *lane)
+/*
+ * Mirror the VAS again while a partial burst waits for its pushbuffer.
+ * Caller holds verbatim_lock and vas->mirror_lock.
+ */
+static void verbatim_pb_remirror_locked(struct gsp_verbatim_lane *lane)
 {
 	int ret;
 
-	mutex_lock(&lane->vas->mirror_lock);
 	ret = verbatim_full_mirror_locked(lane->vas, "burst", lane);
-	mutex_unlock(&lane->vas->mirror_lock);
 	if (ret)
 		pr_warn_ratelimited("vgsp-verbatim: remirror for slot=%u failed (%d); still deferring\n",
 				    lane->slot, ret);
@@ -12764,7 +12765,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		 */
 		{
 			bool whole = vgsp_exact_channels(vgpu);
-			bool miss = false;
+			bool miss = false, pb_retry;
 			u64 miss_va = 0;
 
 			mutex_lock(&lane->vas->mirror_lock);
@@ -12810,31 +12811,40 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			was_partial = lane->burst_partial;
 			if (!miss)
 				verbatim_lane_set_partial(lane);
+			if (miss && !lane->pb_wait_since)
+				lane->pb_wait_since = jiffies;
+			pb_retry = miss &&
+				   time_before(jiffies,
+					       lane->pb_wait_since +
+					       msecs_to_jiffies(10000));
+			if (pb_retry) {
+				pr_info_ratelimited("vgsp-verbatim: deferring submit slot=%u hc=0x%x hChan=0x%x: PB VA 0x%llx not mapped in VAS yet\n",
+						    lane->slot,
+						    lane->h_client,
+						    lane->h_channel,
+						    miss_va);
+				/*
+				 * Under mirror_lock: an MMU-invalidate sync
+				 * holds it without verbatim_lock and would
+				 * otherwise set the stamp again before the
+				 * next sync, and a WDDM pte-smart submit
+				 * would skip that sync.
+				 */
+				lane->vas->last_sync_ns = 0;
+				/* No new burst: sync here. */
+				if (lane->burst_partial)
+					verbatim_pb_remirror_locked(lane);
+			}
 			mutex_unlock(&lane->vas->mirror_lock);
 
+			if (pb_retry) {
+				if (!lane->burst_partial)
+					WRITE_ONCE(lane->burst_active, false);
+				mutex_unlock(&verbatim_lock);
+				usleep_range(500, 1000);
+				goto post_unlock;
+			}
 			if (miss) {
-				if (!lane->pb_wait_since)
-					lane->pb_wait_since = jiffies;
-				if (time_before(jiffies,
-						lane->pb_wait_since +
-						msecs_to_jiffies(10000))) {
-					pr_info_ratelimited("vgsp-verbatim: deferring submit slot=%u hc=0x%x hChan=0x%x: PB VA 0x%llx not mapped in VAS yet\n",
-							    lane->slot,
-							    lane->h_client,
-							    lane->h_channel,
-							    miss_va);
-					lane->vas->last_sync_ns = 0;
-					if (!lane->burst_partial) {
-						WRITE_ONCE(lane->burst_active,
-							   false);
-					} else {
-						/* No new burst: sync here. */
-						verbatim_pb_remirror(lane);
-					}
-					mutex_unlock(&verbatim_lock);
-					usleep_range(500, 1000);
-					goto post_unlock;
-				}
 				/*
 				 * RTX A4000: never submit a batch whose
 				 * pushbuffer the host VAS does not map; the
