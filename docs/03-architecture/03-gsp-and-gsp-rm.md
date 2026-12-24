@@ -186,13 +186,18 @@ the Xid line) and may get an `RC_TRIGGERED` (`0x1004`).
 On the RTX A4000 `vgsp.ko` contains the one host lane that such an error
 names:
 
-* Only an `OS_ERROR_LOG` record that passed its checksum, carries runlist
-  and channel (its errString starts where the decoded layout puts it),
-  and has a channel-fatal Xid (13, 31, 32, 43, 44, 45, 69, 109, copy and
-  video engine errors) names a lane, by runlist and channel.
-  A copy engine Xid (`CEn_ERROR`) only names a copy lane; with runlist 0
-  it also names the lane of copy engine n with that channel on another
-  runlist (seen: `except=0x27 runlist=0 chid=72`). Errors with channel
+* Only an `OS_ERROR_LOG` record that passed its checksum and has a
+  channel-fatal Xid (13, 31, 32, 43, 44, 45, 69, 109, copy and video
+  engine errors) names a lane, by runlist and channel. The record layout
+  differs between 570 and R580; the record must fit exactly one of them
+  (runlist and channel in range, printable errString where that layout
+  puts it).
+* A copy engine Xid (`CEn_ERROR`) names a lane with a copy object on that
+  runlist and channel: a copy lane, or a GR lane with a copy child (seen:
+  `except=0x27 runlist=0 chid=72` on a GR lane with a `0xc7b5` child,
+  while a copy lane on runlist 1 also had channel 72). Only when there is
+  none and the record says runlist 0 does it name the lane of copy engine
+  n with that channel on another runlist. Errors with channel
   `0xffffffff` (the FECS "Logging error" stream) name nothing.
 * The record must name exactly one lane, or nothing is contained.
 * Other channels that GSP-RM removes with the faulting one get their own
@@ -216,7 +221,8 @@ guest frees a channel that owns a host TSG, the lanes that joined that
 TSG are torn down with it, as before. Status records already queued are consumed
 before the preempt of a lane's teardown, so an error already queued for
 it is seen and the preempt goes with `bWait=0`, followed by the usual
-FREEs. The lane stays registered until the FREEs are done. A new lane
+FREEs. An error that arrives after that decision still marks the lane
+but does not change the preempt already sent. The lane stays registered until the FREEs are done. A new lane
 does not join the TSG of a contained lane; one that joined just before
 gets its own Xid 45 record if GSP-RM removes it.
 

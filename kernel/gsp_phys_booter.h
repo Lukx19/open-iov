@@ -301,7 +301,6 @@ struct gsp_phys_fault_info {
 	bool valid;
 	u32 function;
 	u32 except_type, runlist_id, chid, prev_xid;
-	bool chan_valid;	/* runlist_id and chid decoded for sure */
 	u32 engine;
 	char err[256];
 	u32 nocat_rec_type;

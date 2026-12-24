@@ -6326,24 +6326,54 @@ static __printf(2, 3) void gsp_phys_status_emit(struct seq_file *m,
 }
 
 /*
- * The layout of rpc_os_error_log_v17_00 is guessed from two bytes (see
- * below). A channel error contains a lane only if four printable bytes
- * start the errString where the chosen layout puts it. Read as the old
- * layout, an R580 record has its chid there, below 0x1000, so its upper
- * two bytes are zero; read as the R580 layout, an old record yields a
- * chid of four text bytes, above 0xfff, which gsp_phys_hw_lane_contain()
- * rejects. Either way a record read in the wrong layout names no lane.
+ * VGSP_CAP_CHAN_CONTAIN: the channel of a 0x1006 record, for containment.
+ * The decoder guesses the layout (570: runlistId +4, chid +8, errString
+ * +12; R580: runlistId +8, chid +12, errString +16) from two bytes, which
+ * can pick the wrong one. Here both are tried: a layout fits if its
+ * runlist and chid are in range and four printable bytes start its
+ * errString. Only a record that fits exactly one layout names a channel.
+ * Read in the wrong layout, a record fails: the 570 view of an R580
+ * record finds the chid, whose upper bytes are zero, where its errString
+ * should be, and the R580 view of a 570 record reads four text bytes as
+ * its chid.
  */
-static bool gsp_phys_oserr_text_at(const u8 *p, u32 len, u32 off)
+static bool gsp_phys_oserr_layout_fits(const u8 *p, u32 len, u32 rl_off,
+				       u32 *rl, u32 *chid)
 {
-	u32 i;
+	u32 i, text = rl_off + 8u;
 
-	if (len < off + 4u)
+	if (len < text + 4u)
 		return false;
-	for (i = off; i < off + 4u; i++) {
+	*rl = get_unaligned_le32(p + rl_off);
+	*chid = get_unaligned_le32(p + rl_off + 4u);
+	if (*rl > 0x7fu || *chid > 0xfffu)
+		return false;
+	for (i = text; i < text + 4u; i++) {
 		if (p[i] < 0x20u || p[i] > 0x7eu)
 			return false;
 	}
+	return true;
+}
+
+static bool gsp_phys_oserr_channel(const struct gsp_phys_rx_record *rec,
+				   u32 *runlist, u32 *chid)
+{
+	const u8 *p = rec->buf + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
+	u32 len = rec->payload_len;
+	u32 rl570, ch570, rl580, ch580;
+	bool v570, v580;
+
+	if (rec->buf_len < GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF)
+		return false;
+	if (len > rec->buf_len - GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF)
+		len = rec->buf_len - GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
+	v570 = gsp_phys_oserr_layout_fits(p, len, GSP_PHYS_OSERR_OFF_RUNLISTID,
+					  &rl570, &ch570);
+	v580 = gsp_phys_oserr_layout_fits(p, len, 8u, &rl580, &ch580);
+	if (v570 == v580)
+		return false;
+	*runlist = v570 ? rl570 : rl580;
+	*chid = v570 ? ch570 : ch580;
 	return true;
 }
 
@@ -6381,22 +6411,17 @@ static void gsp_phys_oserr_decode(const struct gsp_phys_rx_record *rec,
 			out->prev_xid = get_unaligned_le32(p + 4u);
 		if (len >= 12u)
 			out->runlist_id = get_unaligned_le32(p + 8u);
-		if (len >= 16u) {
+		if (len >= 16u)
 			out->chid = get_unaligned_le32(p + 12u);
-			out->chan_valid = gsp_phys_oserr_text_at(p, len, 16u);
-		}
 		gsp_phys_nocat_copy_str(out->err, sizeof(out->err), p, len,
 					16u, GSP_PHYS_OSERR_LEN_ERRSTRING);
 	} else {
 		if (len >= GSP_PHYS_OSERR_OFF_RUNLISTID + 4)
 			out->runlist_id = get_unaligned_le32(p +
 						GSP_PHYS_OSERR_OFF_RUNLISTID);
-		if (len >= GSP_PHYS_OSERR_OFF_CHID + 4) {
+		if (len >= GSP_PHYS_OSERR_OFF_CHID + 4)
 			out->chid = get_unaligned_le32(p +
 						GSP_PHYS_OSERR_OFF_CHID);
-			out->chan_valid = gsp_phys_oserr_text_at(p, len,
-								 GSP_PHYS_OSERR_OFF_ERRSTRING);
-		}
 		if (len >= GSP_PHYS_OSERR_OFF_PREVXID + 4)
 			out->prev_xid = get_unaligned_le32(p +
 						GSP_PHYS_OSERR_OFF_PREVXID);
@@ -7928,15 +7953,17 @@ static void gsp_phys_hw_lane_by_chid(u32 chid,
  * before. RC_TRIGGERED is only logged: it names an engine, which maps to a
  * channel only through RM's chid managers, and a channel or TSG scope.
  *
- * A copy Xid (CEn_ERROR) names only a copy lane. One has been seen with
- * runlist 0 (except=0x27 runlist=0 chid=72), so a copy Xid with runlist 0
- * also names the lane of copy engine n with that chid on another runlist.
- * A record that names no lane, or more than one, contains nothing.
+ * A copy Xid (CEn_ERROR) names a lane with a copy object: a copy lane, or a
+ * GR lane with a copy child (seen: except=0x27 runlist=0 chid=72 on a GR
+ * lane with a 0xc7b5 child, while a COPY2 lane on runlist 1 also had chid
+ * 72). Only when no lane has that runlist and chid does a copy Xid with
+ * runlist 0 name the lane of copy engine n with that chid on another
+ * runlist. A record that names no lane, or more than one, contains
+ * nothing.
  */
 
 #define GSP_PHYS_CONTAIN_NOT_CE		~0u
 #define GSP_PHYS_NV2080_ENGINE_COPY0	0x9u	/* NV2080_ENGINE_TYPE_COPY0 */
-#define GSP_PHYS_NV2080_ENGINE_COPY9	0x12u
 
 /*
  * ROBUST_CHANNEL_* (nverror.h) errors after which RM resets the channel.
@@ -7993,26 +8020,36 @@ static void gsp_phys_hw_lane_contain(u32 except, u32 runlist, u32 chid,
 		return;	/* not on a channel ("Logging error" storms) */
 
 	spin_lock_irqsave(&gsp_phys_hw_lane_reg_lock, flags);
+	/* First the lane on that runlist and chid. */
 	for (i = 0; i < GSP_PHYS_HW_LANE_REG_MAX; i++) {
 		struct gsp_phys_hw_lane *hw = gsp_phys_hw_lane_reg[i].hw;
-		bool copy;
-		u32 rl;
 
-		if (!hw || (hw->token & 0xfffu) != chid)
+		if (!hw || (hw->token & 0xfffu) != chid ||
+		    ((hw->token >> 16) & 0x7fu) != runlist)
 			continue;
-		copy = hw->is_ce &&
-		       hw->engine_type >= GSP_PHYS_NV2080_ENGINE_COPY0 &&
-		       hw->engine_type <= GSP_PHYS_NV2080_ENGINE_COPY9;
-		if (ce_idx != GSP_PHYS_CONTAIN_NOT_CE && !copy)
-			continue;
-		rl = (hw->token >> 16) & 0x7fu;
-		/* Runlist 0 on a copy lane: only that copy engine's lane. */
-		if (rl != runlist &&
-		    (ce_idx == GSP_PHYS_CONTAIN_NOT_CE || runlist != 0 ||
-		     hw->engine_type != GSP_PHYS_NV2080_ENGINE_COPY0 + ce_idx))
+		/* A copy Xid needs a copy object: a copy lane or a GR copy child. */
+		if (ce_idx != GSP_PHYS_CONTAIN_NOT_CE && !hw->is_ce &&
+		    !hw->h_obj_ce)
 			continue;
 		found = hw;
 		matches++;
+	}
+	/*
+	 * A copy Xid with runlist 0 and no lane there: the lane of copy
+	 * engine n with that chid on another runlist.
+	 */
+	if (!matches && ce_idx != GSP_PHYS_CONTAIN_NOT_CE && !runlist) {
+		for (i = 0; i < GSP_PHYS_HW_LANE_REG_MAX; i++) {
+			struct gsp_phys_hw_lane *hw = gsp_phys_hw_lane_reg[i].hw;
+
+			if (!hw || (hw->token & 0xfffu) != chid ||
+			    !hw->is_ce ||
+			    hw->engine_type != GSP_PHYS_NV2080_ENGINE_COPY0 +
+					       ce_idx)
+				continue;
+			found = hw;
+			matches++;
+		}
 	}
 	if (matches == 1u) {
 		already = READ_ONCE(found->contained);
@@ -8376,14 +8413,17 @@ static void gsp_phys_fault_observe(const struct gsp_phys_rx_record *rec,
 	}
 	/*
 	 * After the dumps, which read the channel as the error left it. Only
-	 * a record that passed its checksum and carries the whole channel
-	 * identity may contain a lane.
+	 * a record that passed its checksum and names its channel in exactly
+	 * one layout may contain a lane.
 	 */
 	if (gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN) &&
-	    gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN) && rec->checksum_ok &&
-	    out->chan_valid)
-		gsp_phys_hw_lane_contain(out->except_type, out->runlist_id,
-					 out->chid, out->err);
+	    gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN) && rec->checksum_ok) {
+		u32 rl, chid;
+
+		if (gsp_phys_oserr_channel(rec, &rl, &chid))
+			gsp_phys_hw_lane_contain(out->except_type, rl, chid,
+						 out->err);
+	}
 }
 
 /*
