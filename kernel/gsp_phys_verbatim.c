@@ -520,6 +520,7 @@ struct gsp_verbatim_big {
 	DECLARE_HASHTABLE(ht, GSP_VERBATIM_BIG_HASH_BITS);
 	bool refused;		/* the RM rejected a 64 KiB PT */
 	bool unsure;		/* a PDE_2 or invalidate got no trusted answer */
+	bool inval2;		/* parked entries written, no invalidate since */
 	u32 n_parked;		/* windows with parked 64 KiB PTEs */
 	u32 ops_cap;
 	struct gsp_phys_hw_big_op *ops;	/* one per scratch new_ops entry */
@@ -1273,7 +1274,8 @@ static void verbatim_big_unsure(struct gsp_verbatim_vas *vas, const char *why)
  * 64 KiB PTE becomes VERBATIM_BIG_PARKED now, and verbatim_big_settle()
  * writes the new value only after the caller's TLB invalidate succeeded.
  * A 64 KiB PTE that stays valid is rewritten in place; the caller's TLB
- * invalidate covers it like a 4 KiB PTE.
+ * invalidate covers it like a 4 KiB PTE. A NULL @host_pte stands for a
+ * window without valid PTEs.
  */
 static void verbatim_big_stage(struct gsp_verbatim_big *big,
 			       struct gsp_verbatim_big_win *bw,
@@ -1283,7 +1285,7 @@ static void verbatim_big_stage(struct gsp_verbatim_big *big,
 	u32 k;
 
 	for (k = 0; k < 32u; k++) {
-		u64 want = verbatim_big_pte(&host_pte[k * 16u]);
+		u64 want = host_pte ? verbatim_big_pte(&host_pte[k * 16u]) : 0;
 		u64 cur = bw->cur[k];
 
 		/* An unsure VAS makes no new 64 KiB PTEs. */
@@ -1352,6 +1354,30 @@ static void verbatim_put_old(struct gsp_verbatim_vas *vas, struct page **pg,
 }
 
 /*
+ * Does @vas wait for a TLB invalidate: parked 64 KiB PTEs, old backing held
+ * for one, or parked entries written without one since? Its batches and
+ * the guest's MMU_INVALIDATE wait until verbatim_big_settle() gets one.
+ */
+static bool verbatim_big_pending(const struct gsp_verbatim_vas *vas)
+{
+	const struct gsp_verbatim_big *big = vas->big;
+
+	return big && (big->n_parked || big->n_held || big->inval2);
+}
+
+/* Is the 64 KiB range of @va parked, so that the MMU walk stops there? */
+static bool verbatim_big_parked_at(struct gsp_verbatim_vas *vas, u64 va)
+{
+	struct gsp_verbatim_big_win *bw;
+
+	if (!vas->big || !vas->big->n_parked)
+		return false;
+	bw = verbatim_big_win_find(vas->big, (u32)(va >> 21));
+	return bw && bw->on &&
+	       bw->cur[(va >> 16) & 0x1fu] == VERBATIM_BIG_PARKED;
+}
+
+/*
  * Finish what verbatim_big_stage() parked in @vas once a TLB invalidate
  * after it succeeded: @inval_rc is the result of the caller's invalidate,
  * or VERBATIM_INVAL_NONE (one more is tried here when it failed or none was
@@ -1359,8 +1385,9 @@ static void verbatim_put_old(struct gsp_verbatim_vas *vas, struct page **pg,
  * hold no translation of a parked range or of the held pages, so these are
  * put, the parked 64 KiB PTEs get their new values (a valid 64 KiB PTE, or
  * 0 to let the MMU use the 4 KiB PTEs), and a second invalidate drops
- * anything cached from the parked entries. While no invalidate succeeds,
- * a parked range faults on access instead of mixing page sizes.
+ * anything cached from the parked entries; until one succeeds the VAS stays
+ * pending. While no invalidate succeeds, a parked range faults on access
+ * instead of mixing page sizes, and verbatim_big_pending() holds the VAS.
  */
 static void verbatim_big_settle(struct gsp_verbatim_vas *vas, int inval_rc)
 {
@@ -1372,7 +1399,7 @@ static void verbatim_big_settle(struct gsp_verbatim_vas *vas, int inval_rc)
 		return;
 	if (inval_rc < 0)
 		verbatim_big_unsure(vas, "TLB invalidate failed");
-	if (!big->n_parked && !big->n_held)
+	if (!verbatim_big_pending(vas))
 		return;
 	if (!vas->hw_vas.active || !vas->hw_vas.h_vas || vas->hw_stuck)
 		return;
@@ -1385,6 +1412,8 @@ static void verbatim_big_settle(struct gsp_verbatim_vas *vas, int inval_rc)
 				    big->n_held);
 		return;
 	}
+	/* This invalidate came after every earlier 64 KiB PTE write. */
+	big->inval2 = false;
 	while (big->n_held)
 		put_page(big->held[--big->n_held]);
 	if (!big->n_parked)
@@ -1402,6 +1431,8 @@ static void verbatim_big_settle(struct gsp_verbatim_vas *vas, int inval_rc)
 	dma_wmb();
 	inval_rc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
 	if (inval_rc) {
+		/* Retried by the next settle; the VAS waits until then. */
+		big->inval2 = true;
 		verbatim_big_unsure(vas, "TLB invalidate failed");
 		pr_warn_ratelimited("vgsp-verbatim: hVas=0x%x TLB invalidate after a 64 KiB PTE switch failed (%d)\n",
 				    vas->h_vaspace, inval_rc);
@@ -1428,31 +1459,23 @@ static void verbatim_win_publish(struct gsp_verbatim_vas *vas,
 }
 
 /*
- * Zero the installed 4 KiB PT of @w and its 64 KiB PTEs. With no valid
- * 4 KiB PTE left nothing can be cached at the other page size, so no
- * range is parked; the caller's TLB invalidate drops the old translations.
+ * Zero the installed 4 KiB PT of @w and stage its 64 KiB PTEs to 0: a valid
+ * one is parked like any switch, so the window can come back with other
+ * 4 KiB backing only after a TLB invalidate dropped the old 64 KiB
+ * translation.
  */
 static void verbatim_win_clear(struct gsp_verbatim_vas *vas,
 			       struct gsp_verbatim_win *w)
 {
 	struct gsp_verbatim_big_win *bw;
-	u32 k;
 
 	if (w->pt.va)
 		memset(w->pt.va, 0, PAGE_SIZE);
 	if (!vas->big)
 		return;
 	bw = verbatim_big_win_find(vas->big, w->pde_index);
-	if (!bw || !bw->on)
-		return;
-	for (k = 0; k < 32u; k++) {
-		bw->want[k] = 0;
-		verbatim_big_set(bw, k, 0);
-	}
-	if (bw->parked && vas->big->n_parked)
-		vas->big->n_parked--;
-	bw->parked = false;
-	verbatim_big_count(bw);
+	if (bw && bw->on)
+		verbatim_big_stage(vas->big, bw, NULL);
 }
 
 /*
@@ -1657,6 +1680,10 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	ggen = (u64)atomic64_read(&vgpu->gddr6_state_gen);
 	if (vas->synced_gddr6_gen == ggen)
 		return;
+	/* No new switches on top of 64 KiB PTE work still waiting. */
+	verbatim_big_settle(vas, VERBATIM_INVAL_NONE);
+	if (verbatim_big_pending(vas))
+		return;
 	/* Pair with producer write barrier before reading shared payload */
 	smp_rmb();
 
@@ -1776,7 +1803,9 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 		verbatim_put_old(vas, put_batch, &n_put, irc);
 		verbatim_big_settle(vas, irc);
 	}
-	WRITE_ONCE(vas->synced_gddr6_gen, ggen);
+	/* A VAS still waiting for an invalidate reconciles again. */
+	if (!verbatim_big_pending(vas))
+		WRITE_ONCE(vas->synced_gddr6_gen, ggen);
 }
 
 /*
@@ -5488,7 +5517,8 @@ static bool verbatim_pb_mapped_locked(struct gsp_verbatim_vas *vas, u64 va,
 			pw = verbatim_vas_find_win(vas, pde);
 		}
 		if (!pw || !pw->installed ||
-		    !(le64_to_cpu(pw->host_pte[(pg >> 12) & 0x1ffu]) & 1ULL)) {
+		    !(le64_to_cpu(pw->host_pte[(pg >> 12) & 0x1ffu]) & 1ULL) ||
+		    verbatim_big_parked_at(vas, pg)) {
 			*miss_va = pg > va ? pg : va;
 			return false;
 		}
@@ -8649,16 +8679,17 @@ out_unlock:
  * ============================================================
  */
 
-void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
+bool gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 					 u64 pdb_gpa, bool pdb_sys,
 					 bool all_pdb)
 {
 	struct gsp_verbatim_vas *matched[GSP_VERBATIM_MAX_VAS];
 	struct gsp_verbatim_vas *vas;
+	bool done = true;
 	u32 n = 0, i;
 
 	if (!vgpu || !atomic_read(&verbatim_active_lanes))
-		return;
+		return true;
 
 	atomic64_inc(&verbatim_pte_gen);
 
@@ -8696,10 +8727,14 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 				pr_info("vgsp-verbatim: MMU_INVALIDATE sync hc=0x%x hVas=0x%x pdb=0x%llx all=%u inval#=%llu rc=%d\n",
 					vas->h_client, vas->h_vaspace, pdb_gpa,
 					all_pdb, vas->inval_count, rc);
+			/* Not done while 64 KiB PTE work waits for one. */
+			if (verbatim_big_pending(vas))
+				done = false;
 		}
 		mutex_unlock(&vas->mirror_lock);
 		kref_put(&vas->ref, verbatim_vas_release);
 	}
+	return done;
 }
 
 /*
@@ -13001,6 +13036,9 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				ret = verbatim_full_mirror_locked(lane->vas,
 								  "pre-submit",
 								  lane);
+				/* 64 KiB PTE work waits for an invalidate. */
+				if (!ret && verbatim_big_pending(lane->vas))
+					ret = -EAGAIN;
 				lane->vas->unmap_force = false;
 				if (check_skip)
 					verbatim_check_skip_locked(lane->vas, ret);
@@ -13012,7 +13050,8 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				if (!vgpu->is_gb10b)
 					verbatim_fb_reconcile_one_vas_locked(
 						lane->vas);
-				ret = 0;
+				ret = verbatim_big_pending(lane->vas) ?
+				      -EAGAIN : 0;
 			}
 			if (!ret && !skip_mirror &&
 			    !vgpu->is_wddm_guest && !vgpu->is_gb10b &&
@@ -13077,6 +13116,20 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			mutex_lock(&lane->vas->mirror_lock);
 			verbatim_fb_reconcile_one_vas_locked(lane->vas);
 			mutex_unlock(&lane->vas->mirror_lock);
+		}
+		if (lane->vas->big) {
+			bool wait;
+
+			/* Retry an invalidate that 64 KiB PTE work waits for. */
+			mutex_lock(&lane->vas->mirror_lock);
+			verbatim_big_settle(lane->vas, VERBATIM_INVAL_NONE);
+			wait = verbatim_big_pending(lane->vas);
+			mutex_unlock(&lane->vas->mirror_lock);
+			if (wait) {
+				active_work = true;
+				mutex_unlock(&verbatim_lock);
+				goto post_unlock;
+			}
 		}
 
 		rem = (lane->burst_target_put >= lane->burst_cursor) ?

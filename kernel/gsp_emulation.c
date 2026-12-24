@@ -493,10 +493,12 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 				if (ctx->vgpu && !ctx->vgpu->is_wddm_guest &&
 				    !all_pdb)
 					nv_vgpu_bar1_unpin_for_gddr6(ctx->vgpu);
-				gsp_phys_verbatim_on_mmu_invalidate(ctx->vgpu,
-								    pdb_gpa,
-								    pdb_sys,
-								    all_pdb);
+				/* 64 KiB host PTE work still waits: poll on. */
+				if (!gsp_phys_verbatim_on_mmu_invalidate(ctx->vgpu,
+									 pdb_gpa,
+									 pdb_sys,
+									 all_pdb))
+					continue;
 			}
 			gsp_emu_shadow_write32(ctx, tlb_inv_regs[i],
 					       val & ~GSP_EMU_MMU_INVALIDATE_TRIGGER);
