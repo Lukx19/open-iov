@@ -12261,7 +12261,8 @@ static bool svc_fill_floor_walk(struct nv_vgpu_device *vgpu, u64 va0,
  * the first time: bump the PTE generation before the write, and tell the
  * caller right away. svc_fill() then bumps it again after the write, also
  * when a later span of the fill fails (SVC_FB_UNREADY, -ENOENT, -EIO)
- * after this one was written.
+ * after this one was written. Called right before the store, after the
+ * shadow FB was found ready, so a span that is not ready marks nothing.
  */
 static void svc_fill_note_sysmem(struct nv_vgpu_device *vgpu, bool *touched,
 				 bool *touched_out)
@@ -12579,11 +12580,11 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 			/* Zeroed directly in physical host GDDR6. */
 			gddr6_zeroed = true;
 		} else {
-			svc_fill_note_sysmem(vgpu, &touched_sysmem,
-					     touched_sysmem_out);
 			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, addr,
 								total, false))
 				return SVC_FB_UNREADY;
+			svc_fill_note_sysmem(vgpu, &touched_sysmem,
+					     touched_sysmem_out);
 			for (o = 0; o + 8 <= total; o += 8)
 				memcpy(base + addr + o, pat, 8);
 			if (o < total)
@@ -12709,15 +12710,15 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 					/* Zeroed directly in physical GDDR6. */
 					gddr6_zeroed = true;
 				} else {
-					svc_fill_note_sysmem(vgpu,
-							     &touched_sysmem,
-							     touched_sysmem_out);
 					if (gsp_phys_verbatim_fb_require_sysmem(
 						vgpu, wpa, run, false)) {
 						if (done_out)
 							*done_out = (u64)o;
 						return SVC_FB_UNREADY;
 					}
+					svc_fill_note_sysmem(vgpu,
+							     &touched_sysmem,
+							     touched_sysmem_out);
 					if (value == 0) {
 						memset(base + wpa, 0, run);
 					} else {
@@ -12766,8 +12767,6 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 				/* Zeroed directly in physical host GDDR6. */
 				gddr6_zeroed = true;
 			} else {
-				svc_fill_note_sysmem(vgpu, &touched_sysmem,
-						     touched_sysmem_out);
 				if (gsp_phys_verbatim_fb_require_sysmem(vgpu,
 									wpa,
 									chunk,
@@ -12776,6 +12775,8 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 						*done_out = (u64)o;
 					return SVC_FB_UNREADY;
 				}
+				svc_fill_note_sysmem(vgpu, &touched_sysmem,
+						     touched_sysmem_out);
 				memcpy(base + wpa, bounce, chunk);
 			}
 		} else {
