@@ -716,6 +716,7 @@ struct gsp_verbatim_lane {
 	unsigned long pb_wait_since;	/* bounded wait for unmapped PB VA */
 	bool pb_retry_walk;		/* next pre-submit sync takes no shortcut */
 	bool frozen_noted;		/* holding work back: its VAS is frozen */
+	unsigned long l2_wait_since;	/* holding a batch for its L2 invalidate */
 	unsigned long open_pb_wait_since; /* bounded wait for open WDDM method */
 	struct gsp_phys_gp_entry *batch_buf; /* GSP_VERBATIM_BATCH_MAX */
 	/* RTX A4000: telling the guest that the lane faulted. */
@@ -8824,19 +8825,27 @@ static bool verbatim_entry_is_memop_d_inval(struct gsp_verbatim_lane *lane,
 /*
  * The dropped entry cannot wait in the stream (it would park the PBDMA), and
  * this runs under verbatim_lock, so the invalidate is polled once (no
- * backoff: a batch needs it) and not retried. A failure is an error: the
- * batch is not held for it and may read stale lines.
+ * backoff: a batch needs it). A failure is an error. On boards with
+ * VGSP_CAP_L2_INVAL_FAST the batch is held and its invalidates are done again
+ * on the next tick, for up to GSP_VERBATIM_L2_HOLD_MS (see
+ * verbatim_l2_holds()); elsewhere the batch is not held for it and may read
+ * stale lines, as before.
  */
-static void verbatim_l2_invalidate(const struct gsp_verbatim_lane *lane,
-				   enum gsp_phys_l2_inval what)
+static int verbatim_l2_invalidate(const struct gsp_verbatim_lane *lane,
+				  enum gsp_phys_l2_inval what)
 {
 	int ret = gsp_phys_gpu_l2_invalidate(what, false);
 
 	if (ret)
-		pr_err_ratelimited("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x L2 %s invalidate failed (%d); the batch is not held for it\n",
+		pr_err_ratelimited("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x L2 %s invalidate failed (%d); %s\n",
 				   lane->slot, lane->h_client, lane->h_channel,
 				   what == GSP_PHYS_L2_INVAL_PEERMEM ?
-				   "peermem" : "sysmem", ret);
+				   "peermem" : "sysmem", ret,
+				   vgsp_has_cap(lane->vgpu,
+						VGSP_CAP_L2_INVAL_FAST) ?
+				   "the batch is held" :
+				   "the batch is not held for it");
+	return ret;
 }
 
 /*
@@ -8862,14 +8871,63 @@ static u32 verbatim_l2_mode(const struct nv_vgpu_device *vgpu)
  * (sync_vas). The page directories RM writes for the lanes have no peer
  * aperture.
  */
-static void verbatim_memop_d_do_invalidates(const struct gsp_verbatim_lane *lane,
-					    u32 ops, u32 l2_mode)
+static int verbatim_memop_d_do_invalidates(const struct gsp_verbatim_lane *lane,
+					   u32 ops, u32 l2_mode)
 {
-	if (ops & BIT(0x0eu))	/* NVC46F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE */
-		verbatim_l2_invalidate(lane, GSP_PHYS_L2_INVAL_SYSMEM);
+	int ret = 0, r;
+
+	if (ops & BIT(0x0eu)) {	/* NVC46F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE */
+		r = verbatim_l2_invalidate(lane, GSP_PHYS_L2_INVAL_SYSMEM);
+		ret = ret ? ret : r;
+	}
 	/* NVC46F_MEM_OP_D_OPERATION_L2_PEERMEM_INVALIDATE */
-	if ((ops & BIT(0x0du)) && !l2_mode)
-		verbatim_l2_invalidate(lane, GSP_PHYS_L2_INVAL_PEERMEM);
+	if ((ops & BIT(0x0du)) && !l2_mode) {
+		r = verbatim_l2_invalidate(lane, GSP_PHYS_L2_INVAL_PEERMEM);
+		ret = ret ? ret : r;
+	}
+	return ret;
+}
+
+/*
+ * RTX A4000 (VGSP_CAP_L2_INVAL_FAST): a batch whose L2 invalidate failed is
+ * not submitted. Its part of the burst is replayed from the same guest entry
+ * on the next tick, invalidates first; past GSP_VERBATIM_L2_HOLD_MS of
+ * failures the lane is faulted. Other boards submit it anyway, as before.
+ */
+#define GSP_VERBATIM_L2_HOLD_MS		1000u
+
+static bool verbatim_l2_holds(const struct nv_vgpu_device *vgpu)
+{
+	return vgsp_has_cap(vgpu, VGSP_CAP_L2_INVAL_FAST);
+}
+
+/* Tail guard state that one part of a burst advances before its doorbell. */
+struct verbatim_tail_state {
+	u32 run_left;
+	bool run_unknown;
+	bool deferred;
+	unsigned long deferred_since;
+	u32 seq;
+};
+
+static void verbatim_tail_save(const struct gsp_verbatim_lane *lane,
+			       struct verbatim_tail_state *st)
+{
+	st->run_left = lane->pb_run_left;
+	st->run_unknown = lane->pb_run_unknown;
+	st->deferred = lane->tail_deferred;
+	st->deferred_since = lane->tail_deferred_since;
+	st->seq = lane->tail_seq;
+}
+
+static void verbatim_tail_restore(struct gsp_verbatim_lane *lane,
+				  const struct verbatim_tail_state *st)
+{
+	lane->pb_run_left = st->run_left;
+	lane->pb_run_unknown = st->run_unknown;
+	WRITE_ONCE(lane->tail_deferred, st->deferred);
+	lane->tail_deferred_since = st->deferred_since;
+	lane->tail_seq = st->seq;
 }
 
 /*
@@ -12313,7 +12371,8 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		bool append_tail = false, tail_decided = false, scan_ok = false;
 		bool want_tail_log = false;
 		bool was_partial = false;
-		bool frozen;
+		bool frozen, l2_held = false;
+		struct verbatim_tail_state tail_saved;
 		u64 perf_start_ns = ktime_get_ns();
 		u64 perf_first_ns = 0, perf_last_ns = 0;
 
@@ -12966,6 +13025,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		 * method boundary. A scan failure/budget overrun marks the
 		 * rest of the burst legacy so the tail decision is unchanged.
 		 */
+		verbatim_tail_save(lane, &tail_saved);
 		tail_decided = append_tail;
 		if (append_tail && READ_ONCE(gsp_phys_verbatim_no_tail))
 			append_tail = false;
@@ -13133,10 +13193,14 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			if (patched)
 				submit_ents = patched;
 
-			verbatim_memop_d_do_invalidates(lane, memop_inval_ops,
-							verbatim_l2_mode(vgpu));
+			ret = verbatim_memop_d_do_invalidates(lane,
+							      memop_inval_ops,
+							      verbatim_l2_mode(vgpu));
+			l2_held = ret && verbatim_l2_holds(vgpu);
 			perf_first_ns = ktime_get_ns();
-			if (submit_n == 0 && !append_tail)
+			if (l2_held)
+				ret = -EAGAIN;
+			else if (submit_n == 0 && !append_tail)
 				ret = 0;
 			else
 				ret = gsp_phys_hw_ring_submit(&lane->hw,
@@ -13148,6 +13212,42 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			kvfree(patched);
 			kvfree(wddm_stripped);
 		}
+		if (l2_held) {
+			/*
+			 * Nothing of this part reached the hardware: undo
+			 * what it advanced, so that the next tick replays it
+			 * from the same guest entry, invalidates first.
+			 */
+			if (lane->burst_partial && !was_partial)
+				verbatim_lane_set_inflight(lane, false);
+			lane->ce_cov_pending = false;
+			verbatim_tail_restore(lane, &tail_saved);
+			if (!lane->l2_wait_since)
+				lane->l2_wait_since = jiffies;
+			if (time_before(jiffies, lane->l2_wait_since +
+					msecs_to_jiffies(GSP_VERBATIM_L2_HOLD_MS))) {
+				active_work = true;
+				mutex_unlock(&verbatim_lock);
+				usleep_range(500, 1000);
+				goto post_unlock;
+			}
+			/*
+			 * Earlier parts stay in flight until the channel is
+			 * freed. verbatim_tell_faulted_lanes() writes the
+			 * error notifier of a Linux guest's channel and then
+			 * posts its event, so nobody is woken here.
+			 */
+			pr_err("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x: L2 invalidate still failing after %u ms; cannot run the batch, faulting the lane\n",
+			       lane->slot, lane->h_client, lane->h_channel,
+			       GSP_VERBATIM_L2_HOLD_MS);
+			WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
+			WRITE_ONCE(lane->burst_active, false);
+			lane->l2_wait_since = 0;
+			lane->ring_frontier_active = false;
+			mutex_unlock(&verbatim_lock);
+			goto post_unlock;
+		}
+		lane->l2_wait_since = 0;
 		if (ret) {
 			/* This part is not on the hardware. */
 			if (lane->burst_partial && !was_partial)
