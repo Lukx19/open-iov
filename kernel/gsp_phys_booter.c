@@ -18822,8 +18822,8 @@ static void gsp_phys_rmcall_user_lane_kgr_queries(void __iomem *bar0)
 		{ 0x20800a3fu, 256u,  "KGR_FECS_TRACE_DEFINES" },
 		{ 0x20800a48u, 8u,    "KGR_PDB_PROPERTIES" },
 	};
-	bool diag = gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH) &&
-		    gsp_phys_diag_correlated();
+	bool seq_board = gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH);
+	bool diag = seq_board && gsp_phys_diag_correlated();
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(q); i++) {
@@ -18856,6 +18856,16 @@ static void gsp_phys_rmcall_user_lane_kgr_queries(void __iomem *bar0)
 		kvfree(buf);
 		if (diag && gsp_phys_diag_stopped()) {
 			pr_info("vgsp-boot: rm-call: mode 35 KGR queries stop at %s: a diagnostic reply got lost or RM replies are no longer matched by sequence\n",
+				q[i].name);
+			break;
+		}
+		/*
+		 * Without sequence matching a reply that missed its wait can
+		 * still arrive and would be taken, by function, as the reply
+		 * to the next getter and stored under that command.
+		 */
+		if (seq_board && !diag && ret) {
+			pr_info("vgsp-boot: rm-call: mode 35 KGR queries stop at %s: its reply may still arrive and replies are not matched by sequence\n",
 				q[i].name);
 			break;
 		}
@@ -19026,9 +19036,9 @@ static const u32 gsp_phys_compr_fb_idx[] = {
  * struct. R570.144 defines 57 (0x39) entries, 460 bytes (ctrl2080fb.h).
  * The 128-entry, 1028-byte request sent before is not that struct; the
  * status 0x1f (NV_ERR_INVALID_ARGUMENT) recorded for it is consistent with
- * that. The standalone A4000 path boots only R570.144 (see
- * gsp_phys_rm_probe_fn1()), so this is the one size; a later host firmware
- * adds its own count here.
+ * that. The A4000 default image and its fallback are both R570.144, so
+ * this is the one size; an image from gsp_phys_fw is not queried, and a
+ * later host firmware adds its own count here.
  */
 #define GSP_PHYS_FB_INFO_V2_R570_ENTRIES	57u
 #define GSP_PHYS_FB_INFO_V2_SIZE \
@@ -19045,6 +19055,10 @@ static void gsp_phys_compr_info_log_fb(void __iomem *bar0)
 
 	BUILD_BUG_ON(ARRAY_SIZE(gsp_phys_compr_fb_idx) >
 		     GSP_PHYS_FB_INFO_V2_R570_ENTRIES);
+	if (gsp_phys_fw_overridden()) {
+		pr_info("vgsp-compr: host FB info: skipped, the GSP image comes from gsp_phys_fw and its FB_GET_INFO_V2 layout is not known\n");
+		return;
+	}
 	buf = kvzalloc(GSP_PHYS_FB_INFO_V2_SIZE, GFP_KERNEL);
 	if (!buf)
 		return;
@@ -19055,7 +19069,9 @@ static void gsp_phys_compr_info_log_fb(void __iomem *bar0)
 	ret = gsp_phys_diag_control(bar0, boot_stage.rmcall_subdevice,
 				    0x20801303u, buf, GSP_PHYS_FB_INFO_V2_SIZE,
 				    &rpc, &st, "FB_GET_INFO_V2");
-	/* The RM answers each entry in place, its index unchanged. */
+	/* The RM answers each entry in place, its index and count unchanged. */
+	if (!ret && get_unaligned_le32(buf) != n)
+		ret = -EPROTO;
 	for (i = 0; !ret && i < n; i++)
 		if (get_unaligned_le32(buf + 4u + i * 8u) !=
 		    gsp_phys_compr_fb_idx[i])
