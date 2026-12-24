@@ -736,6 +736,7 @@ struct gsp_verbatim_lane {
 	bool pb_retry_walk;		/* next pre-submit sync takes no shortcut */
 	bool frozen_held;		/* new work held back: its VAS is frozen */
 	unsigned long l2_wait_since;	/* holding a batch for its L2 invalidate */
+	u64 l2_retry_ns;		/* ... and not retrying it before this */
 	unsigned long open_pb_wait_since; /* bounded wait for open WDDM method */
 	struct gsp_phys_gp_entry *batch_buf; /* GSP_VERBATIM_BATCH_MAX */
 	/* RTX A4000: telling the guest that the lane faulted. */
@@ -9004,6 +9005,8 @@ static bool verbatim_entry_is_memop_d_inval(struct gsp_verbatim_lane *lane,
  * submitted anyway, as on the other boards.
  */
 #define GSP_VERBATIM_L2_HOLD_MS		1000u
+/* A held batch is retried no sooner than this; other lanes run meanwhile. */
+#define GSP_VERBATIM_L2_RETRY_NS	500000ULL
 
 static bool verbatim_l2_holds(const struct nv_vgpu_device *vgpu)
 {
@@ -12571,6 +12574,17 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			goto post_unlock;
 		}
 
+		/*
+		 * A batch held for its L2 invalidate waits for its retry time
+		 * (verbatim_l2_holds()). The poller goes on with the other
+		 * lanes, and the held burst keeps this lane polled.
+		 */
+		if (lane->l2_wait_since &&
+		    ktime_get_ns() < lane->l2_retry_ns) {
+			mutex_unlock(&verbatim_lock);
+			goto post_unlock;
+		}
+
 		if (!lane->burst_active) {
 			u32 deb_ms = READ_ONCE(gsp_phys_verb_mirror_debounce_ms);
 			u64 ggen_before = (u64)atomic64_read(&vgpu->gddr6_state_gen);
@@ -12672,6 +12686,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			lane->burst_target_put = guest_put;
 			lane->burst_cursor = cur_sub;
 			lane->burst_since = jiffies;
+			lane->l2_wait_since = 0;
 			lane->pb_run_left = 0;
 			lane->pb_run_unknown = false;
 			WRITE_ONCE(lane->tail_deferred, false);
@@ -13402,9 +13417,10 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				lane->l2_wait_since = jiffies;
 			if (time_before(jiffies, lane->l2_wait_since +
 					msecs_to_jiffies(GSP_VERBATIM_L2_HOLD_MS))) {
-				active_work = true;
+				/* No sleep here: the poller serves every lane. */
+				lane->l2_retry_ns = ktime_get_ns() +
+						    GSP_VERBATIM_L2_RETRY_NS;
 				mutex_unlock(&verbatim_lock);
-				usleep_range(500, 1000);
 				goto post_unlock;
 			}
 			/*
