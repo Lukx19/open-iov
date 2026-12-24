@@ -173,6 +173,13 @@ bool gsp_phys_rmcall_ctxshare_force_value(void);
 bool gsp_phys_work_forward_enabled(void);
 
 /*
+ * True when the GSP image last loaded came from the gsp_phys_fw module
+ * parameter rather than the per-GPU default or its fallback, so its RM
+ * control layouts are not known to vgsp.
+ */
+bool gsp_phys_fw_overridden(void);
+
+/*
  * True when the gsp_phys_gr_forward module parameter is set (default 0: guest
  * GR (compute) launches stay on the existing host CUDA bridge / software
  * path). When set, the sema service captures a completed guest inline QMD and

@@ -133,6 +133,9 @@ static char *gsp_phys_fw_name;
 module_param_named(gsp_phys_fw, gsp_phys_fw_name, charp, 0644);
 MODULE_PARM_DESC(gsp_phys_fw, "GSP firmware image to load (default auto per GPU: tu10x, ga102, ad102, gb10b, gb202)");
 
+/* Set by gsp_phys_fw_load() when the image came from gsp_phys_fw. */
+static bool gsp_phys_fw_loaded_override;
+
 static char *gsp_phys_bdf_param;
 module_param_named(gsp_phys_bdf, gsp_phys_bdf_param, charp, 0644);
 MODULE_PARM_DESC(gsp_phys_bdf, "Optional PCI BDF filter (e.g. 0000:81:00.0) to target a single GPU on multi-GPU hosts");
@@ -3318,6 +3321,11 @@ static const char *gsp_phys_effective_sig_section(void)
 	}
 }
 
+bool gsp_phys_fw_overridden(void)
+{
+	return READ_ONCE(gsp_phys_fw_loaded_override);
+}
+
 static int gsp_phys_fw_load(void)
 {
 	const char *fw_name = gsp_phys_effective_fw_name();
@@ -3325,6 +3333,8 @@ static int gsp_phys_fw_load(void)
 	const Elf64_Ehdr *eh;
 	int ret;
 
+	WRITE_ONCE(gsp_phys_fw_loaded_override,
+		   gsp_phys_fw_name && gsp_phys_fw_name[0]);
 	ret = request_firmware(&phys.fw, fw_name,
 			       phys.pdev ? &phys.pdev->dev : NULL);
 	if (ret && (!gsp_phys_fw_name || !gsp_phys_fw_name[0])) {
