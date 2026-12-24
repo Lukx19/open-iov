@@ -26,8 +26,8 @@
 // seen. Rates count the work submitted, the pixels the layers cover, not work shown to have run.
 // clear: each early probe copy, with its two layout transitions, lies between two extra time
 // stamps, and that time is left out of its GPU time, so raster_clear_gb_s times the same clears
-// as without checkpoints; only the pipeline bubble of the barrier between a checkpoint clear and
-// the next one (3 of COUNT - 1 barriers) is left out with it.
+// as without checkpoints. Execution dependencies order every time stamp against the work after
+// it: the copy and the next clear wait for the time stamps before them, as does the readback.
 //
 // Tests (target WIDTHxHEIGHT, default 3840x2160; COUNT layers per command buffer):
 //   fill     COUNT fullscreen quads (two triangles each, less the checkpoint columns) into
@@ -1702,6 +1702,13 @@ static void record_draws(const struct raster *r, const struct test_ctx *t, uint3
     vkCmdEndRenderPass(cb);
 }
 
+// Execution dependency: transfers recorded after it start once every command before it, a time
+// stamp write included, is done. A bottom-of-pipe time stamp does not hold later work by itself.
+static void exec_after_timestamp(VkCommandBuffer cb) {
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         0, NULL, 0, NULL, 0, NULL);
+}
+
 // The copy of probe i of the target into its slot of the readback buffer.
 static VkBufferImageCopy probe_region(const struct test_ctx *t, uint32_t i) {
     VkBufferImageCopy region = {
@@ -1765,14 +1772,18 @@ static void record_clears(const struct raster *r, const struct test_ctx *t, uint
             to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             to_dst.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            // The clear is done before the first time stamp, and the transition after it
+            // waits for that time stamp (all commands before it, the time stamp included).
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->queries, 2 + 2 * m);
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 0, NULL, 0, NULL, 1, &to_src);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_src);
             vkCmdCopyImageToBuffer(cb, t->target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    r->readback.buffer, 1, &region);
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 0, NULL, 0, NULL, 1, &to_dst);
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->queries, 3 + 2 * m);
+            // The next clear starts after the second time stamp.
+            exec_after_timestamp(cb);
             m++;
         } else if (i + 1 < t->count) {
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1834,6 +1845,8 @@ static int record_test(const struct raster *r, const struct test_ctx *t, uint32_
         break;
     }
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->queries, 1);
+    // The readback is not timed: it starts after the closing time stamp.
+    exec_after_timestamp(cb);
     record_readback(r, t, cb);
     return gt_vk_ok(vkEndCommandBuffer(cb), "vkEndCommandBuffer");
 }
