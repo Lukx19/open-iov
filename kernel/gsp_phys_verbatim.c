@@ -11718,8 +11718,8 @@ static void verbatim_contain_scan_locked(struct gsp_verbatim_lane *lane)
 	if (!__ratelimit(&rs))
 		return;
 	if (!lane->batch_buf || !n || !lane->vas) {
-		pr_warn("vgsp-contain: lane slot=%u: no batch to scan\n",
-			lane->slot);
+		nv_vgpu_warn(lane->vgpu, "vgsp-contain: lane slot=%u: no batch to scan\n",
+			     lane->slot);
 		return;
 	}
 	for (i = 0; i < n && !lost; i++) {
@@ -11775,25 +11775,25 @@ static void verbatim_contain_scan_locked(struct gsp_verbatim_lane *lane)
 					continue;
 				/* IMMD_DATA_METHOD carries its data in 28:16. */
 				if (op == 4u)
-					pr_warn("vgsp-contain: lane slot=%u entry %u/%u pb=0x%llx+%u: header 0x%08x op=%u subch=%u mthd=0x%x imm=0x%x\n",
-						lane->slot, i, n, pb_va,
-						done + k, d, op, subch,
-						(d & 0x1fffu) << 2,
-						(d >> 16) & 0x1fffu);
+					nv_vgpu_warn(lane->vgpu, "vgsp-contain: lane slot=%u entry %u/%u pb=0x%llx+%u: header 0x%08x op=%u subch=%u mthd=0x%x imm=0x%x\n",
+						     lane->slot, i, n, pb_va,
+						     done + k, d, op, subch,
+						     (d & 0x1fffu) << 2,
+						     (d >> 16) & 0x1fffu);
 				else
-					pr_warn("vgsp-contain: lane slot=%u entry %u/%u pb=0x%llx+%u: header 0x%08x op=%u subch=%u mthd=0x%x count=%u\n",
-						lane->slot, i, n, pb_va,
-						done + k, d, op, subch,
-						(d & 0x1fffu) << 2, left);
+					nv_vgpu_warn(lane->vgpu, "vgsp-contain: lane slot=%u entry %u/%u pb=0x%llx+%u: header 0x%08x op=%u subch=%u mthd=0x%x count=%u\n",
+						     lane->slot, i, n, pb_va,
+						     done + k, d, op, subch,
+						     (d & 0x1fffu) << 2, left);
 			}
 			done += chunk;
 		}
-		scanned += len_dw;
+		scanned += done;
 	}
-	pr_warn("vgsp-contain: lane slot=%u batch buffer: %u entries, %u dwords scanned%s, %u packet(s) on subchannels 5-7\n",
-		lane->slot, n, scanned,
-		lost ? " (stopped at a page not pinned or out of bounds)" : "",
-		hits);
+	nv_vgpu_warn(lane->vgpu, "vgsp-contain: lane slot=%u batch buffer: %u entries, %u dwords scanned%s, %u packet(s) on subchannels 5-7\n",
+		     lane->slot, n, scanned,
+		     lost ? " (stopped at a page not pinned or out of bounds)" : "",
+		     hits);
 }
 
 /*
@@ -12442,6 +12442,10 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 							sc, sd & 3u);
 					}
 				}
+				/* The diagnostic drain may have contained it. */
+				if (gsp_phys_hw_lane_contained(&lane->hw,
+							       &rc_except))
+					lane->rc_except = rc_except;
 				WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 				/*
 				 * RTX A4000: the stalled batch may still run;
@@ -12842,6 +12846,10 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				       lane->host_put, tmo_ms,
 				       fi.valid ? fi.except_type : 0u,
 				       fi.valid ? fi.err : "none");
+				/* The diagnostic drain may have contained it. */
+				if (gsp_phys_hw_lane_contained(&lane->hw,
+							       &rc_except))
+					lane->rc_except = rc_except;
 				WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 				WRITE_ONCE(lane->burst_active, false);
 				/*
