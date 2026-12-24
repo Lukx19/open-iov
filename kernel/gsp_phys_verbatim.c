@@ -12234,6 +12234,18 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				       tmo_ms, fi.valid ? fi.except_type : 0u,
 				       fi.valid ? fi.err : "none");
 				verbatim_perf_log(lane, now_ns);
+				/*
+				 * Contained by the drain above: GSP-RM reset
+				 * the channel, so no semaphore repair below.
+				 */
+				if (gsp_phys_hw_lane_contained(&lane->hw,
+							       &rc_except)) {
+					verbatim_lane_contain_locked(lane,
+								     rc_except,
+								     true);
+					mutex_unlock(&verbatim_lock);
+					goto post_unlock;
+				}
 				if (lane->perf_n && lane->batch_buf) {
 					u32 last[GSP_VERBATIM_TAIL_SCAN_DW];
 					u32 wndw = 0, wi;
