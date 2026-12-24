@@ -543,7 +543,7 @@ static void raster_fini(struct raster *r) {
     VkDevice d = r->vk.device;
 
     if (d != VK_NULL_HANDLE) {
-        (void)gt_vk_ok(vkDeviceWaitIdle(d), "vkDeviceWaitIdle");
+        gt_vk_idle_or_exit(d);
         vkDestroyQueryPool(d, r->queries, NULL);
         vkDestroyFence(d, r->fence, NULL);
         if (r->cb != VK_NULL_HANDLE) {
@@ -1140,7 +1140,8 @@ static int pipeline_create(const struct raster *r, const struct pipeline_opts *p
 static void test_cleanup(const struct raster *r, struct test_ctx *t) {
     VkDevice d = r->vk.device;
 
-    (void)gt_vk_ok(vkDeviceWaitIdle(d), "vkDeviceWaitIdle");
+    // After a timed-out submit the GPU may still render into the target.
+    gt_vk_idle_or_exit(d);
     vkDestroyPipeline(d, t->last_pipeline, NULL);
     vkDestroyPipeline(d, t->pipeline, NULL);
     vkDestroyFramebuffer(d, t->fb, NULL);

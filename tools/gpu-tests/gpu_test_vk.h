@@ -14,6 +14,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 
@@ -59,6 +60,27 @@ static inline int gt_vk_ok(VkResult r, const char *what) {
     }
     fprintf(stderr, "error: %s failed: VkResult %d\n", what, (int)r);
     return -1;
+}
+
+// Waits until the GPU no longer runs work of this device, for cleanup after a wait that failed or
+// timed out. vkDeviceWaitIdle has no timeout, but on a hung device the driver's watchdog reports
+// VK_ERROR_DEVICE_LOST, after which objects may be destroyed; a test runner's timeout covers the
+// rest. On any other error the work may still be pending, and freeing what it uses (fence,
+// command buffer, buffers, images) could let the GPU write into reused memory: the process then
+// exits with GT_EXIT_FAIL at once and leaves it all to the driver's process teardown.
+static inline void gt_vk_idle_or_exit(VkDevice device) {
+    VkResult r = vkDeviceWaitIdle(device);
+
+    if (r == VK_SUCCESS) {
+        return;
+    }
+    (void)gt_vk_ok(r, "vkDeviceWaitIdle");
+    if (r == VK_ERROR_DEVICE_LOST) {
+        return;
+    }
+    fprintf(stderr, "error: GPU work may be pending; exiting without freeing its resources\n");
+    fflush(NULL);
+    _Exit(GT_EXIT_FAIL);
 }
 
 static inline int gt_vk_pick_physical(struct gt_vk *vk) {
@@ -336,7 +358,8 @@ static inline int gt_vk_cmd_begin(const struct gt_vk *vk, VkCommandBuffer *cb) {
 
 // Ends cb, submits it on queue index q, waits for it and frees it. When the wait fails (timeout,
 // device lost) it waits for the whole device before it frees anything, so on return the GPU no
-// longer uses cb or the caller's buffers, also after an error.
+// longer uses cb or the caller's buffers, also after an error; when that cannot be established,
+// the process exits (gt_vk_idle_or_exit).
 static inline int gt_vk_cmd_submit_wait(const struct gt_vk *vk, uint32_t q, VkCommandBuffer cb) {
     VkFence fence = VK_NULL_HANDLE;
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -359,10 +382,8 @@ static inline int gt_vk_cmd_submit_wait(const struct gt_vk *vk, uint32_t q, VkCo
     }
     VkResult r = vkWaitForFences(vk->device, 1, &fence, VK_TRUE, GT_VK_WAIT_NS);
     if (gt_vk_ok(r, "vkWaitForFences") != 0) {
-        // The work may still be running. vkDeviceWaitIdle has no timeout, but on a hung device
-        // the driver's watchdog reports VK_ERROR_DEVICE_LOST, after which objects may be
-        // destroyed; a test runner's timeout covers the rest.
-        (void)gt_vk_ok(vkDeviceWaitIdle(vk->device), "vkDeviceWaitIdle");
+        // The work may still be running.
+        gt_vk_idle_or_exit(vk->device);
         goto out;
     }
     rc = 0;
