@@ -55,7 +55,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/delay.h>
 #include <linux/io.h>
-#include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/jiffies.h>
 #include <linux/slab.h>
 #include <linux/elf.h>
@@ -1817,14 +1817,23 @@ void __iomem *gsp_phys_gpu_runlist_iomem(u64 *bar0_off_out, u64 *size_out)
 #define GSP_PHYS_VF_L2_PEERMEM_INVALIDATE	0x00000f04u
 #define GSP_PHYS_L2_INVAL_PENDING		BIT(0)
 #define GSP_PHYS_L2_INVAL_OUTSTANDING		BIT(1)
+#define GSP_PHYS_L2_INVAL_BUSY \
+	(GSP_PHYS_L2_INVAL_PENDING | GSP_PHYS_L2_INVAL_OUTSTANDING)
 #define GSP_PHYS_L2_INVAL_TIMEOUT_US		10000u
 /*
  * An invalidate normally completes within a few microseconds, and the
  * verbatim submit path waits for two of them before each batch. Poll that
  * long without sleeping: a sleeping poll returns after about 13 us, which
- * doubled the round trip of small guest jobs. Longer waits sleep.
+ * doubled the round trip of small guest jobs. Longer waits sleep. Also how
+ * long a request that timed out earlier may take to finish before the next
+ * one is written (gsp_phys_l2_busy).
  */
 #define GSP_PHYS_L2_INVAL_SPIN_US		50u
+/* The spinning poll waits 1 us between reads. */
+#define GSP_PHYS_L2_INVAL_SPIN_DELAY_US		1u
+/* The sleeping poll waits 3 to 10 us between reads (as readl_poll_timeout). */
+#define GSP_PHYS_L2_INVAL_SLEEP_MIN_US		3u
+#define GSP_PHYS_L2_INVAL_SLEEP_MAX_US		10u
 /* After a timeout, invalidates that may back off fail at once this long. */
 #define GSP_PHYS_L2_INVAL_BACKOFF_MS		100u
 #define GSP_PHYS_L2_INVAL_DOMAINS		2
@@ -1846,6 +1855,19 @@ static DEFINE_MUTEX(gsp_phys_l2_lock);
  */
 static bool gsp_phys_l2_stuck[GSP_PHYS_L2_INVAL_DOMAINS];
 static unsigned long gsp_phys_l2_retry_at[GSP_PHYS_L2_INVAL_DOMAINS];
+
+/*
+ * Per domain, under gsp_phys_l2_lock: the last request written timed out,
+ * that is the register still read PENDING or OUTSTANDING after the deadline
+ * (the poll result before fault injection). Nothing documents that the
+ * register accepts a new request while one is busy, so the next caller of
+ * any kind first polls for both bits clear, for at most
+ * GSP_PHYS_L2_INVAL_SPIN_US, and reports a timeout without writing when they
+ * stay set. Cleared once they read clear. Kept across a release and a new
+ * claim of the GPU: a request may still be busy then, and checking costs
+ * one read.
+ */
+static bool gsp_phys_l2_busy[GSP_PHYS_L2_INVAL_DOMAINS];
 
 #if VGSP_DEBUG
 /*
@@ -1895,10 +1917,51 @@ static void gsp_phys_set_unclaimed(void)
 	mutex_unlock(&gsp_phys_l2_lock);
 }
 
+/*
+ * Polls an invalidate register until PENDING and OUTSTANDING read clear, for
+ * at most @timeout_us from @start, the time taken right before the request
+ * was written. Reads are 1 us apart for the first GSP_PHYS_L2_INVAL_SPIN_US
+ * (or @timeout_us, if shorter) and 3 to 10 us apart, sleeping, after that.
+ * Both limits are absolute times on the monotonic clock, so time spent
+ * preempted counts against them and does not extend the poll. When the
+ * deadline has passed, in either stage, the register is read once more and
+ * only that read decides: a request that finished while the thread was not
+ * running is not reported as timed out.
+ */
+static int gsp_phys_l2_poll(void __iomem *reg, ktime_t start, u32 timeout_us,
+			    u32 *val)
+{
+	ktime_t deadline = ktime_add_us(start, timeout_us);
+	ktime_t spin_end = ktime_add_us(start, min(timeout_us,
+						   GSP_PHYS_L2_INVAL_SPIN_US));
+	ktime_t now;
+	bool expired;
+	u32 v;
+
+	for (;;) {
+		now = ktime_get();
+		expired = ktime_after(now, deadline);
+		/* The read below must not move before the deadline check. */
+		barrier();
+		v = readl(reg);
+		if (!(v & GSP_PHYS_L2_INVAL_BUSY) || expired)
+			break;
+		if (ktime_before(now, spin_end))
+			udelay(GSP_PHYS_L2_INVAL_SPIN_DELAY_US);
+		else
+			usleep_range(GSP_PHYS_L2_INVAL_SLEEP_MIN_US,
+				     GSP_PHYS_L2_INVAL_SLEEP_MAX_US);
+	}
+	*val = v;
+	return v & GSP_PHYS_L2_INVAL_BUSY ? -ETIMEDOUT : 0;
+}
+
 int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 {
 	unsigned int d = what == GSP_PHYS_L2_INVAL_PEERMEM ? 1 : 0;
 	void __iomem *reg;
+	bool not_written = false;
+	ktime_t start;
 	u32 off, val = 0;
 	int ret;
 
@@ -1921,18 +1984,22 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 		return -EAGAIN;
 	}
 	reg = phys.bar0 + GSP_PHYS_VF_FULL_PHYS_OFFSET + off;
-	iowrite32(GSP_PHYS_L2_INVAL_PENDING, reg);
-	ret = readl_poll_timeout_atomic(reg, val,
-					!(val & (GSP_PHYS_L2_INVAL_PENDING |
-						 GSP_PHYS_L2_INVAL_OUTSTANDING)),
-					1, GSP_PHYS_L2_INVAL_SPIN_US);
-	if (ret)
-		ret = readl_poll_timeout(reg, val,
-					 !(val & (GSP_PHYS_L2_INVAL_PENDING |
-						  GSP_PHYS_L2_INVAL_OUTSTANDING)),
-					 10, GSP_PHYS_L2_INVAL_TIMEOUT_US -
-					 GSP_PHYS_L2_INVAL_SPIN_US);
-	ret = gsp_phys_l2_inval_injected(ret);
+	/* Never write a request over one that timed out and is still busy. */
+	if (gsp_phys_l2_busy[d] &&
+	    gsp_phys_l2_poll(reg, ktime_get(), GSP_PHYS_L2_INVAL_SPIN_US,
+			     &val)) {
+		not_written = true;
+		ret = -ETIMEDOUT;
+	} else {
+		start = ktime_get();
+		iowrite32(GSP_PHYS_L2_INVAL_PENDING, reg);
+		ret = gsp_phys_l2_poll(reg, start,
+				       GSP_PHYS_L2_INVAL_TIMEOUT_US, &val);
+		/* What the hardware did, before fault injection. */
+		gsp_phys_l2_busy[d] = ret != 0;
+		/* The backoff below follows the result after injection. */
+		ret = gsp_phys_l2_inval_injected(ret);
+	}
 	if (!ret) {
 		gsp_phys_l2_stuck[d] = false;
 	} else if (may_back_off) {
@@ -1942,7 +2009,12 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 	}
 	mutex_unlock(&gsp_phys_l2_lock);
 
-	if (ret)
+	if (not_written)
+		pr_warn_ratelimited("vgsp-phys: L2 %s invalidate not written: the one that timed out earlier is still busy (reg=0x%x val=0x%x)\n",
+				    what == GSP_PHYS_L2_INVAL_PEERMEM ?
+				    "peermem" : "sysmem",
+				    GSP_PHYS_VF_FULL_PHYS_OFFSET + off, val);
+	else if (ret)
 		pr_warn_ratelimited("vgsp-phys: L2 %s invalidate timed out (reg=0x%x val=0x%x)\n",
 				    what == GSP_PHYS_L2_INVAL_PEERMEM ?
 				    "peermem" : "sysmem",
