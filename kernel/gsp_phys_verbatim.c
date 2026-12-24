@@ -8663,13 +8663,27 @@ static inline bool verbatim_pbdma_hdr_is_method(u32 d)
 }
 
 /*
- * The byte address of the last method that method header @d with @count
- * data words writes: INC advances by 4 per word, ONE_INC once.
+ * The byte address of the first method that method header @d writes. The
+ * GRP0/GRP2 INC and NON_INC forms keep the address in bits 12:2; the other
+ * forms keep a dword index in bits 11:0.
  */
-static inline u32 verbatim_pbdma_hdr_last_mthd(u32 d, u32 count)
+static inline u32 verbatim_pbdma_hdr_mthd(u32 d)
 {
 	u32 op = (d >> 29) & 7u;
-	u32 mthd = (d & 0xfffu) << 2;
+
+	if ((op == 0u || op == 2u) && ((d >> 16) & 3u) == 0u)
+		return d & 0x1ffcu;
+	return (d & 0xfffu) << 2;
+}
+
+/*
+ * The byte address of the last method that method header @d, starting at
+ * byte address @mthd, writes with @count data words: INC advances by 4 per
+ * word, ONE_INC once.
+ */
+static inline u32 verbatim_pbdma_hdr_last_mthd(u32 d, u32 mthd, u32 count)
+{
+	u32 op = (d >> 29) & 7u;
 	bool inc = op == 1u || (op == 0u && ((d >> 16) & 3u) == 0u);
 
 	if (inc && count > 1u)
@@ -9238,9 +9252,15 @@ verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
 					cur_left = verbatim_pbdma_hdr_count(d, &end_seg);
 					if (end_seg)
 						goto abort_entry;
-					cur_is_mthd = verbatim_pbdma_hdr_is_method(d);
-					cur_last_mthd = verbatim_pbdma_hdr_last_mthd(d,
+					if (all_sw) {
+						cur_is_mthd =
+							verbatim_pbdma_hdr_is_method(d);
+						cur_mthd = verbatim_pbdma_hdr_mthd(d);
+						cur_last_mthd =
+							verbatim_pbdma_hdr_last_mthd(d,
+										     cur_mthd,
 										     cur_left);
+					}
 					if (cur_left == 0) {
 						if (op == 4u)
 							cur_dw0 = (d >> 16) & 0x1fffu;
@@ -9269,14 +9289,16 @@ verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
 							    cur_subch, cur_mthd,
 							    cur_last_mthd);
 				if (pkt_in_entry &&
-				    ((all_sw && cur_is_mthd &&
+				    (all_sw ?
+				     (cur_is_mthd &&
 				      (cur_subch == 5u || cur_subch == 6u) &&
 				      (cur_mthd == 0x0000u ||
-				       cur_mthd >= 0x0100u)) ||
-				     (cur_subch == 5u &&
-				      (cur_mthd == 0x0000u ||
-				       cur_mthd == 0x0200u)) ||
-				     (cur_subch == 6u && cur_mthd == 0x0000u))) {
+				       cur_mthd >= 0x0100u)) :
+				     ((cur_subch == 5u &&
+				       (cur_mthd == 0x0000u ||
+					cur_mthd == 0x0200u)) ||
+				      (cur_subch == 6u &&
+				       cur_mthd == 0x0000u)))) {
 					u32 slice_len = pkt_start_dw - emit_from;
 					u32 fl = first_sub ?
 						 (e->e1 & (BIT(31) | BIT(9))) :
