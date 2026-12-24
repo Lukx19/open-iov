@@ -141,8 +141,10 @@ Each host request waits on the status queue for a reply with the same RPC
   client stamps every RPC and requires the reply to echo the sequence
   (`_kgspRpcDrainOneEvent`); nothing in the 570 sources shows whether the
   570.144 GSP-RM echoes it. When the rm-call ladder has a client and a
-  subdevice (stage 1 or stage 5), one read-only `TIMER_GET_TIME` control
-  is sent with a sequence; `vgsp.ko` sends that control nowhere else. The
+  device (stage 1 or stage 5), one `TIMER_GET_TIME` control is sent with a
+  sequence to the device object, which does not export it, so GSP-RM
+  answers with an error status and changes nothing. No other request that
+  `vgsp.ko` sends or forwards has those handles and that command. The
   probe takes only its own reply: one with its sequence, or one that echoes
   its hClient, hObject and command.
   * If that reply echoes the sequence, the session becomes `strict`, even
@@ -164,9 +166,10 @@ Each host request waits on the status queue for a reply with the same RPC
   * If not, the session becomes `no-echo`. Requests carry 0 again and
     replies are matched by function, as before. A late reply to the probe
     (its handles and command, and its sequence, or any sequence if the
-    probe got no reply) is dropped. GSP-RM answers requests in order, so
-    once a wait takes another reply, the probe's reply can no longer come
-    and only one with its sequence is still dropped.
+    probe got no reply) is dropped. GSP-RM answers the `GSP_RM_CONTROL`
+    requests in order, so once a wait takes another `GSP_RM_CONTROL`
+    reply, the probe's reply can no longer come and only one with its
+    sequence is still dropped.
 
   The debugfs `gsp-phys-state` line `rpc_corr:` shows the state, the probe
   sequences and the count of dropped stale replies.

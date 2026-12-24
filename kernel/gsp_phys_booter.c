@@ -5523,11 +5523,11 @@ gsp_phys_rpc_corr_is_probe_reply(const struct gsp_phys_rx_record *rec)
  *  - NO_ECHO: the function decides, but the probe's late reply is dropped:
  *    a reply that echoes the probe's handles and command and carries its
  *    sequence, or, after a probe that got no reply, carries any sequence.
- *    GSP-RM answers requests in order, so once a wait takes another reply
- *    the probe's can no longer come (or was consumed elsewhere) and the
- *    filter for any sequence ends. After STRICT, a reply with a sequence is
- *    dropped too: it answers a request stamped while the session was
- *    strict.
+ *    GSP-RM answers the GSP_RM_CONTROL requests in order, so once a wait
+ *    takes another GSP_RM_CONTROL reply the probe's can no longer come (or
+ *    was consumed elsewhere) and the filter for any sequence ends. After
+ *    STRICT, a reply with a sequence is dropped too: it answers a request
+ *    stamped while the session was strict.
  *  - STRICT: a sequence in the range is this request's reply. A reply
  *    without a sequence of a function that has never echoed (or is not
  *    tracked) cannot be attributed, not even to this request: it may be
@@ -5586,7 +5586,8 @@ static int gsp_phys_rpc_corr_accept(const struct gsp_phys_rx_record *rec,
 			c->probe_pending = false;
 			break;
 		}
-		c->probe_pending = false;
+		if (fn == GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL)
+			c->probe_pending = false;
 		return 1;
 	default:
 		return 1;
@@ -12868,15 +12869,17 @@ static bool gsp_phys_has_cap(u32 cap)
 /*
  * Prove once per GSP-RM session whether GSP-RM echoes rpc.sequence, on a
  * board with VGSP_CAP_RPC_SEQ_MATCH, as soon as the rm-call ladder has a
- * client and a subdevice (stage 1 or stage 5). 570.144's own client sends
+ * client and a device (stage 1 or stage 5). 570.144's own client sends
  * rpc.sequence 0 and matches replies by function only (kernel_gsp.c:1735);
  * R620's client stamps every RPC and requires the echo
  * (_kgspRpcDrainOneEvent). Whether the 570.144 GSP-RM that the RTX A4000
- * runs echoes it is not known, so it is tested here with the read-only
- * TIMER_GET_TIME (8 B of parameters). vgsp.ko sends that control nowhere
- * else, so no later request of its own has the probe's handles and
- * command, and the NO_ECHO filter for a late probe reply cannot drop the
- * reply of one.
+ * runs echoes it is not known, so it is tested here with TIMER_GET_TIME
+ * (8 B of parameters) sent to the device object, NV01_DEVICE_0, which does
+ * not export it: GSP-RM answers with an error status and reads or changes
+ * nothing. No other request vgsp.ko sends or forwards has that pair of
+ * handles and command (the ladder never sends TIMER_GET_TIME, and every
+ * forwarded 0x2080 control goes to the subdevice), so the NO_ECHO filter
+ * for a late probe reply cannot drop the reply of one.
  *
  * The probe is one transaction and takes only its own reply (see the
  * PROBING case of gsp_phys_rpc_corr_accept()). A reply that carries the
@@ -12902,12 +12905,12 @@ static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0)
 	if (c->state != GSP_PHYS_RPC_CORR_UNPROVEN || !bar0 ||
 	    boot_stage.is_gb10b || boot_stage.nova_core_transport ||
 	    !gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH) ||
-	    !boot_stage.rmcall_client || !boot_stage.rmcall_subdevice)
+	    !boot_stage.rmcall_client || !boot_stage.rmcall_device)
 		return;
 
 	memset(buf, 0, sizeof(buf));
 	req->h_client = cpu_to_le32(boot_stage.rmcall_client);
-	req->h_object = cpu_to_le32(boot_stage.rmcall_subdevice);
+	req->h_object = cpu_to_le32(boot_stage.rmcall_device);
 	req->cmd = cpu_to_le32(GSP_PHYS_RMCALL_CTRL_TIMER_GET_TIME);
 	req->params_size = cpu_to_le32(8);
 	memset(&rec, 0, sizeof(rec));
@@ -12917,7 +12920,7 @@ static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0)
 	c->probe_seen = false;
 	c->probe_reply_seq = 0;
 	c->probe_client = boot_stage.rmcall_client;
-	c->probe_object = boot_stage.rmcall_subdevice;
+	c->probe_object = boot_stage.rmcall_device;
 	c->probe_cmd = GSP_PHYS_RMCALL_CTRL_TIMER_GET_TIME;
 	ret = gsp_phys_rpc_seq_reserve(1, &c->probe_seq);
 	if (!ret)
