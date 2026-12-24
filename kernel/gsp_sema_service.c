@@ -12256,6 +12256,24 @@ static bool svc_fill_floor_walk(struct nv_vgpu_device *vgpu, u64 va0,
 	return true;
 }
 
+/*
+ * A fill is about to write outside GDDR6 (the shadow FB or guest RAM) for
+ * the first time: bump the PTE generation before the write, and tell the
+ * caller right away. svc_fill() then bumps it again after the write, also
+ * when a later span of the fill fails (SVC_FB_UNREADY, -ENOENT, -EIO)
+ * after this one was written.
+ */
+static void svc_fill_note_sysmem(struct nv_vgpu_device *vgpu, bool *touched,
+				 bool *touched_out)
+{
+	if (*touched)
+		return;
+	*touched = true;
+	svc_note_pte_dirty(vgpu);
+	if (touched_out)
+		*touched_out = true;
+}
+
 static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 elem,
 		       u32 count, u32 phys, u32 aperture, u64 *done_out,
 		       bool *touched_sysmem_out)
@@ -12561,10 +12579,8 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 			/* Zeroed directly in physical host GDDR6. */
 			gddr6_zeroed = true;
 		} else {
-			if (!touched_sysmem) {
-				touched_sysmem = true;
-				svc_note_pte_dirty(vgpu);
-			}
+			svc_fill_note_sysmem(vgpu, &touched_sysmem,
+					     touched_sysmem_out);
 			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, addr,
 								total, false))
 				return SVC_FB_UNREADY;
@@ -12693,10 +12709,9 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 					/* Zeroed directly in physical GDDR6. */
 					gddr6_zeroed = true;
 				} else {
-					if (!touched_sysmem) {
-						touched_sysmem = true;
-						svc_note_pte_dirty(vgpu);
-					}
+					svc_fill_note_sysmem(vgpu,
+							     &touched_sysmem,
+							     touched_sysmem_out);
 					if (gsp_phys_verbatim_fb_require_sysmem(
 						vgpu, wpa, run, false)) {
 						if (done_out)
@@ -12751,10 +12766,8 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 				/* Zeroed directly in physical host GDDR6. */
 				gddr6_zeroed = true;
 			} else {
-				if (!touched_sysmem) {
-					touched_sysmem = true;
-					svc_note_pte_dirty(vgpu);
-				}
+				svc_fill_note_sysmem(vgpu, &touched_sysmem,
+						     touched_sysmem_out);
 				if (gsp_phys_verbatim_fb_require_sysmem(vgpu,
 									wpa,
 									chunk,
@@ -12766,10 +12779,8 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 				memcpy(base + wpa, bounce, chunk);
 			}
 		} else {
-			if (!touched_sysmem) {
-				touched_sysmem = true;
-				svc_note_pte_dirty(vgpu);
-			}
+			svc_fill_note_sysmem(vgpu, &touched_sysmem,
+					     touched_sysmem_out);
 			if (svc_write(vgpu, wpa, bounce, chunk)) {
 				if (done_out)
 					*done_out = (u64)o;
