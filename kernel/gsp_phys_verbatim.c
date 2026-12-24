@@ -515,19 +515,7 @@ struct gsp_verbatim_big_win {
 
 #define GSP_VERBATIM_BIG_HASH_BITS	10
 
-/* The 64 KiB host PTE state of one VAS (NULL in VASes without them). */
-struct gsp_verbatim_big {
-	DECLARE_HASHTABLE(ht, GSP_VERBATIM_BIG_HASH_BITS);
-	bool refused;		/* the RM rejected a 64 KiB PT */
-	bool unsure;		/* a PDE_2 or invalidate got no trusted answer */
-	bool inval2;		/* parked entries written, no invalidate since */
-	u32 n_parked;		/* windows with parked 64 KiB PTEs */
-	u32 ops_cap;
-	struct gsp_phys_hw_big_op *ops;	/* one per scratch new_ops entry */
-	struct page **held;	/* old 4 KiB backing kept for a TLB invalidate */
-	u32 n_held;
-	u32 held_cap;
-};
+struct gsp_verbatim_big;
 
 struct gsp_verbatim_vas {
 	struct kref ref;
@@ -815,6 +803,30 @@ struct gsp_verbatim_unpin_vec {
 };
 
 /*
+ * The 64 KiB host PTE state of one VAS (NULL in VASes without them). After
+ * a teardown that the RM may still walk (a failed VAS FREE, or a channel
+ * that was not freed) it also owns the VAS root, its windows with their
+ * 4 KiB PTs and pinned pages, and the old backing held for an invalidate,
+ * until keep releases it all once that RM session is confirmed gone.
+ */
+struct gsp_verbatim_big {
+	DECLARE_HASHTABLE(ht, GSP_VERBATIM_BIG_HASH_BITS);
+	bool refused;		/* the RM rejected a 64 KiB PT */
+	bool unsure;		/* a PDE_2 or invalidate got no trusted answer */
+	bool inval2;		/* parked entries written, no invalidate since */
+	u32 n_parked;		/* windows with parked 64 KiB PTEs */
+	u32 ops_cap;
+	struct gsp_phys_hw_big_op *ops;	/* one per scratch new_ops entry */
+	/* Old 4 KiB backing kept for a TLB invalidate (one reconcile batch). */
+	struct page *held[64];
+	u32 n_held;
+	struct gsp_verbatim_unpin_vec unpins;	/* sync unpins, likewise */
+	struct gsp_phys_hw_keep keep;
+	struct gsp_phys_hw_pt root;	/* kept VAS root */
+	struct hlist_head wins;		/* kept windows */
+};
+
+/*
  * ============================================================
  * Global State & Locks
  * ============================================================
@@ -1099,6 +1111,15 @@ static bool verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
 	}
 }
 
+static void verbatim_page_own_del(struct nv_vgpu_device *vgpu,
+				  u64 page_base, u32 ap);
+static void verbatim_unpin_flush(struct nv_vgpu_device *vgpu,
+				 struct gsp_verbatim_unpin_vec *vec);
+static void verbatim_unpin_push(struct gsp_verbatim_vas *vas,
+				struct gsp_verbatim_unpin_vec *vec,
+				struct page *pg, dma_addr_t dma,
+				u64 page_base, u8 ap);
+
 static atomic_long_t verbatim_big_ptes = ATOMIC_LONG_INIT(0);
 
 /* gsp_phys_verb_big_pages on a board with VGSP_CAP_BIG_PAGES (VER2 only). */
@@ -1205,38 +1226,96 @@ static void verbatim_big_alloc(struct gsp_verbatim_vas *vas)
 	}
 	big->ops_cap = vas->scratch->ops_cap;
 	hash_init(big->ht);
+	INIT_HLIST_HEAD(&big->wins);
+	gsp_phys_hw_keep_init(&big->keep);
 	vas->big = big;
+}
+
+/*
+ * Release the 64 KiB PT state @k parked by verbatim_big_free() and all it
+ * owns, once the RM session that could reach it is confirmed gone on the
+ * GPU @k notes. Its VAS and guest may be gone: only memory is freed here.
+ */
+static void verbatim_big_release(struct gsp_phys_hw_keep *k)
+{
+	struct gsp_verbatim_big *big = container_of(k, struct gsp_verbatim_big,
+						    keep);
+	struct gsp_verbatim_big_win *bw;
+	struct gsp_verbatim_win *w;
+	struct hlist_node *tmp;
+	u32 bkt, s, i;
+
+	hash_for_each_safe(big->ht, bkt, tmp, bw, node) {
+		hash_del(&bw->node);
+		gsp_phys_hw_pt_free_dev(k->dev, &bw->pt);
+		kfree(bw);
+	}
+	hlist_for_each_entry_safe(w, tmp, &big->wins, node) {
+		hlist_del(&w->node);
+		for (s = 0; s < 512u; s++)
+			if (w->pinned[s])
+				put_page(w->pinned[s]);
+		gsp_phys_hw_pt_free_dev(k->dev, &w->pt);
+		kvfree(w);
+	}
+	while (big->n_held)
+		put_page(big->held[--big->n_held]);
+	for (i = 0; i < big->unpins.n; i++)
+		if (big->unpins.items[i].pg)
+			put_page(big->unpins.items[i].pg);
+	kvfree(big->unpins.items);
+	gsp_phys_hw_pt_free_dev(k->dev, &big->root);
+	kvfree(big->ops);
+	kvfree(big);
 }
 
 /*
  * Free the 64 KiB PT state of @vas and return its count of 64 KiB PTEs.
  * With @rm_may_walk (its VAS FREE failed or a channel was not freed) the
- * RM may still walk the tables: the booter keeps them until the RM session
- * is confirmed gone, and the pages held for a TLB invalidate stay pinned,
- * like the mirrored pages of a frozen VAS.
+ * RM may still walk the tables: the state, with what the teardown moved to
+ * it (root, windows), the held old backing and queued unpins, is parked
+ * until that RM session is confirmed gone (verbatim_big_release()).
  */
 static u32 verbatim_big_free(struct gsp_verbatim_vas *vas, bool rm_may_walk)
 {
 	struct gsp_verbatim_big *big = vas->big;
 	struct gsp_verbatim_big_win *bw;
 	struct hlist_node *tmp;
-	u32 bkt, n = 0;
+	u32 bkt, i, n = 0;
 
 	if (!big)
 		return 0;
+	vas->big = NULL;
 	hash_for_each_safe(big->ht, bkt, tmp, bw, node) {
 		n += bw->n;
-		if (rm_may_walk)
-			gsp_phys_hw_pt_keep(&bw->pt);
-		verbatim_big_win_free(big, bw);
+		if (rm_may_walk) {
+			bw->on = false;
+			verbatim_big_count(bw);
+		} else {
+			verbatim_big_win_free(big, bw);
+		}
 	}
-	if (!rm_may_walk)
-		while (big->n_held)
-			put_page(big->held[--big->n_held]);
-	kfree(big->held);
+	/* What the unpins tracked goes now; their pages go with the rest. */
+	for (i = 0; i < big->unpins.n; i++) {
+		struct gsp_verbatim_unpin_ent *e = &big->unpins.items[i];
+
+		if (e->ap)
+			verbatim_page_own_del(vas->vgpu, e->page_base, e->ap);
+		e->ap = 0;
+	}
+	if (rm_may_walk) {
+		gsp_phys_hw_keep_park(&big->keep, verbatim_big_release);
+		return n;
+	}
+	while (big->n_held)
+		put_page(big->held[--big->n_held]);
+	for (i = 0; i < big->unpins.n; i++)
+		if (big->unpins.items[i].pg)
+			put_page(big->unpins.items[i].pg);
+	kvfree(big->unpins.items);
+	gsp_phys_hw_keep_drop(&big->keep);
 	kvfree(big->ops);
 	kvfree(big);
-	vas->big = NULL;
 	return n;
 }
 
@@ -1313,27 +1392,41 @@ static void verbatim_big_stage(struct gsp_verbatim_big *big,
 
 /*
  * Keep the @n pages at @pg, which 4 KiB PTEs mapped before a TLB
- * invalidate that failed, until verbatim_big_settle() sees one succeed.
- * Without memory to track them they stay pinned.
+ * invalidate that failed, until verbatim_big_settle() sees one succeed. A
+ * reconcile holds at most one batch: it does not start while the VAS is
+ * pending and stops at the first failed invalidate.
  */
 static void verbatim_big_hold(struct gsp_verbatim_big *big,
 			      struct page **pg, u32 n)
 {
-	if (big->n_held + n > big->held_cap) {
-		u32 cap = max(2u * big->held_cap, big->n_held + n);
-		struct page **h = krealloc_array(big->held, cap, sizeof(*h),
-						 GFP_KERNEL);
-
-		if (!h) {
-			pr_warn_ratelimited("vgsp-verbatim: %u pages a failed TLB invalidate may still reach stay pinned\n",
-					    n);
-			return;
-		}
-		big->held = h;
-		big->held_cap = cap;
-	}
+	if (WARN_ON_ONCE(big->n_held + n > ARRAY_SIZE(big->held)))
+		return;	/* left pinned */
 	memcpy(big->held + big->n_held, pg, n * sizeof(*pg));
 	big->n_held += n;
+}
+
+/*
+ * Take over the sync's queued unpins @vec of @vas after its retried TLB
+ * invalidate failed: they are flushed once verbatim_big_settle() gets an
+ * invalidate through. A page that cannot be queued stays pinned.
+ */
+static void verbatim_big_take_unpins(struct gsp_verbatim_vas *vas,
+				     struct gsp_verbatim_unpin_vec *vec)
+{
+	struct gsp_verbatim_unpin_vec *held = &vas->big->unpins;
+	u32 i;
+
+	if (!held->n) {
+		kvfree(held->items);
+		*held = *vec;
+		memset(vec, 0, sizeof(*vec));
+		return;
+	}
+	for (i = 0; i < vec->n; i++)
+		verbatim_unpin_push(vas, held, vec->items[i].pg,
+				    vec->items[i].dma, vec->items[i].page_base,
+				    vec->items[i].ap);
+	vec->n = 0;
 }
 
 /*
@@ -1362,7 +1455,8 @@ static bool verbatim_big_pending(const struct gsp_verbatim_vas *vas)
 {
 	const struct gsp_verbatim_big *big = vas->big;
 
-	return big && (big->n_parked || big->n_held || big->inval2);
+	return big && (big->n_parked || big->n_held || big->unpins.n ||
+		       big->inval2);
 }
 
 /* Is the 64 KiB range of @va parked, so that the MMU walk stops there? */
@@ -1416,6 +1510,7 @@ static void verbatim_big_settle(struct gsp_verbatim_vas *vas, int inval_rc)
 	big->inval2 = false;
 	while (big->n_held)
 		put_page(big->held[--big->n_held]);
+	verbatim_unpin_flush(vas->vgpu, &big->unpins);
 	if (!big->n_parked)
 		return;
 	hash_for_each(big->ht, bkt, bw, node) {
@@ -1668,8 +1763,11 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	u64 ggen, min_off, pte_low;
 	u8 *blk;
 	u32 blk_cnt, bkt, s, n_put = 0;
-	bool slice_ok, vas_dirty = false;
+	bool slice_ok, vas_dirty = false, stop = false;
 
+	/* A failed batch is held whole by a VAS with 64 KiB host PTEs. */
+	BUILD_BUG_ON(sizeof(put_batch) >
+		     sizeof_field(struct gsp_verbatim_big, held));
 	if (!vas || !vas->vgpu || vas->vgpu->is_gb10b ||
 	    !vas->hw_vas.active || vas->hw_stuck)
 		return;
@@ -1697,9 +1795,11 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	hash_for_each(vas->win_ht, bkt, w, node) {
 		bool win_dirty = false;
 
+		if (stop)
+			break;
 		if (!w->installed)
 			continue;
-		for (s = 0; s < 512u; s++) {
+		for (s = 0; s < 512u && !stop; s++) {
 			u8 ap = w->pinned_ap[s];
 			u64 g_pa, e;
 			u32 b, kind;
@@ -1752,6 +1852,8 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 						verbatim_put_old(vas, put_batch,
 								 &n_put, irc);
 						verbatim_big_settle(vas, irc);
+						/* Held: no second batch. */
+						stop = verbatim_big_pending(vas);
 					}
 				}
 				w->pinned_dma[s] = 0;
@@ -5155,6 +5257,14 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 		if (vas->hw_vas.active &&
 		    vas->hw_vas.vas_slot < GSP_VERBATIM_MAX_VAS)
 			set_bit(vas->hw_vas.vas_slot, verbatim_vas_slots_kept);
+		/* With 64 KiB PTEs, keep what the GPU may use, then free it. */
+		if (vas->big) {
+			vas->big->root = vas->hw_vas.root;
+			hash_for_each_safe(vas->win_ht, bkt, tmp, w, node) {
+				hash_del(&w->node);
+				hlist_add_head(&w->node, &vas->big->wins);
+			}
+		}
 		gsp_phys_hw_vas_abandon(&vas->hw_vas);
 		rm_may_walk = true;
 		hash_init(vas->win_ht);
@@ -5163,6 +5273,7 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 		vas->hw_stuck = false;
 	}
 	if (vas->hw_vas.active) {
+		struct gsp_phys_hw_pt root = vas->hw_vas.root;
 		u32 vslot = vas->hw_vas.vas_slot;
 
 		/* A VAS the RM did not free keeps its handle: no reuse. */
@@ -5175,9 +5286,18 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 			set_bit(vslot, verbatim_vas_slots_kept);
 			rm_may_walk = true;
 		}
+		/* The RM may still walk a root it did not free. */
+		if (rm_may_walk && vas->big)
+			vas->big->root = root;
 	}
 
 	hash_for_each_safe(vas->win_ht, bkt, tmp, w, node) {
+		/*
+		 * With 64 KiB PTEs, a window the RM may still walk keeps its
+		 * 4 KiB PT and pinned pages until verbatim_big_release().
+		 */
+		bool keep_win = rm_may_walk && vas->big;
+
 		hash_del(&w->node);
 		if (w->gb10b_huge) {
 			unpinned += verbatim_gb10b_unmap_huge_sgt(vas->vgpu, w);
@@ -5191,6 +5311,10 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 						verbatim_page_own_del(vas->vgpu,
 								      w->pinned_pa[s],
 								      w->pinned_ap[s]);
+					if (keep_win) {
+						w->pinned_ap[s] = 0;
+						continue;
+					}
 					if (vas->vgpu && vas->vgpu->is_gb10b)
 						verbatim_gb10b_unmap_and_unpin(vas->vgpu,
 									       w->pinned_pa[s],
@@ -5219,8 +5343,12 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 				}
 			}
 		}
-		gsp_phys_hw_pt_free(&w->pt);
-		kvfree(w);
+		if (keep_win) {
+			hlist_add_head(&w->node, &vas->big->wins);
+		} else {
+			gsp_phys_hw_pt_free(&w->pt);
+			kvfree(w);
+		}
 		wins++;
 	}
 #ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
@@ -6836,6 +6964,11 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 			       irc, unpins.n);
 		else
 			verbatim_unpin_flush(vas->vgpu, &unpins);
+		/* With 64 KiB PTEs, the next good invalidate unpins them. */
+		if (irc && vas->big) {
+			verbatim_big_unsure(vas, "TLB invalidate failed");
+			verbatim_big_take_unpins(vas, &unpins);
+		}
 	}
 	verbatim_unpin_free(&unpins);
 
@@ -14751,7 +14884,11 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 			verbatim_big_settle(vas, irc);
 			vas->last_sync_ns = 0;
 			data_unpinned += unpins.n;
-			verbatim_unpin_flush(vgpu, &unpins);
+			/* With 64 KiB PTEs, the next good invalidate unpins. */
+			if (vas->big && irc && irc != VERBATIM_INVAL_NONE)
+				verbatim_big_take_unpins(vas, &unpins);
+			else
+				verbatim_unpin_flush(vgpu, &unpins);
 		}
 		verbatim_unpin_free(&unpins);
 		mutex_unlock(&vas->mirror_lock);

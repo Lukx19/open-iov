@@ -1030,7 +1030,25 @@ bool gsp_phys_hw_is_blackwell(void);
 struct device *gsp_phys_hw_dma_dev(void);
 int gsp_phys_hw_pt_alloc(struct gsp_phys_hw_pt *pt);
 void gsp_phys_hw_pt_free(struct gsp_phys_hw_pt *pt);
-void gsp_phys_hw_pt_keep(struct gsp_phys_hw_pt *pt);
+void gsp_phys_hw_pt_free_dev(struct device *dev, struct gsp_phys_hw_pt *pt);
+
+/*
+ * Memory that an RM session may still reach after a failed VAS FREE or a
+ * channel that was not freed: the GPU and session it belongs to, and what
+ * releases it once that session is confirmed gone on that GPU. The caller
+ * embeds it, so parking needs no memory.
+ */
+struct gsp_phys_hw_keep {
+	struct list_head list;
+	struct device *dev;	/* referenced GPU device, or NULL */
+	u32 rm_gen;		/* RM session that may reach the memory */
+	void (*release)(struct gsp_phys_hw_keep *k);
+};
+
+void gsp_phys_hw_keep_init(struct gsp_phys_hw_keep *k);
+void gsp_phys_hw_keep_drop(struct gsp_phys_hw_keep *k);
+void gsp_phys_hw_keep_park(struct gsp_phys_hw_keep *k,
+			   void (*release)(struct gsp_phys_hw_keep *k));
 int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out);
 int gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas);
 bool gsp_phys_hw_vas_slot_dead(u32 vas_slot);

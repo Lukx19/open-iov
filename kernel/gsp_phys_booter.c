@@ -3483,63 +3483,90 @@ static void gsp_phys_rm_session_begin(void)
 }
 
 /*
- * Page tables that an RM session may still walk, because the FREE of
- * their VAS failed or a channel of it was not freed. Like a quarantined
- * GDDR6 slice, each is freed once that session is confirmed gone.
+ * Memory that an RM session may still reach, because the FREE of its VAS
+ * failed or a channel of it was not freed, is parked here and released
+ * once that session is confirmed gone on the same GPU, like a quarantined
+ * GDDR6 slice. gsp_phys_rm_gone_dev is the GPU of gsp_phys_rm_gone_gen.
  */
-struct gsp_phys_hw_pt_kept {
-	struct list_head list;
-	struct gsp_phys_hw_pt pt;
-	u32 rm_gen;
-};
+static struct device *gsp_phys_rm_gone_dev;
+static LIST_HEAD(gsp_phys_hw_keep_list);
+static DEFINE_MUTEX(gsp_phys_hw_keep_lock);
 
-static LIST_HEAD(gsp_phys_hw_pt_kept_list);
-static DEFINE_MUTEX(gsp_phys_hw_pt_kept_lock);
-
-static void gsp_phys_hw_pt_kept_reclaim(void)
+static bool gsp_phys_hw_keep_gone(const struct gsp_phys_hw_keep *k)
 {
-	struct gsp_phys_hw_pt_kept *k, *tmp;
+	return k->dev && k->dev == READ_ONCE(gsp_phys_rm_gone_dev) &&
+	       gsp_phys_rm_session_gone(k->rm_gen);
+}
+
+static void gsp_phys_hw_keep_release(struct gsp_phys_hw_keep *k)
+{
+	struct device *dev = k->dev;
+
+	k->release(k);	/* frees k */
+	put_device(dev);
+}
+
+/* Release what parked memory the confirmed gone RM session could reach. */
+static void gsp_phys_hw_keep_reclaim(void)
+{
+	struct gsp_phys_hw_keep *k, *tmp;
+	LIST_HEAD(gone);
 	u32 freed = 0, kept = 0;
 
-	mutex_lock(&gsp_phys_hw_pt_kept_lock);
-	list_for_each_entry_safe(k, tmp, &gsp_phys_hw_pt_kept_list, list) {
-		if (!gsp_phys_rm_session_gone(k->rm_gen)) {
+	mutex_lock(&gsp_phys_hw_keep_lock);
+	list_for_each_entry_safe(k, tmp, &gsp_phys_hw_keep_list, list) {
+		if (gsp_phys_hw_keep_gone(k))
+			list_move_tail(&k->list, &gone);
+		else
 			kept++;
-			continue;
-		}
+	}
+	mutex_unlock(&gsp_phys_hw_keep_lock);
+	list_for_each_entry_safe(k, tmp, &gone, list) {
 		list_del(&k->list);
-		gsp_phys_hw_pt_free(&k->pt);
-		kfree(k);
+		gsp_phys_hw_keep_release(k);
 		freed++;
 	}
-	mutex_unlock(&gsp_phys_hw_pt_kept_lock);
 	if (freed)
-		pr_info("vgsp-verbatim: %u page tables kept from a confirmed gone RM session freed (%u still kept)\n",
+		pr_info("vgsp-verbatim: %u kept VAS records of a confirmed gone RM session freed (%u still kept)\n",
 			freed, kept);
 }
 
 /*
- * Take over @pt, which the RM session running now may still walk, and free
- * it once that session is confirmed gone. Without memory to track it the
- * page stays allocated.
+ * Note in @k the GPU and the RM session that memory allocated now belongs
+ * to. Pair with gsp_phys_hw_keep_park() or gsp_phys_hw_keep_drop().
  */
-void gsp_phys_hw_pt_keep(struct gsp_phys_hw_pt *pt)
+void gsp_phys_hw_keep_init(struct gsp_phys_hw_keep *k)
 {
-	struct gsp_phys_hw_pt_kept *k;
+	INIT_LIST_HEAD(&k->list);
+	k->dev = boot_stage.pdev ? get_device(&boot_stage.pdev->dev) : NULL;
+	k->rm_gen = READ_ONCE(gsp_phys_rm_gen);
+	k->release = NULL;
+}
 
-	if (!pt || !pt->va)
+/* @k was not needed: the memory it covers was freed normally. */
+void gsp_phys_hw_keep_drop(struct gsp_phys_hw_keep *k)
+{
+	put_device(k->dev);
+	k->dev = NULL;
+}
+
+/*
+ * Take over @k, whose memory the RM session noted in it may still reach,
+ * and call @release once that session is confirmed gone on its GPU (now,
+ * if it already is). Needs no memory; without a GPU it is never released.
+ */
+void gsp_phys_hw_keep_park(struct gsp_phys_hw_keep *k,
+			   void (*release)(struct gsp_phys_hw_keep *k))
+{
+	k->release = release;
+	mutex_lock(&gsp_phys_hw_keep_lock);
+	if (!gsp_phys_hw_keep_gone(k)) {
+		list_add_tail(&k->list, &gsp_phys_hw_keep_list);
+		mutex_unlock(&gsp_phys_hw_keep_lock);
 		return;
-	k = kcalloc(1, sizeof(*k), GFP_KERNEL);
-	if (k) {
-		k->pt = *pt;
-		k->rm_gen = READ_ONCE(gsp_phys_rm_gen);
-		mutex_lock(&gsp_phys_hw_pt_kept_lock);
-		list_add_tail(&k->list, &gsp_phys_hw_pt_kept_list);
-		mutex_unlock(&gsp_phys_hw_pt_kept_lock);
 	}
-	memset(pt, 0, sizeof(*pt));
-	/* The session may already be gone. */
-	gsp_phys_hw_pt_kept_reclaim();
+	mutex_unlock(&gsp_phys_hw_keep_lock);
+	gsp_phys_hw_keep_release(k);
 }
 
 /*
@@ -9559,7 +9586,9 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 	/* GSP-RM shut down: nothing of this session runs any more. */
 	WRITE_ONCE(gsp_phys_rm_gone_gen, gsp_phys_rm_gen);
 	pr_info("vgsp-boot: RM session %u confirmed gone\n", gsp_phys_rm_gen);
-	gsp_phys_hw_pt_kept_reclaim();
+	WRITE_ONCE(gsp_phys_rm_gone_dev,
+		   boot_stage.pdev ? &boot_stage.pdev->dev : NULL);
+	gsp_phys_hw_keep_reclaim();
 
 	if (boot_stage.is_gb10b || vgsp_arch_is_ga10x_or_ada(boot_stage.arch)) {
 		pr_info("vgsp-boot: %s UNLOADING_GUEST_DRIVER done: GSP-RM suspended (MAILBOX0=0x%08x) after %u ms\n",
@@ -67827,6 +67856,17 @@ int gsp_phys_hw_pt_alloc(struct gsp_phys_hw_pt *pt)
 void gsp_phys_hw_pt_free(struct gsp_phys_hw_pt *pt)
 {
 	gsp_phys_hw_pages_free(pt, 1u);
+}
+
+/* Free @pt, allocated by gsp_phys_hw_pt_alloc() for the GPU @dev. */
+void gsp_phys_hw_pt_free_dev(struct device *dev, struct gsp_phys_hw_pt *pt)
+{
+	if (!pt || !pt->va)
+		return;
+	if (dev)
+		dma_free_coherent(dev, GSP_PHYS_PAGE_SIZE, pt->va, pt->dma);
+	pt->va = NULL;
+	pt->dma = 0;
 }
 
 static void gsp_phys_bw_parse_kgr_ctxbufs(const __le32 *w)
