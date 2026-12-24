@@ -246,6 +246,9 @@ struct gsp_emu_context {
 
 	/* VGSP_CAP_ZBC_TABLE: the first host-table ZBC reply was logged. */
 	bool zbc_table_logged;
+	/* VGSP_CAP_COMPR_INFO: the guest's MEMSYS and FB info were logged. */
+	bool compr_memsys_logged;
+	bool compr_fb_logged;
 };
 
 /* Shadow accessors shared with gsp_rm_emulation.c */
