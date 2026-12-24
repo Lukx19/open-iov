@@ -57,16 +57,21 @@ ifneq ($(KERNELRELEASE),)
 	vgsp-y += rust/vgsp_rust_iso.o
 ccflags-y += -DCONFIG_VFIO_VGSP_RUST=1
 RUSTC ?= rustc
-ifeq ($(ARCH),arm64)
-_VGSP_RUST_TGT := $(shell MAKEFLAGS= $(RUSTC) --print target-list 2>/dev/null | grep -qx aarch64-unknown-none-softfloat && MAKEFLAGS= $(RUSTC) --target=aarch64-unknown-none-softfloat --print sysroot >/dev/null 2>&1 && echo --target=aarch64-unknown-none-softfloat)
-_VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=small -C relocation-model=pic -C target-feature=-neon
-else
-_VGSP_RUST_TGT := $(shell test -d "$$(MAKEFLAGS= $(RUSTC) --print sysroot)/lib/rustlib/x86_64-unknown-none" && echo --target=x86_64-unknown-none)
-ifeq ($(_VGSP_RUST_TGT),)
-$(error VGSP_RUST=1 needs the x86_64-unknown-none Rust target: rustup target add x86_64-unknown-none)
-endif
 ifneq ($(CONFIG_CFI)$(CONFIG_CFI_CLANG),)
 $(error VGSP_RUST=1 does not support kCFI kernels (CONFIG_CFI) yet)
+endif
+# The bare-metal target must be installed: its core library is needed.
+_vgsp_rust_tgt = $(shell test -d "$$(MAKEFLAGS= $(RUSTC) --print sysroot)/lib/rustlib/$(1)" && echo --target=$(1))
+ifeq ($(ARCH),arm64)
+_VGSP_RUST_TGT := $(call _vgsp_rust_tgt,aarch64-unknown-none-softfloat)
+ifeq ($(_VGSP_RUST_TGT),)
+$(error VGSP_RUST=1 needs the aarch64-unknown-none-softfloat Rust target: rustup target add aarch64-unknown-none-softfloat)
+endif
+_VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=small -C relocation-model=pic -C target-feature=-neon
+else
+_VGSP_RUST_TGT := $(call _vgsp_rust_tgt,x86_64-unknown-none)
+ifeq ($(_VGSP_RUST_TGT),)
+$(error VGSP_RUST=1 needs the x86_64-unknown-none Rust target: rustup target add x86_64-unknown-none)
 endif
 _VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=kernel -C relocation-model=static -C no-redzone=yes
 # The code generation settings the kernel uses for its own Rust code (top
