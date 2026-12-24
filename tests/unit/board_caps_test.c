@@ -223,6 +223,14 @@ static void check_zbc_table(void) {
     }
 }
 
+// COMPR_INFO, ZBC_TABLE and RPC_SEQ_MATCH are set for the same board, so the board checks
+// above cannot see two of them share a bit: pin each one.
+static void check_a4000_cap_bits(void) {
+    expect_u64("VGSP_CAP_COMPR_INFO is bit 15", VGSP_CAP_COMPR_INFO, (u64)1 << 15);
+    expect_u64("VGSP_CAP_ZBC_TABLE is bit 16", VGSP_CAP_ZBC_TABLE, (u64)1 << 16);
+    expect_u64("VGSP_CAP_RPC_SEQ_MATCH is bit 17", VGSP_CAP_RPC_SEQ_MATCH, (u64)1 << 17);
+}
+
 // The GA10x and AD10x table: identity registers and topology.
 struct identity_case {
     u16 dev;
@@ -455,6 +463,7 @@ int main(void) {
     check_compr_info();
     check_zbc_table();
     check_rpc_seq_match();
+    check_a4000_cap_bits();
     check_identity();
     check_guests();
     check_complete();
