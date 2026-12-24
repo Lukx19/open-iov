@@ -1199,8 +1199,9 @@ static void verbatim_big_alloc(struct gsp_verbatim_vas *vas)
 /*
  * Free the 64 KiB PT state of @vas and return its count of 64 KiB PTEs.
  * With @rm_may_walk (its VAS FREE failed or a channel was not freed) the
- * tables stay allocated, as the RM may still walk them, and the pages held
- * for a TLB invalidate stay pinned, like the mirrored pages of a frozen VAS.
+ * RM may still walk the tables: the booter keeps them until the RM session
+ * is confirmed gone, and the pages held for a TLB invalidate stay pinned,
+ * like the mirrored pages of a frozen VAS.
  */
 static u32 verbatim_big_free(struct gsp_verbatim_vas *vas, bool rm_may_walk)
 {
@@ -1214,7 +1215,7 @@ static u32 verbatim_big_free(struct gsp_verbatim_vas *vas, bool rm_may_walk)
 	hash_for_each_safe(big->ht, bkt, tmp, bw, node) {
 		n += bw->n;
 		if (rm_may_walk)
-			bw->pt.va = NULL;	/* left allocated */
+			gsp_phys_hw_pt_keep(&bw->pt);
 		verbatim_big_win_free(big, bw);
 	}
 	if (!rm_may_walk)

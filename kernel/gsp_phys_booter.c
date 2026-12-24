@@ -3483,6 +3483,66 @@ static void gsp_phys_rm_session_begin(void)
 }
 
 /*
+ * Page tables that an RM session may still walk, because the FREE of
+ * their VAS failed or a channel of it was not freed. Like a quarantined
+ * GDDR6 slice, each is freed once that session is confirmed gone.
+ */
+struct gsp_phys_hw_pt_kept {
+	struct list_head list;
+	struct gsp_phys_hw_pt pt;
+	u32 rm_gen;
+};
+
+static LIST_HEAD(gsp_phys_hw_pt_kept_list);
+static DEFINE_MUTEX(gsp_phys_hw_pt_kept_lock);
+
+static void gsp_phys_hw_pt_kept_reclaim(void)
+{
+	struct gsp_phys_hw_pt_kept *k, *tmp;
+	u32 freed = 0, kept = 0;
+
+	mutex_lock(&gsp_phys_hw_pt_kept_lock);
+	list_for_each_entry_safe(k, tmp, &gsp_phys_hw_pt_kept_list, list) {
+		if (!gsp_phys_rm_session_gone(k->rm_gen)) {
+			kept++;
+			continue;
+		}
+		list_del(&k->list);
+		gsp_phys_hw_pt_free(&k->pt);
+		kfree(k);
+		freed++;
+	}
+	mutex_unlock(&gsp_phys_hw_pt_kept_lock);
+	if (freed)
+		pr_info("vgsp-verbatim: %u page tables kept from a confirmed gone RM session freed (%u still kept)\n",
+			freed, kept);
+}
+
+/*
+ * Take over @pt, which the RM session running now may still walk, and free
+ * it once that session is confirmed gone. Without memory to track it the
+ * page stays allocated.
+ */
+void gsp_phys_hw_pt_keep(struct gsp_phys_hw_pt *pt)
+{
+	struct gsp_phys_hw_pt_kept *k;
+
+	if (!pt || !pt->va)
+		return;
+	k = kcalloc(1, sizeof(*k), GFP_KERNEL);
+	if (k) {
+		k->pt = *pt;
+		k->rm_gen = READ_ONCE(gsp_phys_rm_gen);
+		mutex_lock(&gsp_phys_hw_pt_kept_lock);
+		list_add_tail(&k->list, &gsp_phys_hw_pt_kept_list);
+		mutex_unlock(&gsp_phys_hw_pt_kept_lock);
+	}
+	memset(pt, 0, sizeof(*pt));
+	/* The session may already be gone. */
+	gsp_phys_hw_pt_kept_reclaim();
+}
+
+/*
  * Ampere GA10x (RTX 3090 GA102 MAIN=0x196000 > Turing's 0x140000 PATCH offset)
  * golden9K layout: shifts PATCH..RTV past a full 2 MiB MAIN window while
  * keeping the entire ctx window inside the 16 MiB per-lane slice
@@ -9499,6 +9559,7 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 	/* GSP-RM shut down: nothing of this session runs any more. */
 	WRITE_ONCE(gsp_phys_rm_gone_gen, gsp_phys_rm_gen);
 	pr_info("vgsp-boot: RM session %u confirmed gone\n", gsp_phys_rm_gen);
+	gsp_phys_hw_pt_kept_reclaim();
 
 	if (boot_stage.is_gb10b || vgsp_arch_is_ga10x_or_ada(boot_stage.arch)) {
 		pr_info("vgsp-boot: %s UNLOADING_GUEST_DRIVER done: GSP-RM suspended (MAILBOX0=0x%08x) after %u ms\n",

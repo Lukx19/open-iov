@@ -1029,6 +1029,7 @@ bool gsp_phys_hw_is_blackwell(void);
 struct device *gsp_phys_hw_dma_dev(void);
 int gsp_phys_hw_pt_alloc(struct gsp_phys_hw_pt *pt);
 void gsp_phys_hw_pt_free(struct gsp_phys_hw_pt *pt);
+void gsp_phys_hw_pt_keep(struct gsp_phys_hw_pt *pt);
 int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out);
 int gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas);
 bool gsp_phys_hw_vas_slot_dead(u32 vas_slot);
