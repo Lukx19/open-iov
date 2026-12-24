@@ -715,6 +715,7 @@ struct gsp_verbatim_lane {
 	u32 perf_host_put;		/* host ring put after submit */
 	unsigned long pb_wait_since;	/* bounded wait for unmapped PB VA */
 	bool pb_retry_walk;		/* next pre-submit sync takes no shortcut */
+	bool frozen_noted;		/* holding work back: its VAS is frozen */
 	unsigned long open_pb_wait_since; /* bounded wait for open WDDM method */
 	struct gsp_phys_gp_entry *batch_buf; /* GSP_VERBATIM_BATCH_MAX */
 	/* RTX A4000: telling the guest that the lane faulted. */
@@ -11592,6 +11593,21 @@ static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
 }
 
 /*
+ * Keep the new work of a lane of a frozen VAS back on the other boards: the
+ * burst state stays as it is, and the lane is still polled at its usual
+ * cadence, so batches already issued keep retiring. Caller holds
+ * verbatim_lock.
+ */
+static void verbatim_lane_hold_frozen_locked(struct gsp_verbatim_lane *lane)
+{
+	if (lane->frozen_noted)
+		return;
+	lane->frozen_noted = true;
+	pr_warn("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x: its VAS mirror is frozen (a channel was not freed); holding its new work\n",
+		lane->slot, lane->h_client, lane->h_channel);
+}
+
+/*
  * Mirror the VAS again while a partial burst waits for its pushbuffer.
  * Caller holds verbatim_lock and vas->mirror_lock.
  */
@@ -12297,8 +12313,28 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		bool append_tail = false, tail_decided = false, scan_ok = false;
 		bool want_tail_log = false;
 		bool was_partial = false;
+		bool frozen;
 		u64 perf_start_ns = ktime_get_ns();
 		u64 perf_first_ns = 0, perf_last_ns = 0;
+
+		/*
+		 * Frozen VAS: no new entry of the lane reaches the hardware,
+		 * neither a new burst nor the rest of one. Checked after the
+		 * completion poll above, whose progress is kept, and before
+		 * anything of the burst is handled. hw_stuck is only set with
+		 * verbatim_lock held, which is held from here to the doorbell.
+		 */
+		mutex_lock(&lane->vas->mirror_lock);
+		frozen = lane->vas->hw_stuck;
+		mutex_unlock(&lane->vas->mirror_lock);
+		if (frozen) {
+			if (verbatim_frozen_faults(vgpu))
+				verbatim_lane_fault_frozen_locked(lane);
+			else
+				verbatim_lane_hold_frozen_locked(lane);
+			mutex_unlock(&verbatim_lock);
+			goto post_unlock;
+		}
 
 		if (!lane->burst_active) {
 			u32 deb_ms = READ_ONCE(gsp_phys_verb_mirror_debounce_ms);
@@ -12308,13 +12344,6 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 
 			/* Pre-submission incremental VAS mirror sync. */
 			mutex_lock(&lane->vas->mirror_lock);
-			if (lane->vas->hw_stuck && verbatim_frozen_faults(vgpu)) {
-				/* Its sync would fail for good. */
-				mutex_unlock(&lane->vas->mirror_lock);
-				verbatim_lane_fault_frozen_locked(lane);
-				mutex_unlock(&verbatim_lock);
-				goto post_unlock;
-			}
 			/*
 			 * A pushbuffer retry asked for a walk. Clear the stamp
 			 * here, in the same mirror_lock section as the walk,
@@ -12332,12 +12361,6 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 								      deb_ms,
 								      smart,
 								      &check_skip);
-			/*
-			 * Frozen, other guests: no shortcut, so the sync fails
-			 * with -EIO and nothing is submitted.
-			 */
-			if (lane->vas->hw_stuck)
-				skip_mirror = false;
 			if (!skip_mirror) {
 				verbatim_vas_rebase_if_stale(lane);
 				/*
@@ -12835,29 +12858,6 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			u64 miss_va = 0;
 
 			mutex_lock(&lane->vas->mirror_lock);
-			/*
-			 * Last check before the entries are published: the
-			 * rest of a burst does not pass the one before the
-			 * mirror sync.
-			 */
-			if (lane->vas->hw_stuck) {
-				mutex_unlock(&lane->vas->mirror_lock);
-				if (verbatim_frozen_faults(vgpu)) {
-					verbatim_lane_fault_frozen_locked(lane);
-				} else {
-					/*
-					 * Hold the rest of the burst, as a
-					 * failed sync holds a new one. The lane
-					 * is still polled, so batches already
-					 * issued keep retiring.
-					 */
-					pr_warn_ratelimited("vgsp-verbatim: slot=%u: VAS mirror frozen; holding the rest of the burst\n",
-							    lane->slot);
-					active_work = true;
-				}
-				mutex_unlock(&verbatim_lock);
-				goto post_unlock;
-			}
 			for (i = 0; i < n && !miss; i++) {
 				u32 e0 = lane->batch_buf[i].e0;
 				u32 e1 = lane->batch_buf[i].e1;
