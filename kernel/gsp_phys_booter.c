@@ -2966,22 +2966,6 @@ enum gsp_phys_rpc_corr_state {
 /* RPC functions whose echo is tracked one by one; higher ones never echo. */
 #define GSP_PHYS_RPC_CORR_FN_MAX	256u
 
-#define GSP_PHYS_RPC_ECHO_WORDS		5u
-
-/*
- * What the reply of one request echoes of it: the u32 at payload offset
- * off[i] is val[i]. The first @always words are compared in every reply.
- * The others are control parameters, compared only when the control status
- * (payload + 12) is 0: a control that failed may not write them back.
- */
-struct gsp_phys_rpc_echo {
-	u32 function;			/* 0: no request */
-	u8 words;
-	u8 always;
-	u16 off[GSP_PHYS_RPC_ECHO_WORDS];
-	u32 val[GSP_PHYS_RPC_ECHO_WORDS];
-};
-
 struct gsp_phys_rpc_corr {
 	u8 state;			/* enum gsp_phys_rpc_corr_state */
 	bool probe_seen;		/* the probe got a reply */
@@ -3000,13 +2984,7 @@ struct gsp_phys_rpc_corr {
 	u32 last_stale_want;
 	/* Functions with a reply that echoed its request's sequence. */
 	DECLARE_BITMAP(echoed, GSP_PHYS_RPC_CORR_FN_MAX);
-	/*
-	 * The optional stage-3 diagnostics (see gsp_phys_diag_begin()): the
-	 * request whose reply a wait takes now, the one whose reply got lost
-	 * and never came, and whether no further one is sent this session.
-	 */
-	struct gsp_phys_rpc_echo diag_want;
-	struct gsp_phys_rpc_echo diag_lost;
+	/* A stage-3 diagnostic lost its reply (see gsp_phys_diag_control()). */
 	bool diag_stopped;
 };
 
@@ -5332,8 +5310,6 @@ struct gsp_phys_rx_record {
 	 */
 	u32 req_sequence;
 	u32 req_span;
-	/* The late reply of a lost stage-3 diagnostic request. */
-	bool diag_late;
 };
 
 static void gsp_phys_rx_record_free(struct gsp_phys_rx_record *rec)
@@ -5457,76 +5433,14 @@ gsp_phys_rpc_corr_is_probe_reply(const struct gsp_phys_rx_record *rec)
 }
 
 /*
- * Whether @rec is the reply of the request @e describes: 1 when it echoes
- * every word, 0 when a word differs, -1 when it cannot tell (no request,
- * another function, or a reply too short to carry every word).
- */
-static int gsp_phys_rpc_echo_match(const struct gsp_phys_rx_record *rec,
-				   const struct gsp_phys_rpc_echo *e)
-{
-	const u8 *p;
-	u32 i, n;
-	int ret = 1;
-
-	if (!e->function || rec->function != e->function || !rec->buf)
-		return -1;
-	p = rec->buf + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
-	n = e->words;
-	if (n > e->always &&
-	    (rec->payload_len < 16 || get_unaligned_le32(p + 12)))
-		n = e->always;
-	for (i = 0; i < n; i++) {
-		if (rec->payload_len < e->off[i] + 4u)
-			ret = -1;
-		else if (get_unaligned_le32(p + e->off[i]) != e->val[i])
-			return 0;
-	}
-	return ret;
-}
-
-/*
- * Whether @rec, just read from the status queue, is the late reply of the
- * stage-3 diagnostic request whose reply never came (only ever set in a
- * NO_ECHO session on a VGSP_CAP_RPC_SEQ_MATCH board): it echoes every word
- * of it. It is told once, by whatever consumes it; a wait then drops it
- * (gsp_phys_rpc_corr_accept()), and a later request that echoes the same
- * words is not affected.
- */
-static bool gsp_phys_rpc_corr_diag_late(const struct gsp_phys_rx_record *rec)
-{
-	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
-
-	if (!c->diag_lost.function ||
-	    gsp_phys_rpc_echo_match(rec, &c->diag_lost) <= 0)
-		return false;
-	c->diag_lost.function = 0;
-	pr_info("vgsp-boot: rpc-corr: the late fn%u reply of a lost diagnostic request came (slot %u) and is dropped\n",
-		rec->function, rec->first_slot);
-	return true;
-}
-
-/*
- * NO_ECHO and UNPROVEN: while a stage-3 diagnostic waits (only ever on a
- * VGSP_CAP_RPC_SEQ_MATCH board), a reply that echoes another request is
- * the late reply of that one and is stale. A reply too short to tell is
- * matched by function, as before.
- */
-static bool gsp_phys_rpc_corr_diag_stale(const struct gsp_phys_rx_record *rec)
-{
-	return !gsp_phys_rpc_echo_match(rec, &boot_stage.rpc_corr.diag_want);
-}
-
-/*
  * Whether a status-queue wait takes @rec, a record with the function it
  * waits for, as the reply to the request stamped with rpc.sequence
  * [@first, @first + @span): 1 takes it, 0 drops it as stale and the wait
- * goes on, -EPROTO drops it and fails the wait. The late reply of a lost
- * stage-3 diagnostic request (see gsp_phys_rpc_corr_diag_late()) is always
- * stale. @span 0 is a wait that is not for a stamped request: otherwise the
- * function alone decides, as before. Otherwise by state:
+ * goes on, -EPROTO drops it and fails the wait. @span 0 is a wait that is
+ * not for a stamped request: the function alone decides, as before.
+ * Otherwise by state:
  *
- *  - UNPROVEN: the function decides, but see
- *    gsp_phys_rpc_corr_diag_stale().
+ *  - UNPROVEN: the function decides.
  *  - PROBING: only the probe's reply: one that carries the probe's sequence,
  *    or one that echoes the probe's hClient, hObject and cmd, whatever its
  *    sequence. Any other reply of the function is stale.
@@ -5536,8 +5450,7 @@ static bool gsp_phys_rpc_corr_diag_stale(const struct gsp_phys_rx_record *rec)
  *    after a probe that got no reply, a GSP_RM_CONTROL reply that carries
  *    the probe's sequence, whatever its payload. After STRICT, a reply
  *    with a sequence is dropped too: it answers a request stamped while
- *    the session was strict. The stage-3 diagnostics drop more, see
- *    gsp_phys_rpc_corr_diag_stale().
+ *    the session was strict.
  *  - STRICT: a sequence in the range is this request's reply. A reply
  *    without a sequence of a function that has never echoed (or is not
  *    tracked) cannot be attributed, not even to this request: it may be
@@ -5561,8 +5474,6 @@ static int gsp_phys_rpc_corr_accept(const struct gsp_phys_rx_record *rec,
 	bool tracked = fn < GSP_PHYS_RPC_CORR_FN_MAX;
 	int drop = 0;
 
-	if (rec->diag_late)
-		goto stale;
 	if (!span)
 		return 1;
 
@@ -5597,23 +5508,17 @@ static int gsp_phys_rpc_corr_accept(const struct gsp_phys_rx_record *rec,
 		    (fn == GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL &&
 		     !c->probe_seen && c->probe_seq && got == c->probe_seq))
 			break;
-		if (gsp_phys_rpc_corr_diag_stale(rec))
-			break;
 		return 1;
 	default:
-		if (gsp_phys_rpc_corr_diag_stale(rec))
-			break;
 		return 1;
 	}
 
-stale:
 	c->stale++;
 	c->last_stale_fn = fn;
 	c->last_stale_seq = got;
 	c->last_stale_want = first;
 	pr_warn_ratelimited("vgsp-boot: rpc-corr: dropped stale fn%u reply rpc.seq=%u (waiting for %u..%u) rpc_result=0x%x seqNum=%u slot=%u; %llu stale replies dropped\n",
-			    fn, got, first, first + (span ? span - 1 : 0),
-			    rec->rpc_result,
+			    fn, got, first, first + span - 1, rec->rpc_result,
 			    rec->seq_num, rec->first_slot, c->stale);
 	return drop;
 }
@@ -6145,7 +6050,6 @@ static int gsp_phys_status_queue_next(struct gsp_phys_status_queue *sq,
 	rec->checksum_ok = rec->checksum == 0;
 	rec->req_sequence = 0;
 	rec->req_span = 0;
-	rec->diag_late = gsp_phys_rpc_corr_diag_late(rec);
 
 	new_read = sq->read_ptr + elem_count;
 	if (new_read >= sq->msg_count)
@@ -18813,127 +18717,70 @@ static int gsp_phys_rmcall_user_lane_userd(void __iomem *bar0)
 /*
  * The optional stage-3 diagnostics on a VGSP_CAP_RPC_SEQ_MATCH board (RTX
  * A4000): the KGR snapshot getters and the VGSP_CAP_COMPR_INFO and
- * VGSP_CAP_ZBC_TABLE queries. The ladder matches RM replies by function
- * unless the session is STRICT, so a late reply could be taken by the next
- * request of its function. Each diagnostic is one transaction, and its
- * wait takes only a reply that echoes the request where the reply carries
- * the words (gsp_phys_rpc_corr_diag_stale()). Once one is sent and takes
- * no reply (a timeout or a receive error), no further diagnostic is sent
- * in this GSP-RM session and the boot goes on without it. Its late reply
- * is kept from every later wait:
+ * VGSP_CAP_ZBC_TABLE queries. They run only while every reply is provably
+ * matched to its request: the session is STRICT (the boot echo probe proved
+ * that GSP-RM echoes rpc.sequence) and replies come through vgsp.ko's own
+ * status queue. A late reply then carries its request's sequence and every
+ * later wait drops it as stale, so a lost reply needs no drain. In a
+ * NO_ECHO session, where replies are matched by function only, and on the
+ * nova-core transport, which takes the first reply of a function, the
+ * compression and ZBC queries are not sent and the KGR getters are sent as
+ * on every other board.
  *
- *  - STRICT: it carries the request's rpc.sequence, so every later wait
- *    drops it as stale. Nothing is drained.
- *  - nova-core transport: nova-core owns RPC reception and vgsp.ko's
- *    status queue is not read. Nothing is drained.
- *  - otherwise (NO_ECHO): the same transaction waits up to
- *    GSP_PHYS_DIAG_DRAIN_MS more for a reply that echoes the request (the
- *    late-probe filter still applies) and drops it. If none comes, the
- *    first later reply that echoes it is dropped when it is read, whatever
- *    reads it (gsp_phys_rpc_corr_diag_late()).
- *
- * Called with gsp_phys_rm_lock held. The correlation state changes under
- * the status-walk mutex of the transaction.
+ * Each diagnostic is one transaction. Once one is sent and takes no reply
+ * (a timeout or a receive error), or the session leaves STRICT, no further
+ * diagnostic is sent in this GSP-RM session; the boot goes on without it.
+ * Called with gsp_phys_rm_lock held.
  */
-#define GSP_PHYS_DIAG_DRAIN_MS	10000u
+static bool gsp_phys_diag_correlated(void)
+{
+	return !boot_stage.nova_core_transport && gsp_phys_rpc_corr_strict();
+}
 
 static bool gsp_phys_diag_stopped(void)
 {
-	return boot_stage.rpc_corr.diag_stopped;
-}
-
-/* Begin the transaction of the diagnostic request that @e describes. */
-static bool gsp_phys_diag_begin(const struct gsp_phys_rpc_echo *e)
-{
-	bool held = false;
-
-	if (!boot_stage.nova_core_transport)
-		held = gsp_phys_rpc_txn_begin();
-	boot_stage.rpc_corr.diag_want = *e;
-	return held;
+	return boot_stage.rpc_corr.diag_stopped || !gsp_phys_diag_correlated();
 }
 
 /*
- * End it. @tx_before: boot_stage.tx_seq_num before the request, so a
- * request whose first frame went out is told from one that was never sent
- * (-ENOMEM, -EOVERFLOW, a refused submit). @answered: a reply was taken,
- * whatever its result. Returns true when the reply is lost.
+ * End the transaction of a diagnostic. @tx_before: boot_stage.tx_seq_num
+ * before the request, so a request whose first frame went out is told from
+ * one that was never sent (-ENOMEM, -EOVERFLOW, a refused submit).
+ * @answered: a reply was taken, whatever its result. Returns true when the
+ * request was sent and its reply is lost.
  */
 static bool gsp_phys_diag_end(bool held, u32 tx_before, bool answered,
 			      const char *what)
 {
-	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
-	struct gsp_phys_status_queue sq;
-	struct gsp_phys_rx_record rec;
-	bool lost = false;
+	bool lost = !answered && boot_stage.tx_seq_num != tx_before;
 
-	/* On nova-core tx_seq_num moves only when a request is answered. */
-	if (!answered && (boot_stage.tx_seq_num != tx_before ||
-			  boot_stage.nova_core_transport)) {
-		lost = true;
-		c->diag_stopped = true;
-		memset(&rec, 0, sizeof(rec));
-		gsp_phys_status_queue_init(&sq);
-		if (boot_stage.nova_core_transport) {
-			pr_info("vgsp-boot: rm-call: %s got no reply; nova-core owns the RM replies, so none is drained; no further diagnostic query is sent\n",
-				what);
-		} else if (gsp_phys_rpc_corr_strict()) {
-			pr_info("vgsp-boot: rm-call: %s got no reply; a late one carries its rpc.sequence and is dropped as stale; no further diagnostic query is sent\n",
-				what);
-		} else if (!gsp_phys_status_wait_txn(held, &sq,
-						     c->diag_want.function, 0,
-						     1, GSP_PHYS_DIAG_DRAIN_MS,
-						     &rec)) {
-			pr_info("vgsp-boot: rm-call: %s: its late reply was dropped; no further diagnostic query is sent\n",
-				what);
-		} else {
-			c->diag_lost = c->diag_want;
-			pr_warn("vgsp-boot: rm-call: %s got no reply, not even %u ms later; a reply that echoes it is dropped when it comes; no further diagnostic query is sent\n",
-				what, GSP_PHYS_DIAG_DRAIN_MS);
-		}
-		gsp_phys_rx_record_free(&rec);
+	if (lost) {
+		boot_stage.rpc_corr.diag_stopped = true;
+		pr_info("vgsp-boot: rm-call: %s got no reply; a late one carries its rpc.sequence and is dropped as stale; no further diagnostic query is sent\n",
+			what);
 	}
-	c->diag_want.function = 0;
 	gsp_phys_rpc_txn_end(held);
 	return lost;
 }
 
 /*
  * One diagnostic control on the ladder client: @buf (@len bytes) is sent
- * and receives the echoed parameters. Its reply must echo hClient, hObject
- * and cmd and, when the control succeeds, the parameter words at the
- * @n_par offsets @par_off of @buf. Returns what
- * gsp_phys_rmcall_control_txn() returns, or -ECANCELED without sending
- * once the diagnostics are stopped.
+ * and receives the echoed parameters; the reply must carry all of them.
+ * Returns what gsp_phys_rmcall_control_txn() returns, or -ECANCELED
+ * without sending once the diagnostics are stopped.
  */
 static int gsp_phys_diag_control(void __iomem *bar0, u32 h_object, u32 cmd,
-				 void *buf, u32 len, const u16 *par_off,
-				 u32 n_par, u32 *rpc, u32 *st,
+				 void *buf, u32 len, u32 *rpc, u32 *st,
 				 const char *what)
 {
 	const u32 hdr = sizeof(struct gsp_phys_rmcall_rm_control_req);
-	struct gsp_phys_rpc_echo e = {
-		.function = GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
-		.words = 3,
-		.always = 3,
-		.off = { 0, 4, 8 },
-		.val = { boot_stage.rmcall_client, h_object, cmd },
-	};
 	u32 tx_before = boot_stage.tx_seq_num;
 	bool held, answered = false;
-	u32 i;
 	int ret;
 
 	if (gsp_phys_diag_stopped())
 		return -ECANCELED;
-	for (i = 0; i < n_par && e.words < GSP_PHYS_RPC_ECHO_WORDS; i++) {
-		if (par_off[i] + 4u > len)
-			continue;
-		e.off[e.words] = hdr + par_off[i];
-		e.val[e.words] = get_unaligned_le32((u8 *)buf + par_off[i]);
-		e.words++;
-	}
-	held = gsp_phys_diag_begin(&e);
+	held = gsp_phys_rpc_txn_begin();
 	ret = gsp_phys_rmcall_control_txn(bar0, held, h_object, cmd, buf, len,
 					  hdr + len, buf, len, rpc, st, what,
 					  &answered);
@@ -18947,9 +18794,9 @@ static int gsp_phys_diag_control(void __iomem *bar0, u32 h_object, u32 cmd,
  * the share and any channel, and the server's per-context ctx-buffer tables
  * (CONTEXT_BUFFERS_INFO in particular) may be prepared by the query. All are
  * zero-in best-effort getters at the capture's payload sizes; a failure
- * warns and the lane continues. On a VGSP_CAP_RPC_SEQ_MATCH board each is a
- * stage-3 diagnostic (see gsp_phys_diag_begin()): after a lost reply the
- * remaining ones are not sent.
+ * warns and the lane continues. On a VGSP_CAP_RPC_SEQ_MATCH board whose
+ * replies are matched by sequence each is a stage-3 diagnostic (see
+ * gsp_phys_diag_correlated()): after a lost reply the rest is not sent.
  *
  * Every successful reply is retained via gsp_phys_kgr_snap_store(): the
  * guest-side emulation serves these exact bytes for the same commands, so
@@ -18975,7 +18822,8 @@ static void gsp_phys_rmcall_user_lane_kgr_queries(void __iomem *bar0)
 		{ 0x20800a3fu, 256u,  "KGR_FECS_TRACE_DEFINES" },
 		{ 0x20800a48u, 8u,    "KGR_PDB_PROPERTIES" },
 	};
-	bool diag = gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH);
+	bool diag = gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH) &&
+		    gsp_phys_diag_correlated();
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(q); i++) {
@@ -18992,8 +18840,8 @@ static void gsp_phys_rmcall_user_lane_kgr_queries(void __iomem *bar0)
 			ret = gsp_phys_diag_control(bar0,
 						    boot_stage.rmcall_subdevice,
 						    q[i].cmd, buf, q[i].size,
-						    NULL, 0, &rpc_result,
-						    &status, q[i].name);
+						    &rpc_result, &status,
+						    q[i].name);
 		else
 			ret = gsp_phys_rmcall_control(bar0,
 						      boot_stage.rmcall_subdevice,
@@ -19007,7 +18855,7 @@ static void gsp_phys_rmcall_user_lane_kgr_queries(void __iomem *bar0)
 			gsp_phys_kgr_snap_store(q[i].cmd, buf, q[i].size);
 		kvfree(buf);
 		if (diag && gsp_phys_diag_stopped()) {
-			pr_info("vgsp-boot: rm-call: mode 35 KGR queries stop at %s: a diagnostic reply got lost\n",
+			pr_info("vgsp-boot: rm-call: mode 35 KGR queries stop at %s: a diagnostic reply got lost or RM replies are no longer matched by sequence\n",
 				q[i].name);
 			break;
 		}
@@ -19132,8 +18980,7 @@ static void gsp_phys_compr_info_log_cbc(void __iomem *bar0)
 		memset(buf, 0, sizeof(buf));
 		st = 0;
 		ret = gsp_phys_diag_control(bar0, boot_stage.rmcall_device,
-					    0x00801306u, buf, sizes[i], NULL, 0,
-					    &rpc, &st,
+					    0x00801306u, buf, sizes[i], &rpc, &st,
 					    "FB_GET_COMPBIT_STORE_INFO");
 		if (!ret || !st)
 			break;
@@ -19175,8 +19022,6 @@ static const u32 gsp_phys_compr_fb_idx[] = {
 
 static void gsp_phys_compr_info_log_fb(void __iomem *bar0)
 {
-	/* The count and the first index, which the reply echoes. */
-	static const u16 par[] = { 0u, 4u };
 	const u32 n = ARRAY_SIZE(gsp_phys_compr_fb_idx);
 	u32 v[ARRAY_SIZE(gsp_phys_compr_fb_idx)];
 	u32 rpc = 0, st = 0;
@@ -19192,8 +19037,7 @@ static void gsp_phys_compr_info_log_fb(void __iomem *bar0)
 	for (i = 0; i < n; i++)
 		put_unaligned_le32(gsp_phys_compr_fb_idx[i], buf + 4u + i * 8u);
 	ret = gsp_phys_diag_control(bar0, boot_stage.rmcall_subdevice,
-				    0x20801303u, buf, 4u + 128u * 8u, par,
-				    ARRAY_SIZE(par), &rpc, &st,
+				    0x20801303u, buf, 4u + 128u * 8u, &rpc, &st,
 				    "FB_GET_INFO_V2");
 	for (i = 0; i < n; i++)
 		v[i] = get_unaligned_le32(buf + 8u + i * 8u);
@@ -19212,8 +19056,9 @@ static void gsp_phys_compr_info_log_fb(void __iomem *bar0)
  * the L2 and the ROPs, once per load, so a hardware session shows what a
  * guest would need to use compressed memory. Read-only getters, under
  * gsp_phys_rm_lock, each one diagnostic transaction (see
- * gsp_phys_diag_begin()); a failed query only logs, and after a lost reply
- * no further query is sent.
+ * gsp_phys_diag_correlated()): only while replies are matched by sequence.
+ * A failed query only logs, and after a lost reply no further query is
+ * sent.
  */
 static void gsp_phys_rmcall_compr_info_log(void __iomem *bar0)
 {
@@ -19222,14 +19067,16 @@ static void gsp_phys_rmcall_compr_info_log(void __iomem *bar0)
 	int ret;
 
 	memset(&gsp_phys_cbc, 0, sizeof(gsp_phys_cbc));
+	if (!gsp_phys_diag_correlated())
+		return;
 	if (gsp_phys_diag_stopped()) {
 		pr_info("vgsp-compr: host compression info not queried: an earlier diagnostic query got no reply\n");
 		return;
 	}
 	memset(cfg, 0, sizeof(cfg));
 	ret = gsp_phys_diag_control(bar0, boot_stage.rmcall_subdevice,
-				    0x20800a1cu, cfg, sizeof(cfg), NULL, 0,
-				    &rpc, &st, "MEMSYS_GET_STATIC_CONFIG");
+				    0x20800a1cu, cfg, sizeof(cfg), &rpc, &st,
+				    "MEMSYS_GET_STATIC_CONFIG");
 	if (ret) {
 		pr_info("vgsp-compr: host MEMSYS static config: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
 			ret, rpc, st);
@@ -19278,17 +19125,11 @@ static void gsp_phys_zbc_log_entry(u32 type, u32 index, const u8 *e)
 
 /*
  * Read one ZBC table through the stage-3 GF100_ZBC_CLEAR object: its index
- * range (0x90960106), then every entry in it (0x90960107). The replies
- * must echo the table type, and each entry reply its index, so a late
- * reply for another type or index is never stored. Returns 0 when the
- * table was stored.
+ * range (0x90960106), then every entry in it (0x90960107). Returns 0 when
+ * the table was stored.
  */
 static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type)
 {
-	static const u16 size_par[] = { 8u };	/* tableType */
-	static const u16 entry_par[] = {
-		GSP_PHYS_ZBC_ENTRY_INDEX_OFF, GSP_PHYS_ZBC_ENTRY_TYPE_OFF,
-	};
 	struct gsp_phys_zbc_table *t = &gsp_phys_zbc.table[type - 1];
 	const char *name = gsp_phys_zbc_type_str[type - 1];
 	u8 size[GSP_PHYS_ZBC_SIZE_PARAMS];
@@ -19298,8 +19139,7 @@ static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type)
 	memset(size, 0, sizeof(size));
 	put_unaligned_le32(type, size + 8);
 	ret = gsp_phys_diag_control(bar0, GSP_PHYS_RMCALL_HANDLE_ZBC,
-				    0x90960106u, size, sizeof(size), size_par,
-				    ARRAY_SIZE(size_par), &rpc, &st,
+				    0x90960106u, size, sizeof(size), &rpc, &st,
 				    "ZBC GET_TABLE_SIZE");
 	if (ret) {
 		pr_info("vgsp-zbc: host %s table size: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
@@ -19322,8 +19162,7 @@ static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type)
 		put_unaligned_le32(type, e + GSP_PHYS_ZBC_ENTRY_TYPE_OFF);
 		ret = gsp_phys_diag_control(bar0, GSP_PHYS_RMCALL_HANDLE_ZBC,
 					    0x90960107u, e,
-					    GSP_PHYS_ZBC_ENTRY_SIZE, entry_par,
-					    ARRAY_SIZE(entry_par), &rpc, &st,
+					    GSP_PHYS_ZBC_ENTRY_SIZE, &rpc, &st,
 					    "ZBC GET_TABLE_ENTRY");
 		if (ret) {
 			pr_info("vgsp-zbc: host %s table [%u]: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
@@ -19348,26 +19187,18 @@ enum gsp_phys_zbc_obj {
 };
 
 /*
- * The GF100_ZBC_CLEAR alloc as one diagnostic transaction. Its reply must
- * echo hClient, hParent, hObject and hClass. Returns what it left on the
- * host; @ret receives gsp_phys_rmcall_alloc_txn()'s result.
+ * The GF100_ZBC_CLEAR alloc as one diagnostic transaction. Returns what it
+ * left on the host; @ret receives gsp_phys_rmcall_alloc_txn()'s result. A
+ * lost reply leaves it unknown: the alloc may have succeeded, and its late
+ * reply is dropped by its sequence.
  */
 static enum gsp_phys_zbc_obj gsp_phys_zbc_alloc(void __iomem *bar0, u32 *rpc,
 						u32 *st, int *ret)
 {
-	struct gsp_phys_rpc_echo e = {
-		.function = GSP_PHYS_RMCALL_FUNC_GSP_RM_ALLOC,
-		.words = 4,
-		.always = 4,
-		.off = { 0, 4, 8, 12 },
-		.val = { boot_stage.rmcall_client,
-			 boot_stage.rmcall_subdevice,
-			 GSP_PHYS_RMCALL_HANDLE_ZBC, 0x9096u },
-	};
 	u32 tx_before = boot_stage.tx_seq_num;
 	bool held, answered = false, lost;
 
-	held = gsp_phys_diag_begin(&e);
+	held = gsp_phys_rpc_txn_begin();
 	*ret = gsp_phys_rmcall_alloc_txn(bar0, held, boot_stage.rmcall_client,
 					 boot_stage.rmcall_subdevice,
 					 GSP_PHYS_RMCALL_HANDLE_ZBC, 0x9096u,
@@ -19390,20 +19221,20 @@ static enum gsp_phys_zbc_obj gsp_phys_zbc_alloc(void __iomem *bar0, u32 *rpc,
  * VGSP_CAP_ZBC_TABLE with gsp_phys_zbc_table=1: read the physical color,
  * depth and stencil ZBC tables once per load through a short-lived
  * GF100_ZBC_CLEAR object on the stage-3 subdevice. Getters only; nothing
- * is added to the tables. Under gsp_phys_rm_lock, each RPC but the FREE one
- * diagnostic transaction (see gsp_phys_diag_begin()). A failure leaves the
- * guest on the fixed reply; after a lost reply no further query is sent
- * and nothing is stored.
+ * is added to the tables. Under gsp_phys_rm_lock, each RPC but the FREE
+ * one diagnostic transaction, and only while replies are matched by
+ * sequence (see gsp_phys_diag_correlated()). A failure leaves the guest on
+ * the fixed reply; after a lost reply no further query is sent and nothing
+ * is stored.
  *
  * The object is freed whenever its alloc was sent and not refused: also
  * after a lost or unreadable alloc reply, since the alloc may have
- * succeeded. FREE replies are matched by function and object, so the FREE
- * is safe after a lost reply. Only a FREE that succeeds clears
- * boot_stage.rmcall_zbc_held. Otherwise the object may stay in the stage-3
- * RM client, which vgsp.ko never frees on this board: it is released with
- * every other ladder object when the GSP-RM session ends
- * (UNLOADING_GUEST_DRIVER and the GSP reset, or nova-core's own teardown),
- * and the handle is not allocated again before that.
+ * succeeded. The FREE is matched by its own sequence. Only a FREE that
+ * succeeds clears boot_stage.rmcall_zbc_held. Otherwise the object may
+ * stay in the stage-3 RM client, which vgsp.ko never frees on this board:
+ * it is released with every other ladder object when the GSP-RM session
+ * ends (UNLOADING_GUEST_DRIVER and the GSP reset), and the handle is not
+ * allocated again before that.
  */
 static void gsp_phys_rmcall_zbc_table_read(void __iomem *bar0)
 {
@@ -19413,6 +19244,8 @@ static void gsp_phys_rmcall_zbc_table_read(void __iomem *bar0)
 	int ret;
 
 	memset(&gsp_phys_zbc, 0, sizeof(gsp_phys_zbc));
+	if (!gsp_phys_diag_correlated())
+		return;
 	if (gsp_phys_diag_stopped()) {
 		pr_info("vgsp-zbc: host ZBC tables not read: an earlier diagnostic query got no reply; guests keep the fixed reply\n");
 		return;
@@ -20298,6 +20131,12 @@ static int gsp_phys_rmcall_stage3(void __iomem *bar0)
 	if (gsp_phys_rmcall_engine_is_gr() &&
 	    boot_stage.rmcall_gr_promote ==
 			GSP_PHYS_RMCALL_GR_PROMOTE_GOLDEN_USER_LANE) {
+		if (gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH) &&
+		    !gsp_phys_diag_correlated())
+			pr_info("vgsp-boot: rm-call: A4000 stage-3 diagnostics (compression info, ZBC tables) skipped and KGR getters sent as on other boards: %s\n",
+				boot_stage.nova_core_transport ?
+				"nova-core takes RM replies by function" :
+				"GSP-RM does not echo rpc.sequence, so RM replies are matched by function");
 		gsp_phys_rmcall_user_lane_kgr_queries(bar0);
 		if (gsp_phys_has_cap(VGSP_CAP_COMPR_INFO))
 			gsp_phys_rmcall_compr_info_log(bar0);

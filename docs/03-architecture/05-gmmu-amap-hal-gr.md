@@ -82,17 +82,15 @@ on silicon; not vendor-guaranteed stable across future architectures):
   many onto the sysmem shadow, how many guest PTEs had a compressible kind,
   and how many PTEs later moved into GDDR6 or back onto the shadow. These
   host queries, the KGR snapshot getters before them and the ZBC queries
-  below are optional diagnostics. Each is one RM transaction, and in a
-  session where GSP-RM does not echo `rpc.sequence` (NO_ECHO) its wait takes
-  only a reply that echoes the request's `hClient`, `hObject` and `cmd`
-  (and, for a successful reply, the ZBC table type and index or the first
-  `FB_GET_INFO_V2` index). When one gets no reply within the RPC timeout,
-  no further diagnostic query is sent in that GSP-RM session and stage 3
-  goes on. In a STRICT session the late reply carries its sequence and is
-  dropped by every later wait; on the nova-core transport nova-core owns the
-  replies. In NO_ECHO the same transaction waits up to 10 s more for the
-  late reply and drops it; if none comes, the first later reply that echoes
-  the request is dropped whenever it is read.
+  below are optional diagnostics, and run only while every RM reply is
+  provably matched to its request: the boot echo probe found that GSP-RM
+  echoes `rpc.sequence` (STRICT) and replies come through vgsp.ko's own
+  status queue. In a NO_ECHO session or on the nova-core transport the
+  compression and ZBC queries are skipped (one `vgsp-boot: rm-call: A4000
+  stage-3 diagnostics ... skipped` line) and the KGR getters are sent as on
+  every other board. When a diagnostic gets no reply within the RPC
+  timeout, its late reply is dropped by its sequence, no further diagnostic
+  query is sent in that GSP-RM session, and stage 3 goes on.
 * **ZBC tables from the host (`VGSP_CAP_ZBC_TABLE`, RTX A4000 only,
   `gsp_phys_zbc_table=1`, default 0):** the guest's
   `GET_ZBC_CLEAR_TABLE_SIZE` (`0x90960106`) and `GET_ZBC_CLEAR_TABLE_ENTRY`
