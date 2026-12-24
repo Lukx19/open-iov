@@ -2964,7 +2964,6 @@ enum gsp_phys_rpc_corr_state {
 struct gsp_phys_rpc_corr {
 	u8 state;			/* enum gsp_phys_rpc_corr_state */
 	bool probe_seen;		/* the probe got a reply */
-	bool probe_pending;		/* the probe timed out; its reply may come */
 	bool demoted;			/* NO_ECHO entered from STRICT */
 	u64 next;			/* next rpc.sequence to stamp; 0 means 1 */
 	u32 probe_seq;			/* rpc.sequence of the probe */
@@ -5520,14 +5519,13 @@ gsp_phys_rpc_corr_is_probe_reply(const struct gsp_phys_rx_record *rec)
  *  - PROBING: only the probe's reply: one that carries the probe's sequence,
  *    or one that echoes the probe's hClient, hObject and cmd, whatever its
  *    sequence. Any other reply of the function is stale.
- *  - NO_ECHO: the function decides, but the probe's late reply is dropped:
- *    a reply that echoes the probe's handles and command and carries its
- *    sequence, or, after a probe that got no reply, carries any sequence.
- *    GSP-RM answers the GSP_RM_CONTROL requests in order, so once a wait
- *    takes another GSP_RM_CONTROL reply the probe's can no longer come (or
- *    was consumed elsewhere) and the filter for any sequence ends. After
- *    STRICT, a reply with a sequence is dropped too: it answers a request
- *    stamped while the session was strict.
+ *  - NO_ECHO: the function decides, but a late reply to the probe is
+ *    dropped, for the whole session: one that echoes the probe's handles
+ *    and command, which no other request uses, whatever its sequence, or,
+ *    after a probe that got no reply, a GSP_RM_CONTROL reply that carries
+ *    the probe's sequence, whatever its payload. After STRICT, a reply
+ *    with a sequence is dropped too: it answers a request stamped while
+ *    the session was strict.
  *  - STRICT: a sequence in the range is this request's reply. A reply
  *    without a sequence of a function that has never echoed (or is not
  *    tracked) cannot be attributed, not even to this request: it may be
@@ -5581,13 +5579,10 @@ static int gsp_phys_rpc_corr_accept(const struct gsp_phys_rx_record *rec,
 	case GSP_PHYS_RPC_CORR_NO_ECHO:
 		if (c->demoted && got)
 			break;
-		if (gsp_phys_rpc_corr_is_probe_reply(rec) &&
-		    (c->probe_pending || (c->probe_seq && got == c->probe_seq))) {
-			c->probe_pending = false;
+		if (gsp_phys_rpc_corr_is_probe_reply(rec) ||
+		    (fn == GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL &&
+		     !c->probe_seen && c->probe_seq && got == c->probe_seq))
 			break;
-		}
-		if (fn == GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL)
-			c->probe_pending = false;
 		return 1;
 	default:
 		return 1;
@@ -12939,8 +12934,6 @@ static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0)
 					       GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
 					       c->probe_seq, 1,
 					       GSP_PHYS_RMCALL_TIMEOUT_MS, &rec);
-		/* Without a reply, the probe's may still come. */
-		c->probe_pending = ret != 0;
 	}
 	if (!ret && rec.payload_len >= 16)
 		status = get_unaligned_le32(rec.buf +

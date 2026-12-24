@@ -165,11 +165,10 @@ Each host request waits on the status queue for a reply with the same RPC
     strict reply must carry N + i, or the reply fails as incomplete.
   * If not, the session becomes `no-echo`. Requests carry 0 again and
     replies are matched by function, as before. A late reply to the probe
-    (its handles and command, and its sequence, or any sequence if the
-    probe got no reply) is dropped. GSP-RM answers the `GSP_RM_CONTROL`
-    requests in order, so once a wait takes another `GSP_RM_CONTROL`
-    reply, the probe's reply can no longer come and only one with its
-    sequence is still dropped.
+    is dropped for the rest of the session: one that echoes the probe's
+    handles and command, whatever its sequence, or, if the probe got no
+    reply, a `GSP_RM_CONTROL` reply with the probe's sequence, whatever its
+    payload.
 
   The debugfs `gsp-phys-state` line `rpc_corr:` shows the state, the probe
   sequences and the count of dropped stale replies.
