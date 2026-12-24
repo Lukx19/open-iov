@@ -18674,6 +18674,232 @@ static void gsp_phys_rmcall_user_lane_kgr_queries(void __iomem *bar0)
 }
 
 /*
+ * VGSP_CAP_COMPR_INFO: the compbit backing store that the physical RM
+ * reports. The GDDR6 pool is placed without asking the RM, so
+ * gsp_phys_gddr6_pool_ensure_locked() checks it against this range. Written
+ * by the boot thread under gsp_phys_rm_lock.
+ */
+struct gsp_phys_cbc_info {
+	bool valid;
+	u32 aperture;		/* NV_ADDRESS_SPACE: 2 = FBMEM */
+	u64 addr;
+	u64 size;
+};
+
+static struct gsp_phys_cbc_info gsp_phys_cbc;
+
+/* NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO comptagline policy. */
+static const char *gsp_phys_cbc_policy_str(u32 policy)
+{
+	static const char *const names[] = { "legacy", "1to1", "1to4", "raw" };
+
+	return policy < ARRAY_SIZE(names) ? names[policy] : "unknown";
+}
+
+/* The valid KGR snapshot of @cmd in this backend session, or NULL. */
+static const struct gsp_phys_kgr_snap *gsp_phys_kgr_snap_find(u32 cmd)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(gsp_phys_kgr_snaps); i++) {
+		const struct gsp_phys_kgr_snap *s = &gsp_phys_kgr_snaps[i];
+
+		if (s->cmd == cmd && s->valid &&
+		    s->generation == gsp_phys_backend_generation())
+			return s;
+	}
+	return NULL;
+}
+
+/*
+ * Value of GR_INFO @index for GR engine 0 in a KGR_GET_INFO snapshot (eight
+ * engines of {u32 index, u32 data} lists), U32_MAX when it is not there.
+ */
+static u32 gsp_phys_kgr_info_value(const struct gsp_phys_kgr_snap *s,
+				   u32 index)
+{
+	u32 n = s->size / 64u;
+	u32 i;
+
+	if (index < n && get_unaligned_le32(s->data + index * 8u) == index)
+		return get_unaligned_le32(s->data + index * 8u + 4u);
+	for (i = 0; i < n; i++)
+		if (get_unaligned_le32(s->data + i * 8u) == index)
+			return get_unaligned_le32(s->data + i * 8u + 4u);
+	return U32_MAX;
+}
+
+/* GR engine 0 values of the KGR snapshots that size the ROP and Z paths. */
+static void gsp_phys_compr_info_log_gr(void)
+{
+	const struct gsp_phys_kgr_snap *gr = gsp_phys_kgr_snap_find(0x20800a2au);
+	const struct gsp_phys_kgr_snap *rop = gsp_phys_kgr_snap_find(0x20800a2eu);
+	const struct gsp_phys_kgr_snap *zc = gsp_phys_kgr_snap_find(0x20800a2cu);
+
+	if (gr)
+		pr_info("vgsp-compr: host GR info: SM version 0x%x, %u GPCs x %u TPCs, %u SMs, %u FBPs, %u FBPAs, %u LTCs (%u per FBP), %u LTC slices (%u per LTC), %u ROPs per GPC, %u ZCULL banks\n",
+			gsp_phys_kgr_info_value(gr, 0x0cu),
+			gsp_phys_kgr_info_value(gr, 0x14u),
+			gsp_phys_kgr_info_value(gr, 0x17u),
+			gsp_phys_kgr_info_value(gr, 0x1du),
+			gsp_phys_kgr_info_value(gr, 0x15u),
+			gsp_phys_kgr_info_value(gr, 0x1bu),
+			gsp_phys_kgr_info_value(gr, 0x25u),
+			gsp_phys_kgr_info_value(gr, 0x28u),
+			gsp_phys_kgr_info_value(gr, 0x26u),
+			gsp_phys_kgr_info_value(gr, 0x32u),
+			gsp_phys_kgr_info_value(gr, 0x29u),
+			gsp_phys_kgr_info_value(gr, 0x16u));
+	else
+		pr_info("vgsp-compr: host GR info: no KGR_GET_INFO snapshot\n");
+	if (rop && rop->size >= 12u)
+		pr_info("vgsp-compr: host ROP info: %u ROP units, operations factor %u, %u operations\n",
+			get_unaligned_le32(rop->data + 0),
+			get_unaligned_le32(rop->data + 4),
+			get_unaligned_le32(rop->data + 8));
+	if (zc && zc->size >= 40u)
+		pr_info("vgsp-compr: host ZCULL info: align %ux%u px, %u pixel squares by aliquots, %u aliquots, region byte multiplier %u, header %u/%u B, %u subregions (align %ux%u px)\n",
+			get_unaligned_le32(zc->data + 0),
+			get_unaligned_le32(zc->data + 4),
+			get_unaligned_le32(zc->data + 8),
+			get_unaligned_le32(zc->data + 12),
+			get_unaligned_le32(zc->data + 16),
+			get_unaligned_le32(zc->data + 20),
+			get_unaligned_le32(zc->data + 24),
+			get_unaligned_le32(zc->data + 28),
+			get_unaligned_le32(zc->data + 32),
+			get_unaligned_le32(zc->data + 36));
+}
+
+/*
+ * NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO on the device. The R620 layout
+ * is 88 bytes; older RMs end before cbcCoveragePerSlice (72 bytes), so a
+ * refused 88-byte request is sent again with 72.
+ */
+static void gsp_phys_compr_info_log_cbc(void __iomem *bar0)
+{
+	static const u32 sizes[] = { 88u, 72u };
+	u8 buf[88];
+	u32 rpc = 0, st = 0;
+	unsigned int i;
+	int ret = -EINVAL;
+	u64 rsize = 0;
+	u32 policy;
+
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		memset(buf, 0, sizeof(buf));
+		ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_device,
+					      0x00801306u, buf, sizes[i],
+					      sizes[i] + 24u, buf, sizes[i],
+					      &rpc, &st,
+					      "FB_GET_COMPBIT_STORE_INFO");
+		if (!ret)
+			break;
+	}
+	if (ret) {
+		pr_info("vgsp-compr: host compbit store: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
+			ret, rpc, st);
+		return;
+	}
+	policy = get_unaligned_le32(buf + 56);
+	if (sizes[i] >= 88u)
+		rsize = get_unaligned_le64(buf + 80);
+	gsp_phys_cbc.addr = get_unaligned_le64(buf + 8);
+	gsp_phys_cbc.size = get_unaligned_le64(buf + 0);
+	gsp_phys_cbc.aperture = get_unaligned_le32(buf + 16);
+	gsp_phys_cbc.valid = true;
+	pr_info("vgsp-compr: host compbit store: policy %s (%u), aperture %u, [0x%llx..0x%llx), backing store base 0x%llx, CBC base 0x%x, max line %u, %u comptags per line, line 0x%x B (0x%x per slice), fetch align 0x%x, CBC region 0x%llx B (%u B reply)\n",
+		gsp_phys_cbc_policy_str(policy), policy,
+		gsp_phys_cbc.aperture, gsp_phys_cbc.addr,
+		gsp_phys_cbc.addr + gsp_phys_cbc.size,
+		get_unaligned_le64(buf + 40), get_unaligned_le32(buf + 52),
+		get_unaligned_le32(buf + 20), get_unaligned_le32(buf + 24),
+		get_unaligned_le32(buf + 28), get_unaligned_le32(buf + 32),
+		get_unaligned_le32(buf + 36), rsize, sizes[i]);
+}
+
+/* FB_GET_INFO_V2 indices of the memory topology (ctrl2080fb.h). */
+static const u32 gsp_phys_compr_fb_idx[] = {
+	0x01u,	/* COMPRESSION_SIZE, bytes */
+	0x04u,	/* PARTITION_COUNT */
+	0x0bu,	/* BUS_WIDTH */
+	0x19u,	/* FBP_COUNT */
+	0x1au,	/* FBP_MASK */
+	0x1bu,	/* L2CACHE_SIZE, bytes */
+	0x22u,	/* LTC_COUNT */
+	0x23u,	/* LTS_COUNT */
+	0x2bu,	/* LTC_MASK */
+};
+
+static void gsp_phys_compr_info_log_fb(void __iomem *bar0)
+{
+	const u32 n = ARRAY_SIZE(gsp_phys_compr_fb_idx);
+	u32 v[ARRAY_SIZE(gsp_phys_compr_fb_idx)];
+	u32 rpc = 0, st = 0;
+	u8 *buf;
+	u32 i;
+	int ret;
+
+	/* NV2080_CTRL_FB_GET_INFO_V2_PARAMS: count, then 128 {index, data}. */
+	buf = kvzalloc(4u + 128u * 8u, GFP_KERNEL);
+	if (!buf)
+		return;
+	put_unaligned_le32(n, buf);
+	for (i = 0; i < n; i++)
+		put_unaligned_le32(gsp_phys_compr_fb_idx[i], buf + 4u + i * 8u);
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				      0x20801303u, buf, 4u + 128u * 8u,
+				      24u + 4u + 128u * 8u, buf,
+				      4u + 128u * 8u, &rpc, &st,
+				      "FB_GET_INFO_V2");
+	for (i = 0; i < n; i++)
+		v[i] = get_unaligned_le32(buf + 8u + i * 8u);
+	kvfree(buf);
+	if (ret) {
+		pr_info("vgsp-compr: host FB info: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
+			ret, rpc, st);
+		return;
+	}
+	pr_info("vgsp-compr: host FB info: compression size 0x%x B, %u partitions, %u-bit bus, %u FBPs (mask 0x%x), L2 0x%x B, %u LTCs (mask 0x%x), %u LTS\n",
+		v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[8], v[7]);
+}
+
+/*
+ * VGSP_CAP_COMPR_INFO: log what the physical RM reports about compression,
+ * the L2 and the ROPs, once per load, so a hardware session shows what a
+ * guest would need to use compressed memory. Read-only getters, under
+ * gsp_phys_rm_lock; a failed query only logs.
+ */
+static void gsp_phys_rmcall_compr_info_log(void __iomem *bar0)
+{
+	u8 cfg[40];
+	u32 rpc = 0, st = 0;
+	int ret;
+
+	memset(&gsp_phys_cbc, 0, sizeof(gsp_phys_cbc));
+	memset(cfg, 0, sizeof(cfg));
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				      0x20800a1cu, cfg, sizeof(cfg),
+				      sizeof(cfg) + 24u, cfg, sizeof(cfg),
+				      &rpc, &st, "MEMSYS_GET_STATIC_CONFIG");
+	if (ret)
+		pr_info("vgsp-compr: host MEMSYS static config: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
+			ret, rpc, st);
+	else
+		pr_info("vgsp-compr: host MEMSYS static config: 1to1 %u, 1to4 %u, raw %u, disableCbc %u, disablePlc %u, eccFbpa %u, l2PreFill %u, L2 0x%llx B, fbpa %u, compression page 0x%x (shift %u), RAM type 0x%x, %u LTCs x %u LTS\n",
+			cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6],
+			get_unaligned_le64(cfg + 8), cfg[16],
+			get_unaligned_le32(cfg + 20),
+			get_unaligned_le32(cfg + 24),
+			get_unaligned_le32(cfg + 28),
+			get_unaligned_le32(cfg + 32),
+			get_unaligned_le32(cfg + 36));
+	gsp_phys_compr_info_log_cbc(bar0);
+	gsp_phys_compr_info_log_fb(bar0);
+	gsp_phys_compr_info_log_gr();
+}
+
+/*
  * Mode 35 step 4b: the V7 real-client user-lane channel (0xcaf000a0). Every
  * captured #825 field is carried: class 0xc46f, hParent = ladder TSG,
  * hVASpace 0, hContextShare (the mode-34 share), flags 0x00201320,
@@ -19444,8 +19670,11 @@ static int gsp_phys_rmcall_stage3(void __iomem *bar0)
 	 */
 	if (gsp_phys_rmcall_engine_is_gr() &&
 	    boot_stage.rmcall_gr_promote ==
-			GSP_PHYS_RMCALL_GR_PROMOTE_GOLDEN_USER_LANE)
+			GSP_PHYS_RMCALL_GR_PROMOTE_GOLDEN_USER_LANE) {
 		gsp_phys_rmcall_user_lane_kgr_queries(bar0);
+		if (gsp_phys_has_cap(VGSP_CAP_COMPR_INFO))
+			gsp_phys_rmcall_compr_info_log(bar0);
+	}
 
 	/*
 	 * Mode-31 share probe (gsp_phys_rmcall_ctxshare_force=1): allocate the
@@ -71711,6 +71940,32 @@ static void gsp_phys_gddr6_reclaim_locked(void)
 			freed >> 20, kept >> 20);
 }
 
+/*
+ * VGSP_CAP_COMPR_INFO: guest writes into the pool must never reach the
+ * compbit store that the physical RM reported, or compressed surfaces of
+ * every tenant would decode wrongly once compression is in use.
+ */
+static void gsp_phys_gddr6_cbc_check(void)
+{
+	const struct gsp_phys_cbc_info *c = &gsp_phys_cbc;
+	u64 lo = gddr6_pool.pma_base;
+	u64 hi = lo + gddr6_pool.total_bytes;
+
+	if (!c->valid) {
+		pr_info("vgsp-compr: GDDR6 pool [0x%llx..0x%llx): compbit store not known\n",
+			lo, hi);
+	} else if (c->aperture != 2u || !c->size) {
+		pr_info("vgsp-compr: GDDR6 pool [0x%llx..0x%llx): compbit store not in video memory (aperture %u, size 0x%llx)\n",
+			lo, hi, c->aperture, c->size);
+	} else if (c->addr < hi && lo < c->addr + c->size) {
+		pr_warn("vgsp-compr: GDDR6 pool [0x%llx..0x%llx) overlaps the compbit store [0x%llx..0x%llx); guest compression must stay off\n",
+			lo, hi, c->addr, c->addr + c->size);
+	} else {
+		pr_info("vgsp-compr: GDDR6 pool [0x%llx..0x%llx) is clear of the compbit store [0x%llx..0x%llx)\n",
+			lo, hi, c->addr, c->addr + c->size);
+	}
+}
+
 static int gsp_phys_gddr6_pool_ensure_locked(void)
 {
 	u64 pma_base = GSP_PHYS_GDDR6_PMA_LOW_GUARD;
@@ -71806,6 +72061,8 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 		gddr6_pool.pma_base, gddr6_pool.pma_base + gddr6_pool.total_bytes,
 		gddr6_pool.total_bytes >> 20, rsvd_start,
 		gddr6_pool.mig_ce.token);
+	if (gsp_phys_has_cap(VGSP_CAP_COMPR_INFO))
+		gsp_phys_gddr6_cbc_check();
 	gsp_phys_gddr6_reclaim_locked();
 	return 0;
 }

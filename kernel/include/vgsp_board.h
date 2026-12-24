@@ -121,6 +121,13 @@ enum vgsp_gpu_arch {
  *	reply of an earlier request is dropped. Without the echo, replies stay
  *	matched by RPC function, as on the other boards. Written for the RTX
  *	A4000 only.
+ * VGSP_CAP_COMPR_INFO: diagnostics only. At load the host logs the physical
+ *	compression setup (memory system static config, compbit backing
+ *	store, L2 and LTC counts, ROP and ZCULL info) next to what guests are
+ *	told, and warns when the compbit store overlaps the GDDR6 pool. A torn
+ *	down VA space logs where its guest video memory PTEs went (GDDR6 or
+ *	the sysmem shadow) and how many asked for a compressible kind.
+ *	Written for the RTX A4000 only.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -136,6 +143,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_EMU_KICK		BIT(11)
 #define VGSP_CAP_L2_INVAL_FAST		BIT(12)
 #define VGSP_CAP_FROZEN_FAULT		BIT(13)
+#define VGSP_CAP_COMPR_INFO		BIT(15)
 #define VGSP_CAP_RPC_SEQ_MATCH		BIT(17)
 
 #define VGSP_GA10X_FULL_CAPS ( \
@@ -277,7 +285,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vbios_fw = "ga104_vbios.bin",
 			.caps = VGSP_GA10X_FULL_CAPS | VGSP_CAP_EMU_KICK |
 				VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
-				VGSP_CAP_RPC_SEQ_MATCH,
+				VGSP_CAP_COMPR_INFO | VGSP_CAP_RPC_SEQ_MATCH,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},

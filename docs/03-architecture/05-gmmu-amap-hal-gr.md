@@ -61,6 +61,23 @@ on silicon; not vendor-guaranteed stable across future architectures):
   stays in the shadow and is never promoted or pinned. Setting
   `bDisableCompbitBacking = 1` in `MEMSYS_GET_STATIC_CONFIG` routes 3D OpenGL/
   Vulkan surfaces directly into uncompressed physical GDDR6 (`ed723114`).
+* **Compression diagnostics (`VGSP_CAP_COMPR_INFO`, RTX A4000 only, no
+  parameter):** guests run without framebuffer compression: the emulated
+  `MEMSYS_GET_STATIC_CONFIG` sets `bDisableCompbitBacking` and
+  `verbatim_sanitize_kind()` maps the compressible kinds `0x08`-`0x0e` to
+  their uncompressed equivalents. To plan compression, the host logs at load
+  (`vgsp-compr:` lines) what the physical RM reports: its
+  `MEMSYS_GET_STATIC_CONFIG` (comptagline mode, CBC and PLC flags, L2, LTC
+  and LTS counts), `FB_GET_COMPBIT_STORE_INFO` (policy and FB range of the
+  compbit store), the FB topology of `FB_GET_INFO_V2`, and the GR, ROP and
+  ZCULL values of the KGR snapshots. When the GDDR6 pool is created it is
+  checked against the compbit store range (a warning on overlap: the pool is
+  placed without asking the RM, and the RM keeps the CBC at the bottom of FB
+  when GSP is in use). Each guest's emulated `MEMSYS_GET_STATIC_CONFIG` also
+  logs the TU104 FB topology the guest is told, and a torn down VAS mirror
+  logs how many 4 KiB host PTE writes for guest video memory went into GDDR6
+  and how many onto the sysmem shadow, and how many guest PTEs had a
+  compressible kind.
 
 ### 1.2 Blackwell VER3 (5-Level, 57-bit VA: Observed on DGX Spark GB10 / `580.178.04`–`580.196.07`)
 

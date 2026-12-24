@@ -509,6 +509,13 @@ struct gsp_verbatim_vas {
 	u64 pt_cache_last_gpa;
 	struct page *pt_cache_last_pg;
 	bool has_z_kind;
+	/*
+	 * VGSP_CAP_COMPR_INFO: 4 KiB host PTE writes for guest video memory,
+	 * logged when the mirror is torn down.
+	 */
+	u64 diag_pte_gddr6;	/* into the GDDR6 slice */
+	u64 diag_pte_shadow;	/* onto the sysmem shadow */
+	u64 diag_pte_compr;	/* the guest PTE had a compressible kind */
 	bool promote_pending;
 	bool promote_busy;	/* scratch: its lanes may use the blocks (L1) */
 	u64 promote_retry_ns;	/* GA10x: no promotion attempt before this */
@@ -4700,6 +4707,41 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 	if (wins || unpinned)
 		pr_info("vgsp-verbatim: VAS mirror torn down hc=0x%x hVas=0x%x (wins=%u unpinned_pages=%u)\n",
 			vas->h_client, vas->h_vaspace, wins, unpinned);
+	if (vas->vgpu && vgsp_has_cap(vas->vgpu, VGSP_CAP_COMPR_INFO) &&
+	    (vas->diag_pte_gddr6 || vas->diag_pte_shadow))
+		pr_info("vgsp-compr: VAS hc=0x%x hVas=0x%x host PTE writes for guest video memory: %llu into GDDR6, %llu onto the sysmem shadow; %llu with a compressible guest kind, made uncompressed\n",
+			vas->h_client, vas->h_vaspace, vas->diag_pte_gddr6,
+			vas->diag_pte_shadow, vas->diag_pte_compr);
+	vas->diag_pte_gddr6 = 0;
+	vas->diag_pte_shadow = 0;
+	vas->diag_pte_compr = 0;
+}
+
+/* GMMU v2 kinds 0x08..0x0e are the compressible ones (kind_macros.h). */
+static bool verbatim_kind_compressible(u32 kind)
+{
+	return kind >= 0x08u && kind <= 0x0eu;
+}
+
+/*
+ * VGSP_CAP_COMPR_INFO: one 4 KiB host PTE write for guest video memory PTE
+ * @e, into GDDR6 or onto the sysmem shadow. Caller holds vas->mirror_lock.
+ */
+static void verbatim_diag_gddr6(struct gsp_verbatim_vas *vas, u64 e)
+{
+	vas->diag_pte_gddr6++;
+	if (verbatim_kind_compressible((u32)((e >> 56) & 0xffu)))
+		vas->diag_pte_compr++;
+}
+
+/* As verbatim_diag_gddr6(); @gap is the guest aperture (0 = video memory). */
+static void verbatim_diag_shadow(struct gsp_verbatim_vas *vas, u64 e, u32 gap)
+{
+	if (gap)
+		return;
+	vas->diag_pte_shadow++;
+	if (verbatim_kind_compressible((u32)((e >> 56) & 0xffu)))
+		vas->diag_pte_compr++;
 }
 
 static u32 verbatim_sanitize_kind(u32 kind)
@@ -5908,6 +5950,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 										(u32)((e >> 56) & 0xffu));
 									if (kind >= 0x01u && kind <= 0x05u)
 										vas->has_z_kind = true;
+									verbatim_diag_gddr6(vas, e);
 									/*
 									 * Turing/Ampere GMMU v2 VIDMEM leaf PTE:
 									 * VALID=1, AP=0 (VIDMEM), preserve
@@ -6025,6 +6068,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 								(u32)((e >> 56) & 0xffu));
 							if (kind >= 0x01u && kind <= 0x05u)
 								vas->has_z_kind = true;
+							verbatim_diag_shadow(vas, e, gap);
 							w->host_pte[s] = cpu_to_le64(
 								pte_low |
 								(e & 0x60ULL) |
