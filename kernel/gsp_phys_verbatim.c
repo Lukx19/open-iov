@@ -588,6 +588,7 @@ struct gsp_verbatim_cand {
 	u32 h_tsg;
 	u32 h_ctxshare;
 	u32 subctx_id;		/* guest context number of h_ctxshare */
+	bool subctx_known;	/* subctx_id is a recorded WDDM VEID */
 	u32 ch_flags;		/* guest NV_CHANNEL_ALLOC_PARAMS.flags */
 	u32 h_vaspace;
 	u32 raw_engine_type;
@@ -650,6 +651,7 @@ struct gsp_verbatim_lane {
 	u32 h_tsg;
 	u32 h_ctxshare;
 	u32 subctx_id;		/* guest context number of h_ctxshare */
+	bool subctx_known;	/* subctx_id is a recorded WDDM VEID */
 	u32 ch_flags;		/* guest NV_CHANNEL_ALLOC_PARAMS.flags */
 	u32 h_vaspace;
 	u32 raw_engine_type;
@@ -8210,6 +8212,7 @@ static bool verbatim_promote_gr_cand_locked(struct gsp_verbatim_cand *cand,
 	lane->h_tsg = cand->h_tsg;
 	lane->h_ctxshare = cand->h_ctxshare;
 	lane->subctx_id = cand->subctx_id;
+	lane->subctx_known = cand->subctx_known;
 	lane->ch_flags = cand->ch_flags;
 	lane->h_vaspace = cand->h_vaspace;
 	lane->raw_engine_type = cand->raw_engine_type;
@@ -8412,6 +8415,7 @@ bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 		c->h_tsg = desc->h_tsg;
 		c->h_ctxshare = desc->h_ctxshare;
 		c->subctx_id = desc->subctx_id;
+		c->subctx_known = desc->subctx_known;
 		c->ch_flags = desc->flags;
 		c->h_vaspace = desc->h_vaspace;
 		c->raw_engine_type = desc->raw_engine_type;

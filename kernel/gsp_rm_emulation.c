@@ -5271,6 +5271,168 @@ static void gsp_rm_tsg_vas_retire(struct nv_vgpu_device *vgpu, u32 h_client,
 }
 
 /*
+ * The VEIDs of a WDDM guest's context shares, for gsp_phys_verbatim_wddm_join()
+ * (FERMI_CONTEXT_SHARE_A params hVASpace, flags, subctxId: 0,0,0 for the
+ * graphics queue on VEID 0, 0,1,0x3f for an async compute queue on VEID 63).
+ * They have a table of their own and never take a slot of
+ * gsp_rm_ctxshare_vas_tab[], which co-resident guests share. A full table
+ * records nothing, and the channel then gets a host group of its own.
+ *
+ * Each record keeps the context share's parent channel group: the RM requires
+ * a channel of the context share to have the same parent, and frees the
+ * context share with the group or the client.
+ */
+#define GSPRM_WDDM_VEID_MAX	256
+#define GSPRM_CTXSHARE_FLAGS_ASYNC	1u
+#define GSPRM_CTXSHARE_SUBCTXID_MASK	0x7fffffffu	/* bit 31 is a flag */
+#define GSPRM_CTXSHARE_VEID_MAX	64u
+
+struct gsp_rm_wddm_veid {
+	struct nv_vgpu_device *vgpu;
+	u32 h_client;
+	u32 h_tsg;
+	u32 h_ctxshare;
+	u32 veid;
+};
+
+static DEFINE_SPINLOCK(gsp_rm_wddm_veid_lock);
+static struct gsp_rm_wddm_veid gsp_rm_wddm_veid_tab[GSPRM_WDDM_VEID_MAX];
+static u32 gsp_rm_wddm_veid_used;	/* records in the table */
+
+static bool gsp_rm_wddm_veid_note(struct nv_vgpu_device *vgpu, u32 h_client,
+				  u32 h_tsg, u32 h_ctxshare, u32 veid)
+{
+	struct gsp_rm_wddm_veid *e, *free_e = NULL;
+	unsigned long flags;
+	u32 i;
+
+	spin_lock_irqsave(&gsp_rm_wddm_veid_lock, flags);
+	for (i = 0; i < GSPRM_WDDM_VEID_MAX; i++) {
+		e = &gsp_rm_wddm_veid_tab[i];
+		if (!e->vgpu) {
+			if (!free_e)
+				free_e = e;
+			continue;
+		}
+		if (e->vgpu == vgpu && e->h_client == h_client &&
+		    e->h_ctxshare == h_ctxshare) {
+			e->h_tsg = h_tsg;
+			e->veid = veid;
+			spin_unlock_irqrestore(&gsp_rm_wddm_veid_lock, flags);
+			return true;
+		}
+	}
+	if (free_e) {
+		free_e->vgpu = vgpu;
+		free_e->h_client = h_client;
+		free_e->h_tsg = h_tsg;
+		free_e->h_ctxshare = h_ctxshare;
+		free_e->veid = veid;
+		WRITE_ONCE(gsp_rm_wddm_veid_used, gsp_rm_wddm_veid_used + 1);
+	}
+	spin_unlock_irqrestore(&gsp_rm_wddm_veid_lock, flags);
+	return !!free_e;
+}
+
+/* FERMI_CONTEXT_SHARE_A of a WDDM guest that joins TSGs; params has 12 bytes. */
+static void gsp_rm_wddm_veid_alloc(struct nv_vgpu_device *vgpu, u32 h_client,
+				   u32 h_tsg, u32 h_ctxshare, const u8 *params)
+{
+	static u32 veid_log, full_log;
+	u32 cs_flags, veid;
+
+	memcpy(&cs_flags, params + 4, 4);
+	memcpy(&veid, params + 8, 4);
+	veid &= GSPRM_CTXSHARE_SUBCTXID_MASK;
+	/* An async VEID that the guest RM did not fill in is not known. */
+	if (!h_client || !h_tsg || !h_ctxshare ||
+	    veid >= GSPRM_CTXSHARE_VEID_MAX ||
+	    (cs_flags == GSPRM_CTXSHARE_FLAGS_ASYNC && !veid))
+		return;
+	if (!gsp_rm_wddm_veid_note(vgpu, h_client, h_tsg, h_ctxshare, veid)) {
+		if (full_log < 8) {
+			full_log++;
+			nv_vgpu_warn(vgpu,
+				     "vgsp-rm: WDDM ctxshare hc=0x%x h=0x%x: VEID table full, not recorded",
+				     h_client, h_ctxshare);
+		}
+		return;
+	}
+	if (veid && veid_log < 64) {
+		veid_log++;
+		nv_vgpu_info(vgpu,
+			     "vgsp-rm: WDDM ctxshare hc=0x%x hTsg=0x%x h=0x%x VEID %u",
+			     h_client, h_tsg, h_ctxshare, veid);
+	}
+}
+
+/* The VEID of a WDDM channel's context share, if it is recorded with @h_tsg. */
+static bool gsp_rm_wddm_veid_lookup(struct nv_vgpu_device *vgpu, u32 h_client,
+				    u32 h_tsg, u32 h_ctxshare, u32 *veid)
+{
+	unsigned long flags;
+	bool found = false;
+	u32 i;
+
+	if (!h_ctxshare || !h_tsg || !READ_ONCE(gsp_rm_wddm_veid_used))
+		return false;
+	spin_lock_irqsave(&gsp_rm_wddm_veid_lock, flags);
+	for (i = 0; i < GSPRM_WDDM_VEID_MAX; i++) {
+		const struct gsp_rm_wddm_veid *e = &gsp_rm_wddm_veid_tab[i];
+
+		if (e->vgpu == vgpu && e->h_client == h_client &&
+		    e->h_ctxshare == h_ctxshare && e->h_tsg == h_tsg) {
+			*veid = e->veid;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gsp_rm_wddm_veid_lock, flags);
+	return found;
+}
+
+/* Drop the records that go with a FREE of @h_object: share, group or client. */
+static void gsp_rm_wddm_veid_retire(struct nv_vgpu_device *vgpu, u32 h_client,
+				    u32 h_object)
+{
+	unsigned long flags;
+	u32 i;
+
+	if (!READ_ONCE(gsp_rm_wddm_veid_used) || !h_object)
+		return;
+	spin_lock_irqsave(&gsp_rm_wddm_veid_lock, flags);
+	for (i = 0; i < GSPRM_WDDM_VEID_MAX; i++) {
+		struct gsp_rm_wddm_veid *e = &gsp_rm_wddm_veid_tab[i];
+
+		if (e->vgpu != vgpu || e->h_client != h_client ||
+		    (h_object != h_client && e->h_ctxshare != h_object &&
+		     e->h_tsg != h_object))
+			continue;
+		memset(e, 0, sizeof(*e));
+		WRITE_ONCE(gsp_rm_wddm_veid_used, gsp_rm_wddm_veid_used - 1);
+	}
+	spin_unlock_irqrestore(&gsp_rm_wddm_veid_lock, flags);
+}
+
+static void gsp_rm_wddm_veid_cleanup_vgpu(struct nv_vgpu_device *vgpu)
+{
+	unsigned long flags;
+	u32 i;
+
+	if (!vgpu || !READ_ONCE(gsp_rm_wddm_veid_used))
+		return;
+	spin_lock_irqsave(&gsp_rm_wddm_veid_lock, flags);
+	for (i = 0; i < GSPRM_WDDM_VEID_MAX; i++) {
+		if (gsp_rm_wddm_veid_tab[i].vgpu != vgpu)
+			continue;
+		memset(&gsp_rm_wddm_veid_tab[i], 0,
+		       sizeof(gsp_rm_wddm_veid_tab[i]));
+		WRITE_ONCE(gsp_rm_wddm_veid_used, gsp_rm_wddm_veid_used - 1);
+	}
+	spin_unlock_irqrestore(&gsp_rm_wddm_veid_lock, flags);
+}
+
+/*
  * r25 (CUDA DEVICE): the CUDA/UVM kernel-RM GR channels carry their address
  * space in the CONTEXT SHARE, not in the channel or the TSG. Live 570.144
  * shape (r23 CUDA probe): the channel (class 0xc46f) has hVASpace == 0 and
@@ -5301,8 +5463,7 @@ static void gsp_rm_ctxshare_vas_note(struct nv_vgpu_device *vgpu, u32 h_client,
 	int free_slot = -1;
 	u32 i;
 
-	/* h_vaspace 0: a WDDM context share, recorded for its VEID only. */
-	if (!h_ctxshare)
+	if (!h_ctxshare || !h_vaspace)
 		return;
 	spin_lock_irqsave(&gsp_rm_vas_tab_lock, flags);
 	for (i = 0; i < GSPRM_CTXSHARE_VAS_MAX; i++) {
@@ -5375,20 +5536,14 @@ static void gsp_rm_ctxshare_vas_retire(struct nv_vgpu_device *vgpu,
 
 	spin_lock_irqsave(&gsp_rm_vas_tab_lock, flags);
 	for (i = 0; i < GSPRM_CTXSHARE_VAS_MAX; i++) {
-		struct gsp_rm_ctxshare_vas *e = &gsp_rm_ctxshare_vas_tab[i];
-
-		/*
-		 * The RM frees a client's objects with the client, so a WDDM
-		 * client may go without freeing its context shares first:
-		 * drop its VEID-only records (h_vaspace 0) with it, so that
-		 * they take no slot that another guest's record needs.
-		 */
-		if (e->vgpu == vgpu && e->h_client == h_client &&
-		    (e->h_ctxshare == h_object ||
-		     (h_object == h_client && !e->h_vaspace)))
-			memset(e, 0, sizeof(*e));
+		if (gsp_rm_ctxshare_vas_tab[i].vgpu == vgpu &&
+		    gsp_rm_ctxshare_vas_tab[i].h_client == h_client &&
+		    gsp_rm_ctxshare_vas_tab[i].h_ctxshare == h_object)
+			memset(&gsp_rm_ctxshare_vas_tab[i], 0,
+			       sizeof(gsp_rm_ctxshare_vas_tab[i]));
 	}
 	spin_unlock_irqrestore(&gsp_rm_vas_tab_lock, flags);
+	gsp_rm_wddm_veid_retire(vgpu, h_client, h_object);
 }
 
 static void gsp_rm_vas_tab_cleanup_vgpu(struct nv_vgpu_device *vgpu)
@@ -5410,6 +5565,7 @@ static void gsp_rm_vas_tab_cleanup_vgpu(struct nv_vgpu_device *vgpu)
 			       sizeof(gsp_rm_ctxshare_vas_tab[i]));
 	}
 	spin_unlock_irqrestore(&gsp_rm_vas_tab_lock, flags);
+	gsp_rm_wddm_veid_cleanup_vgpu(vgpu);
 }
 
 /*
@@ -5573,6 +5729,15 @@ static u32 gsp_rm_register_channel(struct gsp_emu_context *ctx, u32 h_client,
 		memcpy(&desc.flags, params + 20, 4);
 	desc.subctx_id = gsp_rm_ctxshare_subctx(ctx->vgpu, h_client,
 						desc.h_ctxshare);
+	if (gsp_phys_verbatim_wddm_join(ctx->vgpu)) {
+		u32 veid;
+
+		if (gsp_rm_wddm_veid_lookup(ctx->vgpu, h_client, h_parent,
+					    desc.h_ctxshare, &veid)) {
+			desc.subctx_id = veid;
+			desc.subctx_known = true;
+		}
+	}
 	if (params_size >= 248 + sh)
 		memcpy(&desc.internal_flags, params + 244 + sh, 4);
 	if (params_size >= 300 + sh)
@@ -6375,30 +6540,11 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 		memcpy(&h_vaspace, params, 4);
 		if (params_size >= 12)
 			memcpy(&subctx_id, params + 8, 4);
-		/*
-		 * WDDM context shares name no VA space (the device's is
-		 * used) but carry the VEID that the guest RM chose: 0 for
-		 * SYNC, 63 for the first ASYNC (win-vk3: 0,1,0x3f). The
-		 * compute channel needs it to join its graphics group.
-		 * Bits 30:0 are the VEID (NV_CTXSHARE_ALLOCATION_SUBCTXID).
-		 */
-		if (h_vaspace) {
+		if (h_vaspace)
 			gsp_rm_ctxshare_vas_note(ctx->vgpu, hc, ho, h_vaspace,
 						 subctx_id);
-		} else if (params_size >= 12 &&
-			   gsp_phys_verbatim_wddm_join(ctx->vgpu)) {
-			static u32 wddm_veid_log;
-
-			subctx_id &= 0x7fffffffu;
-			gsp_rm_ctxshare_vas_note(ctx->vgpu, hc, ho, 0,
-						 subctx_id);
-			if (subctx_id && wddm_veid_log < 64) {
-				wddm_veid_log++;
-				nv_vgpu_info(ctx->vgpu,
-					     "vgsp-rm: WDDM ctxshare hc=0x%x hTsg=0x%x h=0x%x VEID %u",
-					     hc, hp, ho, subctx_id);
-			}
-		}
+		if (params_size >= 12 && gsp_phys_verbatim_wddm_join(ctx->vgpu))
+			gsp_rm_wddm_veid_alloc(ctx->vgpu, hc, hp, ho, params);
 	}
 
 	if (class_id == 0x90f1)
