@@ -22,6 +22,10 @@
 // column WIDTH - 1 - j (one more scissor column after each checkpoint), and clear copies that
 // column's probe pixel right after checkpoint clear j, so a probe per checkpoint fails when work
 // before it did not run, not only the last layer. The rate counts the pixels actually covered.
+// clear: each early probe copy, with its two layout transitions, lies between two extra time
+// stamps, and that time is left out of its GPU time, so raster_clear_gb_s times the same clears
+// as without checkpoints; only the pipeline bubble of the barrier between a checkpoint clear and
+// the next one (3 of COUNT - 1 barriers) is left out with it.
 //
 // Tests (target WIDTHxHEIGHT, default 3840x2160; COUNT layers per command buffer):
 //   fill     COUNT fullscreen quads (two triangles each, less the checkpoint columns) into
@@ -121,7 +125,8 @@
 #define MAX_MARKS 4u // checkpoint layers or clears, see probes_marks()
 #define PROBE_STRIDE 16u
 #define READBACK_BYTES (MAX_PROBES * PROBE_STRIDE)
-#define TIMESTAMPS 2u
+// Start and end of the work, then the start and end of each early clear probe copy.
+#define TIMESTAMPS (2u + 2u * (MAX_MARKS - 1u))
 #define MAX_DEVICES 16u
 #define MAX_FAMILIES 16u
 #define WAIT_NS (10ull * 1000 * 1000 * 1000)
@@ -1745,6 +1750,7 @@ static void record_clears(const struct raster *r, const struct test_ctx *t, uint
         vkCmdClearColorImage(cb, t->target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1,
                              &range);
         if (m < t->early_probes && i == t->marks[m]) {
+            // Left out of the GPU time: time stamps 2 + 2 * m and 3 + 2 * m.
             VkImageMemoryBarrier to_src = ib;
             VkImageMemoryBarrier to_dst = ib;
             VkBufferImageCopy region = probe_region(t, m);
@@ -1757,12 +1763,14 @@ static void record_clears(const struct raster *r, const struct test_ctx *t, uint
             to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             to_dst.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->queries, 2 + 2 * m);
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 0, NULL, 0, NULL, 1, &to_src);
             vkCmdCopyImageToBuffer(cb, t->target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    r->readback.buffer, 1, &region);
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 0, NULL, 0, NULL, 1, &to_dst);
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->queries, 3 + 2 * m);
             m++;
         } else if (i + 1 < t->count) {
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1797,7 +1805,8 @@ static void record_readback(const struct raster *r, const struct test_ctx *t, Vk
                          0, NULL, 0, NULL);
 }
 
-// The command buffer of the submit with this seed: time stamp, work, time stamp, readback.
+// The command buffer of the submit with this seed: time stamp, work, time stamp, readback; clear
+// brackets its early probe copies with time stamps 2 and up (gpu_time_ms()).
 static int record_test(const struct raster *r, const struct test_ctx *t, uint32_t seed) {
     VkCommandBuffer cb = r->cb;
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1883,14 +1892,28 @@ static uint32_t verify(const struct raster *r, const struct test_ctx *t, int rep
     return wrong;
 }
 
+// GPU time of the work from the time stamps: first to second, less each early probe copy.
+static double gpu_time_ms(const struct raster *r, const struct test_ctx *t, const uint64_t *ts) {
+    uint64_t ticks = (ts[1] - ts[0]) & r->ts_mask;
+
+    for (uint32_t m = 0; m < t->early_probes; m++) {
+        uint64_t copy = (ts[3 + 2 * m] - ts[2 + 2 * m]) & r->ts_mask;
+
+        ticks = copy < ticks ? ticks - copy : 0;
+    }
+    return (double)ticks * r->ts_period_ns / 1e6;
+}
+
 // One submit and wait; the GPU time from the time stamps.
-static int submit_once(struct raster *r, double *gpu_ms, double *wall_ms) {
+static int submit_once(struct raster *r, const struct test_ctx *t, double *gpu_ms,
+                       double *wall_ms) {
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
         .pCommandBuffers = &r->cb,
     };
     uint64_t ts[TIMESTAMPS];
+    const uint32_t n_ts = 2 + 2 * t->early_probes;
     double start = gt_now_ms();
     VkResult res;
 
@@ -1905,12 +1928,12 @@ static int submit_once(struct raster *r, double *gpu_ms, double *wall_ms) {
     if (gt_vk_ok(vkResetFences(r->vk.device, 1, &r->fence), "vkResetFences") != 0) {
         return -1;
     }
-    res = vkGetQueryPoolResults(r->vk.device, r->queries, 0, TIMESTAMPS, sizeof(ts), ts,
+    res = vkGetQueryPoolResults(r->vk.device, r->queries, 0, n_ts, n_ts * sizeof(ts[0]), ts,
                                 sizeof(ts[0]), VK_QUERY_RESULT_64_BIT);
     if (gt_vk_ok(res, "vkGetQueryPoolResults") != 0) {
         return -1;
     }
-    *gpu_ms = (double)((ts[1] - ts[0]) & r->ts_mask) * r->ts_period_ns / 1e6;
+    *gpu_ms = gpu_time_ms(r, t, ts);
     return 0;
 }
 
@@ -1921,7 +1944,7 @@ static void run_test(struct raster *r, const struct raster_opts *o, struct test_
         double gpu_ms;
         double wall_ms;
 
-        if (record_test(r, t, i) != 0 || submit_once(r, &gpu_ms, &wall_ms) != 0) {
+        if (record_test(r, t, i) != 0 || submit_once(r, t, &gpu_ms, &wall_ms) != 0) {
             res->error = 1;
             return;
         }
