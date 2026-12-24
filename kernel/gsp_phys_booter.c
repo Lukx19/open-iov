@@ -2964,7 +2964,7 @@ struct gsp_phys_rpc_corr {
 	u8 state;			/* enum gsp_phys_rpc_corr_state */
 	bool probe_seen;		/* the probe got a reply */
 	bool probe_pending;		/* the probe timed out; its reply may come */
-	u32 next;			/* next rpc.sequence to stamp; 0 means 1 */
+	u64 next;			/* next rpc.sequence to stamp; 0 means 1 */
 	u32 probe_seq;			/* rpc.sequence of the probe */
 	u32 probe_reply_seq;		/* rpc.sequence of the probe's reply */
 	u64 stale;			/* stale replies dropped by a wait */
@@ -5417,20 +5417,28 @@ static bool gsp_phys_rpc_corr_stamping(void)
 
 /*
  * Reserve @frames consecutive rpc.sequence values for one request, frame 0
- * and its CONTINUATION_RECORD frames (N, N+1, ...), and return N, or 0 when
- * requests are not stamped. The range never holds 0 and never wraps. The
- * values are taken by the next @frames gsp_phys_queue_tx_submit() calls, so
- * the caller holds gsp_phys_rm_lock from here to its last frame.
+ * and its CONTINUATION_RECORD frames (N, N+1, ...), and store N in @first,
+ * or 0 when requests are not stamped. The values are taken by the next
+ * @frames gsp_phys_queue_tx_submit() calls, so the caller holds
+ * gsp_phys_rm_lock from here to its last frame. A session never reuses a
+ * value: once 1..U32_MAX are used up, every further request is refused with
+ * -EOVERFLOW instead of wrapping to a sequence an old reply may still carry.
  */
-static u32 gsp_phys_rpc_seq_reserve(u32 frames)
+static int gsp_phys_rpc_seq_reserve(u32 frames, u32 *first)
 {
 	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
 
+	*first = 0;
 	if (boot_stage.is_gb10b || !gsp_phys_rpc_corr_stamping() || !frames)
 		return 0;
-	if (!c->next || c->next > U32_MAX - (frames - 1))
+	if (!c->next)
 		c->next = 1;
-	return c->next;
+	if (c->next + frames - 1 > U32_MAX) {
+		pr_err_once("vgsp-boot: rpc-corr: rpc.sequence space of this GSP-RM session used up; RM requests are refused\n");
+		return -EOVERFLOW;
+	}
+	*first = (u32)c->next;
+	return 0;
 }
 
 /*
@@ -5449,7 +5457,10 @@ static u32 gsp_phys_rpc_seq_stamp(void)
 		return 0;
 	if (!c->next)
 		c->next = 1;
-	return c->next++;
+	/* Only an unreserved record can get here; it is sent unstamped. */
+	if (c->next > U32_MAX)
+		return 0;
+	return (u32)c->next++;
 }
 
 /*
@@ -9705,7 +9716,9 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 
 	pr_info("vgsp-boot: sending UNLOADING_GUEST_DRIVER (function %u): bInPMTransition=0 bGc6Entering=0 newLevel=0\n",
 		GSP_PHYS_RPC_FUNC_UNLOADING_GUEST_DRIVER);
-	unload_seq = gsp_phys_rpc_seq_reserve(1);
+	/* The unload is sent even when the sequence space is used up. */
+	if (gsp_phys_rpc_seq_reserve(1, &unload_seq))
+		unload_seq = 0;
 	ret = gsp_phys_queue_tx_submit(bar0,
 				       GSP_PHYS_RPC_FUNC_UNLOADING_GUEST_DRIVER,
 				       &params, sizeof(params));
@@ -10146,10 +10159,11 @@ static int gsp_phys_rm_probe_fn65(void __iomem *bar0, bool after_fn1)
 		goto have_reply;
 	}
 	tx_seq = boot_stage.tx_seq_num;
-	rpc_seq = gsp_phys_rpc_seq_reserve(1);
-	ret = gsp_phys_queue_tx_submit(bar0,
-				       GSP_PHYS_RPC_FUNC_GET_GSP_STATIC_INFO,
-				       req, req_sz);
+	ret = gsp_phys_rpc_seq_reserve(1, &rpc_seq);
+	if (!ret)
+		ret = gsp_phys_queue_tx_submit(bar0,
+					       GSP_PHYS_RPC_FUNC_GET_GSP_STATIC_INFO,
+					       req, req_sz);
 	kvfree(req);
 	if (ret) {
 		pr_err("vgsp-boot: rm-probe: GET_GSP_STATIC_INFO (65) submit failed: %d\n",
@@ -10246,10 +10260,11 @@ static int gsp_phys_rm_probe_fn1(void __iomem *bar0)
 			sizeof(req->guest_title));
 	}
 
-	rpc_seq = gsp_phys_rpc_seq_reserve(1);
-	ret = gsp_phys_queue_tx_submit(bar0,
-				       GSP_PHYS_RPC_FUNC_SET_GUEST_SYSTEM_INFO,
-				       req, sizeof(*req));
+	ret = gsp_phys_rpc_seq_reserve(1, &rpc_seq);
+	if (!ret)
+		ret = gsp_phys_queue_tx_submit(bar0,
+					       GSP_PHYS_RPC_FUNC_SET_GUEST_SYSTEM_INFO,
+					       req, sizeof(*req));
 	kvfree(req);
 	if (ret) {
 		pr_err("vgsp-boot: rm-probe: SET_GUEST_SYSTEM_INFO (1) submit failed: %d\n",
@@ -10406,8 +10421,9 @@ int gsp_phys_backend_rpc(u32 function, const void *req, u32 req_len,
 
 	gsp_phys_status_drain_quiet_locked();
 
-	rpc_seq = gsp_phys_rpc_seq_reserve(1);
-	ret = gsp_phys_queue_tx_submit(bar0, function, req, req_len);
+	ret = gsp_phys_rpc_seq_reserve(1, &rpc_seq);
+	if (!ret)
+		ret = gsp_phys_queue_tx_submit(bar0, function, req, req_len);
 	if (ret) {
 		mutex_unlock(&gsp_phys_rm_lock);
 		pr_err("vgsp-boot: backend rpc fn%u submit refused: %d\n",
@@ -11345,8 +11361,9 @@ static int gsp_phys_rmcall_rpc(void __iomem *bar0, u32 function,
 	/* Frame 0 and its CONTINUATION_RECORD frames take N, N+1, ... */
 	frames = 1 + DIV_ROUND_UP(req_len - first_len,
 				  (u32)GSP_PHYS_MSG_PAYLOAD_MAX);
-	rpc_seq = gsp_phys_rpc_seq_reserve(frames);
-	ret = gsp_phys_queue_tx_submit(bar0, function, req, first_len);
+	ret = gsp_phys_rpc_seq_reserve(frames, &rpc_seq);
+	if (!ret)
+		ret = gsp_phys_queue_tx_submit(bar0, function, req, first_len);
 	if (ret) {
 		pr_err("vgsp-boot: rm-call: fn%u submit refused: %d\n",
 		       function, ret);
@@ -12721,7 +12738,8 @@ static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0)
 	c->state = GSP_PHYS_RPC_CORR_PROBING;
 	c->probe_seen = false;
 	c->probe_reply_seq = 0;
-	c->probe_seq = gsp_phys_rpc_seq_reserve(1);
+	if (gsp_phys_rpc_seq_reserve(1, &c->probe_seq))
+		c->probe_seq = 0;
 	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
 				      GSP_PHYS_RMCALL_CTRL_PERF_GET_CURRENT_PSTATE,
 				      &pstate, sizeof(pstate), 16,
@@ -61369,7 +61387,7 @@ static int gsp_phys_state_show(struct seq_file *m, void *v)
 		const struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
 
 		seq_printf(m,
-			   "rpc_corr: state=%s probe_seq=%u probe_reply_seq=%u next_seq=%u stale_dropped=%llu unechoed=%llu last_stale=fn%u/seq%u/want%u\n",
+			   "rpc_corr: state=%s probe_seq=%u probe_reply_seq=%u next_seq=%llu stale_dropped=%llu unechoed=%llu last_stale=fn%u/seq%u/want%u\n",
 			   gsp_phys_rpc_corr_state_name(READ_ONCE(c->state)),
 			   c->probe_seq, c->probe_reply_seq, READ_ONCE(c->next),
 			   READ_ONCE(c->stale), READ_ONCE(c->unechoed),
