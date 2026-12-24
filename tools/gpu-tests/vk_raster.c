@@ -17,9 +17,15 @@
 // on 24 bits), so a probe shows which layer or draw wrote it last, and a stale probe copy from
 // the previous submit does not match.
 //
+// Checkpoints: in fill, fill16f, depth, tex, msaa and clear, layers (clears) 0, about COUNT / 3,
+// about 2 * COUNT / 3 and the last one are checkpoints. The layers after checkpoint j leave out
+// column WIDTH - 1 - j (one more scissor column after each checkpoint), and clear copies that
+// column's probe pixel right after checkpoint clear j, so a probe per checkpoint fails when work
+// before it did not run, not only the last layer. The rate counts the pixels actually covered.
+//
 // Tests (target WIDTHxHEIGHT, default 3840x2160; COUNT layers per command buffer):
-//   fill     COUNT fullscreen quads (two triangles each) into R8G8B8A8_UNORM, no blending, one
-//            render pass (load clear). Gpixel/s
+//   fill     COUNT fullscreen quads (two triangles each, less the checkpoint columns) into
+//            R8G8B8A8_UNORM, no blending, one render pass (load clear). Gpixel/s
 //   blend    as fill with blending: the color with constant alpha 0.5 (constant alpha, one minus
 //            constant alpha), the alpha added (one, one). Each layer adds 1/255 to the alpha, so
 //            the alpha counts the layers (above 255 layers every count/255-th layer, rounded
@@ -62,12 +68,13 @@
 //   -B FILE     benchmark lines "KEY value unit" to FILE ("-" = stdout)
 //
 // CHECK names, for each test T that ran: T-runs (every submit and wait succeeded) and T-pixels
-// (the probe pixels of every submit held the expected value; for tris and draws also pixels
-// outside the grid, which must keep the clear color). A median GPU time below one time-stamp
-// tick is too short to measure: T-runs still passes, says so, and no rate is written (raise -n,
-// -d or -s). A test that this device cannot run (format or sample count unsupported) prints
-// nothing on stdout and a note on stderr; when no selected test can run the program exits with
-// SKIP. No time stamp on any graphics queue family, or a device below Vulkan 1.2, is a SKIP.
+// (the probe pixels of every submit held the expected value, the checkpoints included; for tris
+// and draws also pixels outside the grid, which must keep the clear color). A median GPU time
+// below one time-stamp tick is too short to measure: T-runs still passes, says so, and no rate
+// is written (raise -n, -d or -s). A test that this device cannot run (format or sample count
+// unsupported) prints nothing on stdout and a note on stderr; when no selected test can run the
+// program exits with SKIP. No time stamp on any graphics queue family, or a device below Vulkan
+// 1.2, is a SKIP.
 //
 // -B keys, for each test T whose two checks passed: raster_T_gpu_ms and raster_T_wall_ms (median
 // per submit, ms) and the rate: raster_fill_gpix_s, raster_blend_gpix_s, raster_fill16f_gpix_s,
@@ -111,6 +118,7 @@
 #define DRAW_GRID 64u
 
 #define MAX_PROBES 8u
+#define MAX_MARKS 4u // checkpoint layers or clears, see probes_marks()
 #define PROBE_STRIDE 16u
 #define READBACK_BYTES (MAX_PROBES * PROBE_STRIDE)
 #define TIMESTAMPS 2u
@@ -241,7 +249,7 @@ enum read_format {
 struct probe {
     uint32_t x;
     uint32_t y;
-    uint32_t layer; // fill, fill16f, depth, tris, clear, draws: the layer or draw that wrote it
+    uint32_t layer; // the layer, draw or clear that wrote it last (blend: unused)
     float lo[4];    // expected value range of the current submit, from expect()
     float hi[4];
 };
@@ -268,6 +276,9 @@ struct test_ctx {
     uint32_t draw_cols;
     uint32_t draw_rows;
     enum read_format read;
+    uint32_t mark_count; // checkpoints; the last one is layer or clear count - 1
+    uint32_t marks[MAX_MARKS];
+    uint32_t early_probes; // clear: probes 0 to early_probes - 1 are read right after their clear
     uint32_t probe_count;
     struct probe probes[MAX_PROBES];
     float tolerance;
@@ -491,6 +502,42 @@ static void probe_add(struct test_ctx *t, uint32_t x, uint32_t y, uint32_t layer
     p->layer = layer;
 }
 
+// Checkpoints of fill, fill16f, depth, tex, msaa and clear: layers (clears) 0, about count / 3,
+// about 2 * count / 3 and count - 1, or every one when count is below MAX_MARKS. Checkpoint j
+// keeps its value in column width - 1 - j: the layers after it skip that column (scissor), and
+// its pixel there is read right after a checkpoint clear. A probe of each such column, and four
+// probes of the last layer elsewhere, so earlier work that did not run shows too.
+static void probes_marks(struct test_ctx *t) {
+    const uint32_t w = t->width;
+    const uint32_t h = t->height;
+    const uint32_t last = t->count - 1;
+    const uint32_t n = t->count < MAX_MARKS ? t->count : MAX_MARKS;
+
+    t->mark_count = n;
+    t->probe_count = 0;
+    for (uint32_t j = 0; j < n; j++) {
+        t->marks[j] = n > 1 ? (uint32_t)((uint64_t)j * last / (n - 1)) : last;
+        probe_add(t, w - 1 - j, n > 1 ? j * (h - 1) / (n - 1) : h / 2, t->marks[j]);
+    }
+    t->early_probes = t->kind == TEST_CLEAR ? n - 1 : 0;
+    probe_add(t, 0, 0, last);
+    probe_add(t, 0, h - 1, last);
+    probe_add(t, w / 2, h / 2, last);
+    probe_add(t, w / 3, 2 * h / 3, last);
+}
+
+// Pixels the count layers of probes_marks() cover: one column less after each checkpoint.
+static double mark_pixels(const struct test_ctx *t) {
+    double layer_cols = 0;
+    uint32_t first = 0;
+
+    for (uint32_t j = 0; j < t->mark_count; j++) {
+        layer_cols += (double)(t->marks[j] - first + 1) * (t->width - j);
+        first = t->marks[j] + 1;
+    }
+    return layer_cols * t->height;
+}
+
 // The expected range of every probe for the submit with this seed.
 static void expect(const struct raster *r, struct test_ctx *t, uint32_t seed) {
     float common[4] = {0, 0, 0, 0};
@@ -508,8 +555,15 @@ static void expect(const struct raster *r, struct test_ctx *t, uint32_t seed) {
 
         switch (t->kind) {
         case TEST_BLEND:
-        case TEST_MSAA:
             memcpy(want, common, sizeof(want));
+            break;
+        case TEST_MSAA:
+            // A checkpoint column before the last one holds that layer in every sample.
+            if (p->layer == t->count - 1) {
+                memcpy(want, common, sizeof(want));
+            } else {
+                color8(seed, p->layer, want);
+            }
             break;
         case TEST_FILL16F:
             color16(seed, p->layer, want);
@@ -518,7 +572,7 @@ static void expect(const struct raster *r, struct test_ctx *t, uint32_t seed) {
             want[0] = layer_depth(seed, p->layer);
             break;
         case TEST_TEX:
-            tex_shift(seed, t->count - 1, &sx, &sy);
+            tex_shift(seed, p->layer, &sx, &sy);
             tex_reference(t->tex_size, r->vk.properties.limits.subTexelPrecisionBits, sx, sy, p->x,
                           p->y, p->lo, p->hi);
             continue;
@@ -1443,10 +1497,11 @@ static int test_setup(const struct raster *r, struct test_ctx *t) {
     t->work = pixels;
     switch (t->kind) {
     case TEST_FILL:
-        probes_spread(t);
+        probes_marks(t);
+        t->work = mark_pixels(t);
         return target_setup(r, t, COLOR_FORMAT, VK_SAMPLE_COUNT_1_BIT, r->frag_color, 0);
     case TEST_CLEAR:
-        probes_spread(t);
+        probes_marks(t);
         t->work = pixels * 4;
         return image_create(r, t->width, t->height, COLOR_FORMAT, VK_SAMPLE_COUNT_1_BIT,
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -1461,7 +1516,8 @@ static int test_setup(const struct raster *r, struct test_ctx *t) {
         if (!format_ok(r, HALF_FORMAT, color_features)) {
             return 1;
         }
-        probes_spread(t);
+        probes_marks(t);
+        t->work = mark_pixels(t);
         t->read = READ_RGBA16F;
         t->tolerance = 0.0f;
         return target_setup(r, t, HALF_FORMAT, VK_SAMPLE_COUNT_1_BIT, r->frag_color, 0);
@@ -1469,14 +1525,15 @@ static int test_setup(const struct raster *r, struct test_ctx *t) {
         if (!format_ok(r, DEPTH_FORMAT, depth_features)) {
             return 1;
         }
-        probes_spread(t);
+        probes_marks(t);
+        t->work = mark_pixels(t);
         t->read = READ_D32;
         t->tolerance = TOL_DEPTH;
         return target_setup(r, t, DEPTH_FORMAT, VK_SAMPLE_COUNT_1_BIT, VK_NULL_HANDLE, 0);
     case TEST_TEX:
-        probes_spread(t);
+        probes_marks(t);
         t->tolerance = TOL_TEX;
-        t->work = pixels * TEX_TAPS;
+        t->work = mark_pixels(t) * TEX_TAPS;
         if (target_setup(r, t, COLOR_FORMAT, VK_SAMPLE_COUNT_1_BIT, r->frag_tex, 0) != 0) {
             return -1;
         }
@@ -1490,7 +1547,8 @@ static int test_setup(const struct raster *r, struct test_ctx *t) {
         if ((r->vk.properties.limits.framebufferColorSampleCounts & MSAA_SAMPLES) == 0) {
             return 1;
         }
-        probes_spread(t);
+        probes_marks(t);
+        t->work = mark_pixels(t);
         t->tolerance = TOL_RESOLVE;
         if (target_setup(r, t, COLOR_FORMAT, MSAA_SAMPLES, r->frag_color, 0) != 0) {
             return -1;
@@ -1544,9 +1602,12 @@ static void bind_quad(const struct raster *r, VkCommandBuffer cb) {
 }
 
 // fill, blend, fill16f, depth, tex, msaa: count fullscreen quads (msaa: plus one on sample 3).
+// After each checkpoint layer but the last, the scissor leaves out one more column on the right.
 static void record_layers(const struct raster *r, const struct test_ctx *t, uint32_t seed,
                           VkCommandBuffer cb) {
     struct raster_push p = {.xform = {2.0f, 2.0f, -1.0f, -1.0f}};
+    VkRect2D scissor = {{0, 0}, {t->width, t->height}};
+    uint32_t m = 0;
 
     begin_pass(t, cb);
     bind_quad(r, cb);
@@ -1581,6 +1642,11 @@ static void record_layers(const struct raster *r, const struct test_ctx *t, uint
         }
         push(r, cb, &p);
         vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+        if (m + 1 < t->mark_count && i == t->marks[m]) {
+            m++;
+            scissor.extent.width = t->width - m;
+            vkCmdSetScissor(cb, 0, 1, &scissor);
+        }
     }
     if (t->kind == TEST_MSAA) {
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, t->last_pipeline);
@@ -1629,8 +1695,28 @@ static void record_draws(const struct raster *r, const struct test_ctx *t, uint3
     vkCmdEndRenderPass(cb);
 }
 
-// count clears, each ordered after the one before; the image ends in TRANSFER_SRC_OPTIMAL.
-static void record_clears(const struct test_ctx *t, uint32_t seed, VkCommandBuffer cb) {
+// The copy of probe i of the target into its slot of the readback buffer.
+static VkBufferImageCopy probe_region(const struct test_ctx *t, uint32_t i) {
+    VkBufferImageCopy region = {
+        .bufferOffset = (VkDeviceSize)i * PROBE_STRIDE,
+        .imageSubresource =
+            {
+                .aspectMask =
+                    t->read == READ_D32 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+                .layerCount = 1,
+            },
+        .imageOffset = {(int32_t)t->probes[i].x, (int32_t)t->probes[i].y, 0},
+        .imageExtent = {1, 1, 1},
+    };
+
+    return region;
+}
+
+// count clears, each ordered after the one before; the image ends in TRANSFER_SRC_OPTIMAL. Right
+// after each checkpoint clear but the last, its probe is copied out (the later clears overwrite
+// it).
+static void record_clears(const struct raster *r, const struct test_ctx *t, uint32_t seed,
+                          VkCommandBuffer cb) {
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageMemoryBarrier ib = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -1648,6 +1734,7 @@ static void record_clears(const struct test_ctx *t, uint32_t seed, VkCommandBuff
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
     };
+    uint32_t m = 0;
 
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                          NULL, 0, NULL, 1, &ib);
@@ -1657,7 +1744,27 @@ static void record_clears(const struct test_ctx *t, uint32_t seed, VkCommandBuff
         color8(seed, i, value.float32);
         vkCmdClearColorImage(cb, t->target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1,
                              &range);
-        if (i + 1 < t->count) {
+        if (m < t->early_probes && i == t->marks[m]) {
+            VkImageMemoryBarrier to_src = ib;
+            VkImageMemoryBarrier to_dst = ib;
+            VkBufferImageCopy region = probe_region(t, m);
+
+            to_src.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            to_src.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            to_dst.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            to_dst.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, NULL, 0, NULL, 1, &to_src);
+            vkCmdCopyImageToBuffer(cb, t->target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   r->readback.buffer, 1, &region);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, NULL, 0, NULL, 1, &to_dst);
+            m++;
+        } else if (i + 1 < t->count) {
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 1, &waw, 0, NULL, 0, NULL);
         }
@@ -1670,30 +1777,22 @@ static void record_clears(const struct test_ctx *t, uint32_t seed, VkCommandBuff
                          NULL, 0, NULL, 1, &ib);
 }
 
-// Probe pixels of the target into the readback buffer, one per PROBE_STRIDE bytes.
+// Probe pixels of the target into the readback buffer, one per PROBE_STRIDE bytes; the early
+// probes of clear are already there.
 static void record_readback(const struct raster *r, const struct test_ctx *t, VkCommandBuffer cb) {
     VkBufferImageCopy regions[MAX_PROBES];
-    VkImageAspectFlags aspect =
-        t->read == READ_D32 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    uint32_t n = 0;
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
     };
 
-    memset(regions, 0, sizeof(regions));
-    for (uint32_t i = 0; i < t->probe_count; i++) {
-        regions[i].bufferOffset = (VkDeviceSize)i * PROBE_STRIDE;
-        regions[i].imageSubresource.aspectMask = aspect;
-        regions[i].imageSubresource.layerCount = 1;
-        regions[i].imageOffset.x = (int32_t)t->probes[i].x;
-        regions[i].imageOffset.y = (int32_t)t->probes[i].y;
-        regions[i].imageExtent.width = 1;
-        regions[i].imageExtent.height = 1;
-        regions[i].imageExtent.depth = 1;
+    for (uint32_t i = t->early_probes; i < t->probe_count; i++) {
+        regions[n++] = probe_region(t, i);
     }
     vkCmdCopyImageToBuffer(cb, t->target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           r->readback.buffer, t->probe_count, regions);
+                           r->readback.buffer, n, regions);
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb,
                          0, NULL, 0, NULL);
 }
@@ -1717,7 +1816,7 @@ static int record_test(const struct raster *r, const struct test_ctx *t, uint32_
         record_draws(r, t, seed, cb);
         break;
     case TEST_CLEAR:
-        record_clears(t, seed, cb);
+        record_clears(r, t, seed, cb);
         break;
     default:
         record_layers(r, t, seed, cb);
