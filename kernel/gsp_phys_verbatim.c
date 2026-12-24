@@ -8639,6 +8639,46 @@ static inline u32 verbatim_pbdma_hdr_count(u32 d, bool *end_seg)
 	}
 }
 
+/*
+ * True when PBDMA header @d starts a method packet (INC, NON_INC, IMMD,
+ * ONE_INC, or the GRP0/GRP2 INC and NON_INC forms), false for the control
+ * words that share the encoding (subdevice masks, END_PB_SEGMENT).
+ */
+static inline bool verbatim_pbdma_hdr_is_method(u32 d)
+{
+	u32 op = (d >> 29) & 7u;
+
+	switch (op) {
+	case 1u:
+	case 3u:
+	case 4u:
+	case 5u:
+		return true;
+	case 0u:
+	case 2u:
+		return ((d >> 16) & 3u) == 0u;
+	default:
+		return false;
+	}
+}
+
+/*
+ * The byte address of the last method that method header @d with @count
+ * data words writes: INC advances by 4 per word, ONE_INC once.
+ */
+static inline u32 verbatim_pbdma_hdr_last_mthd(u32 d, u32 count)
+{
+	u32 op = (d >> 29) & 7u;
+	u32 mthd = (d & 0xfffu) << 2;
+	bool inc = op == 1u || (op == 0u && ((d >> 16) & 3u) == 0u);
+
+	if (inc && count > 1u)
+		return mthd + (count - 1u) * 4u;
+	if (op == 5u && count > 1u)
+		return mthd + 4u;
+	return mthd;
+}
+
 static noinline int verbatim_pb_run_advance(struct gsp_verbatim_lane *lane,
 				   const struct gsp_phys_gp_entry *e,
 				   u32 *left,
@@ -9079,8 +9119,9 @@ verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
 	struct gsp_phys_gp_entry *out = NULL;
 	u32 out_n = 0, out_cap = 0;
 	u32 cur_left = 0, cur_subch = 0, cur_mthd = 0, cur_dw0 = 0;
+	u32 cur_last_mthd = 0;
 	bool pkt_in_entry = false, sync_lost = false;
-	bool all_sw;
+	bool all_sw, cur_is_mthd = false;
 	u32 i;
 
 	*out_n_p = in_n;
@@ -9197,6 +9238,9 @@ verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
 					cur_left = verbatim_pbdma_hdr_count(d, &end_seg);
 					if (end_seg)
 						goto abort_entry;
+					cur_is_mthd = verbatim_pbdma_hdr_is_method(d);
+					cur_last_mthd = verbatim_pbdma_hdr_last_mthd(d,
+										     cur_left);
 					if (cur_left == 0) {
 						if (op == 4u)
 							cur_dw0 = (d >> 16) & 0x1fffu;
@@ -9214,9 +9258,19 @@ verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
 				if (!pkt_done)
 					continue;
 
+				if (pkt_in_entry && all_sw && cur_is_mthd &&
+				    (cur_subch == 5u || cur_subch == 6u) &&
+				    cur_mthd && cur_mthd < 0x0100u &&
+				    cur_last_mthd >= 0x0100u)
+					pr_info_ratelimited("vgsp-verbatim: WDDM-SW-STRIP kept a mixed host/software run slot=%u hc=0x%x hChan=0x%x subch=%u mthd=0x%x..0x%x\n",
+							    lane->slot,
+							    lane->h_client,
+							    lane->h_channel,
+							    cur_subch, cur_mthd,
+							    cur_last_mthd);
 				if (pkt_in_entry &&
-				    ((all_sw && (cur_subch == 5u ||
-						 cur_subch == 6u) &&
+				    ((all_sw && cur_is_mthd &&
+				      (cur_subch == 5u || cur_subch == 6u) &&
 				      (cur_mthd == 0x0000u ||
 				       cur_mthd >= 0x0100u)) ||
 				     (cur_subch == 5u &&
