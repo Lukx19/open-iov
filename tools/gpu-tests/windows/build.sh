@@ -24,7 +24,7 @@ CROSS="${CROSS:-x86_64-w64-mingw32-}"
 VULKAN_INCLUDE="${VULKAN_INCLUDE:-/usr/include}"
 
 # Portable Vulkan tests (no Linux file descriptors, fork or sockets).
-VK_PROGS="vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_churn"
+VK_PROGS="vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_churn vk_raster"
 
 CFLAGS=(-std=gnu11 -O2 -Wall -Wextra -pthread -D__USE_MINGW_ANSI_STDIO=1
     -D_POSIX_THREAD_SAFE_FUNCTIONS)

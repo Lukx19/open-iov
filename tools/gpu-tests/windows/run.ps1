@@ -25,7 +25,8 @@ $ErrorActionPreference = "Stop"
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-# Name, program and arguments of every test, in run order.
+# Name, program and arguments of every test, in run order. Tests marked
+# Optional (benchmarks) run only when -Only names them.
 $all = @(
     @{ Name = "vk_lat"; Exe = "vk_lat.exe"; Args = "" },
     @{ Name = "vk_semlat"; Exe = "vk_semlat.exe"; Args = "" },
@@ -35,7 +36,8 @@ $all = @(
     @{ Name = "vk_churn"; Exe = "vk_churn.exe"; Args = "" },
     @{ Name = "d3d11_test"; Exe = "d3d11_test.exe"; Args = "" },
     @{ Name = "nv_video"; Exe = "nv_video.exe"; Args = "" },
-    @{ Name = "nv_video_d3d11"; Exe = "nv_video.exe"; Args = "-i d3d11" }
+    @{ Name = "nv_video_d3d11"; Exe = "nv_video.exe"; Args = "-i d3d11" },
+    @{ Name = "vk_raster"; Exe = "vk_raster.exe"; Args = ""; Optional = $true }
 )
 
 if ($Only -ne "") {
@@ -47,7 +49,7 @@ if ($Only -ne "") {
     }
     $tests = @($all | Where-Object { $wanted -contains $_.Name })
 } else {
-    $tests = $all
+    $tests = @($all | Where-Object { -not $_.ContainsKey("Optional") })
 }
 if ($Logs -eq "") {
     $Logs = Join-Path $here "logs"

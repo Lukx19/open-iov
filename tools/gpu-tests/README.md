@@ -51,6 +51,7 @@ builds and runs them in the guest and removes its temporary directory.
 | `vk_mapbw` | CPU write/read bandwidth of every host-visible memory type; pattern read back per type | 1 MiB x 4 |
 | `vk_cuda` | Vulkan-CUDA interop: shared buffer and semaphores in both directions, device UUIDs match; `-s` adds the speed mode | 4 rounds, 1 MiB |
 | `vk_churn` | memory allocated right after a quiet period is usable at once, Vulkan and CUDA | 8 rounds |
+| `vk_raster` | headless raster throughput on a 3840x2160 offscreen target, from GPU time stamps (wall time per submit beside it): fill (RGBA8, RGBA16F, alpha blend, 4x MSAA with resolve), depth-only fill, bilinear texture rate, tiny indexed triangles, image clears and draw calls with a push-constant change; probe pixels of every submit are checked. A benchmark, not in the default run: `run.sh --only vk_raster` | 9 tests x 11 submits |
 | `gl_tri` | headless desktop GL on the NVIDIA EGL device: shaders, depth test, per-pixel readback | 30 frames |
 | `gl_rate` | tiny-draw frame rate, finished and flushed; last frame's pixels checked | 0.5 s per mode |
 | `nv_video` | NVENC encode and NVDEC decode, H.264 and HEVC: a CUDA kernel draws 1080p NV12 frames (frame number as a bit bar, a moving square), the encoder reads them from CUDA memory, the decoder writes them back; every decoded frame must carry its own frame number and reach a minimum PSNR. All sessions encode in parallel, then decode in parallel. `-s 1,4,8 -n 120` is a longer benchmark | 4 sessions x 30 frames per codec |
@@ -86,9 +87,10 @@ here is BSD-3-Clause.
 
 `windows/` cross-compiles the portable programs on a Linux host and runs them
 in a Windows 10/11 guest over SSH: `vk_lat`, `vk_semlat`, `vk_pairs`,
-`vk_upload`, `vk_mapbw`, `vk_churn`, `nv_video` (CUDA input and, with
-`-i d3d11`, D3D11 input) and `d3d11_test` (D3D11 compute, copies and clears,
-D3D11/Vulkan texture and fence sharing, D3D11/CUDA buffer sharing). The other
-programs use Linux interfaces (file descriptors, `fork`, EGL) and are not
-built for Windows. See [windows/README.md](windows/README.md) for the guest
-VM setup and the host packages.
+`vk_upload`, `vk_mapbw`, `vk_churn`, `vk_raster` (only with `--only`),
+`nv_video` (CUDA input and, with `-i d3d11`, D3D11 input) and `d3d11_test`
+(D3D11 compute, copies and clears, D3D11/Vulkan texture and fence sharing,
+D3D11/CUDA buffer sharing). The other programs use Linux interfaces (file
+descriptors, `fork`, EGL) and are not built for Windows. See
+[windows/README.md](windows/README.md) for the guest VM setup and the host
+packages.

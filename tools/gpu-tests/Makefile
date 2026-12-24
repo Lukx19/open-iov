@@ -25,10 +25,15 @@ endif
 CLANG_FORMAT ?= clang-format
 GLSLANG ?= glslangValidator
 
-VK_PROGS := vk_chain vk_sync vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_cuda vk_churn
+VK_PROGS := vk_chain vk_sync vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_cuda vk_churn \
+	vk_raster
 GL_PROGS := gl_tri gl_rate
 CUDA_PROGS := vram_scan nv_video
-SPV_HEADERS := vk_step_spv.h vk_flops_spv.h
+# Shader sources: NAME.comp becomes NAME_spv.h, NAME.vert and NAME.frag become
+# NAME_vert_spv.h and NAME_frag_spv.h (array NAME_spv, NAME_vert_spv, ...).
+SPV_SOURCES := vk_step.comp vk_flops.comp vk_raster.vert vk_raster_color.frag vk_raster_tex.frag
+SPV_HEADERS := vk_step_spv.h vk_flops_spv.h vk_raster_vert_spv.h vk_raster_color_frag_spv.h \
+	vk_raster_tex_frag_spv.h
 
 HAVE_VK := $(shell test -f /usr/include/vulkan/vulkan.h && echo 1)
 HAVE_GL := $(shell test -f /usr/include/EGL/egl.h -a -f /usr/include/GL/gl.h && echo 1)
@@ -78,13 +83,17 @@ windows:
 
 # The generated headers are committed so a build needs no shader compiler.
 spv:
-	for name in vk_step vk_flops; do \
+	for src in $(SPV_SOURCES); do \
+		case $$src in \
+		*.comp) name=$${src%.comp} ;; \
+		*) name=$$(printf '%s' "$$src" | tr . _) ;; \
+		esac; \
 		tmp=$$(mktemp) || exit 1; \
-		$(GLSLANG) -V --target-env vulkan1.2 --vn $${name}_spv -o "$$tmp" $$name.comp || \
+		$(GLSLANG) -V --target-env vulkan1.2 --vn $${name}_spv -o "$$tmp" $$src || \
 			{ rm -f "$$tmp"; exit 1; }; \
 		{ printf '// SPDX-License-Identifier: BSD-3-Clause\n'; \
 		  printf '// Copyright (c) 2026 Open-IOV contributors\n//\n'; \
-		  printf '// Generated from %s.comp by glslangValidator (make spv). Do not edit.\n' $$name; \
+		  printf '// Generated from %s by glslangValidator (make spv). Do not edit.\n' $$src; \
 		  cat "$$tmp"; } > $${name}_spv.h; \
 		rm -f "$$tmp"; \
 	done
