@@ -154,13 +154,13 @@ Each host request waits on the status queue for a reply with the same RPC
     wait can take it, and the wait goes on for its own reply. A reply
     without a sequence of a function that has echoed is dropped the same
     way. A reply without a sequence of a function that has never echoed
-    cannot be attributed: the session leaves `strict` for `no-echo`
-    (logged) and the reply is matched by function, as on every other
-    board. From then on a reply that still carries a sequence answers a
-    request sent while the session was strict and is dropped. A
-    continuation frame of a strict reply must carry N + i; when the
-    session leaves `strict` during a reply, that reply fails as
-    incomplete.
+    cannot be attributed, not even to the request that waits: it may be
+    the late reply of an earlier one. It is dropped and that request
+    fails; the session leaves `strict` for `no-echo` (logged) and later
+    requests are matched by function, as on every other board. From then
+    on a reply that still carries a sequence answers a request sent while
+    the session was strict and is dropped. A continuation frame of a
+    strict reply must carry N + i, or the reply fails as incomplete.
   * If not, the session becomes `no-echo`. Requests carry 0 again and
     replies are matched by function, as before. A late reply to the probe
     (its handles and command, and its sequence, or any sequence if the
