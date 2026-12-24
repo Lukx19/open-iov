@@ -62,6 +62,8 @@
 #include <linux/bitops.h>
 #include <linux/jiffies.h>
 #include <linux/workqueue.h>
+#include <linux/kthread.h>
+#include <linux/completion.h>
 
 #ifdef CONFIG_X86
 #include <asm/pci.h>
@@ -264,7 +266,7 @@ struct vgsp_host_disp_chan {
 	u64 notif_group_ns;
 	bool post_retry;
 	u8 post_retries;
-	unsigned long post_retry_at;
+	u64 post_retry_ns;
 };
 
 struct vgsp_host_ioremap_slot {
@@ -407,6 +409,8 @@ struct vgsp_host_video_dev {
 	u8 *bar2_last_valid;
 	u64 *bar2_last_fb_pa;
 	u8 *bar2_shadow;
+	u16 *bar2_active_idx;
+	u64 *bar2_active_pa;
 	u32 bar2_diag_logs;
 	u32 ioremap_diag_logs;
 
@@ -453,6 +457,12 @@ struct vgsp_host_video_dev {
 	u64 scanout_fb_pa;
 	u64 scanout_fb_size;
 	struct dentry *dbg_scanout;
+
+	/* Dedicated low-latency host-display polling kthread (vgsp-disp). */
+	struct task_struct *disp_thread;
+	struct completion disp_thread_stopped;
+	atomic_t disp_thread_stop;
+	atomic_t disp_thread_live;
 };
 
 static DEFINE_MUTEX(vgsp_host_lock);
@@ -601,7 +611,8 @@ static inline u32 vgsp_host_pdisp_en_head_base(const struct vgsp_host_video_dev 
 	return VGSP_HOST_PDISP_EN_HEAD_BASE;
 }
 
-static u32 vgsp_host_bar2_collect_demotes(struct nv_vgpu_device *vgpu,
+static u32 vgsp_host_bar2_collect_demotes(struct vgsp_host_video_dev *hdev,
+					  struct nv_vgpu_device *vgpu,
 					  const u8 *bar3, u64 pte_off,
 					  u64 pt_bytes, u32 n_pages,
 					  bool is_bw, u64 fb_sz,
@@ -609,6 +620,9 @@ static u32 vgsp_host_bar2_collect_demotes(struct nv_vgpu_device *vgpu,
 {
 	const __le64 *pt = (const __le64 *)(bar3 + pte_off);
 	u32 idx, n_demote = 0;
+
+	if (!atomic_read(&vgpu->gddr6_active_blks))
+		return 0;
 
 	for (idx = 0; idx < n_pages; idx++) {
 		u64 raw_e = le64_to_cpu(pt[idx]);
@@ -622,18 +636,52 @@ static u32 vgsp_host_bar2_collect_demotes(struct nv_vgpu_device *vgpu,
 		if (!vgsp_host_bar2_pte_vidmem_pa(is_bw, raw_e, fb_sz,
 						  &cur_fb_pa))
 			continue;
-		/*
-		 * Pin BAR2-mapped VIDMEM blocks in SYSMEM so host page tables
-		 * and descriptors stay CPU-coherent with a 2 MiB GDDR6 floor.
-		 */
-		gsp_phys_verbatim_fb_pin_bar1_atomic(vgpu, cur_fb_pa,
-						     PAGE_SIZE);
+		if (hdev->bar2_last_valid && hdev->bar2_last_fb_pa &&
+		    hdev->bar2_last_valid[idx] &&
+		    hdev->bar2_last_fb_pa[idx] == cur_fb_pa) {
+			if (!gsp_phys_verbatim_fb_needs_sysmem(vgpu, cur_fb_pa,
+							       PAGE_SIZE,
+							       false))
+				continue;
+		} else {
+			/*
+			 * Pin newly-mapped BAR2 VIDMEM blocks in SYSMEM so host
+			 * page tables and descriptors stay CPU-coherent with a
+			 * 2 MiB GDDR6 floor.
+			 */
+			gsp_phys_verbatim_fb_pin_bar1_atomic(vgpu, cur_fb_pa,
+							     PAGE_SIZE);
+		}
 		if (n_demote < max_demote &&
 		    gsp_phys_verbatim_fb_needs_sysmem(vgpu, cur_fb_pa,
 						      PAGE_SIZE, false))
 			demote_pas[n_demote++] = cur_fb_pa & PAGE_MASK;
 	}
 	return n_demote;
+}
+
+static void vgsp_host_bar2_pass2_slot(struct vgsp_host_video_dev *hdev,
+				      u8 *bar3, const u8 *fb, u32 idx,
+				      u64 cur_fb_pa, u32 *seeded, u32 *mirrored)
+{
+	u64 bar2_va = (u64)idx << 12;
+	bool old_valid = !!hdev->bar2_last_valid[idx];
+	u64 old_fb_pa = hdev->bar2_last_fb_pa[idx];
+	u8 *shad = hdev->bar2_shadow + bar2_va;
+
+	if (old_valid && cur_fb_pa != old_fb_pa) {
+		memcpy(bar3 + bar2_va, fb + cur_fb_pa, PAGE_SIZE);
+		memcpy(shad, fb + cur_fb_pa, PAGE_SIZE);
+		(*seeded)++;
+	} else if (vgsp_host_mirror_fb_to_bar2(bar3 + bar2_va, shad,
+					       fb + cur_fb_pa)) {
+		if (!old_valid)
+			(*seeded)++;
+		else
+			(*mirrored)++;
+	}
+	hdev->bar2_last_valid[idx] = 1;
+	hdev->bar2_last_fb_pa[idx] = cur_fb_pa;
 }
 
 static void vgsp_host_bar2_demote_list(struct nv_vgpu_device *vgpu,
@@ -694,7 +742,8 @@ static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
 		if (pass == 0U && allow_demote) {
 			u32 max_d = ARRAY_SIZE(demote_pas);
 
-			n_demote = vgsp_host_bar2_collect_demotes(vgpu, bar3,
+			n_demote = vgsp_host_bar2_collect_demotes(hdev, vgpu,
+								  bar3,
 								  pte_off,
 								  pt_bytes,
 								  n_pages,
@@ -861,99 +910,128 @@ static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
 	/*
 	 * Two-pass byte-coherent BAR2 <-> FB shadow state machine:
 	 *   Pass 1 merges ONLY changed bytes (vs bar2_shadow[idx]) from every
-	 *   active or evicted BAR2 slot into its target fb_pa. Because stock
-	 *   nvidia.ko keys virtualBar2 by MEMORY_DESCRIPTOR*, multiple 256-byte
-	 *   PT_BIG tables or 32-byte NV_PDISP Context-DMAs sub-allocated from
-	 *   one 4-KiB VIDMEM page frequently share fb_pa across distinct BAR2
-	 *   slots; whole-page memcpy would clobber sibling aliases.
-	 *   Pass 2 then mirrors the merged fb_pa back to every valid BAR2 slot
-	 *   (whole-page seed on slot remap; byte-diff mirror on active slots)
-	 *   so all aliases observe one coherent VIDMEM page.
+	 *   active or evicted BAR2 slot into its target fb_pa and records the
+	 *   compact list of currently-valid slots.
+	 *   Pass 2 mirrors the merged fb_pa back to valid slots only (skipped
+	 *   on lockless sync_vas calls when zero BAR2 bytes or PTEs changed,
+	 *   since sync_vas reads bars[1].vaddr rather than BAR3).
 	 */
-	for (idx = 0; idx < n_pages; idx++) {
-		u64 e = le64_to_cpu(((const __le64 *)(bar3 + pte_off))[idx]);
-		bool old_valid = !!hdev->bar2_last_valid[idx];
-		u64 bar2_va, cur_fb_pa = 0, old_fb_pa;
-		bool cur_valid;
-		u8 *shad;
+	{
+		const __le64 *pt = (const __le64 *)(bar3 + pte_off);
+		u32 n_active = 0, ai;
+		bool any_remap = false;
+		bool use_compact = hdev->bar2_active_idx &&
+				   hdev->bar2_active_pa &&
+				   n_pages <= U16_MAX;
 
-		if (!e && !old_valid)
-			continue;
-		bar2_va = (u64)idx << 12;
-		/* Do not clobber BAR2's own page-table pages if self-mapped. */
-		if (bar2_va >= pte_off && bar2_va < pte_off + pt_bytes)
-			continue;
+		for (idx = 0; idx < n_pages; idx++) {
+			u64 e = le64_to_cpu(pt[idx]);
+			bool old_valid = !!hdev->bar2_last_valid[idx];
+			u64 bar2_va, cur_fb_pa = 0, old_fb_pa;
+			bool cur_valid;
+			u8 *shad;
 
-		cur_valid = e && vgsp_host_bar2_pte_vidmem_pa(is_bw, e, fb_sz,
-							      &cur_fb_pa);
-		if (!old_valid && !cur_valid)
-			continue;
-		if (cur_valid)
-			gsp_phys_verbatim_fb_pin_bar1_atomic(vgpu, cur_fb_pa,
-							     PAGE_SIZE);
+			if (!e && !old_valid)
+				continue;
+			bar2_va = (u64)idx << 12;
+			/* Do not clobber BAR2's own page-table pages if self-mapped. */
+			if (bar2_va >= pte_off && bar2_va < pte_off + pt_bytes)
+				continue;
 
-		old_fb_pa = hdev->bar2_last_fb_pa[idx];
-		shad = hdev->bar2_shadow + bar2_va;
+			cur_valid = e && vgsp_host_bar2_pte_vidmem_pa(is_bw, e,
+								      fb_sz,
+								      &cur_fb_pa);
+			if (!old_valid && !cur_valid)
+				continue;
 
-		if (first_pass) {
-			if (cur_valid &&
-			    vgsp_host_merge_bar2_to_fb(fb + cur_fb_pa,
-						       bar3 + bar2_va, shad))
-				synced++;
-			continue;
-		}
+			old_fb_pa = hdev->bar2_last_fb_pa[idx];
+			shad = hdev->bar2_shadow + bar2_va;
 
-		if (old_valid && (!cur_valid || cur_fb_pa != old_fb_pa)) {
-			if (vgsp_host_merge_bar2_to_fb(fb + old_fb_pa,
-						       bar3 + bar2_va, shad))
-				synced++;
-		} else if (cur_valid) {
-			if (vgsp_host_merge_bar2_to_fb(fb + cur_fb_pa,
-						       bar3 + bar2_va, shad))
-				synced++;
-		}
-	}
-
-	for (idx = 0; idx < n_pages; idx++) {
-		u64 e = le64_to_cpu(((const __le64 *)(bar3 + pte_off))[idx]);
-		bool old_valid = !!hdev->bar2_last_valid[idx];
-		u64 bar2_va, cur_fb_pa = 0, old_fb_pa;
-		bool cur_valid;
-		u8 *shad;
-
-		if (!e && !old_valid)
-			continue;
-		bar2_va = (u64)idx << 12;
-		if (bar2_va >= pte_off && bar2_va < pte_off + pt_bytes)
-			continue;
-
-		cur_valid = e && vgsp_host_bar2_pte_vidmem_pa(is_bw, e, fb_sz,
-							      &cur_fb_pa);
-		if (!old_valid && !cur_valid)
-			continue;
-
-		old_fb_pa = hdev->bar2_last_fb_pa[idx];
-		shad = hdev->bar2_shadow + bar2_va;
-
-		if (cur_valid) {
-			if (old_valid && cur_fb_pa != old_fb_pa) {
-				memcpy(bar3 + bar2_va, fb + cur_fb_pa,
-				       PAGE_SIZE);
-				memcpy(shad, fb + cur_fb_pa, PAGE_SIZE);
-				seeded++;
-			} else if (vgsp_host_mirror_fb_to_bar2(bar3 + bar2_va,
-							       shad,
-							       fb + cur_fb_pa)) {
-				if (!old_valid)
-					seeded++;
-				else
-					mirrored++;
+			if (cur_valid) {
+				if (first_pass || !old_valid ||
+				    cur_fb_pa != old_fb_pa) {
+					gsp_phys_verbatim_fb_pin_bar1_atomic(vgpu,
+									     cur_fb_pa,
+									     PAGE_SIZE);
+					any_remap = true;
+				}
+				if (use_compact) {
+					hdev->bar2_active_idx[n_active] =
+						(u16)idx;
+					hdev->bar2_active_pa[n_active] =
+						cur_fb_pa;
+					n_active++;
+				}
+			} else if (old_valid) {
+				any_remap = true;
 			}
-			hdev->bar2_last_valid[idx] = 1;
-			hdev->bar2_last_fb_pa[idx] = cur_fb_pa;
+
+			if (first_pass) {
+				if (cur_valid &&
+				    vgsp_host_merge_bar2_to_fb(fb + cur_fb_pa,
+							       bar3 + bar2_va,
+							       shad))
+					synced++;
+				continue;
+			}
+
+			if (old_valid && (!cur_valid || cur_fb_pa != old_fb_pa)) {
+				if (vgsp_host_merge_bar2_to_fb(fb + old_fb_pa,
+							       bar3 + bar2_va,
+							       shad))
+					synced++;
+				if (!cur_valid) {
+					hdev->bar2_last_valid[idx] = 0;
+					hdev->bar2_last_fb_pa[idx] = 0;
+				}
+			} else if (cur_valid) {
+				if (vgsp_host_merge_bar2_to_fb(fb + cur_fb_pa,
+							       bar3 + bar2_va,
+							       shad))
+					synced++;
+			}
+		}
+
+		if (use_compact) {
+			if (allow_demote || synced || any_remap || first_pass) {
+				for (ai = 0; ai < n_active; ai++)
+					vgsp_host_bar2_pass2_slot(hdev, bar3, fb,
+								  hdev->bar2_active_idx[ai],
+								  hdev->bar2_active_pa[ai],
+								  &seeded,
+								  &mirrored);
+			}
 		} else {
-			hdev->bar2_last_valid[idx] = 0;
-			hdev->bar2_last_fb_pa[idx] = 0;
+			for (idx = 0; idx < n_pages; idx++) {
+				u64 e = le64_to_cpu(pt[idx]);
+				bool old_valid = !!hdev->bar2_last_valid[idx];
+				u64 bar2_va, cur_fb_pa = 0;
+				bool cur_valid;
+
+				if (!e && !old_valid)
+					continue;
+				bar2_va = (u64)idx << 12;
+				if (bar2_va >= pte_off &&
+				    bar2_va < pte_off + pt_bytes)
+					continue;
+
+				cur_valid = e &&
+					    vgsp_host_bar2_pte_vidmem_pa(is_bw, e,
+									 fb_sz,
+									 &cur_fb_pa);
+				if (!old_valid && !cur_valid)
+					continue;
+
+				if (cur_valid) {
+					vgsp_host_bar2_pass2_slot(hdev, bar3, fb,
+								  idx, cur_fb_pa,
+								  &seeded,
+								  &mirrored);
+				} else {
+					hdev->bar2_last_valid[idx] = 0;
+					hdev->bar2_last_fb_pa[idx] = 0;
+				}
+			}
 		}
 	}
 
@@ -1714,12 +1792,17 @@ static void vgsp_host_disp_snoop_method(struct vgsp_host_video_dev *hdev,
 				   VGSP_HOST_DISP_M_WIN_CTRL;
 
 	if (addr == m_dma) {
-		if (val != ch->notif_handle) {
+		bool same = (val == ch->notif_handle);
+
+		if (!same) {
 			ch->notif_group_valid = false;
 			ch->notif_finished_mask = 0;
+			ch->awaken_has_pa = false;
 		}
 		ch->notif_handle = val;
-		if (val) {
+		if (val && (!same || (!ch->notif_group_valid &&
+				      !ch->notif_is_vidmem &&
+				      !ch->awaken_has_pa))) {
 			u64 pa = 0;
 			u32 target = 0;
 
@@ -1750,6 +1833,7 @@ static void vgsp_host_disp_snoop_method(struct vgsp_host_video_dev *hdev,
 		if (!val || old_group != new_group) {
 			ch->notif_group_valid = false;
 			ch->notif_finished_mask = 0;
+			ch->awaken_has_pa = false;
 		}
 		ch->notif_ctrl = val;
 		return;
@@ -1766,6 +1850,12 @@ static void vgsp_host_disp_snoop_method(struct vgsp_host_video_dev *hdev,
 
 			ch->awaken_pending = true;
 			ch->awaken_armed_jiffies = jiffies;
+			if (!ch->is_core && ch->notif_group_valid &&
+			    ch->awaken_has_pa) {
+				ch->awaken_pa = ch->notif_group_pa +
+						(off_b & 0x3fU);
+				return;
+			}
 			ch->awaken_has_pa = vgsp_host_disp_lookup_ctxdma(
 				hdev, ch->notif_handle, &pa, &target);
 			if (ch->awaken_has_pa) {
@@ -2293,6 +2383,7 @@ void vgsp_host_poll_disp_events(struct nv_vgpu_device *vgpu)
 	struct vgsp_host_video_dev *hdev;
 	unsigned int i;
 	bool any_update = false;
+	bool any_fired = false;
 
 	if (!vgpu || !vgpu->is_host_client || vgpu->is_gb10b)
 		return;
@@ -2423,7 +2514,7 @@ void vgsp_host_poll_disp_events(struct nv_vgpu_device *vgpu)
 			}
 		}
 		if (!fire_now && ch.post_retry &&
-		    time_after_eq(jiffies, ch.post_retry_at)) {
+		    ktime_get_ns() >= ch.post_retry_ns) {
 			ch.post_retry = false;
 			fire_now = true;
 			changed = true;
@@ -2435,12 +2526,12 @@ void vgsp_host_poll_disp_events(struct nv_vgpu_device *vgpu)
 
 			if (!rc) {
 				ch.post_retries = 0;
+				any_fired = true;
 				atomic64_inc(&hdev->disp_flip_events);
-			} else if (ch.post_retries < 5U) {
+			} else if (ch.post_retries < 16U) {
 				ch.post_retries++;
 				ch.post_retry = true;
-				ch.post_retry_at = jiffies +
-						   msecs_to_jiffies(20);
+				ch.post_retry_ns = ktime_get_ns() + 1000000ULL;
 				changed = true;
 			}
 		}
@@ -2453,6 +2544,15 @@ void vgsp_host_poll_disp_events(struct nv_vgpu_device *vgpu)
 			spin_unlock_irqrestore(&hdev->disp_chan_lock, flags);
 		}
 	}
+
+	/*
+	 * Wake gsp-verbatim immediately on any NV_PDISP channel push or flip
+	 * completion: host userspace writes NV_USERMODE doorbells directly to
+	 * bar0_shadow without trapping, so waking verbatim here eliminates the
+	 * sleep lag before Reverse PRIME blits into GDDR6 scanout surfaces.
+	 */
+	if (any_update || any_fired)
+		gsp_phys_verbatim_doorbell_note(vgpu, 0);
 
 	/* Coalesced flip / periodic (~60 Hz) dirty-stripe mirror for scanout. */
 	vgsp_host_schedule_scanout_sync(hdev, vgpu, any_update);
@@ -2579,6 +2679,71 @@ void vgsp_host_poll_vblank(struct nv_vgpu_device *vgpu)
 			atomic64_inc(&hdev->disp_awaken_irqs);
 		vgsp_host_inject_irq(vgpu);
 	}
+}
+
+static int vgsp_host_disp_thread_fn(void *data)
+{
+	struct vgsp_host_video_dev *hdev = data;
+
+	atomic_set(&hdev->disp_thread_live, 1);
+	while (!kthread_should_stop() && !atomic_read(&hdev->disp_thread_stop)) {
+		struct nv_vgpu_device *vgpu = hdev->vgpu;
+		bool active_chans = false;
+		unsigned int i;
+
+		if (READ_ONCE(hdev->active) && vgpu && !vgpu->is_gb10b) {
+			vgsp_host_poll_vblank(vgpu);
+			vgsp_host_poll_disp_events(vgpu);
+			for (i = 0; i < VGSP_HOST_DISP_MAX_CHANS; i++) {
+				if (READ_ONCE(hdev->disp_chans[i].valid)) {
+					active_chans = true;
+					break;
+				}
+			}
+		}
+		if (active_chans)
+			usleep_range(120, 220);
+		else
+			usleep_range(2000, 4000);
+	}
+	atomic_set(&hdev->disp_thread_live, 0);
+	complete(&hdev->disp_thread_stopped);
+	return 0;
+}
+
+bool vgsp_host_disp_thread_running(void)
+{
+	struct vgsp_host_video_dev *hdev = READ_ONCE(g_host_dev);
+
+	return hdev && atomic_read(&hdev->disp_thread_live) != 0;
+}
+
+static void vgsp_host_disp_thread_start(struct vgsp_host_video_dev *hdev)
+{
+	struct task_struct *t;
+
+	if (!hdev || hdev->disp_thread || !hdev->vgpu || hdev->vgpu->is_gb10b)
+		return;
+	init_completion(&hdev->disp_thread_stopped);
+	atomic_set(&hdev->disp_thread_stop, 0);
+	t = kthread_run(vgsp_host_disp_thread_fn, hdev, "vgsp-disp");
+	if (IS_ERR(t)) {
+		pr_warn("failed to start vgsp-disp polling kthread: %ld\n",
+			PTR_ERR(t));
+		return;
+	}
+	hdev->disp_thread = t;
+}
+
+static void vgsp_host_disp_thread_stop(struct vgsp_host_video_dev *hdev)
+{
+	if (!hdev || !hdev->disp_thread)
+		return;
+	atomic_set(&hdev->disp_thread_stop, 1);
+	kthread_stop(hdev->disp_thread);
+	wait_for_completion_timeout(&hdev->disp_thread_stopped,
+				    msecs_to_jiffies(2000));
+	hdev->disp_thread = NULL;
 }
 
 void vgsp_host_vgpu_put(struct nv_vgpu_device *vgpu)
@@ -5882,6 +6047,10 @@ int vgsp_host_video_start(struct pci_dev *phys_pdev)
 		if (hdev->bar2_last_valid && hdev->bar2_last_fb_pa &&
 		    hdev->bar2_shadow) {
 			hdev->bar2_n_pages = np;
+			hdev->bar2_active_idx =
+				kvcalloc(np, sizeof(u16), GFP_KERNEL);
+			hdev->bar2_active_pa =
+				kvcalloc(np, sizeof(u64), GFP_KERNEL);
 		} else {
 			kvfree(hdev->bar2_last_valid);
 			kvfree(hdev->bar2_last_fb_pa);
@@ -5994,6 +6163,7 @@ int vgsp_host_video_start(struct pci_dev *phys_pdev)
 #endif
 	}
 	WRITE_ONCE(hdev->active, true);
+	vgsp_host_disp_thread_start(hdev);
 	{
 		unsigned long flags;
 
@@ -6046,9 +6216,13 @@ err_vgpu:
 	kvfree(hdev->bar2_last_valid);
 	kvfree(hdev->bar2_last_fb_pa);
 	kvfree(hdev->bar2_shadow);
+	kvfree(hdev->bar2_active_idx);
+	kvfree(hdev->bar2_active_pa);
 	hdev->bar2_last_valid = NULL;
 	hdev->bar2_last_fb_pa = NULL;
 	hdev->bar2_shadow = NULL;
+	hdev->bar2_active_idx = NULL;
+	hdev->bar2_active_pa = NULL;
 	vgsp_host_cleanup_vgpu_client(hdev);
 err_bar0_res:
 	if (hdev->vbar3_valid) {
@@ -6094,6 +6268,7 @@ void vgsp_host_video_stop(void)
 
 	WRITE_ONCE(hdev->active, false);
 	WRITE_ONCE(hdev->msi_enabled, false);
+	vgsp_host_disp_thread_stop(hdev);
 	if (hdev->scanout_wq) {
 		cancel_work_sync(&hdev->scanout_work);
 		destroy_workqueue(hdev->scanout_wq);
@@ -6134,9 +6309,13 @@ void vgsp_host_video_stop(void)
 	kvfree(hdev->bar2_last_valid);
 	kvfree(hdev->bar2_last_fb_pa);
 	kvfree(hdev->bar2_shadow);
+	kvfree(hdev->bar2_active_idx);
+	kvfree(hdev->bar2_active_pa);
 	hdev->bar2_last_valid = NULL;
 	hdev->bar2_last_fb_pa = NULL;
 	hdev->bar2_shadow = NULL;
+	hdev->bar2_active_idx = NULL;
+	hdev->bar2_active_pa = NULL;
 	kvfree(hdev->disp_notif_last);
 	hdev->disp_notif_last = NULL;
 	kfree(hdev->disp_notif_cur);

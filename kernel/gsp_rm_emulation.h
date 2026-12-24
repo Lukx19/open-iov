@@ -298,8 +298,10 @@ struct gsp_rm_emu {
 	u32		events_n;
 	u64		events_posted;
 	u64		events_dropped;
-	u32		event_burst;	/* event records written in the current window */
+	u32		event_burst;	/* non-critical event records in current window */
 	unsigned long event_burst_at;	/* m171: burst window start (time-based reset) */
+	u32		event_burst_crit;	/* critical (channel/display) events in window */
+	unsigned long event_burst_crit_at;
 
 	/*
 	 * CONT.438: client memory objects observed through GSP_RM_ALLOC,

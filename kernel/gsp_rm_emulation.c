@@ -613,7 +613,10 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 	if (function == GSPRM_RPC_EVENT_POST_EVENT) {
 		bool is_host = vgsp_is_host_client(ctx->vgpu);
 		u32 cap = critical ? (is_host ? 256u : GSPRM_EVENT_BURST_CRIT_MAX)
-				   : GSPRM_EVENT_BURST_MAX;
+				   : (is_host ? 64u : GSPRM_EVENT_BURST_MAX);
+		u32 *burst = critical ? &rm->event_burst_crit : &rm->event_burst;
+		unsigned long *burst_at = critical ? &rm->event_burst_crit_at
+						   : &rm->event_burst_at;
 
 		/*
 		 * m171: expire the budget by wall time so a long-ago
@@ -623,27 +626,28 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 		 * must not keep the window perpetually fresh, or the budget
 		 * would never expire and the retry would livelock.
 		 */
-		if (time_after(jiffies, rm->event_burst_at +
-			       GSPRM_EVENT_BURST_WINDOW))
-			rm->event_burst = 0;
-		if (rm->event_burst >= cap) {
+		if (time_after(jiffies, *burst_at + GSPRM_EVENT_BURST_WINDOW))
+			*burst = 0;
+		if (*burst >= cap) {
 			rm->events_dropped++;
 			if (rm->events_dropped <= 8 ||
 			    (rm->events_dropped % 1000) == 0)
 				nv_vgpu_info(ctx->vgpu,
 					     "vgsp-rm: event burst capped (%u/%u), dropped total=%llu",
-					     rm->event_burst, cap,
+					     *burst, cap,
 					     rm->events_dropped);
 			mutex_unlock(&rm->stat_lock);
 			kvfree(buf);
 			return -EAGAIN;
 		}
-		if (!is_host || rm->event_burst == 0)
-			rm->event_burst_at = jiffies;
-		rm->event_burst++;
+		if (!is_host || *burst == 0)
+			*burst_at = jiffies;
+		(*burst)++;
 	} else {
 		rm->event_burst = 0;
 		rm->event_burst_at = jiffies;
+		rm->event_burst_crit = 0;
+		rm->event_burst_crit_at = jiffies;
 	}
 
 	record_size = gsp_rm_build_record(rm, buf, buf_size, function,

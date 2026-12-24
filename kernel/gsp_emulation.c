@@ -1294,10 +1294,12 @@ static int gsp_emu_thread_fn(void *data)
 
 		/* Forward physical NV_PDISP VBlank/AWAKEN IRQs & sync disp inst_mem */
 		if (vgsp_is_host_client(ctx->vgpu)) {
-			vgsp_host_poll_vblank(ctx->vgpu);
-			vgsp_host_poll_disp_events(ctx->vgpu);
+			if (!vgsp_host_disp_thread_running()) {
+				vgsp_host_poll_vblank(ctx->vgpu);
+				vgsp_host_poll_disp_events(ctx->vgpu);
+			}
 			if (ctx->poll_count == 0)
-				vgsp_host_sync_disp_inst_mem(ctx->vgpu);
+				vgsp_host_sync_disp_inst_mem_periodic(ctx->vgpu);
 		}
 
 		/* GSP-RM msgq emulation (physical path: sysmem cmd/status queues) */
@@ -1343,12 +1345,18 @@ static int gsp_emu_thread_fn(void *data)
 				    vgsp_perf_defaults(ctx->vgpu) ||
 				    vgsp_is_host_client(ctx->vgpu))) {
 				if (ktime_get_ns() - READ_ONCE(ctx->gb10b_last_rm_ns) <
-				    50000000ULL)
+				    50000000ULL) {
 					gsp_emu_sleep_us(ctx, 50, 120);
-				else if (vgsp_is_host_client(ctx->vgpu))
-					gsp_emu_sleep_us(ctx, 100, 220);
-				else
+				} else if (vgsp_is_host_client(ctx->vgpu)) {
+					bool disp_th =
+						vgsp_host_disp_thread_running();
+
+					gsp_emu_sleep_us(ctx,
+							 disp_th ? 300 : 100,
+							 disp_th ? 600 : 220);
+				} else {
 					gsp_emu_sleep_us(ctx, 500, 1000);
+				}
 			} else {
 				/* Use interruptible sleep so kthread_stop can wake us */
 				schedule_timeout_interruptible(usecs_to_jiffies(GSP_EMU_POLL_SLEEP_MAX_US));
