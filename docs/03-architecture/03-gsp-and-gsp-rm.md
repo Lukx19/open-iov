@@ -177,35 +177,49 @@ Each host request waits on the status queue for a reply with the same RPC
 
 A guest's work runs on host channels ("host lanes") that `vgsp.ko` owns
 in GSP-RM. When such a channel hits a channel error (a bad method, an MMU
-fault, a context-switch timeout), GSP-RM resets the channel and its TSG
-itself, as on bare metal: with a GSP client, "RC error handling (Channel
+fault, a context-switch timeout), GSP-RM resets the channel itself, as on
+bare metal: with a GSP client, "RC error handling (Channel
 Teardown sequence) is executed in GSP-RM" (570.144 `kernel_gsp.c`,
 `_kgspRpcRCTriggered`). The CPU side gets an `OS_ERROR_LOG` (`0x1006`,
 the Xid line) and may get an `RC_TRIGGERED` (`0x1004`).
 
-On the RTX A4000 `vgsp.ko` contains the lane that such an error names:
+On the RTX A4000 `vgsp.ko` contains the one host lane that such an error
+names:
 
-* `OS_ERROR_LOG` with a channel-fatal Xid (13, 31, 32, 43, 44, 45, 69,
-  109, copy and video engine errors) and a real runlist and channel names
-  the lane by runlist and channel. A copy engine error may report runlist
-  0, so a copy lane with that channel is the second choice. Errors with
-  channel `0xffffffff` (the FECS "Logging error" stream) name nothing.
-* `RC_TRIGGERED` for the PF (gfid 0) names the lane by engine and channel.
-* The error must name exactly one lane, or nothing is contained. The
-  other lanes of its TSG are contained with it.
+* Only an `OS_ERROR_LOG` record that passed its checksum, carries runlist
+  and channel, and has a channel-fatal Xid (13, 31, 32, 43, 44, 45, 69,
+  109, copy and video engine errors) names a lane, by runlist and channel.
+  A copy engine Xid only names a copy lane; one with runlist 0 names the
+  copy lane with that channel on any runlist (seen: `except=0x27 runlist=0
+  chid=72`). Errors with channel `0xffffffff` (the FECS "Logging error"
+  stream) name nothing.
+* The record must name exactly one lane, or nothing is contained.
+* Other channels that GSP-RM removes with the faulting one get their own
+  record (Xid 45, `PREEMPTIVE_REMOVAL`, with the first Xid in
+  `preemptiveRemovalPreviousXid`) and are contained by it. A lane without
+  a record of its own keeps running.
+* `RC_TRIGGERED` is only logged. It names an engine, which RM maps to a
+  channel through its chid managers, and a channel or TSG scope.
 
-A contained lane takes no more submits (`gsp_phys_hw_ring_submit()`
-returns `-EIO`). The verbatim lane is faulted: a Linux guest gets the Xid
-in the channel's error notifier and its channel event; a Windows guest
-has no notifier here, so its fence stops and its own TDR resets the
-device. Only that guest process loses its channel. When the guest frees
-the channel, its TSG preempt is sent with `bWait=0`, then the usual
-FREEs. The kernel log has one `vgsp-contain:` line per contained host
-lane, one per failed guest lane with a scan of the last batch for
-packets on subchannels 5-7, and one per `RC_TRIGGERED` record. The
-debugfs line `contain:` counts contained lanes, errors that named no one
-lane, and `RC_TRIGGERED` records. Other boards only log the error, as
-before.
+A contained lane takes no more submits: `gsp_phys_hw_ring_submit()`
+returns `-EIO`, and its GP_PUT and doorbell are written under the same
+lock that marks a lane contained. The verbatim lane is faulted. For a
+Linux guest `vgsp.ko` then tries, for a bounded time, to write the Xid
+into the channel's error notifier and post its event. A Windows guest
+has no notifier here: its fence stops and its own TDR recovers. The lane
+keeps its host slot, and its batches in flight keep their VAS pinned,
+until the guest frees the channel, because `vgsp.ko` cannot see when the
+engine is done with them. Status records already queued are consumed
+before a lane is unregistered, so its preempt then goes with
+`bWait=0`, followed by the usual FREEs. A new lane does not join the TSG
+of a contained lane.
+
+The kernel log gets rate-limited `vgsp-contain:` lines: one per contained
+host lane, one per failed guest lane, a best-effort scan of that lane's
+batch buffer for packets on subchannels 5-7 (pinned pushbuffer pages
+only), and one per `RC_TRIGGERED` record. The debugfs line `contain:`
+counts contained lanes, errors that named no one lane, and `RC_TRIGGERED`
+records. Other boards only log the error, as before.
 
 ## 4. RMCore, RM API and the resource server
 

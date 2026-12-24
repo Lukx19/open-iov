@@ -121,14 +121,14 @@ enum vgsp_gpu_arch {
  *	reply of an earlier request is dropped. Without the echo, replies stay
  *	matched by RPC function, as on the other boards. Written for the RTX
  *	A4000 only.
- * VGSP_CAP_CHAN_CONTAIN: when GSP-RM reports a channel error (OS_ERROR_LOG
- *	with a channel-fatal exception, or RC_TRIGGERED) on a host lane, the
- *	lane is contained: the host submits nothing more on it, the verbatim
- *	lane is failed (the guest sees a channel error, or a TDR on Windows),
- *	and its teardown preempts the TSG without waiting. GSP-RM has already
- *	torn the channel down itself. Without it the error is only logged and
- *	the lane keeps running, as on the other boards. Written for the RTX
- *	A4000 only.
+ * VGSP_CAP_CHAN_CONTAIN: when GSP-RM reports a channel error on a host lane
+ *	(OS_ERROR_LOG with a channel-fatal Xid that names exactly that lane),
+ *	the lane is contained: the host submits nothing more on it, the
+ *	verbatim lane is failed (the guest sees a channel error, or a TDR on
+ *	Windows), and its teardown preempts the TSG without waiting. GSP-RM
+ *	has already reset the channel itself. RC_TRIGGERED records are
+ *	logged. Without it the error is only logged and the lane keeps
+ *	running, as on the other boards. Written for the RTX A4000 only.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)

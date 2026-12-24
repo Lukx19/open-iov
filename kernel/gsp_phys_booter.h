@@ -301,6 +301,7 @@ struct gsp_phys_fault_info {
 	bool valid;
 	u32 function;
 	u32 except_type, runlist_id, chid, prev_xid;
+	bool chan_valid;	/* the payload holds runlist_id and chid */
 	u32 engine;
 	char err[256];
 	u32 nocat_rec_type;
