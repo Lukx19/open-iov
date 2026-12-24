@@ -6356,7 +6356,8 @@ static bool gsp_phys_oserr_layout_fits(const u8 *p, u32 len, u32 rl_off,
 }
 
 static bool gsp_phys_oserr_channel(const struct gsp_phys_rx_record *rec,
-				   u32 *runlist, u32 *chid)
+				   u32 *runlist, u32 *chid, char *err,
+				   u32 err_len)
 {
 	const u8 *p = rec->buf + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
 	u32 len = rec->payload_len;
@@ -6374,6 +6375,10 @@ static bool gsp_phys_oserr_channel(const struct gsp_phys_rx_record *rec,
 		return false;
 	*runlist = v570 ? rl570 : rl580;
 	*chid = v570 ? ch570 : ch580;
+	/* The errString of the layout that fits, for the log line. */
+	gsp_phys_nocat_copy_str(err, err_len, p, len,
+				v570 ? GSP_PHYS_OSERR_OFF_ERRSTRING : 16u,
+				GSP_PHYS_OSERR_LEN_ERRSTRING);
 	return true;
 }
 
@@ -7964,6 +7969,13 @@ static void gsp_phys_hw_lane_by_chid(u32 chid,
 
 #define GSP_PHYS_CONTAIN_NOT_CE		~0u
 #define GSP_PHYS_NV2080_ENGINE_COPY0	0x9u	/* NV2080_ENGINE_TYPE_COPY0 */
+#define GSP_PHYS_NV2080_ENGINE_COPY9	0x12u
+
+static bool gsp_phys_contain_copy_lane(const struct gsp_phys_hw_lane *hw)
+{
+	return hw->is_ce && hw->engine_type >= GSP_PHYS_NV2080_ENGINE_COPY0 &&
+	       hw->engine_type <= GSP_PHYS_NV2080_ENGINE_COPY9;
+}
 
 /*
  * ROBUST_CHANNEL_* (nverror.h) errors after which RM resets the channel.
@@ -8027,9 +8039,13 @@ static void gsp_phys_hw_lane_contain(u32 except, u32 runlist, u32 chid,
 		if (!hw || (hw->token & 0xfffu) != chid ||
 		    ((hw->token >> 16) & 0x7fu) != runlist)
 			continue;
-		/* A copy Xid needs a copy object: a copy lane or a GR copy child. */
-		if (ce_idx != GSP_PHYS_CONTAIN_NOT_CE && !hw->is_ce &&
-		    !hw->h_obj_ce)
+		/*
+		 * A copy Xid needs a copy object: a copy engine lane (not a
+		 * video lane, which is is_ce too) or a GR lane's copy child.
+		 */
+		if (ce_idx != GSP_PHYS_CONTAIN_NOT_CE &&
+		    (hw->is_ce ? !gsp_phys_contain_copy_lane(hw) :
+				 !hw->h_obj_ce))
 			continue;
 		found = hw;
 		matches++;
@@ -8046,7 +8062,7 @@ static void gsp_phys_hw_lane_contain(u32 except, u32 runlist, u32 chid,
 			    !hw->is_ce ||
 			    hw->engine_type != GSP_PHYS_NV2080_ENGINE_COPY0 +
 					       ce_idx)
-				continue;
+				continue;	/* COPY0 + n is never a video lane */
 			found = hw;
 			matches++;
 		}
@@ -8418,11 +8434,12 @@ static void gsp_phys_fault_observe(const struct gsp_phys_rx_record *rec,
 	 */
 	if (gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN) &&
 	    gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN) && rec->checksum_ok) {
+		char err[GSP_PHYS_OSERR_LEN_ERRSTRING];
 		u32 rl, chid;
 
-		if (gsp_phys_oserr_channel(rec, &rl, &chid))
+		if (gsp_phys_oserr_channel(rec, &rl, &chid, err, sizeof(err)))
 			gsp_phys_hw_lane_contain(out->except_type, rl, chid,
-						 out->err);
+						 err);
 	}
 }
 
