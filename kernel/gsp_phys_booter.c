@@ -937,6 +937,7 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_RMCALL_CTRL_PERF_BOOST_CLEAR_3X 0x20800aa1u
 #define GSP_PHYS_RMCALL_CTRL_PERF_SET_POWERSTATE 0x2080205bu
 #define GSP_PHYS_RMCALL_CTRL_PERF_GET_CURRENT_PSTATE 0x20802068u
+#define GSP_PHYS_RMCALL_CTRL_TIMER_GET_TIME	0x20800403u
 #define GSP_PHYS_RMCALL_CTRL_PERF_SET_AUX_POWER_STATE 0x20802092u
 #define GSP_PHYS_RMCALL_CTRL_PERF_LIMITS_SET_STATUS_V2 0x2080e0afu
 #define GSP_PHYS_RMCALL_FUNC_CONTINUATION_RECORD	71u
@@ -5520,6 +5521,9 @@ gsp_phys_rpc_corr_is_probe_reply(const struct gsp_phys_rx_record *rec)
  *  - NO_ECHO: the function decides, but the probe's late reply is dropped:
  *    a reply that echoes the probe's handles and command and carries its
  *    sequence, or, after a probe that got no reply, carries any sequence.
+ *    GSP-RM answers requests in order, so once a wait takes another reply
+ *    the probe's can no longer come (or was consumed elsewhere) and the
+ *    filter for any sequence ends.
  *    After STRICT, a reply with a sequence is dropped too: it answers a
  *    request stamped while the session was strict.
  *  - STRICT: a sequence in the range is this request's reply. A reply
@@ -5571,11 +5575,13 @@ static bool gsp_phys_rpc_corr_accept(const struct gsp_phys_rx_record *rec,
 	case GSP_PHYS_RPC_CORR_NO_ECHO:
 		if (c->demoted && got)
 			break;
-		if (!gsp_phys_rpc_corr_is_probe_reply(rec) ||
-		    (!c->probe_pending && (!c->probe_seq || got != c->probe_seq)))
-			return true;
+		if (gsp_phys_rpc_corr_is_probe_reply(rec) &&
+		    (c->probe_pending || (c->probe_seq && got == c->probe_seq))) {
+			c->probe_pending = false;
+			break;
+		}
 		c->probe_pending = false;
-		break;
+		return true;
 	default:
 		return true;
 	}
@@ -12860,7 +12866,10 @@ static bool gsp_phys_has_cap(u32 cap)
  * R620's client stamps every RPC and requires the echo
  * (_kgspRpcDrainOneEvent). Whether the 570.144 GSP-RM that the RTX A4000
  * runs echoes it is not known, so it is tested here with the read-only
- * PERF_GET_CURRENT_PSTATE, which the ladder also sends.
+ * TIMER_GET_TIME (8 B of parameters). vgsp.ko sends that control nowhere
+ * else, so no later request of its own has the probe's handles and
+ * command, and the NO_ECHO filter for a late probe reply cannot drop the
+ * reply of one.
  *
  * The probe is one transaction and takes only its own reply (see the
  * PROBING case of gsp_phys_rpc_corr_accept()). A reply that carries the
@@ -12875,7 +12884,7 @@ static bool gsp_phys_has_cap(u32 cap)
 static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0)
 {
 	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
-	u8 buf[sizeof(struct gsp_phys_rmcall_rm_control_req) + 4];
+	u8 buf[sizeof(struct gsp_phys_rmcall_rm_control_req) + 8];
 	struct gsp_phys_rmcall_rm_control_req *req = (void *)buf;
 	struct gsp_phys_status_queue sq;
 	struct gsp_phys_rx_record rec;
@@ -12892,8 +12901,8 @@ static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0)
 	memset(buf, 0, sizeof(buf));
 	req->h_client = cpu_to_le32(boot_stage.rmcall_client);
 	req->h_object = cpu_to_le32(boot_stage.rmcall_subdevice);
-	req->cmd = cpu_to_le32(GSP_PHYS_RMCALL_CTRL_PERF_GET_CURRENT_PSTATE);
-	req->params_size = cpu_to_le32(4);
+	req->cmd = cpu_to_le32(GSP_PHYS_RMCALL_CTRL_TIMER_GET_TIME);
+	req->params_size = cpu_to_le32(8);
 	memset(&rec, 0, sizeof(rec));
 
 	held = gsp_phys_rpc_txn_begin();
@@ -12902,7 +12911,7 @@ static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0)
 	c->probe_reply_seq = 0;
 	c->probe_client = boot_stage.rmcall_client;
 	c->probe_object = boot_stage.rmcall_subdevice;
-	c->probe_cmd = GSP_PHYS_RMCALL_CTRL_PERF_GET_CURRENT_PSTATE;
+	c->probe_cmd = GSP_PHYS_RMCALL_CTRL_TIMER_GET_TIME;
 	ret = gsp_phys_rpc_seq_reserve(1, &c->probe_seq);
 	if (!ret)
 		ret = gsp_phys_queue_tx_submit(bar0,
