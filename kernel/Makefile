@@ -58,15 +58,32 @@ ifneq ($(KERNELRELEASE),)
 ccflags-y += -DCONFIG_VFIO_VGSP_RUST=1
 RUSTC ?= rustc
 ifeq ($(ARCH),arm64)
-_VGSP_RUST_TGT := $(shell $(RUSTC) --print target-list 2>/dev/null | grep -qx aarch64-unknown-none-softfloat && $(RUSTC) --target=aarch64-unknown-none-softfloat --print sysroot >/dev/null 2>&1 && echo --target=aarch64-unknown-none-softfloat)
+_VGSP_RUST_TGT := $(shell MAKEFLAGS= $(RUSTC) --print target-list 2>/dev/null | grep -qx aarch64-unknown-none-softfloat && MAKEFLAGS= $(RUSTC) --target=aarch64-unknown-none-softfloat --print sysroot >/dev/null 2>&1 && echo --target=aarch64-unknown-none-softfloat)
 _VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=small -C relocation-model=pic -C target-feature=-neon
 else
-_VGSP_RUST_TGT := $(shell test -d "$$($(RUSTC) --print sysroot)/lib/rustlib/x86_64-unknown-none" && echo --target=x86_64-unknown-none)
-_VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=kernel -C relocation-model=static -C no-redzone=yes $(if $(_VGSP_RUST_TGT),,-C target-feature=-mmx,-sse,-sse2,-avx,-avx2)
+_VGSP_RUST_TGT := $(shell test -d "$$(MAKEFLAGS= $(RUSTC) --print sysroot)/lib/rustlib/x86_64-unknown-none" && echo --target=x86_64-unknown-none)
+_VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=kernel -C relocation-model=static -C no-redzone=yes $(if $(_VGSP_RUST_TGT),,-C target-feature=-sse,-sse2,-avx,-avx2)
+# The kernel's own mitigation, frame pointer and patchable entry settings
+# (arch/x86/Makefile, scripts/target.json), so objtool accepts the object.
+# Some are -Z flags; the kernel enables them on stable rustc the same way.
+# No jump tables under retpoline: objtool rejects their indirect jumps. Rust
+# retpoline flags would not match the prebuilt core library.
+ifdef CONFIG_MITIGATION_RETPOLINE
+_VGSP_RUST_FLAGS += $(shell MAKEFLAGS= $(RUSTC) -Cjump-tables=n --print cfg >/dev/null 2>&1 && echo -Cjump-tables=n || echo -Zno-jump-tables)
+endif
+ifdef CONFIG_MITIGATION_RETHUNK
+_VGSP_RUST_FLAGS += $(RETHUNK_RUSTFLAGS)
+endif
+ifdef CONFIG_FRAME_POINTER
+_VGSP_RUST_FLAGS += -Cforce-frame-pointers=y
+endif
+ifdef CONFIG_CALL_PADDING
+_VGSP_RUST_FLAGS += $(PADDING_RUSTFLAGS)
+endif
 endif
 $(obj)/rust/vgsp_rust_iso.o: $(src)/rust/src/lib.rs $(src)/rust/src/rpc.rs $(src)/rust/src/gmmu.rs $(src)/rust/src/vram.rs $(src)/rust/src/nova_abi.rs FORCE
 	@mkdir -p $(dir $@)
-	$(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs
+	MAKEFLAGS= RUSTC_BOOTSTRAP=1 $(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs
 	@echo "cmd_$@ := $(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs" > $(dir $@).$(notdir $@).cmd
 endif
 endif
