@@ -919,8 +919,9 @@ struct gsp_phys_hw_pde2_op {
 
 /*
  * VER2 only, one per gsp_phys_hw_pde2_op of gsp_phys_hw_vas_commit_ptes_big():
- * a 64 KiB PT for DMA_UPDATE_PDE_2 to name next to the op's 4 KiB PT. It is
- * zero when no PDE names it; the caller fills it once done is set.
+ * a 64 KiB PT for DMA_UPDATE_PDE_2 to name next to the op's 4 KiB PT. The
+ * caller writes its final 64 KiB PTEs before the call (no PDE names it yet),
+ * so a range with a valid one never reaches the 4 KiB PTEs written after.
  */
 struct gsp_phys_hw_big_op {
 	dma_addr_t pt_dma;	/* 0 = name the 4 KiB PT only */

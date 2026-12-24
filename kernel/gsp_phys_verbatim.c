@@ -496,9 +496,11 @@ struct gsp_verbatim_big_win {
 	struct hlist_node node;
 	u32 pde_index;
 	bool on;		/* the installed PDE names pt */
+	bool parked;		/* cur[] holds VERBATIM_BIG_PARKED entries */
 	u8 n;			/* valid 64 KiB PTEs in pt */
 	struct gsp_phys_hw_pt pt;
 	u64 cur[32];		/* the CPU-order VER2 PTEs in pt */
+	u64 want[32];		/* what parked entries get after a TLB invalidate */
 };
 
 #define GSP_VERBATIM_BIG_HASH_BITS	10
@@ -507,8 +509,12 @@ struct gsp_verbatim_big_win {
 struct gsp_verbatim_big {
 	DECLARE_HASHTABLE(ht, GSP_VERBATIM_BIG_HASH_BITS);
 	bool refused;		/* the RM took a window without its 64 KiB PT */
+	u32 n_parked;		/* windows with parked 64 KiB PTEs */
 	u32 ops_cap;
 	struct gsp_phys_hw_big_op *ops;	/* one per scratch new_ops entry */
+	struct page **held;	/* old 4 KiB backing kept for a TLB invalidate */
+	u32 n_held;
+	u32 held_cap;
 };
 
 struct gsp_verbatim_vas {
@@ -1153,8 +1159,11 @@ static void verbatim_big_set(struct gsp_verbatim_big_win *bw, u32 k, u64 pte)
 }
 
 /* Drop the 64 KiB PT state of @bw; no installed PDE names its table. */
-static void verbatim_big_win_free(struct gsp_verbatim_big_win *bw)
+static void verbatim_big_win_free(struct gsp_verbatim_big *big,
+				  struct gsp_verbatim_big_win *bw)
 {
+	if (bw->parked && big->n_parked)
+		big->n_parked--;
 	bw->on = false;
 	verbatim_big_count(bw);
 	hash_del(&bw->node);
@@ -1190,7 +1199,8 @@ static void verbatim_big_alloc(struct gsp_verbatim_vas *vas)
 /*
  * Free the 64 KiB PT state of @vas and return its count of 64 KiB PTEs.
  * With @rm_may_walk (its VAS FREE failed or a channel was not freed) the
- * tables stay allocated: the RM may still walk them.
+ * tables stay allocated, as the RM may still walk them, and the pages held
+ * for a TLB invalidate stay pinned, like the mirrored pages of a frozen VAS.
  */
 static u32 verbatim_big_free(struct gsp_verbatim_vas *vas, bool rm_may_walk)
 {
@@ -1205,8 +1215,12 @@ static u32 verbatim_big_free(struct gsp_verbatim_vas *vas, bool rm_may_walk)
 		n += bw->n;
 		if (rm_may_walk)
 			bw->pt.va = NULL;	/* left allocated */
-		verbatim_big_win_free(bw);
+		verbatim_big_win_free(big, bw);
 	}
+	if (!rm_may_walk)
+		while (big->n_held)
+			put_page(big->held[--big->n_held]);
+	kfree(big->held);
 	kvfree(big->ops);
 	kvfree(big);
 	vas->big = NULL;
@@ -1214,39 +1228,168 @@ static u32 verbatim_big_free(struct gsp_verbatim_vas *vas, bool rm_may_walk)
 }
 
 /*
- * Rewrite the 64 KiB PTEs of the installed window @w after its 4 KiB PTEs
- * changed. Every update of an installed window's 4 KiB PT goes through
- * verbatim_win_publish() or verbatim_win_clear(), which call this before
- * their TLB invalidate.
+ * The VER2 "unmapped" 64 KiB PTE (PRIV only, as UVM's unmapped_pte_turing()):
+ * the MMU walk stops at it and ignores the 4 KiB PTEs below, so no new
+ * translation of the 64 KiB range can be cached while it is in place.
  */
-static void verbatim_big_update(struct gsp_verbatim_vas *vas,
-				struct gsp_verbatim_win *w)
+#define VERBATIM_BIG_PARKED	0x20ULL
+
+/*
+ * Bring the 64 KiB PTEs of @bw in line with the 4 KiB PTEs at @host_pte,
+ * which are already in the 4 KiB PT. The MMU must never hold a 64 KiB and
+ * a 4 KiB translation of the same address at once, so a range that changes
+ * between them (as UVM's merge and split, uvm_va_block.c) is parked: its
+ * 64 KiB PTE becomes VERBATIM_BIG_PARKED now, and verbatim_big_settle()
+ * writes the new value only after the caller's TLB invalidate succeeded.
+ * A 64 KiB PTE that stays valid is rewritten in place; the caller's TLB
+ * invalidate covers it like a 4 KiB PTE.
+ */
+static void verbatim_big_stage(struct gsp_verbatim_big *big,
+			       struct gsp_verbatim_big_win *bw,
+			       const u64 *host_pte)
 {
-	struct gsp_verbatim_big_win *bw;
+	bool parked = false;
 	u32 k;
 
-	if (!vas->big)
-		return;
-	bw = verbatim_big_win_find(vas->big, w->pde_index);
-	if (!bw || !bw->on)
-		return;
-	dma_wmb();
-	for (k = 0; k < 32u; k++)
-		verbatim_big_set(bw, k, verbatim_big_pte(&w->host_pte[k * 16u]));
+	for (k = 0; k < 32u; k++) {
+		u64 want = verbatim_big_pte(&host_pte[k * 16u]);
+		u64 cur = bw->cur[k];
+
+		bw->want[k] = want;
+		if (cur == want)
+			continue;
+		if (cur == VERBATIM_BIG_PARKED) {
+			parked = true;
+		} else if ((cur & 0x1ULL) && (want & 0x1ULL)) {
+			verbatim_big_set(bw, k, want);
+		} else {
+			verbatim_big_set(bw, k, VERBATIM_BIG_PARKED);
+			parked = true;
+		}
+	}
+	if (parked && !bw->parked)
+		big->n_parked++;
+	else if (!parked && bw->parked && big->n_parked)
+		big->n_parked--;
+	bw->parked = parked;
 	verbatim_big_count(bw);
 }
 
-/* Write w->host_pte to the installed 4 KiB PT, and its 64 KiB PTEs. */
+/*
+ * Keep the @n pages at @pg, which 4 KiB PTEs mapped before a TLB
+ * invalidate that failed, until verbatim_big_settle() sees one succeed.
+ * Without memory to track them they stay pinned.
+ */
+static void verbatim_big_hold(struct gsp_verbatim_big *big,
+			      struct page **pg, u32 n)
+{
+	if (big->n_held + n > big->held_cap) {
+		u32 cap = max(2u * big->held_cap, big->n_held + n);
+		struct page **h = krealloc_array(big->held, cap, sizeof(*h),
+						 GFP_KERNEL);
+
+		if (!h) {
+			pr_warn_ratelimited("vgsp-verbatim: %u pages a failed TLB invalidate may still reach stay pinned\n",
+					    n);
+			return;
+		}
+		big->held = h;
+		big->held_cap = cap;
+	}
+	memcpy(big->held + big->n_held, pg, n * sizeof(*pg));
+	big->n_held += n;
+}
+
+/*
+ * Put the @*n pages at @pg that 4 KiB PTEs of @vas mapped before a TLB
+ * invalidate that returned @inval_rc. A VAS with 64 KiB host PTEs keeps
+ * them while that invalidate failed; others put them as before.
+ */
+static void verbatim_put_old(struct gsp_verbatim_vas *vas, struct page **pg,
+			     u32 *n, int inval_rc)
+{
+	if (vas->big && inval_rc) {
+		verbatim_big_hold(vas->big, pg, *n);
+		*n = 0;
+		return;
+	}
+	while (*n)
+		put_page(pg[--*n]);
+}
+
+/*
+ * Finish what verbatim_big_stage() parked in @vas once a TLB invalidate
+ * after it succeeded: @inval_rc is the result of the caller's invalidate
+ * (one more is tried here when it failed or none was sent). Then the TLBs
+ * hold no translation of a parked range or of the held pages, so these are
+ * put, the parked 64 KiB PTEs get their new values (a valid 64 KiB PTE, or
+ * 0 to let the MMU use the 4 KiB PTEs), and a second invalidate drops
+ * anything cached from the parked entries. While no invalidate succeeds,
+ * a parked range faults on access instead of mixing page sizes.
+ */
+static void verbatim_big_settle(struct gsp_verbatim_vas *vas, int inval_rc)
+{
+	struct gsp_verbatim_big *big = vas->big;
+	struct gsp_verbatim_big_win *bw;
+	u32 bkt, k;
+
+	if (!big || (!big->n_parked && !big->n_held))
+		return;
+	if (!vas->hw_vas.active || !vas->hw_vas.h_vas || vas->hw_stuck)
+		return;
+	if (inval_rc)
+		inval_rc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+	if (inval_rc) {
+		pr_warn_ratelimited("vgsp-verbatim: hVas=0x%x TLB invalidate failed (%d); %u windows keep parked 64 KiB PTEs, %u pages stay pinned\n",
+				    vas->h_vaspace, inval_rc, big->n_parked,
+				    big->n_held);
+		return;
+	}
+	while (big->n_held)
+		put_page(big->held[--big->n_held]);
+	if (!big->n_parked)
+		return;
+	hash_for_each(big->ht, bkt, bw, node) {
+		if (!bw->parked)
+			continue;
+		for (k = 0; k < 32u; k++)
+			if (bw->cur[k] == VERBATIM_BIG_PARKED)
+				verbatim_big_set(bw, k, bw->want[k]);
+		bw->parked = false;
+		verbatim_big_count(bw);
+	}
+	big->n_parked = 0;
+	dma_wmb();
+	inval_rc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+	if (inval_rc)
+		pr_warn_ratelimited("vgsp-verbatim: hVas=0x%x TLB invalidate after a 64 KiB PTE switch failed (%d)\n",
+				    vas->h_vaspace, inval_rc);
+}
+
+/*
+ * Write w->host_pte to the installed 4 KiB PT of @w and stage its 64 KiB
+ * PTEs. The caller's TLB invalidate follows, then verbatim_big_settle().
+ */
 static void verbatim_win_publish(struct gsp_verbatim_vas *vas,
 				 struct gsp_verbatim_win *w)
 {
+	struct gsp_verbatim_big_win *bw;
+
 	if (!w->pt.va)
 		return;
 	memcpy(w->pt.va, w->host_pte, sizeof(w->host_pte));
-	verbatim_big_update(vas, w);
+	if (!vas->big)
+		return;
+	bw = verbatim_big_win_find(vas->big, w->pde_index);
+	if (bw && bw->on)
+		verbatim_big_stage(vas->big, bw, w->host_pte);
 }
 
-/* Zero the installed 4 KiB PT of @w, and its 64 KiB PTEs. */
+/*
+ * Zero the installed 4 KiB PT of @w and its 64 KiB PTEs. With no valid
+ * 4 KiB PTE left nothing can be cached at the other page size, so no
+ * range is parked; the caller's TLB invalidate drops the old translations.
+ */
 static void verbatim_win_clear(struct gsp_verbatim_vas *vas,
 			       struct gsp_verbatim_win *w)
 {
@@ -1260,20 +1403,30 @@ static void verbatim_win_clear(struct gsp_verbatim_vas *vas,
 	bw = verbatim_big_win_find(vas->big, w->pde_index);
 	if (!bw || !bw->on)
 		return;
-	for (k = 0; k < 32u; k++)
+	for (k = 0; k < 32u; k++) {
+		bw->want[k] = 0;
 		verbatim_big_set(bw, k, 0);
+	}
+	if (bw->parked && vas->big->n_parked)
+		vas->big->n_parked--;
+	bw->parked = false;
 	verbatim_big_count(bw);
 }
 
 /*
  * Name a 64 KiB PT in new-window op @i of @w when its VAS uses them, the RM
  * has not refused one and the page can be had; 4 KiB PTEs only otherwise.
+ * No PDE names the table yet, so it gets its final 64 KiB PTEs now, before
+ * the PDE_2 (the RM writes only the PDE, gvaspaceUpdatePde2()): from the
+ * first walk a range with a valid 64 KiB PTE never reaches the 4 KiB PTEs
+ * that the booter writes after the PDE_2.
  */
 static void verbatim_big_op(struct gsp_verbatim_vas *vas,
 			    struct gsp_verbatim_win *w, u32 i)
 {
 	struct gsp_verbatim_big *big = vas->big;
 	struct gsp_verbatim_big_win *bw;
+	u32 k;
 
 	if (!big || i >= big->ops_cap)
 		return;
@@ -1292,6 +1445,10 @@ static void verbatim_big_op(struct gsp_verbatim_vas *vas,
 		bw->pde_index = w->pde_index;
 		hash_add(big->ht, &bw->node, bw->pde_index);
 	}
+	for (k = 0; k < 32u; k++) {
+		bw->want[k] = verbatim_big_pte(&w->host_pte[k * 16u]);
+		verbatim_big_set(bw, k, bw->want[k]);
+	}
 	big->ops[i].pt_dma = bw->pt.dma;
 }
 
@@ -1303,10 +1460,9 @@ static struct gsp_phys_hw_big_op *verbatim_big_ops(struct gsp_verbatim_vas *vas,
 }
 
 /*
- * After the install of new-window op @i of @w: a PDE that names the 64 KiB
- * PT gets its 64 KiB PTEs after the 4 KiB ones they repeat. A window the RM
- * installed with its 4 KiB PT only frees the 64 KiB one, and after a
- * refusal the VAS names no more of them.
+ * After the install of new-window op @i of @w: is its 64 KiB PT named? A
+ * window the RM installed with its 4 KiB PT only frees the 64 KiB one, and
+ * after a refusal the VAS names no more of them.
  */
 static void verbatim_big_op_done(struct gsp_verbatim_vas *vas,
 				 struct gsp_verbatim_win *w,
@@ -1314,7 +1470,6 @@ static void verbatim_big_op_done(struct gsp_verbatim_vas *vas,
 {
 	struct gsp_verbatim_big *big = vas->big;
 	struct gsp_verbatim_big_win *bw;
-	u32 k;
 
 	if (!big || i >= big->ops_cap || !big->ops[i].pt_dma)
 		return;
@@ -1328,13 +1483,9 @@ static void verbatim_big_op_done(struct gsp_verbatim_vas *vas,
 	}
 	if (op->done && big->ops[i].done) {
 		bw->on = true;
-		dma_wmb();
-		for (k = 0; k < 32u; k++)
-			verbatim_big_set(bw, k,
-					 verbatim_big_pte(&w->host_pte[k * 16u]));
 		verbatim_big_count(bw);
 	} else if (op->done) {
-		verbatim_big_win_free(bw);
+		verbatim_big_win_free(big, bw);
 	}
 }
 
@@ -1403,8 +1554,11 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 	}
 
 	if (vas_dirty) {
+		int irc;
+
 		dma_wmb();
-		gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+		irc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+		verbatim_big_settle(vas, irc);
 	}
 }
 
@@ -1500,12 +1654,15 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 					put_batch[n_put++] = w->pinned[s];
 					w->pinned[s] = NULL;
 					if (n_put == ARRAY_SIZE(put_batch)) {
+						u32 hv = vas->hw_vas.h_vas;
+						int irc;
+
 						verbatim_win_publish(vas, w);
 						dma_wmb();
-						gsp_phys_hw_tlb_invalidate(
-							vas->hw_vas.h_vas);
-						while (n_put)
-							put_page(put_batch[--n_put]);
+						irc = gsp_phys_hw_tlb_invalidate(hv);
+						verbatim_put_old(vas, put_batch,
+								 &n_put, irc);
+						verbatim_big_settle(vas, irc);
 					}
 				}
 				w->pinned_dma[s] = 0;
@@ -1550,10 +1707,12 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	}
 
 	if (vas_dirty || n_put) {
+		int irc;
+
 		dma_wmb();
-		gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
-		while (n_put)
-			put_page(put_batch[--n_put]);
+		irc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+		verbatim_put_old(vas, put_batch, &n_put, irc);
+		verbatim_big_settle(vas, irc);
 	}
 	WRITE_ONCE(vas->synced_gddr6_gen, ggen);
 }
@@ -5352,6 +5511,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 	if (!vas->hw_vas.active || !vas->guest_pdb_pa || !sc)
 		return -EAGAIN;
+	/* 64 KiB PTEs left parked by a failed TLB invalidate. */
+	verbatim_big_settle(vas, -EAGAIN);
 	/* Pair with producer write barrier before reading shared payload */
 	smp_rmb();
 	/*
@@ -6567,6 +6728,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					     &sc->new_ops[i], i);
 		}
 	}
+	/* Phase 1 parked 64 KiB PTEs before this TLB invalidate. */
+	verbatim_big_settle(vas, (need_tlb_inval && !ret) ? 0 : -EAGAIN);
 
 	/* ---- Phase 3: Deferred unpin strictly AFTER 0x80180c returns ---- */
 	if (unpins.n) {
@@ -14464,9 +14627,12 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 			}
 		}
 		if (vas_dirty) {
+			int irc = -EAGAIN;
+
 			dma_wmb();
 			if (vas->hw_vas.active && vas->hw_vas.h_vas)
-				gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+				irc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+			verbatim_big_settle(vas, irc);
 			vas->last_sync_ns = 0;
 			data_unpinned += unpins.n;
 			verbatim_unpin_flush(vgpu, &unpins);
