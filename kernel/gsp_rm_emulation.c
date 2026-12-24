@@ -3779,6 +3779,7 @@ static void gsp_rm_handle_gmmu_get_static_info(struct gsp_emu_context *ctx,
  */
 static bool gsp_rm_memsys_static_config = true;
 vgsp_dbg_param_named(memsys_static_config, gsp_rm_memsys_static_config, bool, 0644);
+static u32 gsp_rm_fb_compr_bytes(void);
 vgsp_dbg_param_desc(memsys_static_config,
 	"Serve the TU104 MEMSYS_GET_STATIC_CONFIG (comprPageSize=64K) instead of the legacy zero reply (default 1)");
 
@@ -3822,6 +3823,12 @@ static void gsp_rm_handle_memsys_get_static_config(struct gsp_emu_context *ctx,
 	nv_vgpu_info(ctx->vgpu,
 		     "vgsp-rm: MEMSYS_GET_STATIC_CONFIG -> disableCbc=1 comprPageSize=0x%x shift=%u l2=0x%llx ltc=%u lts/ltc=%u",
 		     compr, shift, (unsigned long long)l2, ltc, lts);
+	/* VGSP_CAP_COMPR_INFO: the rest of the memory topology a guest sees. */
+	if (ctx->vgpu && vgsp_has_cap(ctx->vgpu, VGSP_CAP_COMPR_INFO))
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-compr: guest is told: no compbit backing; FB info (TU104 table) L2 0x%x B, %u LTCs, %u LTS, compression size 0x%x B; GR, ROP and ZCULL info from the host snapshots when the sizes match",
+			     TU104_L2CACHE_SIZE, TU104_LTC_COUNT,
+			     TU104_LTS_COUNT, gsp_rm_fb_compr_bytes());
 }
 
 /*
@@ -4151,6 +4158,12 @@ static void gsp_rm_handle_kgr_get_context_buffers_info(
 static uint gsp_rm_fb_compr_mb = 128;
 vgsp_dbg_param_named(wall2_fb_compr_mb, gsp_rm_fb_compr_mb, uint, 0644);
 vgsp_dbg_param_desc(wall2_fb_compr_mb, "FB_GET_INFO_V2 COMPRESSION_SIZE in MiB (default 128, 0 = none)");
+
+/* FB_GET_INFO_V2 COMPRESSION_SIZE as the guest gets it, in bytes. */
+static u32 gsp_rm_fb_compr_bytes(void)
+{
+	return gsp_rm_fb_compr_mb << 20;
+}
 
 static u32 tu104_fb_info_data(struct gsp_emu_context *ctx, u32 index)
 {
