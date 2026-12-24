@@ -6289,11 +6289,13 @@ static int gsp_phys_status_wait(struct gsp_phys_status_queue *sq,
  * Lock order: gsp_phys_rm_lock (held by every transaction's caller), then
  * gsp_phys_status_walk_lock. Nothing in a transaction takes either again
  * (the waits use gsp_phys_status_wait_txn()); the waits sleep, which a
- * mutex allows. Other boards take the mutex per wait, as before.
+ * mutex allows. Other boards, and the nova-core transport, take the mutex
+ * per wait, as before.
  */
 static bool gsp_phys_rpc_txn_begin(void)
 {
-	if (!gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH))
+	if (!gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH) ||
+	    boot_stage.nova_core_transport)
 		return false;
 	mutex_lock(&gsp_phys_status_walk_lock);
 	return true;
