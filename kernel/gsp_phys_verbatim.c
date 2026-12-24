@@ -1432,9 +1432,13 @@ static void verbatim_big_op(struct gsp_verbatim_vas *vas,
 	if (!big || i >= big->ops_cap)
 		return;
 	big->ops[i].pt_dma = 0;
-	if (big->refused || !w->pt.va)
-		return;
 	bw = verbatim_big_win_find(big, w->pde_index);
+	if (big->refused || !w->pt.va) {
+		/* A table left from a failed install is named by no PDE. */
+		if (bw)
+			verbatim_big_win_free(big, bw);
+		return;
+	}
 	if (!bw) {
 		bw = kcalloc(1, sizeof(*bw), GFP_KERNEL);
 		if (!bw)
