@@ -62,10 +62,12 @@ on silicon; not vendor-guaranteed stable across future architectures):
   `bDisableCompbitBacking = 1` in `MEMSYS_GET_STATIC_CONFIG` routes 3D OpenGL/
   Vulkan surfaces directly into uncompressed physical GDDR6 (`ed723114`).
 * **Compression diagnostics (`VGSP_CAP_COMPR_INFO`, RTX A4000 only, no
-  parameter):** guests run without framebuffer compression: the emulated
-  `MEMSYS_GET_STATIC_CONFIG` sets `bDisableCompbitBacking` and
+  parameter):** guests run without framebuffer compression:
   `verbatim_sanitize_kind()` maps the compressible kinds `0x08`-`0x0e` to
-  their uncompressed equivalents. To plan compression, the host logs at load
+  their uncompressed equivalents in the host PTEs. (A GA10x guest's
+  `MEMSYS_GET_STATIC_CONFIG` is forwarded to the physical RM, so the guest
+  may well believe compression is available; its `FB_GET_INFO_V2` comes
+  from the TU104 table.) To plan compression, the host logs at load
   (`vgsp-compr:` lines) what the physical RM reports: its
   `MEMSYS_GET_STATIC_CONFIG` (comptagline mode, CBC and PLC flags, L2, LTC
   and LTS counts), `FB_GET_COMPBIT_STORE_INFO` (policy and FB range of the
@@ -73,11 +75,14 @@ on silicon; not vendor-guaranteed stable across future architectures):
   ZCULL values of the KGR snapshots. When the GDDR6 pool is created it is
   checked against the compbit store range (a warning on overlap: the pool is
   placed without asking the RM, and the RM keeps the CBC at the bottom of FB
-  when GSP is in use). Each guest's emulated `MEMSYS_GET_STATIC_CONFIG` also
-  logs the TU104 FB topology the guest is told, and a torn down VAS mirror
-  logs how many 4 KiB host PTE writes for guest video memory went into GDDR6
-  and how many onto the sysmem shadow, and how many guest PTEs had a
-  compressible kind.
+  when GSP is in use). Once per guest, the forwarded `MEMSYS_GET_STATIC_CONFIG`
+  reply and the compression and L2 values of the `FB_GET_INFO_V2` reply are
+  logged (`vgsp-compr: guest is told ...`). A torn down VAS mirror logs how
+  many 4 KiB host PTE writes for guest video memory went into GDDR6 and how
+  many onto the sysmem shadow, how many guest PTEs had a compressible kind,
+  and how many PTEs later moved into GDDR6 or back onto the shadow. A host
+  query that gets no reply at all stops the remaining diagnostic and ZBC
+  queries.
 * **ZBC tables from the host (`VGSP_CAP_ZBC_TABLE`, RTX A4000 only,
   `gsp_phys_zbc_table=1`, default 0):** the guest's
   `GET_ZBC_CLEAR_TABLE_SIZE` (`0x90960106`) and `GET_ZBC_CLEAR_TABLE_ENTRY`

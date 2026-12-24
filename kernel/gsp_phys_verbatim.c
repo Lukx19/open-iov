@@ -516,6 +516,8 @@ struct gsp_verbatim_vas {
 	u64 diag_pte_gddr6;	/* into the GDDR6 slice */
 	u64 diag_pte_shadow;	/* onto the sysmem shadow */
 	u64 diag_pte_compr;	/* the guest PTE had a compressible kind */
+	u64 diag_pte_promoted;	/* rewritten from the shadow into GDDR6 */
+	u64 diag_pte_demoted;	/* rewritten from GDDR6 onto the shadow */
 	bool promote_pending;
 	bool promote_busy;	/* scratch: its lanes may use the blocks (L1) */
 	u64 promote_retry_ns;	/* GA10x: no promotion attempt before this */
@@ -1132,6 +1134,8 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
  */
 static inline u32 verbatim_sanitize_kind_v3(u32 kind);
 static inline u64 verbatim_gb10b_pte_low12(u64 guest_pte, bool is_huge);
+static bool verbatim_diag_on(struct gsp_verbatim_vas *vas);
+static void verbatim_diag_move(struct gsp_verbatim_vas *vas, bool to_gddr6);
 
 static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 {
@@ -1225,6 +1229,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 				}
 				w->pinned_dma[s] = 0;
 				w->pinned_ap[s] = (u8)GSP_VERBATIM_AP_GDDR6;
+				verbatim_diag_move(vas, true);
 				win_dirty = true;
 			} else if (ap == GSP_VERBATIM_AP_GDDR6) {
 				u64 hpa = 0;
@@ -1255,6 +1260,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 				}
 				w->pinned[s] = pg;
 				w->pinned_ap[s] = (u8)GSP_VERBATIM_AP_FB;
+				verbatim_diag_move(vas, false);
 				win_dirty = true;
 			}
 		}
@@ -4707,14 +4713,17 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 	if (wins || unpinned)
 		pr_info("vgsp-verbatim: VAS mirror torn down hc=0x%x hVas=0x%x (wins=%u unpinned_pages=%u)\n",
 			vas->h_client, vas->h_vaspace, wins, unpinned);
-	if (vas->vgpu && vgsp_has_cap(vas->vgpu, VGSP_CAP_COMPR_INFO) &&
+	if (verbatim_diag_on(vas) &&
 	    (vas->diag_pte_gddr6 || vas->diag_pte_shadow))
-		pr_info("vgsp-compr: VAS hc=0x%x hVas=0x%x host PTE writes for guest video memory: %llu into GDDR6, %llu onto the sysmem shadow; %llu with a compressible guest kind, made uncompressed\n",
+		pr_info("vgsp-compr: VAS hc=0x%x hVas=0x%x host PTE writes for guest video memory: %llu into GDDR6, %llu onto the sysmem shadow; %llu with a compressible guest kind, made uncompressed; later %llu moved into GDDR6, %llu back onto the shadow\n",
 			vas->h_client, vas->h_vaspace, vas->diag_pte_gddr6,
-			vas->diag_pte_shadow, vas->diag_pte_compr);
+			vas->diag_pte_shadow, vas->diag_pte_compr,
+			vas->diag_pte_promoted, vas->diag_pte_demoted);
 	vas->diag_pte_gddr6 = 0;
 	vas->diag_pte_shadow = 0;
 	vas->diag_pte_compr = 0;
+	vas->diag_pte_promoted = 0;
+	vas->diag_pte_demoted = 0;
 }
 
 /* GMMU v2 kinds 0x08..0x0e are the compressible ones (kind_macros.h). */
@@ -4723,12 +4732,20 @@ static bool verbatim_kind_compressible(u32 kind)
 	return kind >= 0x08u && kind <= 0x0eu;
 }
 
+/* The PTE counters below run only on boards with VGSP_CAP_COMPR_INFO. */
+static bool verbatim_diag_on(struct gsp_verbatim_vas *vas)
+{
+	return vas->vgpu && vgsp_has_cap(vas->vgpu, VGSP_CAP_COMPR_INFO);
+}
+
 /*
  * VGSP_CAP_COMPR_INFO: one 4 KiB host PTE write for guest video memory PTE
  * @e, into GDDR6 or onto the sysmem shadow. Caller holds vas->mirror_lock.
  */
 static void verbatim_diag_gddr6(struct gsp_verbatim_vas *vas, u64 e)
 {
+	if (!verbatim_diag_on(vas))
+		return;
 	vas->diag_pte_gddr6++;
 	if (verbatim_kind_compressible((u32)((e >> 56) & 0xffu)))
 		vas->diag_pte_compr++;
@@ -4737,11 +4754,25 @@ static void verbatim_diag_gddr6(struct gsp_verbatim_vas *vas, u64 e)
 /* As verbatim_diag_gddr6(); @gap is the guest aperture (0 = video memory). */
 static void verbatim_diag_shadow(struct gsp_verbatim_vas *vas, u64 e, u32 gap)
 {
-	if (gap)
+	if (gap || !verbatim_diag_on(vas))
 		return;
 	vas->diag_pte_shadow++;
 	if (verbatim_kind_compressible((u32)((e >> 56) & 0xffu)))
 		vas->diag_pte_compr++;
+}
+
+/*
+ * VGSP_CAP_COMPR_INFO: a 4 KiB host PTE of a resident window moved between
+ * the sysmem shadow and GDDR6. Caller holds vas->mirror_lock.
+ */
+static void verbatim_diag_move(struct gsp_verbatim_vas *vas, bool to_gddr6)
+{
+	if (!verbatim_diag_on(vas))
+		return;
+	if (to_gddr6)
+		vas->diag_pte_promoted++;
+	else
+		vas->diag_pte_demoted++;
 }
 
 static u32 verbatim_sanitize_kind(u32 kind)

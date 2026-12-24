@@ -3780,7 +3780,6 @@ static void gsp_rm_handle_gmmu_get_static_info(struct gsp_emu_context *ctx,
  */
 static bool gsp_rm_memsys_static_config = true;
 vgsp_dbg_param_named(memsys_static_config, gsp_rm_memsys_static_config, bool, 0644);
-static u32 gsp_rm_fb_compr_bytes(void);
 vgsp_dbg_param_desc(memsys_static_config,
 	"Serve the TU104 MEMSYS_GET_STATIC_CONFIG (comprPageSize=64K) instead of the legacy zero reply (default 1)");
 
@@ -3824,12 +3823,6 @@ static void gsp_rm_handle_memsys_get_static_config(struct gsp_emu_context *ctx,
 	nv_vgpu_info(ctx->vgpu,
 		     "vgsp-rm: MEMSYS_GET_STATIC_CONFIG -> disableCbc=1 comprPageSize=0x%x shift=%u l2=0x%llx ltc=%u lts/ltc=%u",
 		     compr, shift, (unsigned long long)l2, ltc, lts);
-	/* VGSP_CAP_COMPR_INFO: the rest of the memory topology a guest sees. */
-	if (ctx->vgpu && vgsp_has_cap(ctx->vgpu, VGSP_CAP_COMPR_INFO))
-		nv_vgpu_info(ctx->vgpu,
-			     "vgsp-compr: guest is told: no compbit backing; FB info (TU104 table) L2 0x%x B, %u LTCs, %u LTS, compression size 0x%x B; GR, ROP and ZCULL info from the host snapshots when the sizes match",
-			     TU104_L2CACHE_SIZE, TU104_LTC_COUNT,
-			     TU104_LTS_COUNT, gsp_rm_fb_compr_bytes());
 }
 
 /*
@@ -4159,12 +4152,6 @@ static void gsp_rm_handle_kgr_get_context_buffers_info(
 static uint gsp_rm_fb_compr_mb = 128;
 vgsp_dbg_param_named(wall2_fb_compr_mb, gsp_rm_fb_compr_mb, uint, 0644);
 vgsp_dbg_param_desc(wall2_fb_compr_mb, "FB_GET_INFO_V2 COMPRESSION_SIZE in MiB (default 128, 0 = none)");
-
-/* FB_GET_INFO_V2 COMPRESSION_SIZE as the guest gets it, in bytes. */
-static u32 gsp_rm_fb_compr_bytes(void)
-{
-	return gsp_rm_fb_compr_mb << 20;
-}
 
 static u32 tu104_fb_info_data(struct gsp_emu_context *ctx, u32 index)
 {
@@ -7167,9 +7154,11 @@ vgsp_dbg_param_desc(wall2_9096_ent_flag, "0x90960107 entry flag byte at +0x30 (d
  * static info; entries go to the host). The layouts are
  * NV9096_CTRL_GET_ZBC_CLEAR_TABLE_SIZE_PARAMS {indexStart, indexEnd,
  * tableType} and the 56-byte NV9096_CTRL_GET_ZBC_CLEAR_TABLE_ENTRY_PARAMS
- * (index at 0x2c, bIndexValid at 0x30, tableType at 0x34). Each returns
- * false, leaving the fixed reply, when the board lacks the capability or
- * the host has no table of that type.
+ * (index at 0x2c, bIndexValid at 0x30, tableType at 0x34). @p holds the
+ * guest's request params and is answered in place. Each returns false,
+ * leaving @p for the fixed reply, when the board lacks the capability or
+ * the host has no table of that type. GA10x guests reach them through
+ * gsp_rm_gb10b_handle_rm_control().
  */
 static void gsp_rm_zbc_host_log_once(struct gsp_emu_context *ctx)
 {
@@ -7180,17 +7169,15 @@ static void gsp_rm_zbc_host_log_once(struct gsp_emu_context *ctx)
 		     "vgsp-zbc: guest ZBC table queries are answered from the host ZBC tables");
 }
 
-static bool gsp_rm_zbc_host_size(struct gsp_emu_context *ctx, const u8 *pp,
-				 u8 *rp, u32 len)
+static bool gsp_rm_zbc_host_size(struct gsp_emu_context *ctx, u8 *p)
 {
-	u32 type = get_unaligned_le32(pp + 8), first, last;
+	u32 type = get_unaligned_le32(p + 8), first, last;
 
 	if (!ctx->vgpu || !vgsp_has_cap(ctx->vgpu, VGSP_CAP_ZBC_TABLE) ||
 	    gsp_phys_zbc_table_size(type, &first, &last))
 		return false;
-	memcpy(rp, pp, len);
-	put_unaligned_le32(first, rp + 0);
-	put_unaligned_le32(last, rp + 4);
+	put_unaligned_le32(first, p + 0);
+	put_unaligned_le32(last, p + 4);
 	gsp_rm_zbc_host_log_once(ctx);
 	if (gsp_sema_dbg)
 		nv_vgpu_info(ctx->vgpu,
@@ -7199,11 +7186,10 @@ static bool gsp_rm_zbc_host_size(struct gsp_emu_context *ctx, const u8 *pp,
 	return true;
 }
 
-static bool gsp_rm_zbc_host_entry(struct gsp_emu_context *ctx, const u8 *pp,
-				  u8 *rp, u32 len)
+static bool gsp_rm_zbc_host_entry(struct gsp_emu_context *ctx, u8 *p)
 {
-	u32 type = get_unaligned_le32(pp + GSP_PHYS_ZBC_ENTRY_TYPE_OFF);
-	u32 index = get_unaligned_le32(pp + GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
+	u32 type = get_unaligned_le32(p + GSP_PHYS_ZBC_ENTRY_TYPE_OFF);
+	u32 index = get_unaligned_le32(p + GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
 	u8 e[GSP_PHYS_ZBC_ENTRY_SIZE];
 	int ret;
 
@@ -7212,14 +7198,13 @@ static bool gsp_rm_zbc_host_entry(struct gsp_emu_context *ctx, const u8 *pp,
 	ret = gsp_phys_zbc_table_entry(type, index, e);
 	if (ret && ret != -ENOENT)
 		return false;
-	memcpy(rp, pp, len);
 	if (ret) {
 		/* Outside the host table: an unused entry. */
-		memset(rp, 0, GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
-		rp[GSP_PHYS_ZBC_ENTRY_VALID_OFF] = 0;
+		memset(p, 0, GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
+		p[GSP_PHYS_ZBC_ENTRY_VALID_OFF] = 0;
 	} else {
-		memcpy(rp, e, GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
-		rp[GSP_PHYS_ZBC_ENTRY_VALID_OFF] =
+		memcpy(p, e, GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
+		p[GSP_PHYS_ZBC_ENTRY_VALID_OFF] =
 			e[GSP_PHYS_ZBC_ENTRY_VALID_OFF];
 	}
 	gsp_rm_zbc_host_log_once(ctx);
@@ -7228,9 +7213,57 @@ static bool gsp_rm_zbc_host_entry(struct gsp_emu_context *ctx, const u8 *pp,
 			     "vgsp-zbc: ctrl 0x90960107 type %u index %u -> host entry %s",
 			     type, index,
 			     ret ? "outside the table" :
-			     rp[GSP_PHYS_ZBC_ENTRY_VALID_OFF] ? "in use" :
+			     p[GSP_PHYS_ZBC_ENTRY_VALID_OFF] ? "in use" :
 			     "not in use");
 	return true;
+}
+
+/*
+ * VGSP_CAP_COMPR_INFO: once per guest, log the compression and L2 values a
+ * GA10x guest is told. Its MEMSYS_GET_STATIC_CONFIG (0x20800a1c, 40 bytes)
+ * is forwarded to the physical RM; FB_GET_INFO_V2 is answered from the
+ * TU104 table ({count, {index, data}[]}).
+ */
+static void gsp_rm_compr_log_memsys(struct gsp_emu_context *ctx,
+				    const u8 *p, u32 len)
+{
+	if (len < 40u || ctx->compr_memsys_logged)
+		return;
+	ctx->compr_memsys_logged = true;
+	nv_vgpu_info(ctx->vgpu,
+		     "vgsp-compr: guest is told (host MEMSYS static config, forwarded): 1to1 %u, 1to4 %u, raw %u, disableCbc %u, disablePlc %u, L2 0x%llx B, compression page 0x%x, %u LTCs x %u LTS",
+		     p[0], p[1], p[2], p[3], p[4], get_unaligned_le64(p + 8),
+		     get_unaligned_le32(p + 20), get_unaligned_le32(p + 32),
+		     get_unaligned_le32(p + 36));
+}
+
+static void gsp_rm_compr_log_fb_info(struct gsp_emu_context *ctx,
+				     const u8 *p, u32 len)
+{
+	u32 n, i, compr = 0, l2 = 0, ltc = 0, lts = 0;
+
+	if (len < 4u || ctx->compr_fb_logged)
+		return;
+	n = min(get_unaligned_le32(p), (len - 4u) / 8u);
+	for (i = 0; i < n; i++) {
+		u32 idx = get_unaligned_le32(p + 4u + i * 8u);
+		u32 val = get_unaligned_le32(p + 8u + i * 8u);
+
+		if (idx == TU104_FB_INFO_IDX_COMPRESSION_SIZE)
+			compr = val;
+		else if (idx == TU104_FB_INFO_IDX_L2CACHE_SIZE)
+			l2 = val;
+		else if (idx == TU104_FB_INFO_IDX_LTC_COUNT)
+			ltc = val;
+		else if (idx == TU104_FB_INFO_IDX_LTS_COUNT)
+			lts = val;
+	}
+	if (!compr && !l2 && !ltc && !lts)
+		return;
+	ctx->compr_fb_logged = true;
+	nv_vgpu_info(ctx->vgpu,
+		     "vgsp-compr: guest is told (FB info, TU104 table): compression size 0x%x B, L2 0x%x B, %u LTCs, %u LTS",
+		     compr, l2, ltc, lts);
 }
 
 /*
@@ -8983,6 +9016,10 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	}
 	kfree(snap);
 
+	if (forwarded && reply && !out_status && req.cmd == 0x20800a1cu &&
+	    ctx->vgpu && vgsp_has_cap(ctx->vgpu, VGSP_CAP_COMPR_INFO))
+		gsp_rm_compr_log_memsys(ctx, reply + hdr_sz, out_params_size);
+
 	if (!forwarded) {
 		u32 alloc_sz = 0;
 
@@ -9088,6 +9125,10 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 						     req.paramsSize, &out_params_size);
 			memcpy(reply + 16, &out_params_size, 4);
 			memcpy(reply + 12, &out_status, 4);
+			if (!out_status &&
+			    vgsp_has_cap(ctx->vgpu, VGSP_CAP_COMPR_INFO))
+				gsp_rm_compr_log_fb_info(ctx, reply + hdr_sz,
+							 out_params_size);
 		} else if (req.cmd == 0x20800a6cu && ctx->vgpu && !ctx->vgpu->is_gb10b) {
 			u32 l2_out_sz = 0;
 
@@ -9113,13 +9154,19 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			reply[hdr_sz + 1] = (rep >> 8) & 0xffu;
 		} else if (req.cmd == 0x90960106u && out_params_size >= 12) {
 			/* GF100_ZBC_CLEAR / table index range (matches Turing). */
-			*(u32 *)(reply + hdr_sz + 0) = gsp_rm_9096_lo;
-			*(u32 *)(reply + hdr_sz + 4) = gsp_rm_9096_hi;
+			if (!gsp_rm_zbc_host_size(ctx, reply + hdr_sz)) {
+				*(u32 *)(reply + hdr_sz + 0) = gsp_rm_9096_lo;
+				*(u32 *)(reply + hdr_sz + 4) = gsp_rm_9096_hi;
+			}
 		} else if (req.cmd == 0x90960107u && out_params_size >= 56) {
-			*(u64 *)(reply + hdr_sz + 0x00) = (u64)gsp_rm_9096_ent_addr;
-			*(u64 *)(reply + hdr_sz + 0x08) = (u64)gsp_rm_9096_ent_size;
-			*(u32 *)(reply + hdr_sz + 0x28) = gsp_rm_9096_ent_type;
-			*(u8 *)(reply + hdr_sz + 0x30) = (u8)gsp_rm_9096_ent_flag;
+			u8 *ep = reply + hdr_sz;
+
+			if (!gsp_rm_zbc_host_entry(ctx, ep)) {
+				*(u64 *)(ep + 0x00) = (u64)gsp_rm_9096_ent_addr;
+				*(u64 *)(ep + 0x08) = (u64)gsp_rm_9096_ent_size;
+				*(u32 *)(ep + 0x28) = gsp_rm_9096_ent_type;
+				*(u8 *)(ep + 0x30) = (u8)gsp_rm_9096_ent_flag;
+			}
 		} else if (req.cmd == 0x2080012bu && copy_in >= 48) {
 			u32 eng = 0, ecnt = 0, hobj = 0, k;
 
@@ -10769,13 +10816,13 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		break;
 	}
 
-	case 0x90960106: { /* NV04_VID_HEAP_CONTROL block-index range (m112b) */
+	case 0x90960106: { /* ZBC GET_ZBC_CLEAR_TABLE_SIZE (m112b) */
 		u8 *rp = reply + ctrl_hdr;
 		const u8 *pp = req_data + ctrl_hdr;
 
-		if (req.paramsSize >= 12 &&
-		    !gsp_rm_zbc_host_size(ctx, pp, rp, req.paramsSize)) {
+		if (req.paramsSize >= 12)
 			memcpy(rp, pp, req.paramsSize);
+		if (req.paramsSize >= 12 && !gsp_rm_zbc_host_size(ctx, rp)) {
 			*(u32 *)(rp + 0) = gsp_rm_9096_lo;
 			*(u32 *)(rp + 4) = gsp_rm_9096_hi;
 			if (gsp_sema_dbg)
@@ -10788,13 +10835,13 @@ static void gsp_rm_handle_rm_control(struct gsp_emu_context *ctx,
 		break;
 	}
 
-	case 0x90960107: { /* NV04_VID_HEAP_CONTROL block entry by index (m112b) */
+	case 0x90960107: { /* ZBC GET_ZBC_CLEAR_TABLE_ENTRY (m112b) */
 		u8 *rp = reply + ctrl_hdr;
 		const u8 *pp = req_data + ctrl_hdr;
 
-		if (req.paramsSize >= 56 &&
-		    !gsp_rm_zbc_host_entry(ctx, pp, rp, req.paramsSize)) {
+		if (req.paramsSize >= 56)
 			memcpy(rp, pp, req.paramsSize);
+		if (req.paramsSize >= 56 && !gsp_rm_zbc_host_entry(ctx, rp)) {
 			*(u64 *)(rp + 0x00) = (u64)gsp_rm_9096_ent_addr;
 			*(u64 *)(rp + 0x08) = (u64)gsp_rm_9096_ent_size;
 			*(u32 *)(rp + 0x28) = gsp_rm_9096_ent_type;
