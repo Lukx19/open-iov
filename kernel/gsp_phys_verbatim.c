@@ -11515,6 +11515,29 @@ static void verbatim_lane_hw_wait_locked(struct gsp_verbatim_lane *lane)
 	lane->hw_wait_since = 0;
 }
 
+/*
+ * The VAS of @lane is frozen (verbatim_vas_mark_stuck_locked()): a channel
+ * on it was not freed, and its mirror no longer follows the guest. No new
+ * entry of the lane may reach the hardware, also not the rest of a burst
+ * or one that skipped the mirror sync. Fault the lane; the guest is told as
+ * for any other lane fault. Its earlier batches stay in flight until the
+ * channel is freed. The caller holds verbatim_lock and found hw_stuck set
+ * under mirror_lock; it stays set while verbatim_lock is held.
+ */
+static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
+{
+	pr_err("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x: its VAS mirror is frozen (a channel was not freed); faulting the lane\n",
+	       lane->slot, lane->h_client, lane->h_channel);
+	WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
+	WRITE_ONCE(lane->burst_active, false);
+	WRITE_ONCE(lane->tail_deferred, false);
+	lane->pb_wait_since = 0;
+	lane->ring_frontier_active = false;
+	lane->ce_cov_pending = false;
+	lane->pb_run_left = 0;
+	lane->pb_run_unknown = false;
+}
+
 /* Mirror the VAS again while a partial burst waits for its pushbuffer. */
 static void verbatim_pb_remirror(struct gsp_verbatim_lane *lane)
 {
@@ -12231,6 +12254,17 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 
 			/* Pre-submission incremental VAS mirror sync. */
 			mutex_lock(&lane->vas->mirror_lock);
+			if (lane->vas->hw_stuck) {
+				/* Its sync would fail for good. */
+				mutex_unlock(&lane->vas->mirror_lock);
+				verbatim_lane_fault_frozen_locked(lane);
+				do_wake_event = true;
+				wake_client = lane->h_client;
+				wake_chan = lane->h_channel;
+				wake_gr3d = lane->h_gr3d;
+				mutex_unlock(&verbatim_lock);
+				goto post_unlock;
+			}
 			skip_mirror = verbatim_can_skip_mirror_locked(vgpu,
 								      lane,
 								      perf_start_ns,
@@ -12734,6 +12768,21 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			u64 miss_va = 0;
 
 			mutex_lock(&lane->vas->mirror_lock);
+			/*
+			 * Last check before the entries are published: the
+			 * rest of a burst does not pass the one before the
+			 * mirror sync.
+			 */
+			if (lane->vas->hw_stuck) {
+				mutex_unlock(&lane->vas->mirror_lock);
+				verbatim_lane_fault_frozen_locked(lane);
+				do_wake_event = true;
+				wake_client = lane->h_client;
+				wake_chan = lane->h_channel;
+				wake_gr3d = lane->h_gr3d;
+				mutex_unlock(&verbatim_lock);
+				goto post_unlock;
+			}
 			for (i = 0; i < n && !miss; i++) {
 				u32 e0 = lane->batch_buf[i].e0;
 				u32 e1 = lane->batch_buf[i].e1;
