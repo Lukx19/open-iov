@@ -805,6 +805,7 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_MSG_ELEMENT_RPC_RESULT_OFF	64
 #define GSP_PHYS_MSG_FUNC_GSP_INIT_DONE	0x1001
 #define GSP_PHYS_MSG_FUNC_RUN_CPU_SEQUENCER	0x1002
+#define GSP_PHYS_MSG_FUNC_RC_TRIGGERED		0x1004
 #define GSP_PHYS_MSG_FUNC_OS_ERROR_LOG		0x1006
 #define GSP_PHYS_MSG_FUNC_GSP_POST_NOCAT_RECORD	0x1020
 #define GSP_PHYS_MSG_FUNC_FECS_ERROR		0x1021
@@ -5537,9 +5538,14 @@ static u64 gsp_phys_fault_seen;
 static u64 gsp_phys_fault_stale;
 static u64 gsp_phys_fault_drained;
 static u64 gsp_phys_fault_wait_unmatched;
+/* VGSP_CAP_CHAN_CONTAIN counters, shown in the debugfs state. */
+static u64 gsp_phys_contain_lanes;	/* host lanes contained */
+static u64 gsp_phys_contain_unmatched;	/* errors that named no one lane */
+static u64 gsp_phys_rc_triggered_seen;	/* RC_TRIGGERED records */
 
 static void gsp_phys_fault_observe(const struct gsp_phys_rx_record *rec,
 				   struct gsp_phys_fault_info *out);
+static void gsp_phys_rc_triggered_note(const struct gsp_phys_rx_record *rec);
 
 /*
  * Unmatched 0x1006 records drained from the status queue are logged at most
@@ -6167,6 +6173,9 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 			gsp_phys_fault_log("wait_unmatched", &fi);
 		} else if (one.function == GSP_PHYS_MSG_FUNC_FECS_ERROR) {
 			gsp_phys_fecs_error_note(&one);
+		} else if (one.function == GSP_PHYS_MSG_FUNC_RC_TRIGGERED &&
+			   gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN)) {
+			gsp_phys_rc_triggered_note(&one);
 		} else {
 			pr_debug("vgsp-boot: status wait: dropping unmatched record slot %u (seqNum=%u rpc.len=%u checksum=0x%08x): function=0x%x rpc_result=%u\n",
 				 one.first_slot, one.seq_num, one.rpc_length,
@@ -7788,32 +7797,47 @@ static struct {
 	struct gsp_phys_hw_lane *hw;
 } gsp_phys_hw_lane_reg[GSP_PHYS_HW_LANE_REG_MAX];
 
+/*
+ * Changes of the registry also take this lock, so that a status walk that
+ * contains a lane (gsp_phys_hw_lane_contain(), under
+ * gsp_phys_status_walk_lock or in the nova-core event callback, not under
+ * gsp_phys_rm_lock) never writes to a lane that was unregistered and is
+ * being cleared.
+ */
+static DEFINE_SPINLOCK(gsp_phys_hw_lane_reg_lock);
+
 static void gsp_phys_hw_lane_register(struct gsp_phys_hw_lane *hw)
 {
+	unsigned long flags;
 	u32 i;
 
 	if (!hw || !hw->token)
 		return;
+	spin_lock_irqsave(&gsp_phys_hw_lane_reg_lock, flags);
 	for (i = 0; i < GSP_PHYS_HW_LANE_REG_MAX; i++) {
 		if (gsp_phys_hw_lane_reg[i].hw == hw ||
 		    !gsp_phys_hw_lane_reg[i].hw) {
 			gsp_phys_hw_lane_reg[i].chid = hw->token & 0xfffu;
 			gsp_phys_hw_lane_reg[i].hw = hw;
-			return;
+			break;
 		}
 	}
+	spin_unlock_irqrestore(&gsp_phys_hw_lane_reg_lock, flags);
 }
 
 static void gsp_phys_hw_lane_unregister(struct gsp_phys_hw_lane *hw)
 {
+	unsigned long flags;
 	u32 i;
 
+	spin_lock_irqsave(&gsp_phys_hw_lane_reg_lock, flags);
 	for (i = 0; i < GSP_PHYS_HW_LANE_REG_MAX; i++) {
 		if (gsp_phys_hw_lane_reg[i].hw == hw) {
 			gsp_phys_hw_lane_reg[i].chid = 0;
 			gsp_phys_hw_lane_reg[i].hw = NULL;
 		}
 	}
+	spin_unlock_irqrestore(&gsp_phys_hw_lane_reg_lock, flags);
 }
 
 static struct gsp_phys_hw_lane *gsp_phys_hw_lane_by_chid(u32 chid)
@@ -7826,6 +7850,165 @@ static struct gsp_phys_hw_lane *gsp_phys_hw_lane_by_chid(u32 chid)
 			return gsp_phys_hw_lane_reg[i].hw;
 	}
 	return NULL;
+}
+
+/*
+ * VGSP_CAP_CHAN_CONTAIN. GSP-RM runs the teardown of a channel that hits a
+ * channel error itself; the CPU side only logs the Xid and tells clients
+ * (570.144 kernel_gsp.c, _kgspRpcRCTriggered: "RC error handling (Channel
+ * Teardown sequence) is executed in GSP-RM"). On Ampere it takes the whole
+ * TSG down. A host lane on such a channel can run nothing more, so it is
+ * contained: gsp_phys_hw_ring_submit() refuses it, the verbatim layer fails
+ * the guest channel (gsp_phys_hw_lane_contained()), and its teardown
+ * preempts the TSG without waiting. Only an error that names exactly one
+ * host lane contains anything: by runlist and chid (OS_ERROR_LOG; a copy
+ * engine error may report runlist 0, so a copy lane with that chid is the
+ * second choice) or by engine and chid (RC_TRIGGERED).
+ */
+#define GSP_PHYS_CONTAIN_LOG_MAX	8u
+
+/* ROBUST_CHANNEL_* (nverror.h) errors after which RM resets the channel. */
+static bool gsp_phys_contain_fatal(u32 except, bool *ce)
+{
+	*ce = false;
+	switch (except) {
+	case 13:	/* GR_EXCEPTION */
+	case 31:	/* FIFO_ERROR_MMU_ERR_FLT */
+	case 32:	/* PBDMA_ERROR */
+	case 43:	/* RESETCHANNEL_VERIF_ERROR */
+	case 44:	/* GR_FAULT_DURING_CTXSW */
+	case 45:	/* PREEMPTIVE_REMOVAL */
+	case 47:	/* NVENC0_ERROR */
+	case 65:	/* NVENC1_ERROR */
+	case 68:	/* NVDEC0_ERROR */
+	case 69:	/* GR_CLASS_ERROR */
+	case 73:	/* NVENC2_ERROR */
+	case 83:	/* NVDEC1_ERROR */
+	case 84:	/* NVDEC2_ERROR */
+	case 109:	/* "CTX SWITCH TIMEOUT" */
+		return true;
+	case 39:	/* CE0_ERROR */
+	case 40:	/* CE1_ERROR */
+	case 41:	/* CE2_ERROR */
+	case 70:	/* CE3_ERROR */
+	case 71:	/* CE4_ERROR */
+	case 72:	/* CE5_ERROR */
+	case 75:	/* CE6_ERROR */
+	case 76:	/* CE7_ERROR */
+	case 77:	/* CE8_ERROR */
+	case 85:	/* CE9_ERROR */
+		*ce = true;
+		return true;
+	default:
+		return false;
+	}
+}
+
+struct gsp_phys_contain_hit {
+	u32 lane_slot, token, h_tsg, h_channel;
+	bool primary;
+};
+
+/*
+ * Contain the host lane that a channel error names, and every lane on its
+ * TSG. @engine is an NV2080_ENGINE_TYPE_* when @by_engine (RC_TRIGGERED,
+ * which carries no runlist), else @runlist is the error's runlist. Any
+ * context: the registry lock is a spinlock.
+ */
+static void gsp_phys_hw_lane_contain(u32 except, u32 runlist, u32 chid,
+				     u32 engine, bool by_engine,
+				     const char *err)
+{
+	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 16);
+	struct gsp_phys_contain_hit hit[GSP_PHYS_CONTAIN_LOG_MAX];
+	struct gsp_phys_hw_lane *found = NULL;
+	unsigned long flags;
+	u32 i, n = 0, more = 0, exact = 0, ce_only = 0;
+	struct gsp_phys_hw_lane *ce_found = NULL;
+	bool ce = false;
+
+	if (!by_engine && !gsp_phys_contain_fatal(except, &ce))
+		return;
+	if (chid > 0xfffu || (!by_engine && runlist > 0x7fu))
+		return;	/* not on a channel ("Logging error" storms) */
+
+	spin_lock_irqsave(&gsp_phys_hw_lane_reg_lock, flags);
+	for (i = 0; i < GSP_PHYS_HW_LANE_REG_MAX; i++) {
+		struct gsp_phys_hw_lane *hw = gsp_phys_hw_lane_reg[i].hw;
+
+		if (!hw || (hw->token & 0xfffu) != chid)
+			continue;
+		if (by_engine ? hw->engine_type == engine :
+		    ((hw->token >> 16) & 0x7fu) == runlist) {
+			found = hw;
+			exact++;
+		} else if (!by_engine && ce && hw->is_ce) {
+			ce_found = hw;
+			ce_only++;
+		}
+	}
+	if (!exact && ce_only == 1u)
+		found = ce_found;
+	else if (exact != 1u)
+		found = NULL;
+	if (!found) {
+		gsp_phys_contain_unmatched++;
+		spin_unlock_irqrestore(&gsp_phys_hw_lane_reg_lock, flags);
+		if (__ratelimit(&rs))
+			pr_warn("vgsp-contain: GSP-RM channel error %s=%u ch=%u except=%u \"%s\" names %s host lane; nothing contained\n",
+				by_engine ? "engine" : "rl",
+				by_engine ? engine : runlist, chid, except, err,
+				(exact || ce_only) ? "more than one" : "no");
+		return;
+	}
+	for (i = 0; i < GSP_PHYS_HW_LANE_REG_MAX; i++) {
+		struct gsp_phys_hw_lane *hw = gsp_phys_hw_lane_reg[i].hw;
+
+		if (!hw || READ_ONCE(hw->contained) ||
+		    (hw != found &&
+		     (!found->h_tsg || hw->h_tsg != found->h_tsg)))
+			continue;
+		WRITE_ONCE(hw->contain_except, except);
+		/* Pairs with gsp_phys_hw_lane_contained(). */
+		smp_store_release(&hw->contained, true);
+		gsp_phys_contain_lanes++;
+		if (n == GSP_PHYS_CONTAIN_LOG_MAX) {
+			more++;
+			continue;
+		}
+		hit[n].lane_slot = hw->lane_slot;
+		hit[n].token = hw->token;
+		hit[n].h_tsg = hw->h_tsg;
+		hit[n].h_channel = hw->h_channel;
+		hit[n].primary = hw == found;
+		n++;
+	}
+	spin_unlock_irqrestore(&gsp_phys_hw_lane_reg_lock, flags);
+
+	for (i = 0; i < n; i++) {
+		if (!__ratelimit(&rs))
+			break;
+		pr_warn("vgsp-contain: GSP-RM channel error %s=%u ch=%u except=%u \"%s\": host lane %u (rl=%u ch=%u hTsg=0x%x hChan=0x%x) contained%s; nothing more is submitted on it\n",
+			by_engine ? "engine" : "rl",
+			by_engine ? engine : runlist, chid, except, err,
+			hit[i].lane_slot, (hit[i].token >> 16) & 0x7fu,
+			hit[i].token & 0xfffu, hit[i].h_tsg, hit[i].h_channel,
+			hit[i].primary ? "" : " with its TSG");
+	}
+	if (more)
+		pr_warn_ratelimited("vgsp-contain: %u more lane(s) of that TSG contained\n",
+				    more);
+}
+
+/* VGSP_CAP_CHAN_CONTAIN: true once the lane is contained; *except its Xid. */
+bool gsp_phys_hw_lane_contained(const struct gsp_phys_hw_lane *hw, u32 *except)
+{
+	/* Pairs with the smp_store_release() in gsp_phys_hw_lane_contain(). */
+	if (!hw || !smp_load_acquire(&hw->contained))
+		return false;
+	if (except)
+		*except = READ_ONCE(hw->contain_except);
+	return true;
 }
 
 static void gsp_phys_ce_method_fault_dump(u32 chid, struct gsp_phys_hw_lane *hw,
@@ -8145,6 +8328,60 @@ static void gsp_phys_fault_observe(const struct gsp_phys_rx_record *rec,
 					      "async");
 		gsp_phys_pbdma_fault_dump(out->chid);
 	}
+	/* After the dumps, which read the channel as the error left it. */
+	if (gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN) &&
+	    gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN))
+		gsp_phys_hw_lane_contain(out->except_type, out->runlist_id,
+					 out->chid, 0, false, out->err);
+}
+
+/*
+ * rpc_rc_triggered_v17_02 (function 0x1004, 570.144 g_rpc-structures.h):
+ * nv2080EngineType, chid, gfid, exceptLevel, exceptType, scope, then the
+ * fault attribution and the RC journal. GSP-RM sends it when it has reset
+ * a channel. Payload-relative offsets.
+ */
+#define GSP_PHYS_RCT_OFF_ENGINE		0
+#define GSP_PHYS_RCT_OFF_CHID		4
+#define GSP_PHYS_RCT_OFF_GFID		8
+#define GSP_PHYS_RCT_OFF_LEVEL		12
+#define GSP_PHYS_RCT_OFF_EXCEPT		16
+#define GSP_PHYS_RCT_OFF_SCOPE		20
+#define GSP_PHYS_RCT_LEN_MIN		24u
+
+/*
+ * VGSP_CAP_CHAN_CONTAIN only (the callers check it): log an RC_TRIGGERED
+ * record and contain the host lane it names. Records for a VF (gfid != 0)
+ * name no host lane. Other boards keep dropping the record unlogged.
+ */
+static void gsp_phys_rc_triggered_note(const struct gsp_phys_rx_record *rec)
+{
+	const u8 *p = rec->buf + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
+	u32 len = rec->payload_len;
+	u32 engine, chid, gfid, level, except, scope;
+
+	gsp_phys_rc_triggered_seen++;
+	if (rec->buf_len < GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF)
+		return;
+	if (len > rec->buf_len - GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF)
+		len = rec->buf_len - GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
+	if (len < GSP_PHYS_RCT_LEN_MIN) {
+		pr_warn_ratelimited("vgsp-contain: RC_TRIGGERED seq=%u with %u payload bytes; not decoded\n",
+				    rec->seq_num, len);
+		return;
+	}
+	engine = get_unaligned_le32(p + GSP_PHYS_RCT_OFF_ENGINE);
+	chid = get_unaligned_le32(p + GSP_PHYS_RCT_OFF_CHID);
+	gfid = get_unaligned_le32(p + GSP_PHYS_RCT_OFF_GFID);
+	level = get_unaligned_le32(p + GSP_PHYS_RCT_OFF_LEVEL);
+	except = get_unaligned_le32(p + GSP_PHYS_RCT_OFF_EXCEPT);
+	scope = get_unaligned_le32(p + GSP_PHYS_RCT_OFF_SCOPE);
+	pr_warn_ratelimited("vgsp-contain: RC_TRIGGERED seq=%u engine=%u ch=%u gfid=%u except=%u level=%u scope=%u\n",
+			    rec->seq_num, engine, chid, gfid, except, level,
+			    scope);
+	if (!gfid)
+		gsp_phys_hw_lane_contain(except, 0, chid, engine, true,
+					 "RC_TRIGGERED");
 }
 
 /* Note every consumed 0x1020 for the C3 corroboration ring. */
@@ -8372,6 +8609,11 @@ static int gsp_phys_status_drain_locked(struct seq_file *m)
 			gsp_phys_nocat_note(&rec);
 			gsp_phys_status_nocat_record(m, &rec);
 			break;
+		case GSP_PHYS_MSG_FUNC_RC_TRIGGERED:
+			if (gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN))
+				gsp_phys_rc_triggered_note(&rec);
+			gsp_phys_status_generic(m, &rec);
+			break;
 		default:
 			gsp_phys_status_generic(m, &rec);
 			break;
@@ -8445,6 +8687,9 @@ int gsp_phys_status_drain_fault(struct gsp_phys_fault_info *out, u32 *epoch)
 
 				gsp_phys_fault_observe(&rec, &extra);
 			}
+		} else if (rec.function == GSP_PHYS_MSG_FUNC_RC_TRIGGERED &&
+			   gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN)) {
+			gsp_phys_rc_triggered_note(&rec);
 		}
 		gsp_phys_rx_record_free(&rec);
 		drained++;
@@ -61745,6 +61990,12 @@ static int gsp_phys_state_show(struct seq_file *m, void *v)
 		seq_printf(m,
 			   "faults: seen=%llu stale=%llu drained=%llu wait_unmatched=%llu epoch=%u\n",
 			   f_seen, f_stale, f_drained, f_wait, f_epoch);
+		if (gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN))
+			seq_printf(m,
+				   "contain: lanes=%llu unmatched=%llu rc_triggered=%llu\n",
+				   READ_ONCE(gsp_phys_contain_lanes),
+				   READ_ONCE(gsp_phys_contain_unmatched),
+				   READ_ONCE(gsp_phys_rc_triggered_seen));
 		seq_printf(m,
 			   "fault_relay: matched=%llu unmatched=%llu delivered=%llu no_event=%llu late_release=%llu relay_param=%u fault_relay_param=%u fault_inject_param=%u\n",
 			   fr_match, fr_unmatch, fr_delivered, fr_no_event,
@@ -68156,6 +68407,9 @@ static int gsp_phys_status_drain_quiet_locked(void)
 			gsp_phys_fault_log("async", &fi);
 		} else if (rec.function == GSP_PHYS_MSG_FUNC_FECS_ERROR) {
 			gsp_phys_fecs_error_note(&rec);
+		} else if (rec.function == GSP_PHYS_MSG_FUNC_RC_TRIGGERED &&
+			   gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN)) {
+			gsp_phys_rc_triggered_note(&rec);
 		}
 		gsp_phys_rx_record_free(&rec);
 		drained++;
@@ -69127,15 +69381,24 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 		return;
 	}
 
-	/* Preempt TSG first so GPU ceases fetching from any mirrored page. */
+	/*
+	 * Preempt TSG first so GPU ceases fetching from any mirrored page.
+	 * GSP-RM already reset a contained lane's TSG and took it off its
+	 * runlist; do not make the firmware wait for a preempt of it. The
+	 * FREE of the channel below still disables it in GSP-RM.
+	 */
 	if (hw->h_tsg && hw->ready) {
-		u32 pre[2] = { 1u, 0u }; /* bWait=1, bManualTimeout=0 */
+		bool contained = gsp_phys_hw_lane_contained(hw, NULL);
+		/* bWait, bManualTimeout = 0 */
+		u32 pre[2] = { contained ? 0u : 1u, 0u };
 		u32 rpc = 0, status = 0;
 
 		gsp_phys_rmcall_control(bar0, hw->h_tsg,
 					GSP_PHYS_RMCALL_CTRL_TSG_PREEMPT,
 					pre, sizeof(pre), sizeof(pre), NULL, 0,
 					&rpc, &status,
+					contained ?
+					"verbatim TSG PREEMPT bWait=0 (contained lane)" :
 					"verbatim TSG PREEMPT bWait=1");
 	}
 
@@ -70160,6 +70423,9 @@ int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 	    !is_power_of_2(hw->gp_fifo_entries) ||
 	    total >= hw->gp_fifo_entries)
 		return -EINVAL;
+	/* GSP-RM reset the channel (VGSP_CAP_CHAN_CONTAIN): it runs nothing. */
+	if (gsp_phys_hw_lane_contained(hw, NULL))
+		return -EIO;
 
 	bar0 = gsp_phys_gpu_bar0();
 	if (!bar0 || !gsp_phys_boot_rm_ready() || boot_stage.rm_unload_submitted)

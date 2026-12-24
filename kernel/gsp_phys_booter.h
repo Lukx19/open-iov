@@ -1006,6 +1006,14 @@ struct gsp_phys_hw_lane {
 	u32 token;		/* host PF doorbell token */
 	bool ready;
 	bool stuck;		/* the RM did not free the channel */
+	/*
+	 * VGSP_CAP_CHAN_CONTAIN: GSP-RM reported a channel error on this
+	 * lane and tore its channel down; nothing more is submitted on it.
+	 * Set under the lane registry lock, read with
+	 * gsp_phys_hw_lane_contained().
+	 */
+	bool contained;
+	u32 contain_except;	/* ROBUST_CHANNEL_* (Xid) of that error */
 };
 
 bool gsp_phys_hw_verbatim_ready(void);
@@ -1035,6 +1043,7 @@ int gsp_phys_hw_tlb_invalidate(u32 h_vas);
 int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 			    const struct gsp_phys_gp_entry *entries, u32 count,
 			    u32 *host_put_io, u32 tail_seq, bool append_tail);
+bool gsp_phys_hw_lane_contained(const struct gsp_phys_hw_lane *hw, u32 *except);
 int gsp_phys_boot_adopt_nova_core(struct pci_dev *pdev,
 				  enum vgsp_gpu_arch arch,
 				  u64 fb_size, u64 gsp_fw_rsvd_start,

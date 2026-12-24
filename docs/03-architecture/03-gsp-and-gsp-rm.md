@@ -173,6 +173,40 @@ Each host request waits on the status queue for a reply with the same RPC
   The debugfs `gsp-phys-state` line `rpc_corr:` shows the state, the probe
   sequences and the count of dropped stale replies.
 
+### 3.2 Channel errors on host lanes (`VGSP_CAP_CHAN_CONTAIN`, RTX A4000)
+
+A guest's work runs on host channels ("host lanes") that `vgsp.ko` owns
+in GSP-RM. When such a channel hits a channel error (a bad method, an MMU
+fault, a context-switch timeout), GSP-RM resets the channel and its TSG
+itself, as on bare metal: with a GSP client, "RC error handling (Channel
+Teardown sequence) is executed in GSP-RM" (570.144 `kernel_gsp.c`,
+`_kgspRpcRCTriggered`). The CPU side gets an `OS_ERROR_LOG` (`0x1006`,
+the Xid line) and may get an `RC_TRIGGERED` (`0x1004`).
+
+On the RTX A4000 `vgsp.ko` contains the lane that such an error names:
+
+* `OS_ERROR_LOG` with a channel-fatal Xid (13, 31, 32, 43, 44, 45, 69,
+  109, copy and video engine errors) and a real runlist and channel names
+  the lane by runlist and channel. A copy engine error may report runlist
+  0, so a copy lane with that channel is the second choice. Errors with
+  channel `0xffffffff` (the FECS "Logging error" stream) name nothing.
+* `RC_TRIGGERED` for the PF (gfid 0) names the lane by engine and channel.
+* The error must name exactly one lane, or nothing is contained. The
+  other lanes of its TSG are contained with it.
+
+A contained lane takes no more submits (`gsp_phys_hw_ring_submit()`
+returns `-EIO`). The verbatim lane is faulted: a Linux guest gets the Xid
+in the channel's error notifier and its channel event; a Windows guest
+has no notifier here, so its fence stops and its own TDR resets the
+device. Only that guest process loses its channel. When the guest frees
+the channel, its TSG preempt is sent with `bWait=0`, then the usual
+FREEs. The kernel log has one `vgsp-contain:` line per contained host
+lane, one per failed guest lane with a scan of the last batch for
+packets on subchannels 5-7, and one per `RC_TRIGGERED` record. The
+debugfs line `contain:` counts contained lanes, errors that named no one
+lane, and `RC_TRIGGERED` records. Other boards only log the error, as
+before.
+
 ## 4. RMCore, RM API and the resource server
 
 Three concepts from the RM show up constantly in traces and in the guest's
