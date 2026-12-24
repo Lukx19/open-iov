@@ -1044,7 +1044,6 @@ static void nv_vgpu_vfio_dev_close(struct vfio_device *vdev)
 	if (vgpu->gsp_comm_ctx)
 		gsp_emu_clear_boot_state(vgpu->gsp_comm_ctx, "VFIO device close");
 	vgpu->is_wddm_guest = false;
-	WRITE_ONCE(vgpu->wddm_join_tsg, false);
 	nv_vgpu_bar1_reset(vgpu);
 
 	/*

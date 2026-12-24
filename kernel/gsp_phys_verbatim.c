@@ -99,7 +99,7 @@ MODULE_PARM_DESC(gsp_phys_verb_pte_settle_ms,
 static int gsp_phys_verb_join_tsg = -1;
 module_param_named(gsp_phys_verb_join_tsg, gsp_phys_verb_join_tsg, int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_join_tsg,
-		 "Put compute queues into the host channel group of the graphics queue when the guest does, so that the GPU needs no context switch between them (0 = off, 1 = on; default -1 = on for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS; Windows guests join only with 1, on boards with VGSP_CAP_WDDM_JOIN_TSG, and take the value that is set when they connect)");
+		 "Put compute queues into the host channel group of the graphics queue when the guest does, so that the GPU needs no context switch between them (0 = off, 1 = on; default -1 = on for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS)");
 
 static bool gsp_phys_verb_hw_nonstall = true;
 module_param_named(gsp_phys_verb_hw_nonstall, gsp_phys_verb_hw_nonstall,
@@ -588,7 +588,6 @@ struct gsp_verbatim_cand {
 	u32 h_tsg;
 	u32 h_ctxshare;
 	u32 subctx_id;		/* guest context number of h_ctxshare */
-	bool subctx_known;	/* subctx_id is a recorded WDDM VEID */
 	u32 ch_flags;		/* guest NV_CHANNEL_ALLOC_PARAMS.flags */
 	u32 h_vaspace;
 	u32 raw_engine_type;
@@ -651,7 +650,6 @@ struct gsp_verbatim_lane {
 	u32 h_tsg;
 	u32 h_ctxshare;
 	u32 subctx_id;		/* guest context number of h_ctxshare */
-	bool subctx_known;	/* subctx_id is a recorded WDDM VEID */
 	u32 ch_flags;		/* guest NV_CHANNEL_ALLOC_PARAMS.flags */
 	u32 h_vaspace;
 	u32 raw_engine_type;
@@ -705,8 +703,6 @@ struct gsp_verbatim_lane {
 
 	struct gsp_verbatim_vas *vas;
 	struct gsp_phys_hw_lane hw;
-	bool wddm_group;		/* in a joined WDDM host group */
-	bool wddm_member_stuck;		/* its group: a member was not freed */
 
 	u32 host_put;
 	u32 host_get_cached;
@@ -857,31 +853,6 @@ static u32 verbatim_vas_alias_cursor; /* L1 */
 
 static struct gsp_verbatim_cand verbatim_cands[GSP_VERBATIM_MAX_CANDS]; /* L1 */
 static struct gsp_verbatim_lane verbatim_lanes[GSP_VERBATIM_MAX_LANES]; /* L1 */
-
-/*
- * A joined WDDM host group (gsp_phys_verbatim_wddm_join()) belongs to the
- * lane of the guest's graphics channel. When that channel goes first, its
- * host channel, group and context stay here, idle, until the last joined
- * lane goes: the compute channel keeps its host channel, and a new graphics
- * channel on the same guest context share joins the group again.
- */
-#define GSP_VERBATIM_WDDM_PARKED_MAX	8u
-
-struct gsp_verbatim_parked {
-	struct nv_vgpu_device *vgpu;	/* NULL: unused */
-	u32 h_client;
-	u32 h_tsg;			/* guest group; 0 once it is freed */
-	u32 h_ctxshare;			/* guest VEID 0 share; 0 once freed */
-	u32 h_vaspace;
-	u32 hw_slot;
-	u32 va_slot;
-	bool member_stuck;		/* a member's channel was not freed */
-	bool veid0;			/* its owner was on guest VEID 0 */
-	struct gsp_verbatim_vas *vas;
-	struct gsp_phys_hw_lane hw;
-};
-
-static struct gsp_verbatim_parked verbatim_parked[GSP_VERBATIM_WDDM_PARKED_MAX]; /* L1 */
 
 static atomic_t verbatim_active_lanes = ATOMIC_INIT(0);
 static atomic_t verbatim_exempt_refs = ATOMIC_INIT(0);
@@ -7255,8 +7226,6 @@ static u32 verbatim_vgpu_hw_lanes_locked(struct nv_vgpu_device *vgpu, bool is_ce
 			continue;
 		cnt++;
 	}
-	for (i = 0; !is_ce && i < GSP_VERBATIM_WDDM_PARKED_MAX; i++)
-		cnt += verbatim_parked[i].vgpu == vgpu;
 	return cnt;
 }
 
@@ -7615,165 +7584,21 @@ static bool verbatim_lane_userd_recycled_locked(struct gsp_verbatim_lane *lane,
 	return true;
 }
 
-/* True if a lane other than @lane still runs in the joined host group @h_tsg. */
-static bool verbatim_wddm_group_live_locked(const struct gsp_verbatim_lane *lane,
-					    u32 h_tsg)
-{
-	u32 i;
-
-	for (i = 0; i < GSP_VERBATIM_MAX_GR_LANES; i++) {
-		const struct gsp_verbatim_lane *o = &verbatim_lanes[i];
-
-		if (o != lane && o->state != VERBATIM_LANE_FREE &&
-		    o->wddm_group && o->hw.shared_tsg && o->hw.h_tsg == h_tsg)
-			return true;
-	}
-	return false;
-}
-
-/* Free a parked group, or keep it all if a member was not freed. */
-static void verbatim_parked_release_locked(struct gsp_verbatim_parked *p)
-{
-	struct gsp_verbatim_vas *vas = p->vas;
-	bool stuck;
-
-	pr_info("vgsp-verbatim: WDDM host group 0x%x goes with its last lane hw_slot=%u%s\n",
-		p->hw.h_tsg, p->hw_slot,
-		p->member_stuck ? " (kept: a member was not freed)" : "");
-	if (p->member_stuck)
-		stuck = gsp_phys_hw_lane_keep(&p->hw);
-	else
-		stuck = gsp_phys_hw_lane_destroy(&p->hw);
-	if (!stuck && p->hw_slot < GSP_VERBATIM_HW_GR_MAX)
-		clear_bit(p->hw_slot, verbatim_gr_hw_slots);
-	if (vas) {
-		mutex_lock(&vas->mirror_lock);
-		if (stuck)
-			verbatim_vas_mark_stuck_locked(vas);
-		else if (p->va_slot < GSP_VERBATIM_GR_VA_SLOTS)
-			clear_bit(p->va_slot, vas->gr_va_slots);
-		if (vas->lane_refs > 0)
-			vas->lane_refs--;
-		if (vas->lane_refs == 0)
-			verbatim_vas_mirror_teardown_locked(vas);
-		mutex_unlock(&vas->mirror_lock);
-		kref_put(&vas->ref, verbatim_vas_release);
-	}
-	memset(p, 0, sizeof(*p));
-}
-
-/* Release the parked groups of @vgpu, or all of them for NULL. */
-static void verbatim_parked_drain_locked(struct nv_vgpu_device *vgpu)
-{
-	u32 i;
-
-	for (i = 0; i < GSP_VERBATIM_WDDM_PARKED_MAX; i++) {
-		struct gsp_verbatim_parked *p = &verbatim_parked[i];
-
-		if (p->vgpu && (!vgpu || p->vgpu == vgpu))
-			verbatim_parked_release_locked(p);
-	}
-}
-
-/*
- * The graphics lane of a joined WDDM group goes while other lanes still run
- * in the group: move its host channel, group, slots and VAS reference to a
- * parked group. False if there is no room; the joined lanes then go with it.
- */
-static bool verbatim_wddm_park_locked(struct gsp_verbatim_lane *lane)
-{
-	struct gsp_verbatim_parked *p = NULL;
-	u32 i;
-
-	for (i = 0; i < GSP_VERBATIM_WDDM_PARKED_MAX; i++) {
-		if (!verbatim_parked[i].vgpu) {
-			p = &verbatim_parked[i];
-			break;
-		}
-	}
-	if (!p) {
-		pr_warn("vgsp-verbatim: WDDM lane slot=%u: no room to keep host group 0x%x, its joined lanes go with it\n",
-			lane->slot, lane->hw.h_tsg);
-		return false;
-	}
-	p->vgpu = lane->vgpu;
-	p->h_client = lane->h_client;
-	p->h_tsg = lane->h_tsg;
-	p->h_ctxshare = lane->h_ctxshare;
-	p->h_vaspace = lane->h_vaspace;
-	p->veid0 = lane->subctx_known && !lane->subctx_id;
-	p->hw_slot = lane->hw_slot;
-	p->va_slot = lane->va_slot;
-	p->vas = lane->vas;
-	gsp_phys_hw_lane_move(&p->hw, &lane->hw);
-	lane->hw_slot = GSP_VERBATIM_HW_SLOT_NONE;
-	lane->va_slot = GSP_VERBATIM_HW_SLOT_NONE;
-	lane->vas = NULL;
-	pr_info("vgsp-verbatim: WDDM lane slot=%u hChan=0x%x goes, its joined lanes keep host group 0x%x hw_slot=%u\n",
-		lane->slot, lane->h_channel, p->hw.h_tsg, p->hw_slot);
-	return true;
-}
-
-/*
- * A member of the joined host group @h_tsg went. If its channel was not
- * freed, the group's owner must keep the group and its context; a parked
- * group goes with its last member.
- */
-static void verbatim_wddm_member_gone_locked(u32 h_tsg, bool stuck)
-{
-	u32 i;
-
-	for (i = 0; i < GSP_VERBATIM_MAX_GR_LANES; i++) {
-		struct gsp_verbatim_lane *o = &verbatim_lanes[i];
-
-		if (o->state != VERBATIM_LANE_FREE && o->wddm_group &&
-		    !o->hw.shared_tsg && o->hw.h_tsg == h_tsg) {
-			if (stuck)
-				o->wddm_member_stuck = true;
-			return;
-		}
-	}
-	for (i = 0; i < GSP_VERBATIM_WDDM_PARKED_MAX; i++) {
-		struct gsp_verbatim_parked *p = &verbatim_parked[i];
-
-		if (!p->vgpu || p->hw.h_tsg != h_tsg)
-			continue;
-		if (stuck)
-			p->member_stuck = true;
-		if (!verbatim_wddm_group_live_locked(NULL, h_tsg))
-			verbatim_parked_release_locked(p);
-		return;
-	}
-}
-
 static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 {
 	struct gsp_verbatim_vas *vas;
 	u32 slot = lane->slot;
-	u32 wddm_tsg = 0;
-	bool stuck = false, parked = false;
+	bool stuck = false;
 
 	if (lane->state == VERBATIM_LANE_FREE)
 		return;
-
-	/*
-	 * WDDM: the joined lanes of this graphics lane's host group keep it
-	 * (verbatim_wddm_park_locked()). A joined lane tells the group that it
-	 * went once it is gone.
-	 */
-	if (lane->wddm_group && !lane->is_ce && lane->hw.h_tsg &&
-	    !lane->hw.shared_tsg && !lane->wddm_member_stuck &&
-	    verbatim_wddm_group_live_locked(lane, lane->hw.h_tsg))
-		parked = verbatim_wddm_park_locked(lane);
-	if (lane->wddm_group && lane->hw.shared_tsg)
-		wddm_tsg = lane->hw.h_tsg;
 
 	/*
 	 * If this GR0 lane owns a shared host TSG/ContextShare, tear down any
 	 * sibling lanes that joined it FIRST so h_tsg is freed strictly after
 	 * all child channels.
 	 */
-	if (!parked && !lane->is_ce && lane->hw.h_tsg &&
+	if (!lane->is_ce && lane->hw.h_tsg &&
 	    (!lane->hw.shared_tsg || lane->hw.own_ctxshare)) {
 		u32 oi;
 		u32 owner_tsg = lane->hw.h_tsg;
@@ -7815,11 +7640,7 @@ static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 			if (!stuck && lane->hw_slot < GSP_VERBATIM_HW_CE_MAX)
 				clear_bit(lane->hw_slot, verbatim_ce_hw_slots);
 		} else {
-			/* WDDM: a joined lane was not freed, keep the group. */
-			if (lane->wddm_member_stuck)
-				stuck = gsp_phys_hw_lane_keep(&lane->hw);
-			else
-				stuck = gsp_phys_hw_lane_destroy(&lane->hw);
+			stuck = gsp_phys_hw_lane_destroy(&lane->hw);
 			if (!stuck && lane->hw_slot < GSP_VERBATIM_HW_GR_MAX)
 				clear_bit(lane->hw_slot, verbatim_gr_hw_slots);
 		}
@@ -7858,8 +7679,6 @@ static void verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane)
 	memset(lane, 0, sizeof(*lane));
 	lane->slot = slot;
 	atomic_dec(&verbatim_state_refs);
-	if (wddm_tsg)
-		verbatim_wddm_member_gone_locked(wddm_tsg, stuck);
 }
 
 /*
@@ -8391,7 +8210,6 @@ static bool verbatim_promote_gr_cand_locked(struct gsp_verbatim_cand *cand,
 	lane->h_tsg = cand->h_tsg;
 	lane->h_ctxshare = cand->h_ctxshare;
 	lane->subctx_id = cand->subctx_id;
-	lane->subctx_known = cand->subctx_known;
 	lane->ch_flags = cand->ch_flags;
 	lane->h_vaspace = cand->h_vaspace;
 	lane->raw_engine_type = cand->raw_engine_type;
@@ -8594,7 +8412,6 @@ bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 		c->h_tsg = desc->h_tsg;
 		c->h_ctxshare = desc->h_ctxshare;
 		c->subctx_id = desc->subctx_id;
-		c->subctx_known = desc->subctx_known;
 		c->ch_flags = desc->flags;
 		c->h_vaspace = desc->h_vaspace;
 		c->raw_engine_type = desc->raw_engine_type;
@@ -8860,7 +8677,7 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 			       u32 h_obj_old)
 {
 	struct gsp_verbatim_vas *vas, *vtmp;
-	bool client_free, dep_free;
+	bool client_free;
 	u32 i;
 
 	if (!vgpu || (!h_root && !h_obj_old))
@@ -8891,16 +8708,6 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 	if (vgpu->is_wddm_guest && h_root && h_obj_old == 0xff000850u)
 		h_obj_old ^= h_root;
 	client_free = h_root && h_obj_old == h_root;
-	/*
-	 * The RM frees a group's context shares and channels with the group,
-	 * and a context share's channels with it (refAddDependant in
-	 * kernel_channel.c): no channel FREE may come for them. A WDDM guest
-	 * that joins its groups loses those channels here; a lane kept would
-	 * go on reading a freed ring and match a recycled handle. Linux guests
-	 * keep their lanes until a channel, VAS or client FREE, as before.
-	 */
-	dep_free = !client_free && h_obj_old &&
-		   gsp_phys_verbatim_wddm_join(vgpu);
 
 	/* Drop matching pre-promotion candidates. */
 	for (i = 0; i < GSP_VERBATIM_MAX_CANDS; i++) {
@@ -8912,8 +8719,7 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 		    (!client_free &&
 		     (!h_root || c->h_client == h_root) &&
 		     (c->h_channel == h_obj_old || c->h_tsg == h_obj_old ||
-		      c->h_vaspace == h_obj_old ||
-		      (dep_free && c->h_ctxshare == h_obj_old)))) {
+		      c->h_vaspace == h_obj_old))) {
 			verbatim_cand_exempt_clear(i);
 			memset(c, 0, sizeof(*c));
 			atomic_dec(&verbatim_state_refs);
@@ -8929,24 +8735,11 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 		if ((client_free && l->h_client == h_root) ||
 		    (!client_free &&
 		     (!h_root || l->h_client == h_root) &&
-		     (l->h_channel == h_obj_old || l->h_vaspace == h_obj_old ||
-		      (dep_free && (l->h_tsg == h_obj_old ||
-				    l->h_ctxshare == h_obj_old)))))
+		     (l->h_channel == h_obj_old || l->h_vaspace == h_obj_old)))
 			verbatim_lane_teardown_locked(l);
 		else if (!client_free && (!h_root || l->h_client == h_root) &&
 			 l->h_gr3d && l->h_gr3d == h_obj_old)
 			l->h_gr3d = 0;
-	}
-	/* No lane joins a kept WDDM group through a freed guest handle. */
-	for (i = 0; dep_free && i < GSP_VERBATIM_WDDM_PARKED_MAX; i++) {
-		struct gsp_verbatim_parked *p = &verbatim_parked[i];
-
-		if (p->vgpu != vgpu || (h_root && p->h_client != h_root))
-			continue;
-		if (p->h_tsg == h_obj_old)
-			p->h_tsg = 0;
-		if (p->h_ctxshare == h_obj_old)
-			p->h_ctxshare = 0;
 	}
 
 	/*
@@ -11913,73 +11706,18 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 /* GROUP_CHANNEL_RUNQUEUE 4:4 and GROUP_CHANNEL_THREAD 29:28 of NVOS04_FLAGS */
 #define GSP_VERBATIM_CH_FLAGS_JOIN	0x30000010u
 
-static bool verbatim_wddm_join_board(const struct nv_vgpu_device *vgpu)
-{
-	return vgpu && vgpu->is_wddm_guest &&
-	       vgsp_has_cap(vgpu, VGSP_CAP_WDDM_JOIN_TSG);
-}
-
-/*
- * A WDDM guest groups its graphics queue (VEID 0) and the driver's compute
- * queue (an async VEID) in one channel group, as the Linux driver does. Not
- * yet proven on hardware, so only an explicit gsp_phys_verb_join_tsg=1 joins.
- */
-bool gsp_phys_verbatim_wddm_join(const struct nv_vgpu_device *vgpu)
-{
-	return verbatim_wddm_join_board(vgpu) && READ_ONCE(vgpu->wddm_join_tsg);
-}
-
-/*
- * SET_GUEST_SYSTEM_INFO: take gsp_phys_verb_join_tsg for a WDDM guest's whole
- * session. Its VEID records, lanes and groups then follow one setting; a
- * write to the parameter reaches the next guest that connects. Linux guests
- * keep reading the parameter as before.
- */
-void gsp_phys_verbatim_guest_connect(struct nv_vgpu_device *vgpu)
-{
-	bool join;
-
-	if (!vgpu)
-		return;
-	join = READ_ONCE(gsp_phys_verb_join_tsg) == 1 &&
-	       vgsp_has_cap(vgpu, VGSP_CAP_WDDM_JOIN_TSG);
-	WRITE_ONCE(vgpu->wddm_join_tsg, join);
-	if (join && vgpu->is_wddm_guest)
-		pr_info("vgsp-verbatim: WDDM guest connected: joins its channel groups (gsp_phys_verb_join_tsg=1)\n");
-}
-
 /* True if @lane is a compute queue that may join the group of a graphics queue. */
 static bool verbatim_join_tsg(const struct gsp_verbatim_lane *lane)
 {
 	int mode = READ_ONCE(gsp_phys_verb_join_tsg);
 
-	if (verbatim_wddm_join_board(lane->vgpu)) {
-		if (!gsp_phys_verbatim_wddm_join(lane->vgpu) ||
-		    !lane->subctx_known)
-			return false;
-	} else {
-		if (lane->vgpu && vgsp_arch_is_blackwell(lane->vgpu->arch) &&
-		    mode <= 0)
-			return false;
-		if (!(mode < 0 ? vgsp_perf_defaults(lane->vgpu) : mode))
-			return false;
-	}
-	/* Only VEID 0 runs graphics: the joining channel must have no 3D. */
+	if (lane->vgpu && vgsp_arch_is_blackwell(lane->vgpu->arch) && mode <= 0)
+		return false;
+	if (!(mode < 0 ? vgsp_perf_defaults(lane->vgpu) : mode))
+		return false;
 	return lane->subctx_id && lane->subctx_id < 64u &&
 	       (lane->guest_mask & GSP_PHYS_HW_CHILD_COMPUTE) &&
 	       !(lane->guest_mask & GSP_PHYS_HW_CHILD_GR3D);
-}
-
-/*
- * The group of a WDDM guest that joins belongs to its graphics channel only
- * if the guest put that channel on VEID 0, the one context for graphics.
- * Other guests keep their owner rule.
- */
-static bool verbatim_join_owner_ok(const struct gsp_verbatim_lane *o)
-{
-	if (!gsp_phys_verbatim_wddm_join(o->vgpu))
-		return true;
-	return o->subctx_known && !o->subctx_id;
 }
 
 /*
@@ -11988,72 +11726,15 @@ static bool verbatim_join_owner_ok(const struct gsp_verbatim_lane *o)
  * ============================================================
  */
 
-/*
- * A WDDM lane of a guest group whose graphics lane went joins the group's
- * parked host group (verbatim_wddm_park_locked()): on the parked graphics
- * context share if it has the same guest one, else as a compute queue.
- */
-static void verbatim_wddm_parked_join_locked(const struct gsp_verbatim_lane *lane,
-					     struct gsp_phys_hw_lane_cfg *cfg)
-{
-	u32 i;
-
-	for (i = 0; i < GSP_VERBATIM_WDDM_PARKED_MAX; i++) {
-		const struct gsp_verbatim_parked *p = &verbatim_parked[i];
-
-		if (p->vgpu != lane->vgpu || p->h_client != lane->h_client ||
-		    !p->h_tsg || p->h_tsg != lane->h_tsg ||
-		    p->h_vaspace != lane->h_vaspace || p->vas != lane->vas ||
-		    p->member_stuck)
-			continue;
-		if (p->h_ctxshare && p->h_ctxshare == lane->h_ctxshare) {
-			cfg->shared_h_tsg = p->hw.h_tsg;
-			cfg->shared_h_ctxshare = p->hw.h_ctxshare;
-			cfg->child_mask = lane->child_mask;
-		} else if (p->veid0 && verbatim_join_tsg(lane)) {
-			cfg->shared_h_tsg = p->hw.h_tsg;
-			cfg->join_subctx = lane->subctx_id;
-			cfg->join_ch_flags = lane->ch_flags &
-					     GSP_VERBATIM_CH_FLAGS_JOIN;
-			cfg->child_mask = lane->guest_mask;
-		}
-		if (cfg->shared_h_tsg)
-			pr_info("vgsp-verbatim: WDDM lane slot=%u hChan=0x%x builds into kept host group 0x%x\n",
-				lane->slot, lane->h_channel, cfg->shared_h_tsg);
-		return;
-	}
-}
-
-/* @lane now runs in the WDDM host group @h_tsg, and so does its owner. */
-static void verbatim_wddm_group_mark_locked(struct gsp_verbatim_lane *lane,
-					    u32 h_tsg)
-{
-	u32 i;
-
-	lane->wddm_group = true;
-	for (i = 0; i < GSP_VERBATIM_MAX_GR_LANES; i++) {
-		struct gsp_verbatim_lane *o = &verbatim_lanes[i];
-
-		if (o != lane && o->state != VERBATIM_LANE_FREE &&
-		    !o->hw.shared_tsg && o->hw.h_tsg == h_tsg)
-			o->wddm_group = true;
-	}
-}
-
 static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane);
 
-/*
- * The host group belongs to the graphics queue: build that one first. For a
- * WDDM guest that joins, -EAGAIN while the graphics lane waits for a slot or
- * its VAS: the compute lane waits with it instead of splitting the group.
- */
-static int verbatim_build_group_locked(const struct gsp_verbatim_lane *lane)
+/* The host group belongs to the graphics queue: build that one first. */
+static void verbatim_build_group_locked(const struct gsp_verbatim_lane *lane)
 {
 	u32 i;
-	int ret;
 
 	if (!lane->h_tsg || !verbatim_join_tsg(lane))
-		return 0;
+		return;
 	for (i = 0; i < GSP_VERBATIM_MAX_GR_LANES; i++) {
 		struct gsp_verbatim_lane *o = &verbatim_lanes[i];
 
@@ -12061,16 +11742,11 @@ static int verbatim_build_group_locked(const struct gsp_verbatim_lane *lane)
 		    !o->is_ce && o->vgpu == lane->vgpu &&
 		    o->h_client == lane->h_client && o->h_tsg == lane->h_tsg &&
 		    o->h_vaspace == lane->h_vaspace &&
-		    (o->guest_mask & GSP_PHYS_HW_CHILD_GR3D) &&
-		    verbatim_join_owner_ok(o)) {
-			ret = verbatim_lane_ensure_hw_locked(o);
-			if (ret && o->state == VERBATIM_LANE_PROMOTED &&
-			    gsp_phys_verbatim_wddm_join(lane->vgpu))
-				return -EAGAIN;
-			return 0;
+		    (o->guest_mask & GSP_PHYS_HW_CHILD_GR3D)) {
+			(void)verbatim_lane_ensure_hw_locked(o);
+			return;
 		}
 	}
-	return 0;
 }
 
 static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
@@ -12085,9 +11761,7 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		return -EINVAL;
 	if (!gsp_phys_hw_verbatim_ready())
 		return -EAGAIN;
-	ret = verbatim_build_group_locked(lane);
-	if (ret)
-		return ret;
+	verbatim_build_group_locked(lane);
 
 	vas = lane->vas;
 	if (!vas) {
@@ -12366,12 +12040,6 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 			    o->h_tsg != lane->h_tsg ||
 			    o->h_vaspace != lane->h_vaspace)
 				continue;
-			/* WDDM: no graphics on the joined (nonzero) VEID. */
-			if (o->h_ctxshare == lane->h_ctxshare &&
-			    o->hw.own_ctxshare &&
-			    (lane->guest_mask & GSP_PHYS_HW_CHILD_GR3D) &&
-			    gsp_phys_verbatim_wddm_join(lane->vgpu))
-				continue;
 			if (o->h_ctxshare == lane->h_ctxshare) {
 				cfg.shared_h_tsg = o->hw.h_tsg;
 				cfg.shared_h_ctxshare = o->hw.h_ctxshare;
@@ -12391,7 +12059,7 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 			 */
 			if (!o->hw.shared_tsg &&
 			    (o->guest_mask & GSP_PHYS_HW_CHILD_GR3D) &&
-			    verbatim_join_tsg(lane) && verbatim_join_owner_ok(o)) {
+			    verbatim_join_tsg(lane)) {
 				cfg.shared_h_tsg = o->hw.h_tsg;
 				cfg.join_subctx = lane->subctx_id;
 				cfg.join_ch_flags = lane->ch_flags &
@@ -12400,11 +12068,6 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 			}
 		}
 	}
-	if (!lane->is_ce && !cfg.shared_h_tsg && lane->h_tsg &&
-	    lane->h_ctxshare && gsp_phys_verbatim_wddm_join(lane->vgpu))
-		verbatim_wddm_parked_join_locked(lane, &cfg);
-	cfg.strict_join = cfg.join_subctx &&
-			  gsp_phys_verbatim_wddm_join(lane->vgpu);
 
 	ret = lane->is_ce ? gsp_phys_hw_ce_lane_build(&cfg, &lane->hw) :
 			    gsp_phys_hw_lane_build(&cfg, &lane->hw);
@@ -12414,18 +12077,9 @@ static int verbatim_lane_ensure_hw_locked(struct gsp_verbatim_lane *lane)
 		cfg.shared_h_tsg = 0;
 		cfg.join_subctx = 0;
 		cfg.join_ch_flags = 0;
-		cfg.strict_join = false;
 		cfg.child_mask = lane->child_mask;
 		ret = gsp_phys_hw_lane_build(&cfg, &lane->hw);
 	}
-	if (!ret && cfg.shared_h_tsg && gsp_phys_verbatim_wddm_join(lane->vgpu))
-		verbatim_wddm_group_mark_locked(lane, cfg.shared_h_tsg);
-	/* The hardware run has to see that the guest's group stayed one. */
-	if (!ret && cfg.join_subctx && lane->vgpu->is_wddm_guest)
-		pr_info("vgsp-verbatim: WDDM lane slot=%u joins host group 0x%x subctx=%u hw_slot=%u hc=0x%x hTsg=0x%x hCtx=0x%x hChan=0x%x\n",
-			lane->slot, cfg.shared_h_tsg, cfg.join_subctx,
-			lane->hw_slot, lane->h_client, lane->h_tsg,
-			lane->h_ctxshare, lane->h_channel);
 	if (ret) {
 		pr_err("vgsp-verbatim: host %s lane build failed slot=%u hw_slot=%u eng=%u hc=0x%x hChan=0x%x ret=%d\n",
 		       lane->is_ce ? "CE" : "GR", lane->slot, lane->hw_slot,
@@ -12742,47 +12396,6 @@ static void verbatim_pb_remirror_locked(struct gsp_verbatim_lane *lane)
 				    lane->slot, ret);
 }
 
-/*
- * True if another lane of @lane's joined WDDM host group is faulted. The
- * group's channels share one context: a lane that stopped can leave it in
- * any state, so the others stop with it. Caller holds verbatim_lock.
- */
-static bool verbatim_wddm_group_faulted_locked(const struct gsp_verbatim_lane *lane)
-{
-	u32 i;
-
-	if (!lane->hw.h_tsg)
-		return false;
-	for (i = 0; i < GSP_VERBATIM_MAX_GR_LANES; i++) {
-		const struct gsp_verbatim_lane *o = &verbatim_lanes[i];
-
-		if (o != lane && o->wddm_group &&
-		    o->state == VERBATIM_LANE_FAULTED &&
-		    o->hw.h_tsg == lane->hw.h_tsg)
-			return true;
-	}
-	return false;
-}
-
-/*
- * Stop a lane of a WDDM host group with a faulted member, as
- * verbatim_lane_fault_frozen_locked() does. Batches in flight stay until the
- * channel is freed; WDDM has no fault report, so the caller wakes nobody.
- */
-static void verbatim_lane_fault_group_locked(struct gsp_verbatim_lane *lane)
-{
-	pr_err("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x: a lane of its WDDM host group 0x%x faulted; faulting this lane too\n",
-	       lane->slot, lane->h_client, lane->h_channel, lane->hw.h_tsg);
-	WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
-	WRITE_ONCE(lane->burst_active, false);
-	WRITE_ONCE(lane->tail_deferred, false);
-	lane->pb_wait_since = 0;
-	lane->ring_frontier_active = false;
-	lane->ce_cov_pending = false;
-	lane->pb_run_left = 0;
-	lane->pb_run_unknown = false;
-}
-
 static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 					u32 h_client, u32 h_channel,
 					u32 slot_hint)
@@ -12815,11 +12428,6 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		lane = verbatim_lane_find_locked(vgpu, h_client, h_channel);
 	if (!lane || lane->state == VERBATIM_LANE_FREE ||
 	    lane->state == VERBATIM_LANE_FAULTED) {
-		mutex_unlock(&verbatim_lock);
-		return false;
-	}
-	if (lane->wddm_group && verbatim_wddm_group_faulted_locked(lane)) {
-		verbatim_lane_fault_group_locked(lane);
 		mutex_unlock(&verbatim_lock);
 		return false;
 	}
@@ -15312,7 +14920,6 @@ static void verbatim_vgpu_drop_locked(struct nv_vgpu_device *vgpu)
 		    verbatim_lanes[i].vgpu == vgpu)
 			verbatim_lane_teardown_locked(&verbatim_lanes[i]);
 	}
-	verbatim_parked_drain_locked(vgpu);
 	list_for_each_entry_safe(vas, vtmp, &verbatim_vas_list, list) {
 		if (vas->vgpu != vgpu)
 			continue;
@@ -15402,7 +15009,6 @@ void gsp_phys_verbatim_quiesce_all(void)
 			verbatim_lane_teardown_locked(&verbatim_lanes[i]);
 		}
 	}
-	verbatim_parked_drain_locked(NULL);
 	list_for_each_entry_safe(vas, vtmp, &verbatim_vas_list, list) {
 		struct nv_vgpu_device *v = vas->vgpu;
 		bool dup = false;

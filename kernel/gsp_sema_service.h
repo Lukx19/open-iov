@@ -34,7 +34,6 @@ struct sema_channel_desc {
 	u32 h_tsg;		/* parent TSG handle (0 if device-parented) */
 	u32 h_ctxshare;		/* 0x9067 context-share handle */
 	u32 subctx_id;		/* its context number; 0 = graphics or unknown */
-	bool subctx_known;	/* subctx_id is a recorded WDDM VEID */
 	u32 engine_type;
 	u32 raw_engine_type;	/* pre-normalization engineType (1=GR0) */
 	u32 flags;		/* NV_CHANNEL_ALLOC_PARAMS.flags (+20) */
