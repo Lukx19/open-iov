@@ -198,6 +198,21 @@ MODULE_PARM_DESC(gsp_phys_verb_l2_mode,
 		 "a runtime write takes effect on the next batch");
 
 /*
+ * Boards with VGSP_CAP_BIG_PAGES: a window of the host mirror also gets a
+ * 64 KiB page table, and each 64 KiB run of its 4 KiB host PTEs that maps
+ * guest video memory in GDDR6 one 64 KiB PTE (see verbatim_big_pte()). Read
+ * when a window is installed, so it is set at module load.
+ */
+static bool gsp_phys_verb_big_pages;
+module_param_named(gsp_phys_verb_big_pages, gsp_phys_verb_big_pages, bool,
+		   0444);
+MODULE_PARM_DESC(gsp_phys_verb_big_pages,
+		 "64 KiB host PTEs for guest video memory in GDDR6; "
+		 "only on boards with VGSP_CAP_BIG_PAGES (RTX A4000); "
+		 "0 = 4 KiB host PTEs only [default]; "
+		 "1 = also a 64 KiB PTE for each 64 KiB run in GDDR6");
+
+/*
  * M1 tail guard (default 0 = exact legacy replay).
  *
  * The guest commits a large frame pushbuffer in pieces. A commit boundary
@@ -441,6 +456,10 @@ struct gsp_verbatim_win {
 	u64 pte_hash;
 	u32 gen;
 	struct gsp_phys_hw_pt pt;
+	struct gsp_phys_hw_pt bpt; /* 64 KiB PT (gsp_phys_verb_big_pages) */
+	bool big_on; /* the installed PDE names bpt */
+	u8 big_n; /* valid 64 KiB PTEs in bpt */
+	u64 big_pte[32]; /* 64 KiB PTEs for the next install */
 	u64 guest_pte[512];
 	u64 host_pte[512];
 	struct page *pinned[512];
@@ -1041,6 +1060,135 @@ static bool verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
 	}
 }
 
+static atomic_long_t verbatim_big_ptes = ATOMIC_LONG_INIT(0);
+
+/* gsp_phys_verb_big_pages on a board with VGSP_CAP_BIG_PAGES (VER2 only). */
+static bool verbatim_big_pages_on(const struct nv_vgpu_device *vgpu)
+{
+	return READ_ONCE(gsp_phys_verb_big_pages) && vgpu &&
+	       !vgsp_arch_is_blackwell(vgpu->arch) &&
+	       vgsp_has_cap(vgpu, VGSP_CAP_BIG_PAGES);
+}
+
+/*
+ * The 64 KiB PTE that repeats the 16 host 4 KiB PTEs at @small, or 0 when
+ * they are not one 64 KiB run of video memory: the first one valid with
+ * aperture 0, a 64 KiB aligned address and a kind other than SMSKED_MESSAGE,
+ * and each next one equal to it but for an address 4 KiB further on. The
+ * mirror writes video memory PTEs for GDDR6 only, so a 64 KiB PTE reaches
+ * nothing that its 4 KiB PTEs do not map. A zero 64 KiB PTE (VALID, VOL and
+ * PRIV 0) makes the MMU use the 4 KiB PTEs below it.
+ */
+static u64 verbatim_big_pte(const u64 *small)
+{
+	u64 first = le64_to_cpu(small[0]);
+	u32 j;
+
+	if (!(first & 0x1ULL) || (first & 0x6ULL) || ((first >> 8) & 0xfULL) ||
+	    (first >> 56) == 0x0fULL)
+		return 0;
+	for (j = 1; j < 16u; j++)
+		if (le64_to_cpu(small[j]) != first + ((u64)j << 8))
+			return 0;
+	return first;
+}
+
+/* Fill w->big_pte from w->host_pte; returns the count of valid entries. */
+static u32 verbatim_big_fill(struct gsp_verbatim_win *w)
+{
+	u32 k, n = 0;
+
+	for (k = 0; k < 32u; k++) {
+		u64 big = verbatim_big_pte(&w->host_pte[k * 16u]);
+
+		w->big_pte[k] = cpu_to_le64(big);
+		if (big)
+			n++;
+	}
+	return n;
+}
+
+/* Account @n valid 64 KiB PTEs in @w. */
+static void verbatim_big_count(struct gsp_verbatim_win *w, u32 n)
+{
+	if (n == w->big_n)
+		return;
+	atomic_long_add((long)n - (long)w->big_n, &verbatim_big_ptes);
+	if (n && !w->big_n)
+		pr_info_once("vgsp-verbatim: 64 KiB host PTEs in use (gsp_phys_verb_big_pages=1)\n");
+	w->big_n = (u8)n;
+}
+
+/*
+ * Write w->host_pte to the installed 4 KiB PT and, when the PDE names a
+ * 64 KiB PT, the 64 KiB PTEs that repeat it. Every update of an installed
+ * window goes through here (or verbatim_win_clear()) before its TLB
+ * invalidate, so a 64 KiB PTE never outlives the 4 KiB PTEs it repeats.
+ */
+static void verbatim_win_publish(struct gsp_verbatim_win *w)
+{
+	u32 n;
+
+	if (!w->pt.va)
+		return;
+	memcpy(w->pt.va, w->host_pte, sizeof(w->host_pte));
+	if (!w->big_on || !w->bpt.va)
+		return;
+	n = verbatim_big_fill(w);
+	dma_wmb();
+	memcpy(w->bpt.va, w->big_pte, sizeof(w->big_pte));
+	verbatim_big_count(w, n);
+}
+
+/* Zero the installed 4 KiB PT and the 64 KiB PT of @w. */
+static void verbatim_win_clear(struct gsp_verbatim_win *w)
+{
+	if (w->pt.va)
+		memset(w->pt.va, 0, PAGE_SIZE);
+	if (w->big_on && w->bpt.va) {
+		memset(w->bpt.va, 0, PAGE_SIZE);
+		verbatim_big_count(w, 0);
+	}
+}
+
+/*
+ * Name a 64 KiB PT in the install @op of @w when the board and
+ * gsp_phys_verb_big_pages ask for it and the page can be had; the window
+ * keeps 4 KiB PTEs only otherwise.
+ */
+static void verbatim_big_op(struct gsp_verbatim_vas *vas,
+			    struct gsp_verbatim_win *w,
+			    struct gsp_phys_hw_pde2_op *op)
+{
+	op->big_pt_dma = 0;
+	op->big_pt_va = NULL;
+	op->big_ptes = NULL;
+	if (!verbatim_big_pages_on(vas->vgpu) || !w->pt.va)
+		return;
+	if (!w->bpt.va && gsp_phys_hw_pt_alloc(&w->bpt))
+		return;
+	verbatim_big_fill(w);
+	op->big_pt_dma = w->bpt.dma;
+	op->big_pt_va = w->bpt.va;
+	op->big_ptes = w->big_pte;
+}
+
+/* After the install @op of @w: does its PDE name the 64 KiB PT? */
+static void verbatim_big_op_done(struct gsp_verbatim_win *w,
+				 const struct gsp_phys_hw_pde2_op *op)
+{
+	u32 k, n = 0;
+
+	if (!op->big_pt_dma)
+		return;
+	w->big_on = op->done && op->big_done;
+	if (w->big_on)
+		for (k = 0; k < 32u; k++)
+			if (w->big_pte[k])
+				n++;
+	verbatim_big_count(w, n);
+}
+
 /*
  * Flip any mirrored host GDDR6 PTEs in [b0..b1] back to SYSMEM inside one
  * already-locked VAS (caller holds L2 vas->mirror_lock).
@@ -1098,9 +1246,8 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 			win_dirty = true;
 		}
 		if (win_dirty) {
-			if (w->installed && w->pt.va)
-				memcpy(w->pt.va, w->host_pte,
-				       sizeof(w->host_pte));
+			if (w->installed)
+				verbatim_win_publish(w);
 			w->fast_shape = 0u;
 			vas_dirty = true;
 		}
@@ -1204,10 +1351,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 					put_batch[n_put++] = w->pinned[s];
 					w->pinned[s] = NULL;
 					if (n_put == ARRAY_SIZE(put_batch)) {
-						if (w->pt.va)
-							memcpy(w->pt.va,
-							       w->host_pte,
-							       sizeof(w->host_pte));
+						verbatim_win_publish(w);
 						dma_wmb();
 						gsp_phys_hw_tlb_invalidate(
 							vas->hw_vas.h_vas);
@@ -1251,9 +1395,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 			}
 		}
 		if (win_dirty) {
-			if (w->pt.va)
-				memcpy(w->pt.va, w->host_pte,
-				       sizeof(w->host_pte));
+			verbatim_win_publish(w);
 			vas_dirty = true;
 		}
 	}
@@ -4585,7 +4727,7 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 	struct gsp_verbatim_win *w;
 	struct hlist_node *tmp;
 	u32 bkt, s;
-	u32 unpinned = 0, wins = 0;
+	u32 unpinned = 0, wins = 0, big = 0;
 #ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
 	u32 gddr6_bmin = U32_MAX, gddr6_bmax = 0;
 	bool track_host_gddr6 = vas->vgpu && vas->vgpu->is_host_client &&
@@ -4661,6 +4803,10 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 				}
 			}
 		}
+		big += w->big_n;
+		verbatim_big_count(w, 0);
+		if (w->bpt.va)
+			gsp_phys_hw_pt_free(&w->bpt);
 		gsp_phys_hw_pt_free(&w->pt);
 		kvfree(w);
 		wins++;
@@ -4688,6 +4834,10 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 	if (wins || unpinned)
 		pr_info("vgsp-verbatim: VAS mirror torn down hc=0x%x hVas=0x%x (wins=%u unpinned_pages=%u)\n",
 			vas->h_client, vas->h_vaspace, wins, unpinned);
+	if (big)
+		pr_info("vgsp-verbatim: VAS hc=0x%x hVas=0x%x had %u 64 KiB host PTEs (%ld left in other VASes)\n",
+			vas->h_client, vas->h_vaspace, big,
+			atomic_long_read(&verbatim_big_ptes));
 }
 
 static u32 verbatim_sanitize_kind(u32 kind)
@@ -5598,6 +5748,15 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 								sc->new_ops[n_new_ops].pt_va = NULL;
 								sc->new_ops[n_new_ops].leaf_ptes = NULL;
 								sc->new_ops[n_new_ops].huge_pte = w->huge_pte;
+								sc->new_ops[n_new_ops]
+									.big_pt_dma =
+									0;
+								sc->new_ops[n_new_ops]
+									.big_pt_va =
+									NULL;
+								sc->new_ops[n_new_ops]
+									.big_ptes =
+									NULL;
 								sc->new_ops[n_new_ops].done = false;
 								sc->new_wins[n_new_ops] = w;
 								n_new_ops++;
@@ -6113,13 +6272,14 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							sc->new_ops[n_new_ops].pt_va = w->pt.va;
 							sc->new_ops[n_new_ops].leaf_ptes = w->host_pte;
 							sc->new_ops[n_new_ops].huge_pte = 0;
+							verbatim_big_op(vas, w,
+									sc->new_ops + n_new_ops);
 							sc->new_ops[n_new_ops].done = false;
 							sc->new_wins[n_new_ops] = w;
 							n_new_ops++;
 						}
 					} else if (win_dirty) {
-						memcpy(w->pt.va, w->host_pte,
-						       sizeof(w->host_pte));
+						verbatim_win_publish(w);
 						need_tlb_inval = true;
 						dirty_wins++;
 					}
@@ -6182,8 +6342,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 				continue;
 			}
 			if (w->gb10b_batch_pinned) {
-				if (w->installed && w->pt.va) {
-					memset(w->pt.va, 0, PAGE_SIZE);
+				if (w->installed) {
+					verbatim_win_clear(w);
 					dma_wmb();
 				}
 				if (vas->hw_vas.active && vas->hw_vas.h_vas)
@@ -6196,8 +6356,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 				vanished++;
 				continue;
 			}
-			if (w->installed && w->pt.va) {
-				memset(w->pt.va, 0, PAGE_SIZE);
+			if (w->installed) {
+				verbatim_win_clear(w);
 				dma_wmb();
 			}
 			for (s = 0; s < 512u; s++) {
@@ -6249,6 +6409,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		for (i = 0; i < n_new_ops; i++) {
 			if (sc->new_ops[i].done)
 				sc->new_wins[i]->installed = true;
+			verbatim_big_op_done(sc->new_wins[i], &sc->new_ops[i]);
 		}
 	}
 
@@ -14081,9 +14242,8 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 				if (hit) {
 					verbatim_pd0_snap_inval_locked(
 						vas, w->pde_index >> 8);
-					if (w->installed && w->pt.va)
-						memcpy(w->pt.va, w->host_pte,
-						       sizeof(w->host_pte));
+					if (w->installed)
+						verbatim_win_publish(w);
 					dma_wmb();
 					if (vas->hw_vas.active &&
 					    vas->hw_vas.h_vas)
@@ -14121,9 +14281,8 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 			if (win_dirty) {
 				verbatim_pd0_snap_inval_locked(vas,
 							       w->pde_index >> 8);
-				if (w->installed && w->pt.va)
-					memcpy(w->pt.va, w->host_pte,
-					       sizeof(w->host_pte));
+				if (w->installed)
+					verbatim_win_publish(w);
 				w->fast_shape = 0u;
 				w->pte_hash = 0;
 				vas_dirty = true;

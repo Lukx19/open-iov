@@ -67547,6 +67547,34 @@ static int gsp_phys_hw_pde2_locked(void __iomem *bar0, u32 h_vas,
 				       &rpc, &status, what);
 }
 
+/*
+ * VER2 dual PDE naming a 4 KiB PT and a 64 KiB PT, both in coherent system
+ * memory: the MMU uses a valid 64 KiB PTE and the 4 KiB PTEs below a zero one.
+ */
+static int gsp_phys_hw_pde2_dual_locked(void __iomem *bar0, u32 h_vas,
+					u32 pde_index, u64 pt_pa, u64 big_pa,
+					const char *what)
+{
+	struct gsp_phys_rmcall_update_pde2_params p;
+	u32 rpc = 0, status = 0;
+
+	if (vgsp_arch_is_blackwell(boot_stage.arch) || !big_pa)
+		return -EINVAL;
+
+	memset(&p, 0, sizeof(p));
+	p.pde_index = cpu_to_le32(pde_index);
+	p.flags = cpu_to_le32(GSP_PHYS_RMCALL_PDE2_FLAG_FLUSH);
+	p.pt[0].phys_addr = cpu_to_le64(pt_pa);
+	p.pt[0].aperture = cpu_to_le32(GSP_PHYS_RMCALL_PDE2_APERTURE_SYS_COH);
+	p.pt[1].phys_addr = cpu_to_le64(big_pa);
+	p.pt[1].aperture = cpu_to_le32(GSP_PHYS_RMCALL_PDE2_APERTURE_SYS_COH);
+	p.h_va_space = cpu_to_le32(h_vas);
+	return gsp_phys_rmcall_control(bar0, boot_stage.rmcall_device,
+				       GSP_PHYS_RMCALL_CTRL_DMA_UPDATE_PDE_2,
+				       &p, sizeof(p), sizeof(p), &p, sizeof(p),
+				       &rpc, &status, what);
+}
+
 static int gsp_phys_hw_inval_tlb_locked(void __iomem *bar0, u32 h_vas,
 					const char *what)
 {
@@ -69531,6 +69559,7 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 		bool bw = vgsp_arch_is_blackwell(boot_stage.arch);
 
 		ops[i].done = false;
+		ops[i].big_done = false;
 		if (bw && !ops[i].huge_pte &&
 		    ops[i].pt_va && ops[i].leaf_ptes) {
 			memcpy(ops[i].pt_va, ops[i].leaf_ptes,
@@ -69539,9 +69568,27 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 		}
 		scnprintf(what, sizeof(what), "verbatim PDE_2 win=%u",
 			  ops[i].pde_index);
-		ret = gsp_phys_hw_pde2_locked(bar0, h_vas, ops[i].pde_index,
-					      (u64)ops[i].pt_dma,
-					      ops[i].huge_pte, what);
+		ret = -EINVAL;
+		if (!bw && ops[i].big_pt_dma && ops[i].big_pt_va &&
+		    ops[i].pt_dma) {
+			memset(ops[i].big_pt_va, 0, GSP_PHYS_PAGE_SIZE);
+			dma_wmb();
+			ret = gsp_phys_hw_pde2_dual_locked(bar0, h_vas,
+							   ops[i].pde_index,
+							   (u64)ops[i].pt_dma,
+							   (u64)ops[i].big_pt_dma,
+							   what);
+			if (!ret)
+				ops[i].big_done = true;
+			else
+				pr_warn_ratelimited("vgsp-verbatim: PDE_2 win=%u with a 64 KiB PT failed (%d); installing the 4 KiB PT only\n",
+						    ops[i].pde_index, ret);
+		}
+		if (!ops[i].big_done)
+			ret = gsp_phys_hw_pde2_locked(bar0, h_vas,
+						      ops[i].pde_index,
+						      (u64)ops[i].pt_dma,
+						      ops[i].huge_pte, what);
 		if (ret) {
 			pr_err("vgsp-verbatim: DMA_UPDATE_PDE_2 failed hVas=0x%x pdeIndex=%u ret=%d\n",
 			       h_vas, ops[i].pde_index, ret);
@@ -69551,6 +69598,12 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 		if (!bw && ops[i].pt_va && ops[i].leaf_ptes)
 			memcpy(ops[i].pt_va, ops[i].leaf_ptes,
 			       GSP_PHYS_PAGE_SIZE);
+		/* The 64 KiB PTEs after the 4 KiB ones they repeat. */
+		if (ops[i].big_done && ops[i].big_ptes) {
+			dma_wmb();
+			memcpy(ops[i].big_pt_va, ops[i].big_ptes,
+			       32u * sizeof(u64));
+		}
 		ops[i].done = true;
 	}
 	dma_wmb();
