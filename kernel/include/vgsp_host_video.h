@@ -45,6 +45,8 @@ void vgsp_host_vgpu_put(struct nv_vgpu_device *vgpu);
 
 /* Sync virtual BAR2 (PCI BAR3) mapped VIDMEM pages into bars[1].vaddr. */
 void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu);
+/* Same, callable while verbatim_lock is already held (atomic pin, no demote). */
+void vgsp_host_sync_bar2_to_fb_nolock(struct nv_vgpu_device *vgpu);
 /* Rate-limited background BAR2 sync for tight polling loops (e.g. gsp-sema-svc). */
 void vgsp_host_sync_bar2_to_fb_periodic(struct nv_vgpu_device *vgpu);
 
@@ -157,6 +159,11 @@ static inline void vgsp_host_vgpu_put(struct nv_vgpu_device *vgpu)
 }
 
 static inline void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu)
+{
+	(void)vgpu;
+}
+
+static inline void vgsp_host_sync_bar2_to_fb_nolock(struct nv_vgpu_device *vgpu)
 {
 	(void)vgpu;
 }

@@ -310,5 +310,14 @@ grep -q 'VGSP_HAVE_DRIVER_SUPPORT_OVERRIDE' "$REPO/kernel/Makefile" && \
     t_ok "Linux 7.5+ driver_override opt-in, KVM page-track file API, and BTF elf-audit present" || \
     t_not_ok "Linux 7.5+ driver_override opt-in, KVM page-track file API, and BTF elf-audit present" "missing"
 
+# Host-video tear-free 2 MiB GDDR6 promotion, O(1) scanout fast-path, BAR2 coherence & Blackwell EN1.
+grep -q 'gsp_phys_verbatim_fb_all_gddr6' "$REPO/kernel/gsp_phys_verbatim.c" && \
+    grep -q 'vgsp_host_bar2_collect_demotes' "$REPO/kernel/vgsp_host_video.c" && \
+    grep -q 'vgsp_host_wait_raster_safe' "$REPO/kernel/vgsp_host_video.c" && \
+    grep -q 'VGSP_HOST_PDISP_EN1_HEAD_BASE' "$REPO/kernel/vgsp_host_video.c" && \
+    grep -q 'vgsp_host_sync_bar2_to_fb_nolock' "$REPO/kernel/gsp_phys_verbatim.c" && \
+    t_ok "Host-video 2 MiB zero-copy GDDR6 scanout, BAR2 coherence pin, raster-safe fallback & Blackwell EN1 present" || \
+    t_not_ok "Host-video 2 MiB zero-copy GDDR6 scanout, BAR2 coherence pin, raster-safe fallback & Blackwell EN1 present" "missing"
+
 rm -rf "$REPO/scripts/__pycache__" "$REPO/tools/guest-diag/__pycache__" 2>/dev/null || true
 t_finish

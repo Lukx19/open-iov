@@ -1344,9 +1344,9 @@ static int gsp_emu_thread_fn(void *data)
 				    vgsp_is_host_client(ctx->vgpu))) {
 				if (ktime_get_ns() - READ_ONCE(ctx->gb10b_last_rm_ns) <
 				    50000000ULL)
-					gsp_emu_sleep_us(ctx, 50, 150);
+					gsp_emu_sleep_us(ctx, 50, 120);
 				else if (vgsp_is_host_client(ctx->vgpu))
-					gsp_emu_sleep_us(ctx, 150, 300);
+					gsp_emu_sleep_us(ctx, 100, 220);
 				else
 					gsp_emu_sleep_us(ctx, 500, 1000);
 			} else {

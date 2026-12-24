@@ -124,6 +124,8 @@ void gsp_phys_verbatim_wake_nonstall(void);
  */
 bool gsp_phys_verbatim_fb_needs_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 				       size_t len, bool pin_bar1);
+bool gsp_phys_verbatim_fb_all_gddr6(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    size_t len);
 bool gsp_phys_verbatim_fb_needs_sysmem_epoch(struct nv_vgpu_device *vgpu,
 					     u64 fb_off, size_t len,
 					     bool pin_bar1, u64 bar1_epoch);

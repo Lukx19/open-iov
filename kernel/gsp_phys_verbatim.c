@@ -2085,6 +2085,38 @@ bool gsp_phys_verbatim_fb_needs_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 						       pin_bar1, 0);
 }
 
+bool gsp_phys_verbatim_fb_all_gddr6(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    size_t len)
+{
+	u64 min_off;
+	u8 *blk;
+	u32 blk_count, b0, b1, b;
+
+	if (!vgpu || !len || !gsp_phys_gddr6_enabled())
+		return false;
+	min_off = gsp_phys_gddr6_min_off(vgpu);
+	if (fb_off + len < fb_off || fb_off < min_off)
+		return false;
+	if (!atomic_read(&vgpu->gddr6_active_blks))
+		return false;
+
+	blk = READ_ONCE(vgpu->gddr6_blk);
+	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
+	if (!blk || !blk_count)
+		return false;
+
+	b0 = (u32)(fb_off >> GSP_GDDR6_BLK_SHIFT);
+	b1 = (u32)((fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
+	if (b1 >= blk_count || b1 >= GSP_GDDR6_BLK_MAX)
+		return false;
+
+	for (b = b0; b <= b1; b++) {
+		if (READ_ONCE(blk[b]) != GDDR6_BLK_GDDR6)
+			return false;
+	}
+	return true;
+}
+
 /*
  * Exact channels: let the batches that use the GDDR6 blocks of [fb_off, fb_off+len)
  * finish before a demotion. One may be parked on a semaphore that another lane
@@ -4867,7 +4899,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	 * UFLUSH/MMU_INVALIDATE mirrors its PTEs.
 	 */
 	if (vgsp_is_host_client(vas->vgpu))
-		vgsp_host_sync_bar2_to_fb(vas->vgpu);
+		vgsp_host_sync_bar2_to_fb_nolock(vas->vgpu);
 	if (!is_gb10b && allow_promote && vas->promote_pending) {
 		struct gsp_verbatim_win *pw;
 		u32 pbkt;
@@ -13014,7 +13046,7 @@ static int verbatim_kthread_fn(void *data)
 				pumped = true;
 			if (gsp_phys_verbatim_has_inflight(v))
 				any_inflight = true;
-			if (gsp_phys_verbatim_busy_ms(v, 50u))
+			if (gsp_phys_verbatim_busy_ms(v, 3u))
 				any_busy = true;
 		}
 		if (n_vgpus > 1u)
@@ -13022,7 +13054,7 @@ static int verbatim_kthread_fn(void *data)
 		up_read(&verbatim_vgpu_rwsem);
 
 		if (pumped) {
-			spin_until_ns = ktime_get_ns() + 100000ULL;
+			spin_until_ns = ktime_get_ns() + 150000ULL;
 			cond_resched();
 			continue;
 		}
@@ -13039,7 +13071,7 @@ static int verbatim_kthread_fn(void *data)
 
 		if (any_busy) {
 			if (atomic64_read(&verbatim_doorbell_pokes) != last_pokes) {
-				spin_until_ns = ktime_get_ns() + 100000ULL;
+				spin_until_ns = ktime_get_ns() + 150000ULL;
 				continue;
 			}
 			if (ktime_get_ns() < spin_until_ns) {
@@ -13055,9 +13087,9 @@ static int verbatim_kthread_fn(void *data)
 			atomic_read(&verbatim_kthread_stop) ||
 			kthread_should_stop() ||
 			atomic64_read(&verbatim_doorbell_pokes) != last_pokes,
-			msecs_to_jiffies(20));
+			msecs_to_jiffies(4));
 		if (atomic64_read(&verbatim_doorbell_pokes) != last_pokes)
-			spin_until_ns = ktime_get_ns() + 100000ULL;
+			spin_until_ns = ktime_get_ns() + 150000ULL;
 		else
 			spin_until_ns = 0;
 	}

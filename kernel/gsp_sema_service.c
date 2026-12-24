@@ -75865,17 +75865,18 @@ static int svc_thread(void *arg)
 			if (!vgpu->is_wddm_guest) {
 				vgsp_host_sync_bar2_to_fb_periodic(vgpu);
 				vgsp_host_sync_disp_inst_mem_periodic(vgpu);
-				svc_shared_hold(vgpu);	/* CONT.36: GL slot-word keeper */
-				svc_ro_tick(vgpu);
-				svc_pub_track_tick(vgpu);
-				svc_client_slot_sweep(vgpu);
 				ddx_before = svc_ddx_applied;
-				svc_ddx_quick_pass(vgpu);
-				svc_handle_probe(vgpu);
-				svc_handle_walk_probe(vgpu);
-				svc_handle_chan_dump(vgpu);
-				if (!vgsp_is_host_client(vgpu))
+				if (!vgsp_is_host_client(vgpu)) {
+					svc_shared_hold(vgpu);	/* CONT.36: GL slot-word keeper */
+					svc_ro_tick(vgpu);
+					svc_pub_track_tick(vgpu);
+					svc_client_slot_sweep(vgpu);
+					svc_ddx_quick_pass(vgpu);
+					svc_handle_probe(vgpu);
+					svc_handle_walk_probe(vgpu);
+					svc_handle_chan_dump(vgpu);
 					svc_scrub_pass(vgpu);
+				}
 			} else {
 				ddx_before = svc_ddx_applied;
 				/* The WDDM CeUtils channel is run here too. */
@@ -76125,7 +76126,11 @@ static int svc_thread(void *arg)
 							usleep_range(300, 600);
 						else
 							usleep_range(1500, 2500);
-					} else
+					} else if (n_vgpus == 1 &&
+						   vgsp_is_host_client(vgpus[0]) &&
+						   idle_ns >= 50000000ULL)
+						usleep_range(5000, 8000);
+					else
 						usleep_range(2000, 2500);
 					goto pass_put;
 				}
@@ -76267,9 +76272,13 @@ static int svc_thread(void *arg)
 				usleep_range(10000, 11000);
 			else
 				usleep_range(200, 500);
-		} else if (n_vgpus && (vgpus[0]->is_wddm_guest ||
-				       vgsp_is_host_client(vgpus[0]))) {
+		} else if (n_vgpus && vgpus[0]->is_wddm_guest) {
 			usleep_range(500, 1000);
+		} else if (n_vgpus == 1 && vgsp_is_host_client(vgpus[0]) &&
+			   gsp_phys_verbatim_thread_running()) {
+			usleep_range(5000, 8000);
+		} else if (n_vgpus && vgsp_is_host_client(vgpus[0])) {
+			usleep_range(1500, 2500);
 		} else {
 			usleep_range(10000, 11000);
 		}

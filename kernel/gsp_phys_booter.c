@@ -70485,14 +70485,17 @@ u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 
 	if (!v)
 		/*
-		 * Host display clients keep 32 MiB so frontbuffer scanouts stay
-		 * directly CPU-accessible in host SYSMEM; Linux exact-channel
-		 * guests and Windows WDDM guests promote from 2 MiB into GDDR6.
+		 * Promote from 2 MiB into physical GDDR6 for Linux exact-channel
+		 * guests, Windows WDDM guests, and host display clients so double-
+		 * buffered Reverse PRIME scanout surfaces (often allocated around
+		 * 16-32 MiB) live wholly in zero-copy physical GDDR6 instead of
+		 * straddling a 32 MiB SYSMEM/GDDR6 split. BAR1/BAR2 and single-page
+		 * NISO surfaces pin their own 2 MiB blocks in SYSMEM automatically.
 		 */
 		v = (vgsp_exact_channels(vgpu) ||
-		     (vgpu && vgpu->is_wddm_guest)) &&
-		    vgsp_perf_defaults(vgpu) &&
-		    !vgsp_is_host_client(vgpu) ?
+		     (vgpu && vgpu->is_wddm_guest) ||
+		     vgsp_is_host_client(vgpu)) &&
+		    vgsp_perf_defaults(vgpu) ?
 		    GSP_PHYS_GDDR6_MIN_OFF_TUNED : GSP_PHYS_GDDR6_MIN_OFF;
 	/* Keep at least low 2 MiB aligned to 64 KiB boundary. */
 	return ALIGN(max_t(u64, v, 0x200000ULL), 0x10000ULL);
@@ -71044,22 +71047,31 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 		}
 
 		/* Spin briefly (typical ~30-60 us) then yield if longer. */
-		deadline = ktime_add_ms(ktime_get(), 2000);
-		for (;;) {
-			got = READ_ONCE(*(u32 *)gddr6_pool.mig_ce.c[GSP_PHYS_HW_C_SEM].va);
-			if (got == seq)
-				break;
-			if (ktime_after(ktime_get(), deadline)) {
-				pr_err("vgsp-gddr6: mig CE timeout off=0x%llx len=%u to_fb=%u seq=%u got=%u, migration channel stopped\n",
-				       cur, slice, to_fb, seq, got);
-				/*
-				 * The copy may still run on the bounce buffer
-				 * and the window: use neither again.
-				 */
-				gddr6_pool.mig_broken = true;
-				return -ETIMEDOUT;
+		{
+			u32 spins = 0;
+
+			deadline = ktime_add_ms(ktime_get(), 2000);
+			for (;;) {
+				got = READ_ONCE(*(u32 *)gddr6_pool.mig_ce.c[GSP_PHYS_HW_C_SEM].va);
+				if (got == seq)
+					break;
+				if (!(++spins & 255U)) {
+					if (ktime_after(ktime_get(), deadline)) {
+						pr_err("vgsp-gddr6: mig CE timeout off=0x%llx len=%u to_fb=%u seq=%u got=%u, migration channel stopped\n",
+						       cur, slice, to_fb, seq,
+						       got);
+						/*
+						 * The copy may still run on the
+						 * bounce buffer and the window:
+						 * use neither again.
+						 */
+						gddr6_pool.mig_broken = true;
+						return -ETIMEDOUT;
+					}
+					cond_resched();
+				}
+				cpu_relax();
 			}
-			cpu_relax();
 		}
 
 		if (!to_fb) {
