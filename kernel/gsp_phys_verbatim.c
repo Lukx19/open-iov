@@ -698,6 +698,7 @@ struct gsp_verbatim_lane {
 	u32 perf_guest_start;		/* guest cursor at submit */
 	u32 perf_host_put;		/* host ring put after submit */
 	unsigned long pb_wait_since;	/* bounded wait for unmapped PB VA */
+	bool pb_retry_walk;		/* next pre-submit sync takes no shortcut */
 	unsigned long open_pb_wait_since; /* bounded wait for open WDDM method */
 	struct gsp_phys_gp_entry *batch_buf; /* GSP_VERBATIM_BATCH_MAX */
 	/* RTX A4000: telling the guest that the lane faulted. */
@@ -12264,6 +12265,17 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				mutex_unlock(&verbatim_lock);
 				goto post_unlock;
 			}
+			/*
+			 * A pushbuffer retry asked for a walk. Clear the stamp
+			 * here, in the same mirror_lock section as the walk,
+			 * so neither the skip below nor the pte-smart shortcut
+			 * of the sync takes it: an MMU-invalidate sync may have
+			 * set it again since the retry.
+			 */
+			if (lane->pb_retry_walk) {
+				lane->pb_retry_walk = false;
+				lane->vas->last_sync_ns = 0;
+			}
 			skip_mirror = verbatim_can_skip_mirror_locked(vgpu,
 								      lane,
 								      perf_start_ns,
@@ -12836,16 +12848,20 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 						    lane->h_channel,
 						    miss_va);
 				/*
-				 * Under mirror_lock: an MMU-invalidate sync
-				 * holds it without verbatim_lock and would
-				 * otherwise set the stamp again before the
-				 * next sync, and a WDDM pte-smart submit
-				 * would skip that sync.
+				 * Force the next sync to walk. An
+				 * MMU-invalidate sync holds mirror_lock
+				 * without verbatim_lock and may set the stamp
+				 * again once it is dropped, and a WDDM
+				 * pte-smart submit would then skip the walk:
+				 * the rest of a burst walks here, under the
+				 * same lock; a new burst asks its pre-submit
+				 * sync to walk (pb_retry_walk).
 				 */
 				lane->vas->last_sync_ns = 0;
-				/* No new burst: sync here. */
 				if (lane->burst_partial)
 					verbatim_pb_remirror_locked(lane);
+				else
+					lane->pb_retry_walk = true;
 			}
 			mutex_unlock(&lane->vas->mirror_lock);
 
