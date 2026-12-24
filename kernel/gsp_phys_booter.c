@@ -19020,6 +19020,20 @@ static const u32 gsp_phys_compr_fb_idx[] = {
 	0x2bu,	/* LTC_MASK */
 };
 
+/*
+ * NV2080_CTRL_FB_GET_INFO_V2_PARAMS of the host firmware: fbInfoListSize,
+ * then NV2080_CTRL_FB_INFO_MAX_LIST_SIZE {index, data} pairs, a fixed-size
+ * struct. R570.144 defines 57 (0x39) entries, 460 bytes (ctrl2080fb.h).
+ * The 128-entry, 1028-byte request sent before is not that struct; the
+ * status 0x1f (NV_ERR_INVALID_ARGUMENT) recorded for it is consistent with
+ * that. The standalone A4000 path boots only R570.144 (see
+ * gsp_phys_rm_probe_fn1()), so this is the one size; a later host firmware
+ * adds its own count here.
+ */
+#define GSP_PHYS_FB_INFO_V2_R570_ENTRIES	57u
+#define GSP_PHYS_FB_INFO_V2_SIZE \
+	(4u + GSP_PHYS_FB_INFO_V2_R570_ENTRIES * 8u)
+
 static void gsp_phys_compr_info_log_fb(void __iomem *bar0)
 {
 	const u32 n = ARRAY_SIZE(gsp_phys_compr_fb_idx);
@@ -19029,16 +19043,23 @@ static void gsp_phys_compr_info_log_fb(void __iomem *bar0)
 	u32 i;
 	int ret;
 
-	/* NV2080_CTRL_FB_GET_INFO_V2_PARAMS: count, then 128 {index, data}. */
-	buf = kvzalloc(4u + 128u * 8u, GFP_KERNEL);
+	BUILD_BUG_ON(ARRAY_SIZE(gsp_phys_compr_fb_idx) >
+		     GSP_PHYS_FB_INFO_V2_R570_ENTRIES);
+	buf = kvzalloc(GSP_PHYS_FB_INFO_V2_SIZE, GFP_KERNEL);
 	if (!buf)
 		return;
 	put_unaligned_le32(n, buf);
 	for (i = 0; i < n; i++)
 		put_unaligned_le32(gsp_phys_compr_fb_idx[i], buf + 4u + i * 8u);
+	/* The reply must carry the whole struct (gsp_phys_diag_control()). */
 	ret = gsp_phys_diag_control(bar0, boot_stage.rmcall_subdevice,
-				    0x20801303u, buf, 4u + 128u * 8u, &rpc, &st,
-				    "FB_GET_INFO_V2");
+				    0x20801303u, buf, GSP_PHYS_FB_INFO_V2_SIZE,
+				    &rpc, &st, "FB_GET_INFO_V2");
+	/* The RM answers each entry in place, its index unchanged. */
+	for (i = 0; !ret && i < n; i++)
+		if (get_unaligned_le32(buf + 4u + i * 8u) !=
+		    gsp_phys_compr_fb_idx[i])
+			ret = -EPROTO;
 	for (i = 0; i < n; i++)
 		v[i] = get_unaligned_le32(buf + 8u + i * 8u);
 	kvfree(buf);
