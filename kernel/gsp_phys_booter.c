@@ -2964,6 +2964,7 @@ struct gsp_phys_rpc_corr {
 	u8 state;			/* enum gsp_phys_rpc_corr_state */
 	bool probe_seen;		/* the probe got a reply */
 	bool probe_pending;		/* the probe timed out; its reply may come */
+	bool demoted;			/* NO_ECHO entered from STRICT */
 	u64 next;			/* next rpc.sequence to stamp; 0 means 1 */
 	u32 probe_seq;			/* rpc.sequence of the probe */
 	u32 probe_reply_seq;		/* rpc.sequence of the probe's reply */
@@ -2972,20 +2973,12 @@ struct gsp_phys_rpc_corr {
 	u32 probe_object;
 	u32 probe_cmd;
 	u64 stale;			/* stale replies dropped by a wait */
-	u64 unechoed;			/* STRICT replies taken without a sequence */
+	u64 unechoed;			/* STRICT replies without a sequence */
 	u32 last_stale_fn;
 	u32 last_stale_seq;
 	u32 last_stale_want;
 	/* Functions with a reply that echoed its request's sequence. */
 	DECLARE_BITMAP(echoed, GSP_PHYS_RPC_CORR_FN_MAX);
-	/* Functions whose first reply without a sequence was logged. */
-	DECLARE_BITMAP(unechoed_logged, GSP_PHYS_RPC_CORR_FN_MAX);
-	/*
-	 * Per function, requests that were sent but whose wait ended without
-	 * their reply (timed out, failed or abandoned): their late replies may
-	 * still come. A dropped stale reply of the function settles one.
-	 */
-	u32 unanswered[GSP_PHYS_RPC_CORR_FN_MAX];
 };
 
 static struct gsp_phys_boot_stage {
@@ -5495,24 +5488,6 @@ static u32 gsp_phys_rpc_seq_stamp(void)
 }
 
 /*
- * Record that @n sent requests (or reply frames) of @function will not be
- * waited for any more: their wait ended without them, so their late replies
- * may still come (gsp_phys_rpc_corr_accept()). Only a transaction on a
- * VGSP_CAP_RPC_SEQ_MATCH board (@held) keeps this count; it lasts for the
- * GSP-RM session.
- */
-static void gsp_phys_rpc_corr_unanswered(bool held, u32 function, u32 n)
-{
-	u32 *cnt;
-
-	if (!held || function >= GSP_PHYS_RPC_CORR_FN_MAX)
-		return;
-	lockdep_assert_held(&gsp_phys_status_walk_lock);
-	cnt = &boot_stage.rpc_corr.unanswered[function];
-	*cnt = (n > U32_MAX - *cnt) ? U32_MAX : *cnt + n;
-}
-
-/*
  * Whether @rec is a GSP_RM_CONTROL reply to the probe: the reply echoes the
  * request's hClient, hObject and cmd at payload offsets 0, 4 and 8 (the
  * layout gsp_phys_rmcall_control() reads its status and output from).
@@ -5545,15 +5520,17 @@ gsp_phys_rpc_corr_is_probe_reply(const struct gsp_phys_rx_record *rec)
  *  - NO_ECHO: the function decides, but the probe's late reply is dropped:
  *    a reply that echoes the probe's handles and command and carries its
  *    sequence, or, after a probe that got no reply, carries any sequence.
+ *    After STRICT, a reply with a sequence is dropped too: it answers a
+ *    request stamped while the session was strict.
  *  - STRICT: a sequence in the range is this request's reply. A reply
- *    without a sequence is taken only when its function has never echoed
- *    and no earlier request of the function is unanswered: GSP-RM answers
- *    the requests of one function in order, so it is this request's reply
- *    (logged once per function). Anything else, including a reply without
- *    a sequence of a function that echoes, of a function with an unanswered
- *    request, or of an untracked function, cannot be attributed to this
- *    request: it is dropped and counted, so it can never be taken by this
- *    or any later wait, and the wait goes on for its own reply.
+ *    without a sequence of a function that has never echoed (or is not
+ *    tracked) cannot be attributed: this GSP-RM does not echo for every
+ *    function, so the session leaves STRICT for NO_ECHO (logged) and the
+ *    reply is judged as NO_ECHO judges it, by function, as every other
+ *    board does. Anything else, a sequence out of the range or a reply
+ *    without a sequence of a function that echoes, is the late reply of an
+ *    earlier request: it is dropped and counted, so it can never be taken
+ *    by this or any later wait, and the wait goes on for its own reply.
  *
  * Called with gsp_phys_status_walk_lock held.
  */
@@ -5577,34 +5554,32 @@ static bool gsp_phys_rpc_corr_accept(const struct gsp_phys_rx_record *rec,
 			return true;
 		}
 		break;
-	case GSP_PHYS_RPC_CORR_NO_ECHO:
-		if (!gsp_phys_rpc_corr_is_probe_reply(rec) ||
-		    (!c->probe_pending && (!c->probe_seq || got != c->probe_seq)))
-			return true;
-		c->probe_pending = false;
-		break;
 	case GSP_PHYS_RPC_CORR_STRICT:
 		if (got - first < span) {
 			if (tracked)
 				set_bit(fn, c->echoed);
 			return true;
 		}
-		if (!got && tracked && !test_bit(fn, c->echoed) &&
-		    !c->unanswered[fn]) {
-			c->unechoed++;
-			if (!test_and_set_bit(fn, c->unechoed_logged))
-				pr_warn("vgsp-boot: rpc-corr: fn%u reply carries no rpc.sequence (request %u); fn%u replies are taken in order while no earlier fn%u request is unanswered\n",
-					fn, first, fn, fn);
+		if (got || (tracked && test_bit(fn, c->echoed)))
+			break;
+		c->unechoed++;
+		c->state = GSP_PHYS_RPC_CORR_NO_ECHO;
+		c->demoted = true;
+		pr_warn("vgsp-boot: rpc-corr: fn%u reply carries no rpc.sequence (request %u); GSP-RM does not echo it for every function, so RM replies are matched by function from now on, requests carry rpc.sequence 0\n",
+			fn, first);
+		fallthrough;
+	case GSP_PHYS_RPC_CORR_NO_ECHO:
+		if (c->demoted && got)
+			break;
+		if (!gsp_phys_rpc_corr_is_probe_reply(rec) ||
+		    (!c->probe_pending && (!c->probe_seq || got != c->probe_seq)))
 			return true;
-		}
+		c->probe_pending = false;
 		break;
 	default:
 		return true;
 	}
 
-	/* The late reply of an earlier request: that one is settled. */
-	if (tracked && c->unanswered[fn])
-		c->unanswered[fn]--;
 	c->stale++;
 	c->last_stale_fn = fn;
 	c->last_stale_seq = got;
@@ -6318,17 +6293,11 @@ static int gsp_phys_status_wait_txn(bool held,
 				    u32 timeout_ms,
 				    struct gsp_phys_rx_record *rec)
 {
-	int ret;
-
-	if (!held)
-		return gsp_phys_status_wait(sq, function, sequence, seq_span,
-					    timeout_ms, rec);
-	ret = gsp_phys_status_wait_locked(sq, function, sequence, seq_span,
-					  timeout_ms, rec);
-	/* The request was sent; its reply did not come in time. */
-	if (ret)
-		gsp_phys_rpc_corr_unanswered(held, function, 1);
-	return ret;
+	if (held)
+		return gsp_phys_status_wait_locked(sq, function, sequence,
+						   seq_span, timeout_ms, rec);
+	return gsp_phys_status_wait(sq, function, sequence, seq_span,
+				    timeout_ms, rec);
 }
 
 /*
@@ -11515,8 +11484,6 @@ static int gsp_phys_rmcall_rpc_txn(void __iomem *bar0, bool held,
 					       GSP_PHYS_RMCALL_FUNC_CONTINUATION_RECORD,
 					       (const u8 *)req + off, chunk);
 		if (ret) {
-			/* Frame 0 went out; GSP-RM may still answer it. */
-			gsp_phys_rpc_corr_unanswered(held, function, 1);
 			pr_err("vgsp-boot: rm-call: fn%u continuation off=%u len=%u refused: %d\n",
 			       function, off, chunk, ret);
 			return ret;
@@ -11530,10 +11497,6 @@ static int gsp_phys_rmcall_rpc_txn(void __iomem *bar0, bool held,
 	ret = gsp_phys_status_wait_txn(held, &sq, function, rpc_seq, 1,
 				       GSP_PHYS_RMCALL_TIMEOUT_MS, rec);
 	if (ret) {
-		/* So may the reply's continuation frames, up to one per frame. */
-		gsp_phys_rpc_corr_unanswered(held,
-					     GSP_PHYS_RMCALL_FUNC_CONTINUATION_RECORD,
-					     frames - 1);
 		pr_err("vgsp-boot: rm-call: fn%u no reply within %u ms (%d)\n",
 		       function, GSP_PHYS_RMCALL_TIMEOUT_MS, ret);
 		return ret;
@@ -11546,8 +11509,9 @@ static int gsp_phys_rmcall_rpc_txn(void __iomem *bar0, bool held,
 	 * on the status queue even on non-zero rpc_result once GSP-RM
 	 * allocated a continuation buffer; drain them to keep slots aligned.
 	 * A strict session takes frame i only with rpc.sequence N + i, as
-	 * R620 does (rpc.c:2471), and a reply that misses a frame fails;
-	 * other sessions drain what comes, as before.
+	 * R620 does (rpc.c:2471). A reply that misses a frame, or during
+	 * which the session stops being strict, fails. Other sessions drain
+	 * what comes, as before.
 	 */
 	if (req_len > (u32)GSP_PHYS_MSG_PAYLOAD_MAX &&
 	    rec->payload_len >= (u32)GSP_PHYS_MSG_PAYLOAD_MAX) {
@@ -11558,29 +11522,22 @@ static int gsp_phys_rmcall_rpc_txn(void __iomem *bar0, bool held,
 		for (frame = 1; rx_rem > 0; frame++) {
 			const u32 cfn = GSP_PHYS_RMCALL_FUNC_CONTINUATION_RECORD;
 			struct gsp_phys_rx_record crec;
-			bool waited = false;
 			int cret = -EPROTO;
 
 			memset(&crec, 0, sizeof(crec));
 			/* The reply has no more frames than the request. */
-			if (!strict || frame < frames) {
+			if (!strict || frame < frames)
 				cret = gsp_phys_status_wait_txn(held, &sq, cfn,
 								rpc_seq + frame,
 								1,
 								GSP_PHYS_RMCALL_TIMEOUT_MS,
 								&crec);
-				waited = true;
-			}
+			/* A frame taken after the session left strict is not N + i. */
+			if (!cret && strict && !gsp_phys_rpc_corr_strict())
+				cret = -EPROTO;
 			if (!cret && !crec.payload_len)
 				cret = -ENODATA;
 			if (cret && strict) {
-				u32 left = DIV_ROUND_UP(rx_rem,
-							(u32)GSP_PHYS_MSG_PAYLOAD_MAX);
-
-				/* A failed wait counted its own frame. */
-				if (waited && cret != -ENODATA)
-					left--;
-				gsp_phys_rpc_corr_unanswered(held, cfn, left);
 				gsp_phys_rx_record_free(&crec);
 				pr_err("vgsp-boot: rm-call: fn%u reply incomplete: continuation frame %u (rpc.seq %u) not received (%d), %u B missing\n",
 				       function, frame, rpc_seq + frame, cret,
