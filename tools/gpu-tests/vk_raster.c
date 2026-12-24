@@ -21,7 +21,9 @@
 // about 2 * COUNT / 3 and the last one are checkpoints. The layers after checkpoint j leave out
 // column WIDTH - 1 - j (one more scissor column after each checkpoint), and clear copies that
 // column's probe pixel right after checkpoint clear j, so a probe per checkpoint fails when work
-// before it did not run, not only the last layer. The rate counts the pixels actually covered.
+// before it did not run, not only the last layer. The validation is sampled: work dropped
+// between two checkpoints (or, in blend above 255 layers, between two counted layers) is not
+// seen. Rates count the work submitted, the pixels the layers cover, not work shown to have run.
 // clear: each early probe copy, with its two layout transitions, lies between two extra time
 // stamps, and that time is left out of its GPU time, so raster_clear_gb_s times the same clears
 // as without checkpoints; only the pipeline bubble of the barrier between a checkpoint clear and
@@ -2046,7 +2048,10 @@ static void usage(FILE *out) {
             "  -T TEXSIZE  texture side of the tex test (default %u)\n"
             "  -k REPS     measured submits per test after %u warm-up submits (default %u)\n"
             "  -v          device and per-test times on stderr\n"
-            "  -B FILE     benchmark lines to FILE (- = stdout)\n",
+            "  -B FILE     benchmark lines to FILE (- = stdout)\n"
+            "Rates count the work submitted. The probes of fill, fill16f, depth, tex, msaa and\n"
+            "clear check the first, about 1/3, about 2/3 and the last layer or clear only, so\n"
+            "work dropped between two of them is not seen.\n",
             DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_DRAWS, DEFAULT_TEX_SIZE, WARMUP_SUBMITS,
             DEFAULT_REPS);
 }
