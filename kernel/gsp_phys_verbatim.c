@@ -727,6 +727,8 @@ struct gsp_verbatim_lane {
 	unsigned long fault_retry_at;
 	u32 chan_gen;			/* sema_channel_desc.gen */
 	unsigned long hw_wait_since;	/* waiting for a physical slot */
+	/* VGSP_CAP_CHAN_CONTAIN: Xid of the channel error, 0 if none. */
+	u32 rc_except;
 };
 
 struct gsp_verbatim_exempt_ent {
@@ -11652,10 +11654,8 @@ static bool verbatim_frozen_faults(const struct nv_vgpu_device *vgpu)
  * caller holds verbatim_lock and found hw_stuck set under mirror_lock; it
  * stays set while verbatim_lock is held.
  */
-static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
+static void verbatim_lane_fault_locked(struct gsp_verbatim_lane *lane)
 {
-	pr_err("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x: its VAS mirror is frozen (a channel was not freed); faulting the lane\n",
-	       lane->slot, lane->h_client, lane->h_channel);
 	WRITE_ONCE(lane->state, VERBATIM_LANE_FAULTED);
 	WRITE_ONCE(lane->burst_active, false);
 	WRITE_ONCE(lane->tail_deferred, false);
@@ -11664,6 +11664,132 @@ static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
 	lane->ce_cov_pending = false;
 	lane->pb_run_left = 0;
 	lane->pb_run_unknown = false;
+}
+
+static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
+{
+	pr_err("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x: its VAS mirror is frozen (a channel was not freed); faulting the lane\n",
+	       lane->slot, lane->h_client, lane->h_channel);
+	verbatim_lane_fault_locked(lane);
+}
+
+/*
+ * VGSP_CAP_CHAN_CONTAIN diagnostics: the packets of the lane's last batch on
+ * subchannels 5-7. A host lane binds no object there, so PBDMA raises
+ * NV_PPBDMA_INTR_0_DEVICE (intr 0x00800000, except=0x20) on them, and the
+ * WDDM strip (verbatim_strip_wddm_sw_methods()) only scans the first
+ * batches of a user channel. Bounded: one scan per contained lane, at most
+ * GSP_VERBATIM_CONTAIN_SCAN_DW dwords and GSP_VERBATIM_CONTAIN_HITS lines.
+ * Caller holds verbatim_lock.
+ */
+#define GSP_VERBATIM_CONTAIN_SCAN_DW	65536u
+#define GSP_VERBATIM_CONTAIN_HITS	4u
+
+static void verbatim_contain_scan_locked(struct gsp_verbatim_lane *lane)
+{
+	struct verbatim_pb_cache cache = { };
+	u32 n = min_t(u32, lane->perf_n, GSP_VERBATIM_BATCH_MAX);
+	u32 i, scanned = 0, hits = 0, left = 0;
+	bool lost = false;
+	u32 buf[128];
+
+	if (!lane->batch_buf || !lane->perf_n || !lane->vas) {
+		pr_warn("vgsp-contain: lane slot=%u: no batch to scan\n",
+			lane->slot);
+		return;
+	}
+	for (i = 0; i < n && !lost; i++) {
+		const struct gsp_phys_gp_entry *e = &lane->batch_buf[i];
+		u32 len_dw = (e->e1 >> 10) & 0x1fffffu;
+		u64 pb_va = ((u64)(e->e1 & 0xffu) << 32) | (u64)(e->e0 & ~3u);
+		bool end_seg = false;
+		u32 done = 0;
+
+		if (!len_dw)
+			continue;
+		if (left >= len_dw) {
+			left -= len_dw;
+			continue;
+		}
+		if (pb_va < 0x10000ULL || pb_va >= BIT_ULL(40) ||
+		    scanned + len_dw > GSP_VERBATIM_CONTAIN_SCAN_DW) {
+			lost = true;
+			break;
+		}
+		while (done < len_dw && !end_seg) {
+			u32 chunk = min_t(u32, len_dw - done, ARRAY_SIZE(buf));
+			u32 k;
+
+			if (verbatim_read_guest_va_pb(lane,
+						      pb_va + (u64)done * 4u,
+						      buf, chunk * 4u, &cache)) {
+				lost = true;
+				break;
+			}
+			for (k = 0; k < chunk; k++) {
+				u32 d = buf[k];
+				u32 op = d >> 29;
+				u32 subch = (d >> 13) & 7u;
+
+				if (left) {
+					left--;
+					continue;
+				}
+				left = verbatim_pbdma_hdr_count(d, &end_seg);
+				if (end_seg) {
+					left = 0;
+					break;
+				}
+				/* SET/STORE/USE_SUB_DEV_MASK carry no subch. */
+				if (subch < 5u || op == 6u ||
+				    ((op == 0u || op == 2u) &&
+				     ((d >> 16) & 3u)))
+					continue;
+				if (hits++ >= GSP_VERBATIM_CONTAIN_HITS)
+					continue;
+				pr_warn("vgsp-contain: lane slot=%u entry %u/%u pb=0x%llx+%u: header 0x%08x op=%u subch=%u mthd=0x%x data=0x%08x\n",
+					lane->slot, i, lane->perf_n, pb_va,
+					done + k, d, op, subch,
+					(d & 0x1fffu) << 2,
+					k + 1u < chunk ? buf[k + 1u] : 0u);
+			}
+			done += chunk;
+		}
+		scanned += len_dw;
+	}
+	pr_warn("vgsp-contain: lane slot=%u last batch: %u entries, %u dwords scanned%s, %u packet(s) on subchannels 5-7\n",
+		lane->slot, lane->perf_n, scanned,
+		lost ? " (scan stopped early)" : "", hits);
+}
+
+/*
+ * VGSP_CAP_CHAN_CONTAIN: GSP-RM reset the lane's host channel after a
+ * channel error (gsp_phys_hw_lane_contained()). As on bare metal only this
+ * channel fails: the lane is faulted, nothing more of it reaches the
+ * hardware, and verbatim_tell_faulted_lanes() writes the error notifier
+ * with the Xid for a Linux guest. A WDDM guest has no notifier here; its
+ * fence stops and its own TDR resets the device. Earlier batches stay in
+ * flight until the channel is freed. Caller holds verbatim_lock.
+ */
+static void verbatim_lane_contain_locked(struct gsp_verbatim_lane *lane,
+					 u32 except)
+{
+	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 16);
+	bool wddm = lane->vgpu && lane->vgpu->is_wddm_guest;
+
+	if (__ratelimit(&rs))
+		pr_err("vgsp-contain: lane slot=%u hw_slot=%u hc=0x%x hChan=0x%x pid=%u failed with Xid %u after batches=%llu entries=%llu (guest get=%u, host get=%u put=%u); %s\n",
+		       lane->slot, lane->hw_slot, lane->h_client,
+		       lane->h_channel, lane->process_id, except,
+		       lane->batches_submitted, lane->entries_submitted,
+		       lane->guest_get, lane->host_get_cached, lane->host_put,
+		       wddm ? "the guest's fence stops; its TDR resets the device" :
+		       vgsp_exact_channels(lane->vgpu) ?
+			      "its channel error notifier is written" :
+			      "its waits end at the guest's own timeout");
+	lane->rc_except = except;
+	verbatim_lane_fault_locked(lane);
+	verbatim_contain_scan_locked(lane);
 }
 
 /*
@@ -11713,6 +11839,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 	u32 wake_chan = 0;
 	u32 wake_gr3d = 0;
 	u32 guest_put = 0;
+	u32 rc_except = 0;
 	int ret;
 
 	if (!vgpu || !h_channel || !atomic_read(&verbatim_active_lanes))
@@ -11766,6 +11893,13 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			mutex_unlock(&verbatim_lock);
 			return false;
 		}
+	}
+
+	/* GSP-RM reset the host channel: the lane fails, as on bare metal. */
+	if (gsp_phys_hw_lane_contained(&lane->hw, &rc_except)) {
+		verbatim_lane_contain_locked(lane, rc_except);
+		mutex_unlock(&verbatim_lock);
+		return false;
 	}
 
 	/* Latch BAR1-aliased USERD on first activity (or upgrade from frontier). */
@@ -13552,6 +13686,7 @@ struct verbatim_tell {
 	u32 h_channel;
 	u32 h_alt;
 	u32 gen;	/* the channel registration this is for */
+	u32 except;	/* ROBUST_CHANNEL_* for the error notifier */
 	bool noted;	/* error notifier already written */
 	int ret;
 };
@@ -13569,7 +13704,7 @@ static void verbatim_tell_guest(struct verbatim_tell *t, const char *why)
 	if (!t->noted) {
 		t->ret = gsp_sema_service_channel_error(t->vgpu, t->h_client,
 							t->h_channel, t->gen,
-							VERBATIM_RC_REMOVED);
+							t->except);
 		if (t->ret)
 			return;
 		t->noted = true;
@@ -13688,6 +13823,7 @@ static void verbatim_retry_pending_promotes(void)
 			tell[n].h_channel = h_chan;
 			tell[n].h_alt = 0;
 			tell[n].gen = c->chan_gen;
+			tell[n].except = VERBATIM_RC_REMOVED;
 			tell[n].noted = c->pend_noted;
 			n++;
 		}
@@ -13760,6 +13896,9 @@ static void verbatim_tell_faulted_lanes(void)
 		tell[n].h_channel = l->h_channel;
 		tell[n].h_alt = l->h_gr3d;
 		tell[n].gen = l->chan_gen;
+		/* The channel error GSP-RM reported, else "taken away". */
+		tell[n].except = l->rc_except ? l->rc_except :
+				 VERBATIM_RC_REMOVED;
 		tell[n].noted = l->fault_noted;
 		n++;
 	}
