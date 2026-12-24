@@ -61606,8 +61606,12 @@ static int gsp_phys_state_show(struct seq_file *m, void *v)
 		   boot_stage.riscv_active, boot_stage.rm_init_done,
 		   boot_stage.rm_unload_submitted, boot_stage.dryrun,
 		   boot_stage.tx_seq_num);
-	/* Only boards with the capability print it (others byte-identical). */
-	if (gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH))
+	/*
+	 * Only boards with the capability on the standalone transport print
+	 * it; nova-core sends no probe (others byte-identical).
+	 */
+	if (gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH) &&
+	    !boot_stage.nova_core_transport)
 		gsp_phys_rpc_corr_show(m);
 	seq_printf(m,
 		   "rm_probe: attempted=%u last_ret=%d last_function=%u last_payload_len=%u (0 function = no reply; 1 = SET_GUEST_SYSTEM_INFO, 65 = GET_GSP_STATIC_INFO)\n",
