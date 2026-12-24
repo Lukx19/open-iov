@@ -2947,7 +2947,7 @@ static atomic_t nova_gr_nonstall_pending = ATOMIC_INIT(0);
  * starts UNPROVEN: requests carry rpc.sequence 0 and replies are matched by
  * RPC function, as on every other board. gsp_phys_rpc_corr_probe_locked()
  * sends one harmless control with a sequence (PROBING) and moves to STRICT
- * when the reply echoes it, or to NO_ECHO, which is UNPROVEN plus dropping a
+ * when its reply echoes it, or to NO_ECHO, which is UNPROVEN plus dropping a
  * late reply to the probe itself. See gsp_phys_rpc_corr_accept().
  */
 enum gsp_phys_rpc_corr_state {
@@ -2967,6 +2967,10 @@ struct gsp_phys_rpc_corr {
 	u64 next;			/* next rpc.sequence to stamp; 0 means 1 */
 	u32 probe_seq;			/* rpc.sequence of the probe */
 	u32 probe_reply_seq;		/* rpc.sequence of the probe's reply */
+	/* What a GSP_RM_CONTROL reply echoes of the probe request. */
+	u32 probe_client;
+	u32 probe_object;
+	u32 probe_cmd;
 	u64 stale;			/* stale replies dropped by a wait */
 	u64 unechoed;			/* STRICT replies without a sequence */
 	u32 last_stale_fn;
@@ -5485,15 +5489,38 @@ static u32 gsp_phys_rpc_seq_stamp(void)
 }
 
 /*
+ * Whether @rec is a GSP_RM_CONTROL reply to the probe: the reply echoes the
+ * request's hClient, hObject and cmd at payload offsets 0, 4 and 8 (the
+ * layout gsp_phys_rmcall_control() reads its status and output from).
+ */
+static bool
+gsp_phys_rpc_corr_is_probe_reply(const struct gsp_phys_rx_record *rec)
+{
+	const struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+	const u8 *p;
+
+	if (rec->function != GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL ||
+	    !rec->buf || rec->payload_len < 12 || !c->probe_cmd)
+		return false;
+	p = rec->buf + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
+	return get_unaligned_le32(p) == c->probe_client &&
+	       get_unaligned_le32(p + 4) == c->probe_object &&
+	       get_unaligned_le32(p + 8) == c->probe_cmd;
+}
+
+/*
  * Whether a status-queue wait takes @rec, a record with the function it
  * waits for, as the reply to the request stamped with rpc.sequence
  * [@first, @first + @span). @span 0 is a wait that is not for a stamped
  * request: the function alone decides, as before. Otherwise by state:
  *
- *  - UNPROVEN, PROBING: the function decides (PROBING notes the sequence
- *    of the reply for the probe).
- *  - NO_ECHO: the function decides, but a reply that carries the sequence
- *    of a probe that timed out is that probe's late reply and is dropped.
+ *  - UNPROVEN: the function decides.
+ *  - PROBING: only the probe's reply: one that carries the probe's sequence,
+ *    or one that echoes the probe's hClient, hObject and cmd, whatever its
+ *    sequence. Any other reply of the function is stale.
+ *  - NO_ECHO: the function decides, but the probe's late reply is dropped:
+ *    a reply that echoes the probe's handles and command and carries its
+ *    sequence, or, after a probe that got no reply, carries any sequence.
  *  - STRICT: a sequence in the range is this request's reply. A reply
  *    without a sequence is taken only while its function has never echoed
  *    (that function keeps function-only matching; logged once). Anything
@@ -5515,11 +5542,16 @@ static bool gsp_phys_rpc_corr_accept(const struct gsp_phys_rx_record *rec,
 
 	switch (c->state) {
 	case GSP_PHYS_RPC_CORR_PROBING:
-		c->probe_seen = true;
-		c->probe_reply_seq = got;
-		return true;
+		if ((got && got == first) ||
+		    gsp_phys_rpc_corr_is_probe_reply(rec)) {
+			c->probe_seen = true;
+			c->probe_reply_seq = got;
+			return true;
+		}
+		break;
 	case GSP_PHYS_RPC_CORR_NO_ECHO:
-		if (!c->probe_pending || !c->probe_seq || got != c->probe_seq)
+		if (!gsp_phys_rpc_corr_is_probe_reply(rec) ||
+		    (!c->probe_pending && (!c->probe_seq || got != c->probe_seq)))
 			return true;
 		c->probe_pending = false;
 		break;
@@ -12818,18 +12850,27 @@ static bool gsp_phys_has_cap(u32 cap)
  * R620's client stamps every RPC and requires the echo
  * (_kgspRpcDrainOneEvent). Whether the 570.144 GSP-RM that the RTX A4000
  * runs echoes it is not known, so it is tested here with the read-only
- * PERF_GET_CURRENT_PSTATE, which the ladder also sends. A successful reply
- * that carries the probe's sequence moves the session to STRICT: from then
- * on every request is stamped and only its own reply is taken. Anything
- * else (no reply, another sequence, a failed control) moves it to NO_ECHO:
- * requests carry 0 again and replies stay matched by function, as before.
- * Called with gsp_phys_rm_lock held.
+ * PERF_GET_CURRENT_PSTATE, which the ladder also sends.
+ *
+ * The probe is one transaction and takes only its own reply (see the
+ * PROBING case of gsp_phys_rpc_corr_accept()). A reply that carries the
+ * probe's sequence proves the echo, whatever the control's result, and
+ * moves the session to STRICT: from then on every request is stamped and
+ * only its own reply is taken. Anything else (no reply, a reply with
+ * another sequence) moves it to NO_ECHO: requests carry 0 again and
+ * replies stay matched by function, as before. Called with
+ * gsp_phys_rm_lock held; every state change happens under the status-walk
+ * mutex.
  */
 static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0)
 {
 	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
-	__le32 pstate = 0;
-	u32 rpc_result = 0, status = 0;
+	u8 buf[sizeof(struct gsp_phys_rmcall_rm_control_req) + 4];
+	struct gsp_phys_rmcall_rm_control_req *req = (void *)buf;
+	struct gsp_phys_status_queue sq;
+	struct gsp_phys_rx_record rec;
+	u32 status = 0;
+	bool held;
 	int ret;
 
 	if (c->state != GSP_PHYS_RPC_CORR_UNPROVEN || !bar0 ||
@@ -12838,37 +12879,62 @@ static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0)
 	    !boot_stage.rmcall_client || !boot_stage.rmcall_subdevice)
 		return;
 
+	memset(buf, 0, sizeof(buf));
+	req->h_client = cpu_to_le32(boot_stage.rmcall_client);
+	req->h_object = cpu_to_le32(boot_stage.rmcall_subdevice);
+	req->cmd = cpu_to_le32(GSP_PHYS_RMCALL_CTRL_PERF_GET_CURRENT_PSTATE);
+	req->params_size = cpu_to_le32(4);
+	memset(&rec, 0, sizeof(rec));
+
+	held = gsp_phys_rpc_txn_begin();
 	c->state = GSP_PHYS_RPC_CORR_PROBING;
 	c->probe_seen = false;
 	c->probe_reply_seq = 0;
-	if (gsp_phys_rpc_seq_reserve(1, &c->probe_seq))
-		c->probe_seq = 0;
-	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
-				      GSP_PHYS_RMCALL_CTRL_PERF_GET_CURRENT_PSTATE,
-				      &pstate, sizeof(pstate), 16,
-				      &pstate, sizeof(pstate),
-				      &rpc_result, &status,
-				      "rpc-corr probe PERF_GET_CURRENT_PSTATE");
+	c->probe_client = boot_stage.rmcall_client;
+	c->probe_object = boot_stage.rmcall_subdevice;
+	c->probe_cmd = GSP_PHYS_RMCALL_CTRL_PERF_GET_CURRENT_PSTATE;
+	ret = gsp_phys_rpc_seq_reserve(1, &c->probe_seq);
+	if (!ret)
+		ret = gsp_phys_queue_tx_submit(bar0,
+					       GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
+					       buf, sizeof(buf));
+	if (ret) {
+		/* Nothing was sent: no reply can be the probe's. */
+		c->probe_cmd = 0;
+	} else {
+		boot_stage.rmcall_rpcs++;
+		gsp_phys_status_queue_init(&sq);
+		ret = gsp_phys_status_wait_txn(held, &sq,
+					       GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
+					       c->probe_seq, 1,
+					       GSP_PHYS_RMCALL_TIMEOUT_MS, &rec);
+		/* Without a reply, the probe's may still come. */
+		c->probe_pending = ret != 0;
+	}
+	if (!ret && rec.payload_len >= 16)
+		status = get_unaligned_le32(rec.buf +
+					    GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF +
+					    12);
 
-	if (!ret && c->probe_seen && c->probe_seq &&
+	if (c->probe_seen && c->probe_seq &&
 	    c->probe_reply_seq == c->probe_seq) {
 		c->state = GSP_PHYS_RPC_CORR_STRICT;
 		set_bit(GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL, c->echoed);
-		pr_info("vgsp-boot: rpc-corr: GSP-RM echoes rpc.sequence (probe fn%u rpc.seq=%u, reply rpc.seq=%u); RM replies are matched to their request from now on\n",
+		pr_info("vgsp-boot: rpc-corr: GSP-RM echoes rpc.sequence (probe fn%u rpc.seq=%u, reply rpc.seq=%u rpc_result=0x%x status=0x%x); RM replies are matched to their request from now on\n",
 			GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL, c->probe_seq,
-			c->probe_reply_seq);
-		return;
-	}
-
-	c->state = GSP_PHYS_RPC_CORR_NO_ECHO;
-	c->probe_pending = !c->probe_seen;
-	if (c->probe_seen)
-		pr_info("vgsp-boot: rpc-corr: GSP-RM does not echo rpc.sequence (probe fn%u rpc.seq=%u, reply rpc.seq=%u, ret %d rpc_result=0x%x status=0x%x); RM replies stay matched by function, requests carry rpc.sequence 0\n",
+			c->probe_reply_seq, rec.rpc_result, status);
+	} else if (c->probe_seen) {
+		c->state = GSP_PHYS_RPC_CORR_NO_ECHO;
+		pr_info("vgsp-boot: rpc-corr: GSP-RM does not echo rpc.sequence (probe fn%u rpc.seq=%u, reply rpc.seq=%u rpc_result=0x%x status=0x%x); RM replies stay matched by function, requests carry rpc.sequence 0\n",
 			GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL, c->probe_seq,
-			c->probe_reply_seq, ret, rpc_result, status);
-	else
+			c->probe_reply_seq, rec.rpc_result, status);
+	} else {
+		c->state = GSP_PHYS_RPC_CORR_NO_ECHO;
 		pr_info("vgsp-boot: rpc-corr: echo of rpc.sequence not proven (probe fn%u rpc.seq=%u got no reply: %d); RM replies stay matched by function, requests carry rpc.sequence 0, a late probe reply is dropped\n",
 			GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL, c->probe_seq, ret);
+	}
+	gsp_phys_rpc_txn_end(held);
+	gsp_phys_rx_record_free(&rec);
 }
 
 /*
