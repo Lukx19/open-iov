@@ -182,6 +182,22 @@ MODULE_PARM_DESC(gsp_phys_verbatim_grwd,
 #define GSP_VERBATIM_GRWD_DELTA_MAX	0x100000u
 
 /*
+ * Boards with VGSP_CAP_L2_INVAL_FAST: which L2 invalidates the host does for
+ * a dropped MEM_OP_D entry (see verbatim_memop_d_do_invalidates()). A module
+ * parameter so that the modes can be measured against each other; it is read
+ * for each batch, so a runtime write applies from the next batch on.
+ */
+static uint gsp_phys_verb_l2_mode;
+module_param_named(gsp_phys_verb_l2_mode, gsp_phys_verb_l2_mode, uint, 0644);
+MODULE_PARM_DESC(gsp_phys_verb_l2_mode,
+		 "L2 invalidates of a dropped MEM_OP_D entry; "
+		 "only on boards with VGSP_CAP_L2_INVAL_FAST (RTX A4000); "
+		 "0 = sysmem then peermem before the ring write [default]; "
+		 "1 = sysmem only (host page tables never map peer memory); "
+		 "other values = 0; "
+		 "a runtime write takes effect on the next batch");
+
+/*
  * M1 tail guard (default 0 = exact legacy replay).
  *
  * The guest commits a large frame pushbuffer in pieces. A commit boundary
@@ -8821,12 +8837,36 @@ static void verbatim_l2_invalidate(const struct gsp_verbatim_lane *lane,
 				   "peermem" : "sysmem", ret);
 }
 
+/*
+ * gsp_phys_verb_l2_mode for @vgpu: 0 unless the board has
+ * VGSP_CAP_L2_INVAL_FAST, so other boards keep both invalidates.
+ */
+static u32 verbatim_l2_mode(const struct nv_vgpu_device *vgpu)
+{
+	u32 mode = READ_ONCE(gsp_phys_verb_l2_mode);
+
+	if (mode != 1u || !vgsp_has_cap(vgpu, VGSP_CAP_L2_INVAL_FAST))
+		return 0;
+	return mode;
+}
+
+/*
+ * @l2_mode: verbatim_l2_mode() for the batch.
+ *
+ * Mode 1 skips the peermem invalidate. It can only drop L2 lines of peer
+ * memory, and the guest's work reaches none: every host PTE the mirror
+ * writes is video memory, system memory (pte_low, or aperture 2/3 on VER3),
+ * sparse or invalid, and a guest PEER PTE becomes an invalid host PTE
+ * (sync_vas). The page directories RM writes for the lanes have no peer
+ * aperture.
+ */
 static void verbatim_memop_d_do_invalidates(const struct gsp_verbatim_lane *lane,
-					    u32 ops)
+					    u32 ops, u32 l2_mode)
 {
 	if (ops & BIT(0x0eu))	/* NVC46F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE */
 		verbatim_l2_invalidate(lane, GSP_PHYS_L2_INVAL_SYSMEM);
-	if (ops & BIT(0x0du))	/* NVC46F_MEM_OP_D_OPERATION_L2_PEERMEM_INVALIDATE */
+	/* NVC46F_MEM_OP_D_OPERATION_L2_PEERMEM_INVALIDATE */
+	if ((ops & BIT(0x0du)) && !l2_mode)
 		verbatim_l2_invalidate(lane, GSP_PHYS_L2_INVAL_PEERMEM);
 }
 
@@ -13055,7 +13095,8 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			if (patched)
 				submit_ents = patched;
 
-			verbatim_memop_d_do_invalidates(lane, memop_inval_ops);
+			verbatim_memop_d_do_invalidates(lane, memop_inval_ops,
+							verbatim_l2_mode(vgpu));
 			perf_first_ns = ktime_get_ns();
 			if (submit_n == 0 && !append_tail)
 				ret = 0;
