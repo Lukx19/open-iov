@@ -518,6 +518,8 @@ struct gsp_verbatim_vas {
 	u64 last_sync_start_ns;
 	u64 synced_pte_gen;
 	u64 synced_gddr6_gen;
+	/* an FB reconcile TLB invalidate failed; the next pass repeats it */
+	bool fb_inval_pending;
 	u64 inval_count;
 	u32 dbg_log;
 	u32 fm_log;
@@ -1172,8 +1174,15 @@ static bool verbatim_put_batch_grow(struct verbatim_put_batch *pb)
 /*
  * Invalidate the TLB of @vas, then release every page in @pb. The caller has
  * written the PTEs of those pages to the page tables.
+ *
+ * The pages are BAR1 shadow pages, which the vGPU's shadow mapping keeps
+ * allocated for the life of the vGPU, so releasing them after a failed
+ * invalidate cannot free memory the GPU may still reach. A stale translation
+ * would send writes to the shadow page instead of GDDR6, though, so a failure
+ * sets vas->fb_inval_pending and the next pass repeats the invalidate.
+ * Returns false when the invalidate failed.
  */
-static void verbatim_put_batch_flush(struct gsp_verbatim_vas *vas,
+static bool verbatim_put_batch_flush(struct gsp_verbatim_vas *vas,
 				     struct verbatim_put_batch *pb)
 {
 	int ret;
@@ -1181,10 +1190,11 @@ static void verbatim_put_batch_flush(struct gsp_verbatim_vas *vas,
 	dma_wmb();
 	ret = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
 	if (ret)
-		pr_warn_ratelimited("vgsp-verbatim: FB reconcile TLB invalidate failed hVas=0x%x ret=%d (%u pages released)\n",
+		pr_warn_ratelimited("vgsp-verbatim: FB reconcile TLB invalidate failed hVas=0x%x ret=%d (%u pages released, retried on the next pass)\n",
 				    vas->hw_vas.h_vas, ret, pb->n);
 	while (pb->n)
 		put_page(pb->pg[--pb->n]);
+	return !ret;
 }
 
 static void verbatim_put_batch_free(struct verbatim_put_batch *pb)
@@ -1216,7 +1226,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	u64 ggen, min_off, pte_low;
 	u8 *blk;
 	u32 blk_cnt, bkt, s;
-	bool slice_ok, vas_dirty = false;
+	bool slice_ok, vas_dirty, inval_ok = true;
 
 	if (!vas || !vas->vgpu || vas->vgpu->is_gb10b ||
 	    !vas->hw_vas.active || vas->hw_stuck)
@@ -1226,8 +1236,10 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 		return;
 
 	ggen = (u64)atomic64_read(&vgpu->gddr6_state_gen);
-	if (vas->synced_gddr6_gen == ggen)
+	if (vas->synced_gddr6_gen == ggen && !READ_ONCE(vas->fb_inval_pending))
 		return;
+	/* A failed invalidate of an earlier pass is repeated at the end. */
+	vas_dirty = vas->fb_inval_pending;
 	/* Pair with producer write barrier before reading shared payload */
 	smp_rmb();
 
@@ -1293,7 +1305,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 							memcpy(w->pt.va,
 							       w->host_pte,
 							       sizeof(w->host_pte));
-						verbatim_put_batch_flush(vas, &pb);
+						inval_ok &= verbatim_put_batch_flush(vas, &pb);
 					}
 				}
 				w->pinned_dma[s] = 0;
@@ -1340,9 +1352,16 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	}
 
 	if (vas_dirty || pb.n)
-		verbatim_put_batch_flush(vas, &pb);
+		inval_ok &= verbatim_put_batch_flush(vas, &pb);
 	verbatim_put_batch_free(&pb);
-	WRITE_ONCE(vas->synced_gddr6_gen, ggen);
+	/*
+	 * Only a pass whose invalidates all succeeded counts as synced; after
+	 * a failure the next tick runs the pass again and repeats the
+	 * invalidate.
+	 */
+	WRITE_ONCE(vas->fb_inval_pending, !inval_ok);
+	if (inval_ok)
+		WRITE_ONCE(vas->synced_gddr6_gen, ggen);
 }
 
 /*
@@ -1361,7 +1380,8 @@ static void verbatim_fb_reconcile_all_vas_locked(struct nv_vgpu_device *vgpu)
 	list_for_each_entry(vas, &verbatim_vas_list, list) {
 		if (vas->dead || vas->vgpu != vgpu || !vas->hw_vas.active)
 			continue;
-		if (READ_ONCE(vas->synced_gddr6_gen) == ggen)
+		if (READ_ONCE(vas->synced_gddr6_gen) == ggen &&
+		    !READ_ONCE(vas->fb_inval_pending))
 			continue;
 		mutex_lock(&vas->mirror_lock);
 		if (!vas->dead && vas->hw_vas.active)
@@ -12912,8 +12932,9 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			lane->tail_deferred_since = jiffies;
 		}
 		if (!vgpu->is_gb10b && gsp_phys_gddr6_enabled() &&
-		    READ_ONCE(lane->vas->synced_gddr6_gen) !=
-		    (u64)atomic64_read(&vgpu->gddr6_state_gen)) {
+		    (READ_ONCE(lane->vas->synced_gddr6_gen) !=
+		     (u64)atomic64_read(&vgpu->gddr6_state_gen) ||
+		     READ_ONCE(lane->vas->fb_inval_pending))) {
 			mutex_lock(&lane->vas->mirror_lock);
 			verbatim_fb_reconcile_one_vas_locked(lane->vas);
 			mutex_unlock(&lane->vas->mirror_lock);
