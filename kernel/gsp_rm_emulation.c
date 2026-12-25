@@ -2546,6 +2546,18 @@ static void gsp_rm_apply_static_overlay_layout(struct gsp_emu_context *ctx,
 	kfree(snap);
 }
 
+/*
+ * VGSP_CAP_COMPR_INFO boards (RTX A4000): gsp_phys_compr_guest=1 tells the
+ * guest that its video memory region supports compression, as the physical
+ * RM reports for the host (raw mode). A diagnostic for now: host PTEs keep
+ * uncompressed kinds, so the guest's compressible allocations run
+ * uncompressed. Default 0, the region stays uncompressed.
+ */
+static bool gsp_phys_compr_guest;
+module_param_named(gsp_phys_compr_guest, gsp_phys_compr_guest, bool, 0444);
+MODULE_PARM_DESC(gsp_phys_compr_guest,
+		 "A4000: report a compression-capable video memory region to guests (diagnostic; host PTEs stay uncompressed; default 0)");
+
 static void gsp_rm_patch_slice_static_info_layout(struct nv_vgpu_device *vgpu,
 						  u8 *buf,
 						  const struct gsp_sci_layout *l,
@@ -2581,7 +2593,10 @@ static void gsp_rm_patch_slice_static_info_layout(struct nv_vgpu_device *vgpu,
 		memcpy(&region->reserved, &val64, 8);
 		val32 = 0;
 		memcpy(&region->performance, &val32, 4);
-		region->supportCompressed = 0;
+		region->supportCompressed =
+			(gsp_phys_compr_guest && vgpu &&
+			 !vgsp_is_host_client(vgpu) &&
+			 vgsp_has_cap(vgpu, VGSP_CAP_COMPR_INFO)) ? 1 : 0;
 		region->supportISO = 1;
 		region->bProtected = 0;
 	}
