@@ -12377,6 +12377,15 @@ static void verbatim_lane_apply_move_locked(struct gsp_verbatim_lane *lane)
 	bool shadow = !!lane->ring_shadow;
 
 	memset(&lane->move, 0, sizeof(lane->move));
+	/* An FB USERD in GDDR6 is read from system memory once it is back. */
+	if (mv.userd_as == GSP_VERBATIM_AP_FB && gsp_phys_gddr6_enabled())
+		verbatim_fb_ensure_sysmem_locked(vgpu, mv.userd_pa,
+						 (vgsp_exact_channels(vgpu) ||
+						  vgsp_perf_defaults(vgpu)) ?
+						 GSP_VERBATIM_USERD_SIZE :
+						 PAGE_SIZE,
+						 GDDR6_BLK_PT_PIN, 0, NULL,
+						 false);
 	if (verbatim_lane_userd_read32(lane, mv.userd_pa, mv.userd_as,
 				       GSP_VERBATIM_USERD_GPGET_OFF, &wg) ||
 	    verbatim_lane_userd_read32(lane, mv.userd_pa, mv.userd_as,
@@ -12405,14 +12414,6 @@ static void verbatim_lane_apply_move_locked(struct gsp_verbatim_lane *lane)
 	WRITE_ONCE(lane->guest_userd_pa, mv.userd_pa);
 	WRITE_ONCE(lane->guest_userd_as, mv.userd_as);
 	verbatim_lane_userd_seq_end(lane);
-	if (mv.userd_as == GSP_VERBATIM_AP_FB && gsp_phys_gddr6_enabled())
-		verbatim_fb_ensure_sysmem_locked(vgpu, mv.userd_pa,
-						 (vgsp_exact_channels(vgpu) ||
-						  vgsp_perf_defaults(vgpu)) ?
-						 GSP_VERBATIM_USERD_SIZE :
-						 PAGE_SIZE,
-						 GDDR6_BLK_PT_PIN, 0, NULL,
-						 false);
 
 	lane->guest_get = wg;
 	lane->guest_submitted = wg;
@@ -12555,8 +12556,13 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		verbatim_latch_userd_locked(lane);
 
 	if (lane->move.armed) {
-		/* The guest has left the old ring: let its batches complete. */
-		guest_put = lane->guest_get;
+		/*
+		 * The guest has left the old ring: let its batches complete.
+		 * An open burst keeps its target, so a deferred tail is not
+		 * extended past what the guest committed.
+		 */
+		guest_put = lane->burst_active ? lane->burst_target_put :
+						 lane->guest_get;
 	} else if (lane->guest_userd_latched) {
 		/* Read current guest GP_PUT. */
 		if (verbatim_lane_userd_read32(lane,

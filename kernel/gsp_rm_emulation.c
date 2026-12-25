@@ -8582,7 +8582,9 @@ static void gsp_rm_intr_vec(struct nv_vgpu_device *vgpu,
 #define GSPRM_CTRL_FIFO_UPDATE_CHANNEL_INFO	0x20801116u
 #define GSPRM_UCI_PARAMS_SIZE			32u
 #define GSPRM_UCI_MAX_ENTRIES			BIT(20)
-#define GSPRM_UCI_VA_LIMIT			BIT_ULL(57)	/* widest GPU VA */
+/* GPU VA width, as the guest page-table walk uses it. */
+#define GSPRM_UCI_VA_LIMIT_BLACKWELL		BIT_ULL(57)
+#define GSPRM_UCI_VA_LIMIT			BIT_ULL(49)
 
 /*
  * Physical RM moves the channel when the GPU reaches the deferred API, and
@@ -8595,11 +8597,13 @@ static void gsp_rm_note_deferred_api(struct gsp_emu_context *ctx,
 	const u8 *b = params + GSPRM_DEFAPI_BUNDLE;
 	struct sema_channel_desc tmp = { };
 	u32 h_api, cmd, h_client, h_chan, h_userd, entries;
-	u64 gpfifo_va, userd_off;
+	u64 gpfifo_va, userd_off, va_lim;
 	int ret;
 
 	if (!ctx->vgpu || params_size < 8u)
 		return;
+	va_lim = vgsp_arch_is_blackwell(ctx->vgpu->arch) ?
+		 GSPRM_UCI_VA_LIMIT_BLACKWELL : GSPRM_UCI_VA_LIMIT;
 	memcpy(&h_api, params, 4);
 	if (req->cmd == GSPRM_CTRL_DEFAPI_REMOVE) {
 		gsp_phys_verbatim_drop_chan_move(ctx->vgpu, req->hClient,
@@ -8623,8 +8627,7 @@ static void gsp_rm_note_deferred_api(struct gsp_emu_context *ctx,
 	if (!h_api || !h_client || !h_chan || !h_userd || entries < 2u ||
 	    entries > GSPRM_UCI_MAX_ENTRIES || !is_power_of_2(entries) ||
 	    !gpfifo_va || (gpfifo_va & 7u) ||
-	    gpfifo_va >= GSPRM_UCI_VA_LIMIT ||
-	    GSPRM_UCI_VA_LIMIT - gpfifo_va < (u64)entries * 8u) {
+	    gpfifo_va >= va_lim || va_lim - gpfifo_va < (u64)entries * 8u) {
 		nv_vgpu_info(ctx->vgpu,
 			     "vgsp-rm: channel move api=0x%x hChan=0x%x hUserd=0x%x gpfifo=0x%llx/%u refused: invalid parameters\n",
 			     h_api, h_chan, h_userd, gpfifo_va, entries);
