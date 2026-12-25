@@ -278,8 +278,9 @@ MODULE_PARM_DESC(gsp_phys_verb_mirror_debounce_ms,
  */
 
 #define GSP_VERBATIM_WIN_HASH_BITS	14	/* 16384 buckets (O(1) at 128 GiB) */
-#define GSP_VERBATIM_WIN_MAX		4096u	/* up to 8 GiB mapped VA/VAS (Turing) */
-#define GSP_VERBATIM_FULL_MIRROR_WIN_MAX 4096u	/* M1 full-PDB mirror cap (Turing) */
+/* mirrored 2 MiB windows per VAS: see verbatim_win_cap() */
+#define GSP_VERBATIM_WIN_MIN		4096u	/* 8 GiB of VA, the old fixed cap */
+#define GSP_VERBATIM_WIN_PER_FB_WIN	4u	/* windows per 2 MiB of guest FB */
 #define GSP_VERBATIM_WIN_MAX_GB10B	65536u	/* up to 128 GiB mapped VA/VAS (GB10B) */
 #define GSP_VERBATIM_PDB_MAX_ENTRIES	256u	/* bounded guest PDB walk */
 #define GSP_VERBATIM_MAX_VAS		63u	/* slots 0..62 (slot 63 = GDDR6 mig) */
@@ -502,6 +503,7 @@ struct gsp_verbatim_vas {
 	struct gsp_verbatim_sync_scratch *scratch;
 	DECLARE_HASHTABLE(win_ht, GSP_VERBATIM_WIN_HASH_BITS);
 	u32 nwins;
+	bool win_cap_warned;	/* the window cap was hit and logged */
 	u32 live_wins;		/* windows with w->live == true */
 	DECLARE_HASHTABLE(pt_cache_ht, GSP_VERBATIM_PT_CACHE_BITS);
 	DECLARE_HASHTABLE(pd0_snap_ht, GSP_VERBATIM_PD0_SNAP_BITS);
@@ -4569,11 +4571,44 @@ static void verbatim_scratch_free(struct gsp_verbatim_vas *vas)
 	vas->scratch = NULL;
 }
 
+/*
+ * Most 2 MiB windows one VAS may mirror. A fixed 4096 (8 GiB of VA) was too
+ * few: the guest driver maps device memory twice, at the application's VA and
+ * again near 890 GiB, so a 6 GiB A4000 guest ran out of windows at about
+ * 2.5 GiB of allocations. Windows past the cap were not mirrored, and the next
+ * GPU job touching them hung its channel. Allow four windows per 2 MiB of
+ * guest FB plus GSP_VERBATIM_WIN_MIN for system memory, at most the GB10B cap.
+ * A window costs about 25 KiB of host memory, and only once mapped.
+ */
+static u32 verbatim_win_cap(const struct nv_vgpu_device *vgpu)
+{
+	u64 fb_wins;
+
+	if (!vgpu)
+		return GSP_VERBATIM_WIN_MIN;
+	if (vgpu->is_gb10b)
+		return GSP_VERBATIM_WIN_MAX_GB10B;
+	fb_wins = nv_vgpu_fb_emul_size(vgpu) >> 21;
+	return (u32)min_t(u64, fb_wins * GSP_VERBATIM_WIN_PER_FB_WIN +
+			  GSP_VERBATIM_WIN_MIN, GSP_VERBATIM_WIN_MAX_GB10B);
+}
+
+/* Logs, once per VAS, that a window past the cap was not mirrored. */
+static void verbatim_win_cap_warn(struct gsp_verbatim_vas *vas, u32 cap,
+				  u32 pde_index)
+{
+	if (vas->win_cap_warned)
+		return;
+	vas->win_cap_warned = true;
+	pr_warn_ratelimited("vgsp-verbatim: VAS hc=0x%x hVas=0x%x hit window cap %u at va=0x%llx: memory mapped above it is not mirrored, and a GPU job that touches it will hang its channel\n",
+			    vas->h_client, vas->h_vaspace, cap,
+			    (u64)pde_index << 21);
+}
+
 static int verbatim_scratch_alloc(struct gsp_verbatim_vas *vas)
 {
 	struct gsp_verbatim_sync_scratch *sc;
-	u32 cap = (vas->vgpu && vas->vgpu->is_gb10b) ?
-		  GSP_VERBATIM_WIN_MAX_GB10B : GSP_VERBATIM_WIN_MAX;
+	u32 cap = verbatim_win_cap(vas->vgpu);
 
 	sc = kvzalloc(sizeof(*sc), GFP_KERNEL);
 	if (!sc)
@@ -5137,9 +5172,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		    vas->last_sync_start_ns >= dirty_ns + settle_ns)
 			pte_smart_settled = true;
 	}
-	u32 win_cap = is_gb10b ? GSP_VERBATIM_WIN_MAX_GB10B :
-		      (READ_ONCE(gsp_phys_verb_full_mirror) ?
-		       GSP_VERBATIM_FULL_MIRROR_WIN_MAX : GSP_VERBATIM_WIN_MAX);
+	u32 win_cap = verbatim_win_cap(vas->vgpu);
 	u32 first_added_pde = 0;
 	u64 first_added_va = 0;
 	u64 added_va[4] = { };
@@ -5633,10 +5666,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							w->fast_shape = 0u;
 					} else {
 						if (vas->nwins >= win_cap) {
-							pr_warn_once("vgsp-verbatim: VAS hc=0x%x hVas=0x%x hit window cap %u\n",
-								     vas->h_client,
-								     vas->h_vaspace,
-								     win_cap);
+							verbatim_win_cap_warn(vas, win_cap,
+									      pde_index);
 							continue;
 						}
 						w = kvzalloc(sizeof(*w), GFP_KERNEL);
