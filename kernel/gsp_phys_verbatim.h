@@ -96,6 +96,7 @@ void gsp_phys_verbatim_note_pte_flushed(void);
  * mapping may be stale, so the fence must not be released yet.
  */
 int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu);
+bool gsp_phys_verbatim_pte_skip_on(const struct nv_vgpu_device *vgpu);
 
 /* Pump tick (called on gsp-sema-svc thread) & optional doorbell counter. */
 bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,

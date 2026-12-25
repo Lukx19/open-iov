@@ -85,11 +85,11 @@ module_param_named(gsp_phys_verbatim_cuda, gsp_phys_verbatim_cuda, uint, 0644);
 MODULE_PARM_DESC(gsp_phys_verbatim_cuda,
 	"Promote standalone CUDA user compute (0xc5c0) and CE pools directly onto USER host verbatim lanes with lazy HW-slot allocation on first kick (default 1; 0 = legacy V7 bounce)");
 
-static int gsp_phys_verb_pte_smart;
+static int gsp_phys_verb_pte_smart = -1;
 module_param_named(gsp_phys_verb_pte_smart, gsp_phys_verb_pte_smart,
 		   int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_pte_smart,
-	"Optional event-driven pre-submit PDB mirror skip (0 = always walk with 2M/64K/4K fast-skip; 1 = skip when pte_gen unchanged past settle window; 2 = walk anyway and report each change that 1 would have missed; any other value = 0; default 0: a guest can write page tables without any event, e.g. for NVDEC surfaces)");
+	"Event-driven pre-submit PDB mirror skip (0 = always walk with 2M/64K/4K fast-skip; 1 = skip when pte_gen unchanged past settle window; 2 = walk anyway and report each change that 1 would have missed; default -1 = 1 for Windows guests on boards with VGSP_CAP_PERF_DEFAULTS, else 0; any other value = 0. Linux guests stay at 0 by default: they can write page tables without any event, e.g. for NVDEC surfaces)");
 
 static uint gsp_phys_verb_pte_settle_ms = 100u;
 module_param_named(gsp_phys_verb_pte_settle_ms, gsp_phys_verb_pte_settle_ms,
@@ -3212,20 +3212,38 @@ void gsp_phys_verbatim_doorbell_note(struct nv_vgpu_device *vgpu, u32 token)
 }
 
 /*
- * Off by default. With 1, a Linux guest on a board with
+ * Off by default for Linux guests. With 1, a Linux guest on a board with
  * VGSP_CAP_PERF_DEFAULTS that runs a second
  * hardware decode program got graphics work through before the walk saw
  * its new page directory entries: FAULT_PDE, then the program hung. Mode 2
  * shows these misses. Since sparse windows are skipped, the walk costs about
  * 20 us per submission.
+ *
+ * On by default (-1) for Windows guests on boards with
+ * VGSP_CAP_PERF_DEFAULTS. The WDDM paging engine runs in gsp_sema_service,
+ * and each of its copies and fills bumps the PTE generation, as do the RM
+ * calls (before their reply) and the trapped TLB invalidates. On the RTX
+ * A4000 the walk costs about 145 us per Windows job, and mode 2 found no
+ * miss in 24576 audited skips over the Windows set (Vulkan, D3D11, D3D11
+ * interop with Vulkan and CUDA, CUDA, NVENC and NVDEC in 1-8 sessions).
  */
 static int verbatim_pte_smart(const struct nv_vgpu_device *vgpu)
 {
 	int mode = READ_ONCE(gsp_phys_verb_pte_smart);
 
-	(void)vgpu;
-	/* Anything else, also the former default -1, means 0. */
-	return mode == 1 || mode == 2 ? mode : 0;
+	if (mode == 1 || mode == 2)
+		return mode;
+	if (mode == -1 && vgpu && vgpu->is_wddm_guest && !vgpu->is_gb10b &&
+	    !vgsp_is_host_client(vgpu) &&
+	    vgsp_has_cap(vgpu, VGSP_CAP_PERF_DEFAULTS))
+		return 1;
+	/* Anything else means 0. */
+	return 0;
+}
+
+bool gsp_phys_verbatim_pte_skip_on(const struct nv_vgpu_device *vgpu)
+{
+	return verbatim_pte_smart(vgpu) == 1;
 }
 
 void gsp_phys_verbatim_note_pte_dirty(void)
@@ -11941,7 +11959,13 @@ static void verbatim_check_skip_locked(struct gsp_verbatim_vas *vas, int ret)
 	if (ret)
 		return;
 	if (!vas->last_changed) {
-		atomic64_inc(&verbatim_pte_smart_hits);
+		s64 hits = atomic64_inc_return(&verbatim_pte_smart_hits);
+
+		/* Audit progress, also when the run never misses. */
+		if (!(hits & 8191))
+			pr_info("vgsp-verbatim: pte_smart audit: %lld good skips, %lld misses\n",
+				(long long)hits,
+				(long long)atomic64_read(&verbatim_pte_smart_misses));
 		return;
 	}
 	atomic64_inc(&verbatim_pte_smart_misses);

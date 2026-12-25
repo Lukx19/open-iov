@@ -11651,7 +11651,8 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 	 * The handlers below send the reply. Start the settle window first, or
 	 * a job sent right after the reply could still skip its walk.
 	 */
-	if (vgsp_perf_defaults(ctx->vgpu) &&
+	if ((vgsp_perf_defaults(ctx->vgpu) ||
+	     gsp_phys_verbatim_pte_skip_on(ctx->vgpu)) &&
 	    !(function == GSPRM_RPC_FUNC_GSP_RM_CONTROL &&
 	      gsp_rm_control_keeps_ptes(ctx, elem, elem_bytes)))
 		gsp_phys_verbatim_note_pte_dirty();
