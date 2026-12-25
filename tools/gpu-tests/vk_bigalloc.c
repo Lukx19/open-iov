@@ -27,14 +27,22 @@
 // past the 2 s engine timeout ends in VK_ERROR_DEVICE_LOST, which fails the
 // test as well.
 //
+// After the rounds, a footprint phase allocates one more SIZE_MB buffer at a
+// time and fills it, until FILL_PCT of the device-local heap is allocated (or
+// 64 buffers are): a host that can mirror only part of the guest's memory
+// hangs or faults the job that touches the rest. An allocation the driver
+// refuses ends the phase early; the CHECK detail says how far it got.
+//
 // Usage: vk_bigalloc [-n ROUNDS] [-q QUIET_MS] [-m SIZE_MB] [-k COUNT]
-//                    [-t BUDGET_MS] [-v] [-B FILE]
+//                    [-t BUDGET_MS] [-f FILL_PCT] [-v] [-B FILE]
 //   -n ROUNDS     rounds (default 3)
 //   -q QUIET_MS   idle time before each allocation (default 3000)
 //   -m SIZE_MB    size of each new buffer in MiB (default 256)
 //   -k COUNT      new buffers per round (default 2)
 //   -t BUDGET_MS  longest allowed job, from command-buffer end to fence
 //                 (default 1000, at most 4000: the fence wait gives up at 5 s)
+//   -f FILL_PCT   footprint phase target, percent of the device-local heap
+//                 (default 75, 0 = no footprint phase)
 //   -v            per-round detail on stderr
 //   -B FILE       benchmark output ("-" = stdout)
 //   -h            this help
@@ -45,12 +53,15 @@
 //                     and finished within BUDGET_MS
 //   fill-job-budget   every fill of the new buffers finished within BUDGET_MS
 //   fresh-memory      every sampled word of every new buffer held the fill value
+//   footprint-fill    every footprint buffer was filled within BUDGET_MS and
+//                     held the fill value (not printed with -f 0)
 //
 // -B keys:
 //   bigalloc_base_ms   ms  slowest tiny job before the first round
 //   bigalloc_alloc_ms  ms  slowest allocation of the buffers of one round
 //   bigalloc_first_ms  ms  slowest tiny job right after an allocation
 //   bigalloc_fill_ms   ms  slowest fill job
+//   bigalloc_footprint_mib  MiB  device memory allocated at the end
 //
 // Build: cc -std=gnu11 -O2 -o vk_bigalloc vk_bigalloc.c -lvulkan
 
@@ -71,6 +82,8 @@
 #define BA_DEFAULT_SIZE_MB 256
 #define BA_DEFAULT_COUNT 2
 #define BA_DEFAULT_BUDGET_MS 1000
+#define BA_DEFAULT_FILL_PCT 75
+#define BA_MAX_FILL_PCT 90u
 #define BA_MAX_QUIET_MS 600000u
 #define BA_MAX_SIZE_MB 65536u
 #define BA_MAX_COUNT 16u
@@ -87,6 +100,8 @@ struct options {
     unsigned int size_mb;
     unsigned int count;
     unsigned int budget_ms;
+    unsigned int fill_pct;
+    VkDeviceSize heap; // largest device-local heap, set by fit_rounds()
     int verbose;
     const char *bench;
 };
@@ -100,13 +115,15 @@ struct bigalloc {
 static void usage(FILE *f) {
     fprintf(f,
             "usage: vk_bigalloc [-n ROUNDS] [-q QUIET_MS] [-m SIZE_MB] [-k COUNT] [-t BUDGET_MS] "
-            "[-v] [-B FILE]\n"
+            "[-f FILL_PCT] [-v] [-B FILE]\n"
             "  -n ROUNDS     rounds (default 3)\n"
             "  -q QUIET_MS   idle time before each allocation (default 3000)\n"
             "  -m SIZE_MB    size of each new buffer in MiB (default 256)\n"
             "  -k COUNT      new buffers per round (default 2)\n"
             "  -t BUDGET_MS  longest allowed job, command-buffer end to fence (default 1000,\n"
             "                at most 4000)\n"
+            "  -f FILL_PCT   footprint phase target in %% of the device-local heap (default 75,\n"
+            "                0 = off)\n"
             "  -v            per-round detail on stderr\n"
             "  -B FILE       benchmark output (\"-\" = stdout)\n");
 }
@@ -138,9 +155,11 @@ static int parse_options(int argc, char **argv, struct options *o) {
     o->size_mb = BA_DEFAULT_SIZE_MB;
     o->count = BA_DEFAULT_COUNT;
     o->budget_ms = BA_DEFAULT_BUDGET_MS;
+    o->fill_pct = BA_DEFAULT_FILL_PCT;
+    o->heap = 0;
     o->verbose = 0;
     o->bench = NULL;
-    while ((c = getopt(argc, argv, "n:q:m:k:t:vB:h")) != -1) {
+    while ((c = getopt(argc, argv, "n:q:m:k:t:f:vB:h")) != -1) {
         int rc = 0;
 
         switch (c) {
@@ -158,6 +177,9 @@ static int parse_options(int argc, char **argv, struct options *o) {
             break;
         case 't':
             rc = parse_number(optarg, 1, BA_MAX_BUDGET_MS, &o->budget_ms);
+            break;
+        case 'f':
+            rc = parse_number(optarg, 0, BA_MAX_FILL_PCT, &o->fill_pct);
             break;
         case 'v':
             o->verbose = 1;
@@ -349,6 +371,60 @@ static void bigalloc_fini(const struct gt_vk *vk, struct bigalloc *ba) {
     gt_vk_buffer_destroy(vk, &ba->small);
 }
 
+// The footprint phase: one more SIZE_MB buffer at a time from big[first] on,
+// each filled and sampled, until FILL_PCT of the heap is allocated or every
+// buffer slot is used. Returns 0, or -1 when a job failed.
+static int footprint(const struct gt_vk *vk, struct bigalloc *ba, const struct options *o,
+                     unsigned int first) {
+    const VkBufferUsageFlags usage =
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkDeviceSize size = (VkDeviceSize)o->size_mb << 20;
+    VkDeviceSize goal = o->heap / 100 * o->fill_pct;
+    VkDeviceSize total = size * first;
+    unsigned int k, n = 0, slow = 0;
+    int bad = 0, rc = 0;
+    double max_ms = 0;
+    char stop[64] = "";
+
+    for (k = first; k < BA_MAX_BUFFERS && total + size <= goal; k++) {
+        double ms = 0;
+        int j;
+
+        if (gt_vk_buffer_create(vk, size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                &ba->big[k]) != 0) {
+            snprintf(stop, sizeof(stop), ", the driver refused more memory");
+            break;
+        }
+        total += size;
+        j = fill_job(vk, ba, k, 1, size, 0xf0000000u | k, &ms);
+        if (ms > max_ms) {
+            max_ms = ms;
+        }
+        if (j < 0) {
+            fprintf(stderr,
+                    "footprint: fill of buffer %u (%llu MiB allocated) failed after %.1f ms\n", k,
+                    (unsigned long long)(total >> 20), ms);
+            snprintf(stop, sizeof(stop), ", stopped at buffer %u: fill job failed", k);
+            rc = -1;
+            break;
+        }
+        n++;
+        bad += j;
+        slow += ms > o->budget_ms;
+        if (o->verbose) {
+            fprintf(stderr, "footprint %u: %llu MiB allocated, fill %.1f ms, %d bad\n", k,
+                    (unsigned long long)(total >> 20), ms, j);
+        }
+    }
+    gt_check("footprint-fill", rc == 0 && bad == 0 && slow == 0,
+             "%u buffers filled, %llu MiB of the %llu MiB heap allocated, %u over %u ms, slowest "
+             "%.1f ms, %d wrong samples%s",
+             n, (unsigned long long)(total >> 20), (unsigned long long)(o->heap >> 20), slow,
+             o->budget_ms, max_ms, bad, stop);
+    gt_bench("bigalloc_footprint_mib", (double)(total >> 20), "MiB");
+    return rc;
+}
+
 // The rounds. Returns 0 when every job ran (whatever the checks found), -1
 // when a Vulkan call or an allocation failed.
 static int run_rounds(const struct gt_vk *vk, struct bigalloc *ba, const struct options *o) {
@@ -432,6 +508,9 @@ static int run_rounds(const struct gt_vk *vk, struct bigalloc *ba, const struct 
     gt_bench("bigalloc_alloc_ms", alloc_max, "ms");
     gt_bench("bigalloc_first_ms", first_max, "ms");
     gt_bench("bigalloc_fill_ms", fill_max, "ms");
+    if (rc == 0 && o->fill_pct != 0) {
+        rc = footprint(vk, ba, o, r * o->count);
+    }
     return rc;
 }
 
@@ -455,6 +534,8 @@ static int fit_rounds(const struct gt_vk *vk, struct options *o) {
     VkDeviceSize usable = device_local_heap(vk) / 4 * 3;
     VkDeviceSize round = ((VkDeviceSize)o->size_mb << 20) * o->count;
     VkDeviceSize fit = round ? usable / round : 0;
+
+    o->heap = device_local_heap(vk);
 
     if (fit == 0) {
         return -1;
