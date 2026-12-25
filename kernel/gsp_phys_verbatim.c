@@ -647,6 +647,7 @@ struct gsp_verbatim_lane {
 	u64 userd_reject_offs[GSP_VERBATIM_USERD_REJECT_MAX];
 	u32 userd_reject_n;
 	u64 promote_pokes;		/* doorbell pokes at promotion */
+	u32 trace_skip_put;		/* last GP_PUT skip in the event ring */
 	unsigned long ready_since;	/* jiffies when lane reached READY */
 	u64 userd_scan_pokes;		/* doorbell pokes at last USERD scan */
 	bool userd_diag_logged;		/* bounded miss diag logged once */
@@ -3083,6 +3084,7 @@ void gsp_phys_verbatim_doorbell_note(struct nv_vgpu_device *vgpu, u32 token)
 	if (!atomic_read(&verbatim_active_lanes))
 		return;
 	atomic64_inc(&verbatim_doorbell_pokes);
+	gsp_emu_intr_trace(13, token, 0, 0);
 	if (atomic_read(&verbatim_kthread_live))
 		wake_up_interruptible(&verbatim_wq);
 }
@@ -12156,10 +12158,18 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			return lane->inflight || lane->burst_active;
 		}
 		if (guest_put >= lane->guest_gpfifo_entries) {
+			if (lane->trace_skip_put != (guest_put | BIT(31))) {
+				lane->trace_skip_put = guest_put | BIT(31);
+				gsp_emu_intr_trace(15, lane->slot, 2, guest_put);
+			}
 			mutex_unlock(&verbatim_lock);
 			return lane->inflight || lane->burst_active;
 		}
 		if (verbatim_lane_userd_recycled_locked(lane, guest_put)) {
+			if (lane->trace_skip_put != guest_put) {
+				lane->trace_skip_put = guest_put;
+				gsp_emu_intr_trace(15, lane->slot, 3, guest_put);
+			}
 			mutex_unlock(&verbatim_lock);
 			return false;
 		}
@@ -12171,6 +12181,8 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		 * giving up on the latch.
 		 */
 		if (guest_put != lane->userd_last_put) {
+			gsp_emu_intr_trace(14, lane->slot, lane->userd_last_put,
+					   guest_put);
 			if (guest_put != lane->userd_initial_put)
 				lane->userd_put_advanced = true;
 			lane->userd_last_put = guest_put;
