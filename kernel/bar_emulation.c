@@ -1270,6 +1270,7 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 				top[subtree >> 5] |= (1U << (subtree & 31u));
 			else
 				top[subtree >> 5] &= ~(1U << (subtree & 31u));
+			gsp_emu_intr_trace(2, idx, w, leaf[idx]);
 			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
 			return 0;
 		}
@@ -1282,6 +1283,7 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			en_clr = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81400ULL);
 			en_set[idx] |= w;
 			en_clr[idx] = en_set[idx];
+			gsp_emu_intr_trace(3, idx, w, en_set[idx]);
 			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
 			return 0;
 		}
@@ -1294,6 +1296,7 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			en_clr = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81400ULL);
 			en_set[idx] &= ~w;
 			en_clr[idx] = en_set[idx];
+			gsp_emu_intr_trace(4, idx, w, en_set[idx]);
 			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
 			return 0;
 		}
@@ -1306,6 +1309,7 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			en_clr = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81610ULL);
 			en_set[idx] |= w;
 			en_clr[idx] = en_set[idx];
+			gsp_emu_intr_trace(5, idx, w, en_set[idx]);
 			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
 			return 0;
 		}
@@ -1318,6 +1322,7 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			en_clr = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81610ULL);
 			en_set[idx] &= ~w;
 			en_clr[idx] = en_set[idx];
+			gsp_emu_intr_trace(6, idx, w, en_set[idx]);
 			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
 			return 0;
 		}

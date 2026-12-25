@@ -289,6 +289,7 @@ void gsp_emu_raise_gsp_event_irq(struct gsp_emu_context *ctx);
  * (cudaEventBlockingSync / stream & device sync) without GSP-RM queue traffic.
  */
 void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector);
+void gsp_emu_intr_trace(u32 kind, u32 a, u32 b, u32 c);
 
 /*
  * ============================================================

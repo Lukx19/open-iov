@@ -18,6 +18,8 @@
 #include <linux/sched.h>
 #include <linux/ktime.h>
 #include <linux/eventfd.h>
+#include <linux/moduleparam.h>
+#include <linux/vmalloc.h>
 #include <asm/io.h>
 
 #include "nvidia-vgpu-vfio.h"
@@ -1068,6 +1070,94 @@ static int gsp_emu_dispatch_rpc(struct gsp_emu_context *ctx,
  * ============================================================
  */
 
+/*
+ * Diagnostic (default off): a ring of the last interrupt events (raises,
+ * MSI-X signals, guest writes of the CPU interrupt registers). Write 1 to
+ * gsp_intr_trace to record, N > 1 to print the last N events, 0 to stop.
+ */
+#define GSP_EMU_ITRACE_N	16384u
+
+struct gsp_emu_itrace_ent {
+	u64 ns;
+	u32 kind, a, b, c;
+};
+
+static struct gsp_emu_itrace_ent *gsp_emu_itrace;
+static atomic_t gsp_emu_itrace_pos = ATOMIC_INIT(0);
+static int gsp_emu_itrace_on;
+
+void gsp_emu_intr_trace(u32 kind, u32 a, u32 b, u32 c)
+{
+	struct gsp_emu_itrace_ent *ring = READ_ONCE(gsp_emu_itrace);
+	struct gsp_emu_itrace_ent *e;
+
+	if (!READ_ONCE(gsp_emu_itrace_on) || !ring)
+		return;
+	e = &ring[(u32)atomic_inc_return(&gsp_emu_itrace_pos) %
+		  GSP_EMU_ITRACE_N];
+	e->ns = ktime_get_ns();
+	e->kind = kind;
+	e->a = a;
+	e->b = b;
+	e->c = c;
+}
+
+static void gsp_emu_itrace_dump(u32 n)
+{
+	static const char * const names[] = {
+		"?", "raise", "leaf-w1c", "leaf-en-set", "leaf-en-clr",
+		"top-en-set", "top-en-clr", "sema-irq", "msi", "sema-rel",
+	};
+	u32 end = (u32)atomic_read(&gsp_emu_itrace_pos), i;
+
+	n = min(n, GSP_EMU_ITRACE_N - 1u);
+	for (i = end - n + 1u; i != end + 1u; i++) {
+		const struct gsp_emu_itrace_ent *e =
+			&gsp_emu_itrace[i % GSP_EMU_ITRACE_N];
+
+		if (!e->ns)
+			continue;
+		pr_info("vgsp-itrace: %llu.%06llu %s a=0x%x b=0x%x c=0x%x\n",
+			e->ns / NSEC_PER_SEC,
+			(e->ns % NSEC_PER_SEC) / NSEC_PER_USEC,
+			e->kind < ARRAY_SIZE(names) ? names[e->kind] : "?",
+			e->a, e->b, e->c);
+	}
+}
+
+static int gsp_emu_itrace_set(const char *val, const struct kernel_param *kp)
+{
+	u32 v;
+	int ret = kstrtou32(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v && !gsp_emu_itrace) {
+		struct gsp_emu_itrace_ent *ring =
+			vzalloc(GSP_EMU_ITRACE_N * sizeof(*ring));
+
+		if (!ring)
+			return -ENOMEM;
+		if (cmpxchg(&gsp_emu_itrace, NULL, ring))
+			vfree(ring);
+	}
+	if (v > 1u) {
+		WRITE_ONCE(gsp_emu_itrace_on, 0);
+		gsp_emu_itrace_dump(v);
+		v = 1u;
+	}
+	WRITE_ONCE(gsp_emu_itrace_on, (int)v);
+	return 0;
+}
+
+static const struct kernel_param_ops gsp_emu_itrace_ops = {
+	.set = gsp_emu_itrace_set,
+	.get = param_get_int,
+};
+module_param_cb(gsp_intr_trace, &gsp_emu_itrace_ops, &gsp_emu_itrace_on, 0644);
+MODULE_PARM_DESC(gsp_intr_trace,
+		 "Interrupt event ring: 1 = record, N > 1 = print the last N events, 0 = off");
+
 void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id)
 {
 	/* Write to MSI-X PBA (BAR0+0x3000 on TU104, BAR0+0xba0000 on GB10B) */
@@ -1090,7 +1180,8 @@ void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id
 	 * would be stale (NULL).
 	 */
 	if (ctx->vgpu)
-		nv_vgpu_trigger_signal(ctx->vgpu, 0);
+		gsp_emu_intr_trace(8, nv_vgpu_trigger_signal(ctx->vgpu, 0),
+				   seq_id, 0);
 }
 
 /*
@@ -1208,6 +1299,7 @@ void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector)
 
 		leaf_en = gsp_emu_shadow_read32(ctx, leaf_en_off);
 		top_en  = gsp_emu_shadow_read32(ctx, top_en_off);
+		gsp_emu_intr_trace(1, vector, leaf_before, leaf_en);
 
 		gsp_emu_shadow_write32(ctx, leaf_off,
 				       leaf_before | (1U << leaf_bit));
