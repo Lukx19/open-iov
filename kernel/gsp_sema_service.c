@@ -9462,6 +9462,10 @@ static bool svc_gl_shsurf_sync(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	static u32 log, dbg_log;
 	int n, i, wrote = 0;
 
+	/* A Linux X server workaround; Windows maps other objects there. */
+	if (vgpu && vgpu->is_wddm_guest &&
+	    vgsp_has_cap(vgpu, VGSP_CAP_WDDM_VAS_SCOPE))
+		return false;
 	n = svc_walk_vaspaces_collect(vgpu, va & ~(u64)(SEMA_PAGE_SIZE - 1),
 				      pas, aps, SVC_WALK_COLLECT_MAX);
 	for (i = 0; i < n; i++) {

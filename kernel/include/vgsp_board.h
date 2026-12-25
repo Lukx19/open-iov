@@ -143,8 +143,9 @@ enum vgsp_gpu_arch {
  *	Windows process has its own VA space and maps its own objects at the
  *	same VAs (each process's kernel copy ring is at 0x4036000), so the
  *	all-VAS fan-out of a release wrote into other processes' memory.
- *	Without it the fan-out runs as on the other boards. Written for the
- *	RTX A4000 only.
+ *	The GLX shared-surface sync, a Linux X server workaround that writes
+ *	through every VA space, is off for these guests too. Without it both
+ *	run as on the other boards. Written for the RTX A4000 only.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
