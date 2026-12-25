@@ -1248,6 +1248,29 @@ static void verbatim_fb_inval_covered_locked(struct gsp_verbatim_vas *vas)
 	vas->fb_inval_backoff_ms = 0;
 }
 
+/*
+ * Note the result of a reconcile invalidate: a failure starts or continues
+ * a pending episode and sets the next retry time (10 ms, doubling to 1 s);
+ * a success ends it. Caller holds vas->mirror_lock.
+ */
+static void verbatim_fb_inval_note_locked(struct gsp_verbatim_vas *vas,
+					  bool inval_ok)
+{
+	if (inval_ok) {
+		vas->fb_inval_backoff_ms = 0;
+		WRITE_ONCE(vas->fb_inval_pending, false);
+		return;
+	}
+	if (!vas->fb_inval_pending)
+		vas->fb_inval_fail_since = jiffies;
+	vas->fb_inval_last_fail = jiffies;
+	WRITE_ONCE(vas->fb_inval_pending, true);
+	vas->fb_inval_backoff_ms = clamp_t(u32, vas->fb_inval_backoff_ms * 2u,
+					   10u, 1000u);
+	WRITE_ONCE(vas->fb_inval_retry_at,
+		   jiffies + msecs_to_jiffies(vas->fb_inval_backoff_ms));
+}
+
 static void verbatim_put_batch_free(struct verbatim_put_batch *pb)
 {
 	if (pb->pg != pb->stack)
@@ -1283,15 +1306,25 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	    !vas->hw_vas.active || vas->hw_stuck)
 		return;
 	vgpu = vas->vgpu;
-	if (!gsp_phys_gddr6_enabled())
-		return;
-
-	ggen = (u64)atomic64_read(&vgpu->gddr6_state_gen);
-	if (vas->synced_gddr6_gen == ggen && !READ_ONCE(vas->fb_inval_pending))
-		return;
 	/* Back off between retries, so a failing GSP does not hold the poller. */
 	if (READ_ONCE(vas->fb_inval_pending) &&
 	    time_before(jiffies, vas->fb_inval_retry_at))
+		return;
+	if (!gsp_phys_gddr6_enabled()) {
+		/*
+		 * Promotion was switched off at runtime. The PTEs a failed
+		 * pass wrote stay, so its invalidate is still repeated.
+		 */
+		if (READ_ONCE(vas->fb_inval_pending)) {
+			verbatim_put_batch_init(&pb);
+			inval_ok = verbatim_put_batch_flush(vas, &pb);
+			verbatim_fb_inval_note_locked(vas, inval_ok);
+		}
+		return;
+	}
+
+	ggen = (u64)atomic64_read(&vgpu->gddr6_state_gen);
+	if (vas->synced_gddr6_gen == ggen && !READ_ONCE(vas->fb_inval_pending))
 		return;
 	/* A failed invalidate of an earlier pass is repeated at the end. */
 	vas_dirty = vas->fb_inval_pending;
@@ -1414,20 +1447,9 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	 * a failure the next tick runs the pass again and repeats the
 	 * invalidate.
 	 */
-	if (!inval_ok && !vas->fb_inval_pending)
-		vas->fb_inval_fail_since = jiffies;
-	if (!inval_ok)
-		vas->fb_inval_last_fail = jiffies;
-	WRITE_ONCE(vas->fb_inval_pending, !inval_ok);
-	if (inval_ok) {
-		vas->fb_inval_backoff_ms = 0;
+	verbatim_fb_inval_note_locked(vas, inval_ok);
+	if (inval_ok)
 		WRITE_ONCE(vas->synced_gddr6_gen, ggen);
-		return;
-	}
-	vas->fb_inval_backoff_ms = clamp_t(u32, vas->fb_inval_backoff_ms * 2u,
-					   10u, 1000u);
-	WRITE_ONCE(vas->fb_inval_retry_at,
-		   jiffies + msecs_to_jiffies(vas->fb_inval_backoff_ms));
 }
 
 /*
@@ -12002,8 +12024,8 @@ static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
  * watchdog: a failure at least that long after the first one. A success in
  * between, of the reconcile or of a whole-VAS invalidate, ends the episode
  * (verbatim_fb_inval_covered_locked()), so a VAS that recovered is not
- * faulted. With GDDR6 promotion switched off nothing retries, and the
- * lanes are not held. Caller holds vas->mirror_lock.
+ * faulted. The reconcile repeats the invalidate also once GDDR6 promotion
+ * is switched off. Caller holds vas->mirror_lock.
  */
 static bool verbatim_inval_expired_locked(const struct gsp_verbatim_vas *vas)
 {
@@ -13053,7 +13075,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			 * burst state, for an invalidate to succeed; checked
 			 * under the lock the reconcile runs under.
 			 */
-			inval_hold = !ret && gsp_phys_gddr6_enabled() &&
+			inval_hold = !ret &&
 				     READ_ONCE(lane->vas->fb_inval_pending);
 			mutex_unlock(&lane->vas->mirror_lock);
 			if (!vgpu->is_gb10b &&
@@ -13063,7 +13085,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			if (inval_hold) {
 				/* The all-VAS pass may have retried it. */
 				mutex_lock(&lane->vas->mirror_lock);
-				inval_hold = gsp_phys_gddr6_enabled() &&
+				inval_hold =
 					READ_ONCE(lane->vas->fb_inval_pending);
 				inval_faulted = inval_hold &&
 					verbatim_inval_expired_locked(lane->vas);
