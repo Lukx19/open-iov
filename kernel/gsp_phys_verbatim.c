@@ -9252,9 +9252,15 @@ verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
 					cur_left = verbatim_pbdma_hdr_count(d, &end_seg);
 					if (end_seg)
 						goto abort_entry;
+					/*
+					 * A counted header with no data words is
+					 * a PBDMA no-op and is left in place;
+					 * IMMD writes its one method itself.
+					 */
 					if (all_sw) {
 						cur_is_mthd =
-							verbatim_pbdma_hdr_is_method(d);
+							verbatim_pbdma_hdr_is_method(d) &&
+							(cur_left || op == 4u);
 						cur_mthd = verbatim_pbdma_hdr_mthd(d);
 						cur_last_mthd =
 							verbatim_pbdma_hdr_last_mthd(d,
