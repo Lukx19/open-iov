@@ -1079,7 +1079,7 @@ static int gsp_emu_dispatch_rpc(struct gsp_emu_context *ctx,
  * gsp_intr_trace to record, 2 to stop recording and keep the ring, 0 to
  * stop. /sys/kernel/debug/vgsp_intr_trace lists the ring, oldest first.
  */
-#define GSP_EMU_ITRACE_N	16384u
+#define GSP_EMU_ITRACE_N	65536u
 
 struct gsp_emu_itrace_ent {
 	u64 ns;
@@ -1117,6 +1117,7 @@ static int gsp_emu_itrace_show(struct seq_file *m, void *unused)
 	static const char * const names[] = {
 		"?", "raise", "leaf-w1c", "leaf-en-set", "leaf-en-clr",
 		"top-en-set", "top-en-clr", "sema-irq", "msi", "sema-rel",
+		"v-submit", "v-done",
 	};
 	u32 end = (u32)atomic_read(&gsp_emu_itrace_pos), i;
 	const struct gsp_emu_itrace_ent *ring;

@@ -12545,6 +12545,10 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			if (lane->guest_userd_latched) {
 				verbatim_lane_publish_get_locked(lane, gget);
 			}
+			gsp_emu_intr_trace(11, lane->slot,
+					   (guest_put << 16) | (gget & 0xffffu),
+					   lane->userd_get |
+					   (lane->guest_userd_latched ? 0u : BIT(31)));
 			if (lane->is_ce) {
 				gsp_sema_service_verbatim_ce_witness(vgpu,
 					lane->h_channel, lane->slot, 1u,
@@ -13984,6 +13988,10 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				lane->inflight_since_ns = ktime_get_ns();
 			}
 			lane->batches_submitted++;
+			gsp_emu_intr_trace(10, lane->slot,
+					   ((u32)lane->burst_target_put << 16) |
+					   ((u32)chunk_end & 0xffffu),
+					   lane->inflight_seq);
 		} else {
 			lane->burst_cursor = chunk_end;
 			lane->burst_since = jiffies;
