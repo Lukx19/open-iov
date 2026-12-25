@@ -22,7 +22,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TESTS="vk_chain vk_sync vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_cuda vk_churn vk_bigalloc gl_tri gl_rate vram_scan nv_video"
+TESTS="vk_bigalloc vk_chain vk_sync vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_cuda vk_churn gl_tri gl_rate vram_scan nv_video"
 TEST_TIMEOUT="${GPU_TEST_TIMEOUT:-60}"
 
 bench=""

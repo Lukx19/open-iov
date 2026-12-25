@@ -357,7 +357,8 @@ static inline int gt_vk_cmd_begin(const struct gt_vk *vk, VkCommandBuffer *cb) {
 }
 
 // Ends cb, submits it on queue index q, waits for it and frees it. When the wait fails (timeout,
-// device lost) it waits for the whole device before it frees anything, so on return the GPU no
+// device lost), or the submit reports a device loss, it waits for the whole device before it frees
+// anything, so on return the GPU no
 // longer uses cb or the caller's buffers, also after an error; when that cannot be established,
 // the process exits (gt_vk_idle_or_exit).
 static inline int gt_vk_cmd_submit_wait(const struct gt_vk *vk, uint32_t q, VkCommandBuffer cb) {
@@ -377,10 +378,16 @@ static inline int gt_vk_cmd_submit_wait(const struct gt_vk *vk, uint32_t q, VkCo
         fence = VK_NULL_HANDLE;
         goto out;
     }
-    if (gt_vk_ok(vkQueueSubmit(vk->queues[q], 1, &si, fence), "vkQueueSubmit") != 0) {
+    VkResult r = vkQueueSubmit(vk->queues[q], 1, &si, fence);
+    if (gt_vk_ok(r, "vkQueueSubmit") != 0) {
+        // After a device loss the submission still counts as made (Vulkan spec, "Lost
+        // Device"), so its work may hold cb.
+        if (r == VK_ERROR_DEVICE_LOST) {
+            gt_vk_idle_or_exit(vk->device);
+        }
         goto out;
     }
-    VkResult r = vkWaitForFences(vk->device, 1, &fence, VK_TRUE, GT_VK_WAIT_NS);
+    r = vkWaitForFences(vk->device, 1, &fence, VK_TRUE, GT_VK_WAIT_NS);
     if (gt_vk_ok(r, "vkWaitForFences") != 0) {
         // The work may still be running.
         gt_vk_idle_or_exit(vk->device);

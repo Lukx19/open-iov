@@ -29,13 +29,13 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 # Name, program and arguments of every test, in run order. Tests marked
 # Optional (benchmarks) run only when -Only names them.
 $all = @(
+    @{ Name = "vk_bigalloc"; Exe = "vk_bigalloc.exe"; Args = "" },
     @{ Name = "vk_lat"; Exe = "vk_lat.exe"; Args = "" },
     @{ Name = "vk_semlat"; Exe = "vk_semlat.exe"; Args = "" },
     @{ Name = "vk_pairs"; Exe = "vk_pairs.exe"; Args = "" },
     @{ Name = "vk_upload"; Exe = "vk_upload.exe"; Args = "" },
     @{ Name = "vk_mapbw"; Exe = "vk_mapbw.exe"; Args = "" },
     @{ Name = "vk_churn"; Exe = "vk_churn.exe"; Args = "" },
-    @{ Name = "vk_bigalloc"; Exe = "vk_bigalloc.exe"; Args = "" },
     @{ Name = "d3d11_test"; Exe = "d3d11_test.exe"; Args = "" },
     @{ Name = "nv_video"; Exe = "nv_video.exe"; Args = "" },
     @{ Name = "nv_video_d3d11"; Exe = "nv_video.exe"; Args = "-i d3d11" },

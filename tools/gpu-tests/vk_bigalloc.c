@@ -15,8 +15,10 @@
 // gets device memory this run has not used before: a vGPU host may keep
 // state per guest page, so memory that was already used once (by an earlier
 // round or an earlier program in the same boot) can hide a stall. Run it
-// early after the guest boots; the rounds need ROUNDS x COUNT x SIZE_MB of
-// free device memory (1.5 GiB by default).
+// early after the guest boots, before other programs; the rounds need
+// ROUNDS x COUNT x SIZE_MB of free device memory (1.5 GiB by default). When
+// that is more than 3/4 of the device-local heap, fewer rounds run (a note on
+// stderr says so); when not even one round fits, the test SKIPs.
 // Bare metal runs both jobs in a few milliseconds. A vGPU host that does slow
 // work on the submit path when new memory appears (for example one
 // synchronous TLB invalidate per few pages) makes them take seconds. Every
@@ -31,7 +33,8 @@
 //   -q QUIET_MS   idle time before each allocation (default 3000)
 //   -m SIZE_MB    size of each new buffer in MiB (default 256)
 //   -k COUNT      new buffers per round (default 2)
-//   -t BUDGET_MS  longest allowed job, submit to fence (default 1000)
+//   -t BUDGET_MS  longest allowed job, from command-buffer end to fence
+//                 (default 1000, at most 4000: the fence wait gives up at 5 s)
 //   -v            per-round detail on stderr
 //   -B FILE       benchmark output ("-" = stdout)
 //   -h            this help
@@ -72,7 +75,8 @@
 #define BA_MAX_SIZE_MB 65536u
 #define BA_MAX_COUNT 16u
 #define BA_MAX_BUFFERS 64u
-#define BA_MAX_BUDGET_MS 600000u
+// below the 5 s fence wait of gt_vk_cmd_submit_wait()
+#define BA_MAX_BUDGET_MS 4000u
 #define BA_BASELINE_JOBS 20
 #define BA_SAMPLES 16
 #define BA_SMALL_BYTES 4096
@@ -101,7 +105,8 @@ static void usage(FILE *f) {
             "  -q QUIET_MS   idle time before each allocation (default 3000)\n"
             "  -m SIZE_MB    size of each new buffer in MiB (default 256)\n"
             "  -k COUNT      new buffers per round (default 2)\n"
-            "  -t BUDGET_MS  longest allowed job, submit to fence (default 1000)\n"
+            "  -t BUDGET_MS  longest allowed job, command-buffer end to fence (default 1000,\n"
+            "                at most 4000)\n"
             "  -v            per-round detail on stderr\n"
             "  -B FILE       benchmark output (\"-\" = stdout)\n");
 }
@@ -109,8 +114,14 @@ static void usage(FILE *f) {
 // Parses a number in min..max. Returns 0 on success.
 static int parse_number(const char *text, unsigned int min, unsigned int max, unsigned int *out) {
     char *end = NULL;
-    unsigned long v = strtoul(text, &end, 0);
+    unsigned long v;
 
+    // strtoul() takes "-1" as ULONG_MAX, which a 32-bit unsigned long can wrap into range.
+    if (strchr(text, '-') != NULL) {
+        fprintf(stderr, "error: bad number '%s' (%u..%u)\n", text, min, max);
+        return -1;
+    }
+    v = strtoul(text, &end, 0);
     if (end == text || *end != '\0' || v < min || v > max) {
         fprintf(stderr, "error: bad number '%s' (%u..%u)\n", text, min, max);
         return -1;
@@ -369,14 +380,15 @@ static int run_rounds(const struct gt_vk *vk, struct bigalloc *ba, const struct 
 
         quiet(o->quiet_ms);
         t0 = gt_now_ms();
-        if (alloc_big(vk, ba, r * o->count, o->count, size) != 0) {
-            snprintf(stop, sizeof(stop), ", stopped in round %u: allocation failed", r);
-            rc = -1;
-            break;
-        }
+        j = alloc_big(vk, ba, r * o->count, o->count, size);
         alloc_ms = gt_now_ms() - t0;
         if (alloc_ms > alloc_max) {
             alloc_max = alloc_ms;
+        }
+        if (j != 0) {
+            snprintf(stop, sizeof(stop), ", stopped in round %u: allocation failed", r);
+            rc = -1;
+            break;
         }
         j = tiny_job(vk, ba, 0x5a000000u | r, &first_ms);
         if (first_ms > first_max) {
@@ -386,7 +398,6 @@ static int run_rounds(const struct gt_vk *vk, struct bigalloc *ba, const struct 
             fprintf(stderr, "round %u: tiny job after the allocation failed after %.1f ms\n", r,
                     first_ms);
             snprintf(stop, sizeof(stop), ", stopped in round %u: tiny job failed", r);
-            first_bad++;
             rc = -1;
             break;
         }
@@ -398,7 +409,6 @@ static int run_rounds(const struct gt_vk *vk, struct bigalloc *ba, const struct 
         if (j < 0) {
             fprintf(stderr, "round %u: fill job failed after %.1f ms\n", r, fill_ms);
             snprintf(stop, sizeof(stop), ", stopped in round %u: fill job failed", r);
-            fill_slow++;
             rc = -1;
             break;
         }
@@ -425,6 +435,41 @@ static int run_rounds(const struct gt_vk *vk, struct bigalloc *ba, const struct 
     return rc;
 }
 
+// Size of the largest device-local heap, 0 when there is none.
+static VkDeviceSize device_local_heap(const struct gt_vk *vk) {
+    VkDeviceSize best = 0;
+
+    for (uint32_t i = 0; i < vk->memory.memoryHeapCount; i++) {
+        const VkMemoryHeap *h = &vk->memory.memoryHeaps[i];
+
+        if ((h->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 && h->size > best) {
+            best = h->size;
+        }
+    }
+    return best;
+}
+
+// Cuts the rounds to what fits in 3/4 of the device-local heap. Returns 0, or
+// -1 when not even one round fits.
+static int fit_rounds(const struct gt_vk *vk, struct options *o) {
+    VkDeviceSize usable = device_local_heap(vk) / 4 * 3;
+    VkDeviceSize round = ((VkDeviceSize)o->size_mb << 20) * o->count;
+    VkDeviceSize fit = round ? usable / round : 0;
+
+    if (fit == 0) {
+        return -1;
+    }
+    if (fit < o->rounds) {
+        fprintf(stderr,
+                "note: %u rounds of %u x %u MiB do not fit in 3/4 of the %llu MiB device-local "
+                "heap; running %llu\n",
+                o->rounds, o->count, o->size_mb, (unsigned long long)(device_local_heap(vk) >> 20),
+                (unsigned long long)fit);
+        o->rounds = (unsigned int)fit;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     struct options o;
     struct gt_vk vk;
@@ -443,6 +488,12 @@ int main(int argc, char **argv) {
     if (rc != 0) {
         gt_bench_close();
         return rc == GT_EXIT_SKIP ? GT_EXIT_SKIP : GT_EXIT_ERROR;
+    }
+    if (fit_rounds(&vk, &o) != 0) {
+        rc = gt_skip("one round does not fit in 3/4 of the device-local heap (try -m or -k)");
+        gt_vk_fini(&vk);
+        gt_bench_close();
+        return rc;
     }
     if (bigalloc_init(&vk, &ba, o.count) != 0) {
         gt_vk_fini(&vk);
