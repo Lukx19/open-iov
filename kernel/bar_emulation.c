@@ -9,6 +9,8 @@
 #include <linux/mm.h>
 #include <linux/sched/mm.h>
 #include <linux/highmem.h>
+#include <linux/bitops.h>
+#include <linux/log2.h>
 #include <linux/eventfd.h>
 #include <linux/firmware.h>
 #include <linux/debugfs.h>
@@ -221,6 +223,51 @@ static int nv_vgpu_boot1 = -1;
 module_param_named(vdisp_boot1, nv_vgpu_boot1, int, 0644);
 MODULE_PARM_DESC(vdisp_boot1,
 	"Override NV_PMC_BOOT_1 (BAR0+0x004; VGPU field bits 17:16: 0=REAL, 1=PV, 2=VF; -1=legacy)");
+
+/*
+ * VGSP_CAP_INTR_REARM: a trapped write to CPU_INTR_LEAF_EN_SET or
+ * CPU_INTR_TOP_EN_SET that enables a pending interrupt sends the MSI-X
+ * message again, as the hardware does.
+ */
+static int nv_vgpu_intr_rearm = -1;
+module_param_named(gsp_intr_rearm, nv_vgpu_intr_rearm, int, 0644);
+MODULE_PARM_DESC(gsp_intr_rearm,
+		 "Signal again an interrupt that a guest write enables while it is pending (-1 = auto: on boards with VGSP_CAP_INTR_REARM, 0 = off, 1 = on)");
+
+static atomic_t nv_vgpu_intr_rearms = ATOMIC_INIT(0);
+
+static bool nv_vgpu_intr_rearm_on(const struct nv_vgpu_device *vgpu)
+{
+	int mode = READ_ONCE(nv_vgpu_intr_rearm);
+
+	return mode > 0 ||
+	       (mode < 0 && vgsp_has_cap(vgpu, VGSP_CAP_INTR_REARM));
+}
+
+/*
+ * True if interrupt subtree @st has an interrupt that is pending and enabled
+ * in its leaves. LEAF[0..15] hold subtrees 0..7. Caller holds shadow_lock.
+ */
+static bool nv_vgpu_intr_subtree_pending(const u32 *leaf, const u32 *leaf_en,
+					 u32 st)
+{
+	if (st >= 8u)
+		return false;
+	return (leaf[2u * st] & leaf_en[2u * st]) ||
+	       (leaf[2u * st + 1u] & leaf_en[2u * st + 1u]);
+}
+
+/* Send the MSI-X message for an interrupt that a write re-enabled. */
+static void nv_vgpu_intr_rearm_fire(struct nv_vgpu_device *vgpu, u64 offset)
+{
+	unsigned int n = atomic_inc_return(&nv_vgpu_intr_rearms);
+
+	if (is_power_of_2(n))
+		nv_vgpu_info(vgpu, "vgsp-irq: pending interrupt signalled again by an enable write (%u so far, last at 0x%llx)",
+			     n, offset);
+	if (vgpu->gsp_comm_ctx)
+		gsp_emu_inject_completion_interrupt(vgpu->gsp_comm_ctx, 0);
+}
 
 /*
  * Single active emulated device for the development debugfs knobs (the
@@ -1275,14 +1322,25 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 		}
 		if (offset >= 0xB81200ULL && offset < 0xB81240ULL) {
 			u32 idx = (u32)((offset - 0xB81200ULL) >> 2);
-			u32 *en_set, *en_clr;
+			u32 st = idx >> 1;
+			bool rearm = nv_vgpu_intr_rearm_on(vgpu);
+			u32 *en_set, *en_clr, *leaf, *top_en;
+			u32 old;
 
 			spin_lock_irqsave(&ctx->shadow_lock, flags);
 			en_set = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81200ULL);
 			en_clr = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81400ULL);
+			leaf = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81000ULL);
+			top_en = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81608ULL);
+			old = en_set[idx];
 			en_set[idx] |= w;
 			en_clr[idx] = en_set[idx];
+			/* Enabled now, pending, and its subtree is enabled. */
+			rearm = rearm && (leaf[idx] & en_set[idx] & ~old) &&
+				(top_en[st >> 5] & BIT(st & 31u));
 			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
+			if (rearm)
+				nv_vgpu_intr_rearm_fire(vgpu, offset);
 			return 0;
 		}
 		if (offset >= 0xB81400ULL && offset < 0xB81440ULL) {
@@ -1299,14 +1357,38 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 		}
 		if (offset >= 0xB81608ULL && offset < 0xB81610ULL) {
 			u32 idx = (u32)((offset - 0xB81608ULL) >> 2);
-			u32 *en_set, *en_clr;
+			bool rearm = nv_vgpu_intr_rearm_on(vgpu);
+			u32 *en_set, *en_clr, *leaf, *leaf_en;
+			unsigned long newly;
+			u32 bit;
 
 			spin_lock_irqsave(&ctx->shadow_lock, flags);
 			en_set = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81608ULL);
 			en_clr = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81610ULL);
+			leaf = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81000ULL);
+			leaf_en = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81200ULL);
+			newly = w & ~en_set[idx];
 			en_set[idx] |= w;
 			en_clr[idx] = en_set[idx];
+			/*
+			 * The guest RM re-arms the MSI-X message by clearing
+			 * the top enables and setting them again: a subtree
+			 * that is enabled now with an interrupt pending sends
+			 * it.
+			 */
+			if (rearm) {
+				rearm = false;
+				for_each_set_bit(bit, &newly, 32) {
+					u32 st = idx * 32u + bit;
+
+					rearm |= nv_vgpu_intr_subtree_pending(leaf,
+									      leaf_en,
+									      st);
+				}
+			}
 			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
+			if (rearm)
+				nv_vgpu_intr_rearm_fire(vgpu, offset);
 			return 0;
 		}
 		if (offset >= 0xB81610ULL && offset < 0xB81618ULL) {
