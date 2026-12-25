@@ -519,6 +519,13 @@ struct gsp_verbatim_vas {
 	u64 sync_count;
 	u64 last_sync_ns;
 	u64 last_sync_start_ns;
+	/*
+	 * Start of the last walk that read every leaf: no PTE-smart PD0
+	 * shortcut, no unread table, no failed pin. PTE-smart skips and
+	 * shortcuts stop 100 ms after it, so a page-table write that no event
+	 * announced is mirrored within about 100 ms of guest activity.
+	 */
+	u64 last_full_sync_ns;
 	u64 synced_pte_gen;
 	u64 synced_gddr6_gen;
 	/* an FB reconcile TLB invalidate failed; the next pass repeats it */
@@ -824,6 +831,9 @@ static u64 verbatim_pte_dirty_ns;
 /* Non-stall interrupts seen on the card; written by the verbatim thread. */
 static u64 verbatim_hw_nonstall_gen;
 static atomic64_t verbatim_pte_smart_hits = ATOMIC64_INIT(0);
+/* Mode 2: walks that the PD0 shortcut of mode 1 could have used. */
+static atomic64_t verbatim_pte_smart_walk_hits = ATOMIC64_INIT(0);
+static atomic64_t verbatim_pte_smart_walk_misses = ATOMIC64_INIT(0);
 static atomic64_t verbatim_pte_smart_misses = ATOMIC64_INIT(0);
 
 static DEFINE_SPINLOCK(verbatim_exempt_lock);		/* L6 */
@@ -5265,6 +5275,32 @@ verbatim_pb_miss_inject(const struct gsp_verbatim_lane *lane)
 }
 #endif
 
+/*
+ * gsp_phys_verb_pte_smart=2: this walk read every leaf, where mode 1 would
+ * have reused unchanged PD0 snapshots. Any change it found came without a
+ * PTE generation bump, so mode 1 could have missed it.
+ */
+static void verbatim_walk_audit(const struct gsp_verbatim_vas *vas, u32 added,
+				u32 dirty, u32 vanished)
+{
+	s64 hits, misses;
+
+	if (!added && !dirty && !vanished) {
+		hits = atomic64_inc_return(&verbatim_pte_smart_walk_hits);
+		if (!(hits & 8191))
+			pr_info("vgsp-verbatim: pte_smart walk audit: %lld unchanged, %lld changed\n",
+				(long long)hits,
+				(long long)atomic64_read(&verbatim_pte_smart_walk_misses));
+		return;
+	}
+	misses = atomic64_inc_return(&verbatim_pte_smart_walk_misses);
+	hits = atomic64_read(&verbatim_pte_smart_walk_hits);
+	pr_warn_ratelimited("vgsp-verbatim: pte_smart walk audit: unchanged generation but %u new, %u dirty, %u vanished windows hc=0x%x hVas=0x%x; %lld changed, %lld unchanged\n",
+			    added, dirty, vanished, vas->h_client,
+			    vas->h_vaspace, (long long)misses,
+			    (long long)hits);
+}
+
 static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					     bool force_tlb_inval,
 					     bool allow_promote)
@@ -5281,6 +5317,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	u64 sync_start_ns = ktime_get_ns();
 	u64 pte_gen_start = (u64)atomic64_read(&verbatim_pte_gen);
 	bool pte_smart_settled = false;
+	bool audit_settled = false;
 	bool promote_later;
 	u64 pte_low = (READ_ONCE(gsp_phys_verbatim_pte_mode) == 2u) ?
 		      0x5ULL : 0xdULL;
@@ -5290,8 +5327,16 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	/* Frozen: a channel that was not freed may use what is mapped. */
 	if (vas->hw_stuck)
 		return -EIO;
-	if ((is_gb10b || (vas->vgpu && vas->vgpu->is_wddm_guest)) &&
-	    verbatim_pte_smart(vas->vgpu) == 1 &&
+	/*
+	 * GB10B keeps its settled PD0 reuse without the full-walk bound (not
+	 * measured here). WDDM guests use the shortcut only within 100 ms of
+	 * a walk that read every leaf.
+	 */
+	if ((is_gb10b ? verbatim_pte_smart(vas->vgpu) == 1 :
+	     (vas->vgpu && vas->vgpu->is_wddm_guest &&
+	      verbatim_pte_smart(vas->vgpu) != 0 &&
+	      vas->last_full_sync_ns &&
+	      sync_start_ns - vas->last_full_sync_ns < 100000000ULL)) &&
 	    !force_tlb_inval && vas->last_sync_ns &&
 	    vas->synced_pte_gen == pte_gen_start) {
 		u64 dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
@@ -5299,8 +5344,13 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 				1000000ULL;
 
 		if (!dirty_ns ||
-		    vas->last_sync_start_ns >= dirty_ns + settle_ns)
-			pte_smart_settled = true;
+		    vas->last_sync_start_ns >= dirty_ns + settle_ns) {
+			/* Mode 2 walks every leaf and reports what changed. */
+			if (verbatim_pte_smart(vas->vgpu) == 1)
+				pte_smart_settled = true;
+			else
+				audit_settled = true;
+		}
 	}
 	u32 win_cap = verbatim_win_cap(vas->vgpu);
 	u32 first_added_pde = 0;
@@ -6557,10 +6607,23 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		if (!ret)
 			vas->synced_pte_gen = pte_gen_start;
 	}
+	/*
+	 * A page that could not be pinned left a guest PTE out of the host
+	 * table. Keep the VAS due for a walk that reads every leaf again, so
+	 * neither a generation shortcut nor a PD0 snapshot skips the retry.
+	 */
+	if (pin_errs && !is_gb10b) {
+		vas->synced_pte_gen = pte_gen_start - 1;
+		verbatim_pd0_snap_inval_all_locked(vas);
+	}
 	if (!ret) {
 		vas->last_sync_start_ns = sync_start_ns;
 		vas->last_sync_ns = ktime_get_ns();
+		if (!read_incomplete && !pin_errs && !pte_smart_settled)
+			vas->last_full_sync_ns = sync_start_ns;
 	}
+	if (audit_settled && !ret && !read_incomplete)
+		verbatim_walk_audit(vas, n_new_ops, dirty_wins, vanished);
 	vas->last_root_entries = root_entries;
 	vas->last_added = n_new_ops;
 	vas->last_changed = n_new_ops + dirty_wins + vanished;
@@ -12051,7 +12114,9 @@ static bool verbatim_can_skip_mirror_locked(struct nv_vgpu_device *vgpu,
 
 	if (vgpu->is_gb10b || !vgpu->is_wddm_guest || !smart ||
 	    vas->synced_pte_gen != (u64)atomic64_read(&verbatim_pte_gen) ||
-	    delta >= 100000000ULL)
+	    delta >= 100000000ULL || !vas->last_full_sync_ns ||
+	    perf_start_ns < vas->last_full_sync_ns ||
+	    perf_start_ns - vas->last_full_sync_ns >= 100000000ULL)
 		return false;
 
 	dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
