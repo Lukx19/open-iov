@@ -37,6 +37,7 @@
 #include <linux/mm.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
+#include <linux/ratelimit.h>
 #include <linux/rwsem.h>
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
@@ -720,6 +721,7 @@ struct gsp_verbatim_lane {
 	u32 perf_guest_start;		/* guest cursor at submit */
 	u32 perf_host_put;		/* host ring put after submit */
 	unsigned long pb_wait_since;	/* bounded wait for unmapped PB VA */
+	unsigned long inval_wait_since;	/* bounded wait for an FB invalidate */
 	bool pb_retry_walk;		/* next pre-submit sync takes no shortcut */
 	bool frozen_held;		/* new work held back: its VAS is frozen */
 	unsigned long l2_wait_since;	/* holding a batch for its L2 invalidate */
@@ -4606,16 +4608,20 @@ static u32 verbatim_win_cap(const struct nv_vgpu_device *vgpu)
 			  GSP_VERBATIM_WIN_MIN, GSP_VERBATIM_WIN_MAX_GB10B);
 }
 
-/* Logs, once per VAS, that a window past the cap was not mirrored. */
+/*
+ * Logs, once per VAS, that a window past the cap was not mirrored. A VAS
+ * whose message the rate limit dropped logs at its next hit.
+ */
+static DEFINE_RATELIMIT_STATE(verbatim_win_cap_rs, 5 * HZ, 10);
+
 static void verbatim_win_cap_warn(struct gsp_verbatim_vas *vas, u32 cap,
 				  u32 pde_index)
 {
-	if (vas->win_cap_warned)
+	if (vas->win_cap_warned || !__ratelimit(&verbatim_win_cap_rs))
 		return;
 	vas->win_cap_warned = true;
-	pr_warn_ratelimited("vgsp-verbatim: VAS hc=0x%x hVas=0x%x hit window cap %u at va=0x%llx: memory mapped above it is not mirrored, and a GPU job that touches it will hang its channel\n",
-			    vas->h_client, vas->h_vaspace, cap,
-			    (u64)pde_index << 21);
+	pr_warn("vgsp-verbatim: VAS hc=0x%x hVas=0x%x hit window cap %u at va=0x%llx: memory mapped above it is not mirrored, and a GPU job that touches it will hang its channel\n",
+		vas->h_client, vas->h_vaspace, cap, (u64)pde_index << 21);
 }
 
 static int verbatim_scratch_alloc(struct gsp_verbatim_vas *vas)
@@ -11910,6 +11916,7 @@ static void verbatim_lane_fault_locked(struct gsp_verbatim_lane *lane)
 	WRITE_ONCE(lane->burst_active, false);
 	WRITE_ONCE(lane->tail_deferred, false);
 	lane->pb_wait_since = 0;
+	lane->inval_wait_since = 0;
 	lane->ring_frontier_active = false;
 	lane->ce_cov_pending = false;
 	lane->pb_run_left = 0;
@@ -11926,6 +11933,30 @@ static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
 	pr_err("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x: its VAS mirror is frozen (a channel was not freed); faulting the lane\n",
 	       lane->slot, lane->h_client, lane->h_channel);
 	verbatim_lane_fault_locked(lane);
+}
+
+/*
+ * A lane whose VAS waits for a repeated FB reconcile TLB invalidate
+ * (fb_inval_pending) submits nothing. The poller goes on with the other
+ * lanes, and the reconcile retries at its back-off. True while the lane may
+ * keep waiting; after the lane watchdog the lane is faulted and false is
+ * returned. Caller holds verbatim_lock.
+ */
+static bool verbatim_inval_hold(struct gsp_verbatim_lane *lane)
+{
+	u32 tmo_ms = clamp_t(u32, READ_ONCE(gsp_phys_verbatim_timeout_ms),
+			     500u, 1800000u);
+
+	if (!lane->inval_wait_since)
+		lane->inval_wait_since = jiffies;
+	if (time_before(jiffies,
+			lane->inval_wait_since + msecs_to_jiffies(tmo_ms)))
+		return true;
+	pr_err("vgsp-verbatim: FB reconcile TLB invalidate of hVas=0x%x still failing after %u ms; slot=%u hc=0x%x hChan=0x%x cannot run safely, faulting the lane\n",
+	       lane->vas->hw_vas.h_vas, tmo_ms, lane->slot, lane->h_client,
+	       lane->h_channel);
+	verbatim_lane_fault_locked(lane);
+	return false;
 }
 
 /*
@@ -12983,19 +13014,6 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			verbatim_fb_reconcile_one_vas_locked(lane->vas);
 			mutex_unlock(&lane->vas->mirror_lock);
 		}
-		/*
-		 * A TLB may still hold SYSMEM translations of promoted
-		 * memory: submitting now could send this lane's writes to
-		 * the BAR1 shadow. Hold the batch until an invalidate
-		 * succeeds; the watchdog still bounds the wait.
-		 */
-		if (READ_ONCE(lane->vas->fb_inval_pending)) {
-			active_work = true;
-			mutex_unlock(&verbatim_lock);
-			usleep_range(1000, 2000);
-			goto post_unlock;
-		}
-
 		rem = (lane->burst_target_put >= lane->burst_cursor) ?
 		      (lane->burst_target_put - lane->burst_cursor) :
 		      (entries - lane->burst_cursor + lane->burst_target_put);
@@ -13404,11 +13422,18 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		 */
 		{
 			bool whole = vgsp_exact_channels(vgpu);
-			bool miss = false, pb_retry;
+			bool miss = false, pb_retry, inval_hold;
 			u64 miss_va = 0;
 
 			mutex_lock(&lane->vas->mirror_lock);
-			for (i = 0; i < n && !miss; i++) {
+			/*
+			 * A TLB may still hold SYSMEM translations of
+			 * promoted memory: submitting now could send this
+			 * lane's writes to the BAR1 shadow. Checked under the
+			 * lock the reconcile runs under.
+			 */
+			inval_hold = READ_ONCE(lane->vas->fb_inval_pending);
+			for (i = 0; i < n && !miss && !inval_hold; i++) {
 				u32 e0 = lane->batch_buf[i].e0;
 				u32 e1 = lane->batch_buf[i].e1;
 				u32 len_dw = (e1 >> 10) & 0x1fffffu;
@@ -13433,7 +13458,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				miss_va = 0;
 			}
 			was_partial = lane->burst_partial;
-			if (!miss)
+			if (!miss && !inval_hold)
 				verbatim_lane_set_partial(lane);
 			if (miss && !lane->pb_wait_since)
 				lane->pb_wait_since = jiffies;
@@ -13465,6 +13490,21 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			}
 			mutex_unlock(&lane->vas->mirror_lock);
 
+			if (inval_hold) {
+				if (verbatim_inval_hold(lane)) {
+					if (!lane->burst_partial)
+						WRITE_ONCE(lane->burst_active,
+							   false);
+				} else {
+					do_wake_event = true;
+					wake_client = lane->h_client;
+					wake_chan = lane->h_channel;
+					wake_gr3d = lane->h_gr3d;
+				}
+				mutex_unlock(&verbatim_lock);
+				goto post_unlock;
+			}
+			lane->inval_wait_since = 0;
 			if (pb_retry) {
 				if (!lane->burst_partial)
 					WRITE_ONCE(lane->burst_active, false);
