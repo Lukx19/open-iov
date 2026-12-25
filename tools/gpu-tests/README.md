@@ -51,6 +51,7 @@ builds and runs them in the guest and removes its temporary directory.
 | `vk_mapbw` | CPU write/read bandwidth of every host-visible memory type; pattern read back per type | 1 MiB x 4 |
 | `vk_cuda` | Vulkan-CUDA interop: shared buffer and semaphores in both directions, device UUIDs match; `-s` adds the speed mode | 4 rounds, 1 MiB |
 | `vk_churn` | memory allocated right after a quiet period is usable at once, Vulkan and CUDA | 8 rounds |
+| `vk_bigalloc` | after a quiet period, two fresh 256 MiB device-local buffers are allocated; the next tiny job must finish within 1 s and a fill of the new buffers must be seen. Buffers stay allocated until the end, so each round uses device memory this run has not touched yet: run it early after the guest boots, as memory used before in the same boot may hide a stall | 3 rounds (1.5 GiB) |
 | `vk_raster` | headless raster throughput on a 3840x2160 offscreen target, from GPU time stamps (wall time per submit beside it): fill (RGBA8, RGBA16F, alpha blend, 4x MSAA with resolve), depth-only fill, bilinear texture rate, tiny indexed triangles, image clears and draw calls with a push-constant change; probe pixels of every submit are checked. Rates count the work submitted, and the checks are sampled: the probes of fill, fill16f, depth, tex, msaa and clear see only checkpoints (the first, about 1/3, about 2/3 and the last layer or clear), so work dropped between two checkpoints is not seen. A benchmark, not in the default run: `run.sh --only vk_raster` | 9 tests x 11 submits |
 | `gl_tri` | headless desktop GL on the NVIDIA EGL device: shaders, depth test, per-pixel readback | 30 frames |
 | `gl_rate` | tiny-draw frame rate, finished and flushed; last frame's pixels checked | 0.5 s per mode |
@@ -87,8 +88,8 @@ here is BSD-3-Clause.
 
 `windows/` cross-compiles the portable programs on a Linux host and runs them
 in a Windows 10/11 guest over SSH: `vk_lat`, `vk_semlat`, `vk_pairs`,
-`vk_upload`, `vk_mapbw`, `vk_churn`, `vk_raster` (only with `--only`),
-`nv_video` (CUDA input and, with `-i d3d11`, D3D11 input) and `d3d11_test`
+`vk_upload`, `vk_mapbw`, `vk_churn`, `vk_bigalloc`, `vk_raster` (only with
+`--only`), `nv_video` (CUDA input and, with `-i d3d11`, D3D11 input) and `d3d11_test`
 (D3D11 compute, copies and clears, D3D11/Vulkan texture and fence sharing,
 D3D11/CUDA buffer sharing). The other programs use Linux interfaces (file
 descriptors, `fork`, EGL) and are not built for Windows. See

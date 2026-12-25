@@ -35,6 +35,7 @@ $all = @(
     @{ Name = "vk_upload"; Exe = "vk_upload.exe"; Args = "" },
     @{ Name = "vk_mapbw"; Exe = "vk_mapbw.exe"; Args = "" },
     @{ Name = "vk_churn"; Exe = "vk_churn.exe"; Args = "" },
+    @{ Name = "vk_bigalloc"; Exe = "vk_bigalloc.exe"; Args = "" },
     @{ Name = "d3d11_test"; Exe = "d3d11_test.exe"; Args = "" },
     @{ Name = "nv_video"; Exe = "nv_video.exe"; Args = "" },
     @{ Name = "nv_video_d3d11"; Exe = "nv_video.exe"; Args = "-i d3d11" },
