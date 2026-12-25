@@ -138,6 +138,13 @@ enum vgsp_gpu_arch {
  *	only SET_OBJECT and subchannel 5 method 0x200 are cut, and only in the
  *	first four batches of a user channel, as on the other boards. Written
  *	for the RTX A4000 only.
+ * VGSP_CAP_FB_RECONCILE_BATCH: when guest memory moves from sysmem to
+ *	GDDR6, each VA space mirror releases its pinned sysmem pages after one
+ *	host TLB invalidate per reconcile pass, not one per 64 pages. Each
+ *	invalidate is a synchronous host RPC on the lane poller: a new 512 MiB
+ *	buffer cost about 8000 of them, over 2 s, and Windows timed out the
+ *	engine. Without it the batch stays at 64 pages, as on the other
+ *	boards. Written for the RTX A4000 only.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -156,6 +163,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_RPC_SEQ_MATCH		BIT(17)
 #define VGSP_CAP_CHAN_CONTAIN		BIT(18)
 #define VGSP_CAP_WDDM_SW_STRIP		BIT(19)
+#define VGSP_CAP_FB_RECONCILE_BATCH	BIT(22)
 
 #define VGSP_GA10X_FULL_CAPS ( \
 	VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | \
@@ -297,7 +305,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.caps = VGSP_GA10X_FULL_CAPS | VGSP_CAP_EMU_KICK |
 				VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
 				VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN |
-				VGSP_CAP_WDDM_SW_STRIP,
+				VGSP_CAP_WDDM_SW_STRIP |
+				VGSP_CAP_FB_RECONCILE_BATCH,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},

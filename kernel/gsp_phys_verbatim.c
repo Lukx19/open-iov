@@ -1116,6 +1116,73 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 }
 
 /*
+ * Pinned sysmem pages that verbatim_fb_reconcile_one_vas_locked() has
+ * moved to GDDR6. A page is released only after its PTE is written and
+ * the VAS's TLB is invalidated. Each invalidate is a synchronous host RPC
+ * (DMA_INVALIDATE_TLB, about 250 us). With 64 pages per invalidate, the
+ * promotion of a new 512 MiB buffer kept the poller busy for more than
+ * 2 s, longer than the Windows engine timeout. With
+ * VGSP_CAP_FB_RECONCILE_BATCH the batch grows on the heap, so one pass
+ * costs one invalidate. Without the cap, or when the batch cannot grow,
+ * every 64 pages cost one, as before.
+ */
+#define VERBATIM_PUT_BATCH_STACK	64u
+#define VERBATIM_PUT_BATCH_MAX		BIT(18)	/* 1 GiB of 4 KiB pages */
+
+struct verbatim_put_batch {
+	struct page **pg;
+	u32 n;
+	u32 cap;
+	bool grow;
+	struct page *stack[VERBATIM_PUT_BATCH_STACK];
+};
+
+static void verbatim_put_batch_init(struct verbatim_put_batch *pb, bool grow)
+{
+	pb->pg = pb->stack;
+	pb->n = 0;
+	pb->cap = VERBATIM_PUT_BATCH_STACK;
+	pb->grow = grow;
+}
+
+/* Make room for more pages; false keeps the batch as it is. */
+static bool verbatim_put_batch_grow(struct verbatim_put_batch *pb)
+{
+	struct page **np;
+	u32 ncap;
+
+	if (!pb->grow || pb->cap >= VERBATIM_PUT_BATCH_MAX)
+		return false;
+	ncap = min_t(u32, pb->cap * 8u, VERBATIM_PUT_BATCH_MAX);
+	np = kvmalloc_array(ncap, sizeof(*np), GFP_KERNEL | __GFP_NOWARN);
+	if (!np) {
+		pb->grow = false;
+		return false;
+	}
+	memcpy(np, pb->pg, pb->n * sizeof(*np));
+	if (pb->pg != pb->stack)
+		kvfree(pb->pg);
+	pb->pg = np;
+	pb->cap = ncap;
+	return true;
+}
+
+/* Only after the TLB invalidate that covers every page in @pb. */
+static void verbatim_put_batch_release(struct verbatim_put_batch *pb)
+{
+	while (pb->n)
+		put_page(pb->pg[--pb->n]);
+}
+
+static void verbatim_put_batch_free(struct verbatim_put_batch *pb)
+{
+	if (pb->pg != pb->stack)
+		kvfree(pb->pg);
+	pb->pg = pb->stack;
+	pb->cap = VERBATIM_PUT_BATCH_STACK;
+}
+
+/*
  * Reconcile all installed FB/GDDR6 leaf PTEs in @vas with the current
  * per-vGPU GDDR6 residency table (vgpu->gddr6_blk[]). Handles both:
  *  - SYSMEM -> GDDR6 promotions done by this or any sibling VAS (so multi-
@@ -1132,10 +1199,10 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 {
 	struct nv_vgpu_device *vgpu;
 	struct gsp_verbatim_win *w;
-	struct page *put_batch[64];
+	struct verbatim_put_batch pb;
 	u64 ggen, min_off, pte_low;
 	u8 *blk;
-	u32 blk_cnt, bkt, s, n_put = 0;
+	u32 blk_cnt, bkt, s;
 	bool slice_ok, vas_dirty = false;
 
 	if (!vas || !vas->vgpu || vas->vgpu->is_gb10b ||
@@ -1157,6 +1224,8 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	min_off = gsp_phys_gddr6_min_off(vgpu);
 	pte_low = (READ_ONCE(gsp_phys_verbatim_pte_mode) == 2u) ?
 		  0x5ULL : 0xdULL;
+	verbatim_put_batch_init(&pb,
+				vgsp_has_cap(vgpu, VGSP_CAP_FB_RECONCILE_BATCH));
 
 	hash_for_each(vas->win_ht, bkt, w, node) {
 		bool win_dirty = false;
@@ -1204,9 +1273,10 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 						((u64)kind << 56));
 				}
 				if (w->pinned[s]) {
-					put_batch[n_put++] = w->pinned[s];
+					pb.pg[pb.n++] = w->pinned[s];
 					w->pinned[s] = NULL;
-					if (n_put == ARRAY_SIZE(put_batch)) {
+					if (pb.n == pb.cap &&
+					    !verbatim_put_batch_grow(&pb)) {
 						if (w->pt.va)
 							memcpy(w->pt.va,
 							       w->host_pte,
@@ -1214,8 +1284,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 						dma_wmb();
 						gsp_phys_hw_tlb_invalidate(
 							vas->hw_vas.h_vas);
-						while (n_put)
-							put_page(put_batch[--n_put]);
+						verbatim_put_batch_release(&pb);
 					}
 				}
 				w->pinned_dma[s] = 0;
@@ -1261,12 +1330,12 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 		}
 	}
 
-	if (vas_dirty || n_put) {
+	if (vas_dirty || pb.n) {
 		dma_wmb();
 		gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
-		while (n_put)
-			put_page(put_batch[--n_put]);
+		verbatim_put_batch_release(&pb);
 	}
+	verbatim_put_batch_free(&pb);
 	WRITE_ONCE(vas->synced_gddr6_gen, ggen);
 }
 
