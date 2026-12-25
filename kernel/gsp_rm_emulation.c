@@ -7966,6 +7966,7 @@ static bool gsp_rm_gb10b_ctrl_should_forward(u32 cmd, bool is_gb10b)
 	case 0x00801814u: /* DMA_UNSET_PAGE_DIRECTORY */
 	case 0x0080180fu: /* DMA_UPDATE_PDE_2 */
 	case 0x20800150u: /* INTERNAL_FBSR_INIT */
+	case 0x20800a6fu: /* INTERNAL_MEMSYS_PROGRAM_RAW_COMPRESSION_MODE (device-wide) */
 	case 0x20800a9au: /* PERF_BOOST_SET_2X */
 	case 0x20800aa0u: /* PERF_BOOST_SET_3X */
 	case 0x20800aa1u: /* PERF_BOOST_CLEAR_3X */
