@@ -9364,6 +9364,9 @@ verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
 					}
 					emit_from = dw_idx + 1u;
 					entry_patched = true;
+					gsp_emu_intr_trace(17, lane->slot,
+							   (cur_subch << 16) |
+							   cur_mthd, cur_dw0);
 					if (cur_mthd != 0x0000u) {
 						pr_info_ratelimited("vgsp-verbatim: WDDM-SW-STRIP non-SET_OBJECT slot=%u hc=0x%x hChan=0x%x subch=%u mthd=0x%x dw0=0x%x\n",
 								    lane->slot,

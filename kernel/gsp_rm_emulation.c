@@ -8536,6 +8536,21 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 		}
 	}
 
+	/*
+	 * Deferred API registrations (NV5080 DEFERRED_API, _V2, _INTERNAL):
+	 * which control the guest runs later from its command stream.
+	 */
+	if (req.cmd >= 0x50800101u && req.cmd <= 0x50800104u &&
+	    req.cmd != 0x50800102u) {
+		u32 w[14] = { };
+
+		memcpy(w, req_data + hdr_sz, min_t(u32, copy_in, sizeof(w)));
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-rm: DEFAPI cmd=0x%08x ho=0x%x api=0x%x ctrl=0x%08x flags=0x%x va=0x%x/0x%x p=%08x %08x %08x %08x %08x %08x %08x %08x %08x",
+			     req.cmd, req.hObject, w[0], w[1], w[2], w[3],
+			     w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11],
+			     w[12], w[13]);
+	}
 	if (gb10b_ctrl_log < 128 || vgsp_rm_log_all) {
 		gb10b_ctrl_log++;
 		nv_vgpu_info(ctx->vgpu,

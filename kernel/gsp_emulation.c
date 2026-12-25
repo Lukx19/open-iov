@@ -1118,7 +1118,7 @@ static int gsp_emu_itrace_show(struct seq_file *m, void *unused)
 		"?", "raise", "leaf-w1c", "leaf-en-set", "leaf-en-clr",
 		"top-en-set", "top-en-clr", "sema-irq", "msi", "sema-rel",
 		"v-submit", "v-done", "sema-pa", "doorbell", "put",
-		"put-skip", "rm-ctrl",
+		"put-skip", "rm-ctrl", "strip",
 	};
 	u32 end = (u32)atomic_read(&gsp_emu_itrace_pos), i;
 	const struct gsp_emu_itrace_ent *ring;
