@@ -1234,6 +1234,20 @@ static bool verbatim_put_batch_flush(struct gsp_verbatim_vas *vas,
 	return !ret;
 }
 
+/*
+ * A whole-VAS TLB invalidate succeeded after the PTE writes of a failed
+ * reconcile invalidate, so no stale translation is left: end the pending
+ * episode. The reconcile pass still runs again, as its generation was not
+ * advanced. Caller holds vas->mirror_lock.
+ */
+static void verbatim_fb_inval_covered_locked(struct gsp_verbatim_vas *vas)
+{
+	if (!READ_ONCE(vas->fb_inval_pending))
+		return;
+	WRITE_ONCE(vas->fb_inval_pending, false);
+	vas->fb_inval_backoff_ms = 0;
+}
+
 static void verbatim_put_batch_free(struct verbatim_put_batch *pb)
 {
 	if (pb->pg != pb->stack)
@@ -6443,6 +6457,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		ret = gsp_phys_hw_vas_commit_ptes(vas->hw_vas.h_vas,
 						  sc->new_ops, n_new_ops,
 						  need_tlb_inval);
+		if (!ret && need_tlb_inval)
+			verbatim_fb_inval_covered_locked(vas);
 		for (i = 0; i < n_new_ops; i++) {
 			if (sc->new_ops[i].done)
 				sc->new_wins[i]->installed = true;
@@ -6453,8 +6469,11 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	if (unpins.n) {
 		int irc = 0;
 
-		if (ret && vas->hw_vas.active)
+		if (ret && vas->hw_vas.active) {
 			irc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+			if (!irc)
+				verbatim_fb_inval_covered_locked(vas);
+		}
 		/* Never unpin pages the GPU may still cache. */
 		if (irc)
 			pr_err("vgsp-verbatim: TLB invalidate failed (%d), %u unmapped pages are kept\n",
@@ -11981,8 +12000,10 @@ static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
  *
  * True when the invalidates of @vas have kept failing for the lane
  * watchdog: a failure at least that long after the first one. A success in
- * between, of the reconcile or of another invalidate, never counts, so a
- * VAS that recovered is not faulted. Caller holds vas->mirror_lock.
+ * between, of the reconcile or of a whole-VAS invalidate, ends the episode
+ * (verbatim_fb_inval_covered_locked()), so a VAS that recovered is not
+ * faulted. With GDDR6 promotion switched off nothing retries, and the
+ * lanes are not held. Caller holds vas->mirror_lock.
  */
 static bool verbatim_inval_expired_locked(const struct gsp_verbatim_vas *vas)
 {
@@ -11998,7 +12019,7 @@ static bool verbatim_inval_expired_locked(const struct gsp_verbatim_vas *vas)
 /*
  * Fault a lane held by verbatim_inval_expired_locked(). Batches already
  * submitted stay counted in flight, so their pages stay mapped until the
- * channel is freed. Caller holds verbatim_lock.
+ * channel is freed. Caller holds verbatim_lock and the VAS mirror_lock.
  */
 static void verbatim_inval_fault_locked(struct gsp_verbatim_lane *lane)
 {
@@ -12943,7 +12964,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			u32 deb_ms = READ_ONCE(gsp_phys_verb_mirror_debounce_ms);
 			u64 ggen_before = (u64)atomic64_read(&vgpu->gddr6_state_gen);
 			bool skip_mirror = false, check_skip = false;
-			bool inval_hold, inval_expired = false;
+			bool inval_hold, inval_faulted = false;
 			int smart = verbatim_pte_smart(vgpu);
 
 			/* Pre-submission incremental VAS mirror sync. */
@@ -13032,7 +13053,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			 * burst state, for an invalidate to succeed; checked
 			 * under the lock the reconcile runs under.
 			 */
-			inval_hold = !ret &&
+			inval_hold = !ret && gsp_phys_gddr6_enabled() &&
 				     READ_ONCE(lane->vas->fb_inval_pending);
 			mutex_unlock(&lane->vas->mirror_lock);
 			if (!vgpu->is_gb10b &&
@@ -13042,14 +13063,16 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			if (inval_hold) {
 				/* The all-VAS pass may have retried it. */
 				mutex_lock(&lane->vas->mirror_lock);
-				inval_hold = READ_ONCE(lane->vas->fb_inval_pending);
-				inval_expired =
+				inval_hold = gsp_phys_gddr6_enabled() &&
+					READ_ONCE(lane->vas->fb_inval_pending);
+				inval_faulted = inval_hold &&
 					verbatim_inval_expired_locked(lane->vas);
+				if (inval_faulted)
+					verbatim_inval_fault_locked(lane);
 				mutex_unlock(&lane->vas->mirror_lock);
 			}
 			if (inval_hold) {
-				if (inval_expired) {
-					verbatim_inval_fault_locked(lane);
+				if (inval_faulted) {
 					do_wake_event = true;
 					wake_client = lane->h_client;
 					wake_chan = lane->h_channel;
