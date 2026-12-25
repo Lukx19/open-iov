@@ -14260,6 +14260,7 @@ bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
 	u32 i, n_prio = 0, n_rest = 0;
 	bool any = false;
 	bool stalled_inflight = false;
+	u64 t0 = ktime_get_ns(), ms;
 
 	if (!vgpu || !atomic_read(&verbatim_active_lanes))
 		return false;
@@ -14321,6 +14322,11 @@ bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
 				any = true;
 		}
 	}
+	/* gsp_intr_trace: a poller pass of 100 ms or more (kind 18: ms). */
+	ms = (ktime_get_ns() - t0) / NSEC_PER_MSEC;
+	if (ms >= 100)
+		gsp_emu_intr_trace(18, (u32)min_t(u64, ms, U32_MAX), n_prio,
+				   n_rest);
 	return any;
 }
 

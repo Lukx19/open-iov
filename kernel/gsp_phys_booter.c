@@ -61,6 +61,7 @@
 #include "gsp_phys_fwsec.h"
 #include "gsp_phys_gpu.h"
 #include "gsp_phys_verbatim.h"
+#include "gsp_emulation.h"
 #include "gsp_sema_service.h"
 #include "gsp_phys_nvfw.h"
 
@@ -12494,11 +12495,42 @@ static int gsp_phys_rmcall_alloc_fb_mem(void __iomem *bar0, u32 handle,
  * still recover server-written output (the work-submit token) from a failed
  * reply.
  */
+static int gsp_phys_rmcall_control_timed(void __iomem *bar0, u32 h_object,
+					 u32 cmd, const void *params,
+					 u32 params_len, u32 reply_min,
+					 void *out, u32 out_len,
+					 u32 *out_rpc_result, u32 *out_status,
+					 const char *what);
+
+/*
+ * gsp_intr_trace: a host RM control that takes 20 ms or more is put in the
+ * interrupt event ring (kind 19: command, microseconds).
+ */
 static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 				   const void *params, u32 params_len,
 				   u32 reply_min, void *out, u32 out_len,
 				   u32 *out_rpc_result, u32 *out_status,
 				   const char *what)
+{
+	u64 t0 = ktime_get_ns();
+	int ret = gsp_phys_rmcall_control_timed(bar0, h_object, cmd, params,
+						params_len, reply_min, out,
+						out_len, out_rpc_result,
+						out_status, what);
+	u64 us = (ktime_get_ns() - t0) / NSEC_PER_USEC;
+
+	if (us >= 20000)
+		gsp_emu_intr_trace(19, cmd, (u32)min_t(u64, us, U32_MAX),
+				   (u32)ret);
+	return ret;
+}
+
+static int gsp_phys_rmcall_control_timed(void __iomem *bar0, u32 h_object,
+					 u32 cmd, const void *params,
+					 u32 params_len, u32 reply_min,
+					 void *out, u32 out_len,
+					 u32 *out_rpc_result, u32 *out_status,
+					 const char *what)
 {
 	u32 hdr_sz = boot_stage.is_gb10b ? 40u : sizeof(struct gsp_phys_rmcall_rm_control_req);
 	u8 *req_buf;
