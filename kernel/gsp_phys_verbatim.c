@@ -522,6 +522,8 @@ struct gsp_verbatim_vas {
 	u64 synced_gddr6_gen;
 	/* an FB reconcile TLB invalidate failed; the next pass repeats it */
 	bool fb_inval_pending;
+	unsigned long fb_inval_retry_at;	/* jiffies: no retry before */
+	u32 fb_inval_backoff_ms;		/* 10 ms, doubling to 1 s */
 	u64 inval_count;
 	u32 dbg_log;
 	u32 fm_log;
@@ -1240,6 +1242,10 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	ggen = (u64)atomic64_read(&vgpu->gddr6_state_gen);
 	if (vas->synced_gddr6_gen == ggen && !READ_ONCE(vas->fb_inval_pending))
 		return;
+	/* Back off between retries, so a failing GSP does not hold the poller. */
+	if (READ_ONCE(vas->fb_inval_pending) &&
+	    time_before(jiffies, vas->fb_inval_retry_at))
+		return;
 	/* A failed invalidate of an earlier pass is repeated at the end. */
 	vas_dirty = vas->fb_inval_pending;
 	/* Pair with producer write barrier before reading shared payload */
@@ -1362,8 +1368,15 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	 * invalidate.
 	 */
 	WRITE_ONCE(vas->fb_inval_pending, !inval_ok);
-	if (inval_ok)
+	if (inval_ok) {
+		vas->fb_inval_backoff_ms = 0;
 		WRITE_ONCE(vas->synced_gddr6_gen, ggen);
+		return;
+	}
+	vas->fb_inval_backoff_ms = clamp_t(u32, vas->fb_inval_backoff_ms * 2u,
+					   10u, 1000u);
+	vas->fb_inval_retry_at = jiffies +
+				 msecs_to_jiffies(vas->fb_inval_backoff_ms);
 }
 
 /*
@@ -12969,6 +12982,18 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			mutex_lock(&lane->vas->mirror_lock);
 			verbatim_fb_reconcile_one_vas_locked(lane->vas);
 			mutex_unlock(&lane->vas->mirror_lock);
+		}
+		/*
+		 * A TLB may still hold SYSMEM translations of promoted
+		 * memory: submitting now could send this lane's writes to
+		 * the BAR1 shadow. Hold the batch until an invalidate
+		 * succeeds; the watchdog still bounds the wait.
+		 */
+		if (READ_ONCE(lane->vas->fb_inval_pending)) {
+			active_work = true;
+			mutex_unlock(&verbatim_lock);
+			usleep_range(1000, 2000);
+			goto post_unlock;
 		}
 
 		rem = (lane->burst_target_put >= lane->burst_cursor) ?
