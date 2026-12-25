@@ -10492,8 +10492,11 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 				    va, val);
 	rc = svc_write_ap(vgpu, addr, wap, &val, sizeof(val));
 	rb_ok = !rc && !svc_read_ap(vgpu, addr, wap, &back, sizeof(back));
-	if (vgpu && vgpu->is_wddm_guest)
+	if (vgpu && vgpu->is_wddm_guest) {
 		gsp_emu_intr_trace(9, (u32)va, val, h);
+		gsp_emu_intr_trace(12, (u32)(addr >> 12), (u32)va,
+				   (u32)wap | (rb_ok && back == val ? BIT(8) : 0));
+	}
 	/*
 	 * ISSUE-0002 diagnosis: record every release write into UVM's
 	 * sysmem semaphore range (0x792..), with the resolver provenance and
