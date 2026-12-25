@@ -133,7 +133,10 @@ static char *gsp_phys_fw_name;
 module_param_named(gsp_phys_fw, gsp_phys_fw_name, charp, 0644);
 MODULE_PARM_DESC(gsp_phys_fw, "GSP firmware image to load (default auto per GPU: tu10x, ga102, ad102, gb10b, gb202)");
 
-/* Set by gsp_phys_fw_load() when the image came from gsp_phys_fw. */
+/*
+ * Set by gsp_phys_fw_load() when gsp_phys_fw named an image other than the
+ * per-GPU default or its fallback.
+ */
 static bool gsp_phys_fw_loaded_override;
 
 static char *gsp_phys_bdf_param;
@@ -3287,10 +3290,11 @@ static struct pci_dev *gsp_phys_find_gpu(void)
 	return NULL;
 }
 
-static const char *gsp_phys_effective_fw_name(void)
+/* @ovr: a copy of gsp_phys_fw taken by gsp_phys_fw_load(), may be empty. */
+static const char *gsp_phys_effective_fw_name(const char *ovr)
 {
-	if (gsp_phys_fw_name && gsp_phys_fw_name[0])
-		return gsp_phys_fw_name;
+	if (ovr[0])
+		return ovr;
 	switch (phys.arch) {
 	case VGSP_ARCH_GA102:
 		return GSP_PHYS_FW_DEFAULT_GA102;
@@ -3302,6 +3306,21 @@ static const char *gsp_phys_effective_fw_name(void)
 		return GSP_PHYS_FW_DEFAULT_GB202;
 	default:
 		return GSP_PHYS_FW_DEFAULT;
+	}
+}
+
+/* The image tried when the per-GPU default is missing, or NULL. */
+static const char *gsp_phys_fw_fallback_name(void)
+{
+	switch (phys.arch) {
+	case VGSP_ARCH_GA102:
+		return GSP_PHYS_FW_FALLBACK_GA102;
+	case VGSP_ARCH_AD102:
+		return GSP_PHYS_FW_FALLBACK_AD102;
+	case VGSP_ARCH_GB202:
+		return GSP_PHYS_FW_FALLBACK_GB202;
+	default:
+		return NULL;
 	}
 }
 
@@ -3328,24 +3347,38 @@ bool gsp_phys_fw_overridden(void)
 
 static int gsp_phys_fw_load(void)
 {
-	const char *fw_name = gsp_phys_effective_fw_name();
 	const char *sig_sec = gsp_phys_effective_sig_section();
+	const char *fw_name;
 	const Elf64_Ehdr *eh;
+	char ovr[NAME_MAX + 1];
+	ssize_t len;
 	int ret;
 
+	/*
+	 * gsp_phys_fw is writable through sysfs: take one copy under the
+	 * parameter lock and use it for the name, the fallback decision and
+	 * the recorded override, so they agree and the name stays valid.
+	 */
+	kernel_param_lock(THIS_MODULE);
+	len = strscpy(ovr, gsp_phys_fw_name ? gsp_phys_fw_name : "",
+		      sizeof(ovr));
+	kernel_param_unlock(THIS_MODULE);
+	if (len < 0) {
+		pr_err("vgsp-fw: gsp_phys_fw is longer than %zu bytes\n",
+		       sizeof(ovr) - 1);
+		return -ENAMETOOLONG;
+	}
+	fw_name = gsp_phys_effective_fw_name(ovr);
+	/* Naming the default or its fallback is not an override. */
 	WRITE_ONCE(gsp_phys_fw_loaded_override,
-		   gsp_phys_fw_name && gsp_phys_fw_name[0]);
+		   ovr[0] && strcmp(ovr, gsp_phys_effective_fw_name("")) &&
+		   (!gsp_phys_fw_fallback_name() ||
+		    strcmp(ovr, gsp_phys_fw_fallback_name())));
 	ret = request_firmware(&phys.fw, fw_name,
 			       phys.pdev ? &phys.pdev->dev : NULL);
-	if (ret && (!gsp_phys_fw_name || !gsp_phys_fw_name[0])) {
-		const char *fb = NULL;
+	if (ret && !ovr[0]) {
+		const char *fb = gsp_phys_fw_fallback_name();
 
-		if (phys.arch == VGSP_ARCH_GA102)
-			fb = GSP_PHYS_FW_FALLBACK_GA102;
-		else if (phys.arch == VGSP_ARCH_AD102)
-			fb = GSP_PHYS_FW_FALLBACK_AD102;
-		else if (phys.arch == VGSP_ARCH_GB202)
-			fb = GSP_PHYS_FW_FALLBACK_GB202;
 		if (fb) {
 			pr_info("vgsp-fw: %s unavailable (%d); trying fallback %s\n",
 				fw_name, ret, fb);

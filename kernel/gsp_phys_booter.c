@@ -19037,8 +19037,8 @@ static const u32 gsp_phys_compr_fb_idx[] = {
  * The 128-entry, 1028-byte request sent before is not that struct; the
  * status 0x1f (NV_ERR_INVALID_ARGUMENT) recorded for it is consistent with
  * that. The A4000 default image and its fallback are both R570.144, so
- * this is the one size; an image from gsp_phys_fw is not queried, and a
- * later host firmware adds its own count here.
+ * this is the one size; another image named by gsp_phys_fw is not queried,
+ * and a later host firmware adds its own count here.
  */
 #define GSP_PHYS_FB_INFO_V2_R570_ENTRIES	57u
 #define GSP_PHYS_FB_INFO_V2_SIZE \
@@ -19056,7 +19056,7 @@ static void gsp_phys_compr_info_log_fb(void __iomem *bar0)
 	BUILD_BUG_ON(ARRAY_SIZE(gsp_phys_compr_fb_idx) >
 		     GSP_PHYS_FB_INFO_V2_R570_ENTRIES);
 	if (gsp_phys_fw_overridden()) {
-		pr_info("vgsp-compr: host FB info: skipped, the GSP image comes from gsp_phys_fw and its FB_GET_INFO_V2 layout is not known\n");
+		pr_info("vgsp-compr: host FB info: skipped, gsp_phys_fw names an image whose FB_GET_INFO_V2 layout is not known\n");
 		return;
 	}
 	buf = kvzalloc(GSP_PHYS_FB_INFO_V2_SIZE, GFP_KERNEL);

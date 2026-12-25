@@ -173,8 +173,8 @@ bool gsp_phys_rmcall_ctxshare_force_value(void);
 bool gsp_phys_work_forward_enabled(void);
 
 /*
- * True when the GSP image last loaded came from the gsp_phys_fw module
- * parameter rather than the per-GPU default or its fallback, so its RM
+ * True when the GSP image last loaded was named by the gsp_phys_fw module
+ * parameter and is neither the per-GPU default nor its fallback, so its RM
  * control layouts are not known to vgsp.
  */
 bool gsp_phys_fw_overridden(void);
