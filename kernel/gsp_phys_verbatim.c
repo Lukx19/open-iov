@@ -1121,10 +1121,12 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
  * the VAS's TLB is invalidated. Each invalidate is a synchronous host RPC
  * (DMA_INVALIDATE_TLB, about 250 us). With 64 pages per invalidate, the
  * promotion of a new 512 MiB buffer kept the poller busy for more than
- * 2 s, longer than the Windows engine timeout. With
- * VGSP_CAP_FB_RECONCILE_BATCH the batch grows on the heap, so one pass
- * costs one invalidate. Without the cap, or when the batch cannot grow,
- * every 64 pages cost one, as before.
+ * 2 s, longer than the Windows engine timeout. The batch grows on the
+ * heap, so one pass costs one invalidate. When it cannot grow, it is
+ * flushed whenever it is full (every 64 pages if the first growth fails).
+ * The batch size changes only how often the whole VAS is invalidated, not
+ * what is invalidated, so it holds for every board: an RPC before
+ * Blackwell, a BAR0 MMU invalidate on Blackwell.
  */
 #define VERBATIM_PUT_BATCH_STACK	64u
 #define VERBATIM_PUT_BATCH_MAX		BIT(18)	/* 1 GiB of 4 KiB pages */
@@ -1137,12 +1139,12 @@ struct verbatim_put_batch {
 	struct page *stack[VERBATIM_PUT_BATCH_STACK];
 };
 
-static void verbatim_put_batch_init(struct verbatim_put_batch *pb, bool grow)
+static void verbatim_put_batch_init(struct verbatim_put_batch *pb)
 {
 	pb->pg = pb->stack;
 	pb->n = 0;
 	pb->cap = VERBATIM_PUT_BATCH_STACK;
-	pb->grow = grow;
+	pb->grow = true;
 }
 
 /* Make room for more pages; false keeps the batch as it is. */
@@ -1167,9 +1169,20 @@ static bool verbatim_put_batch_grow(struct verbatim_put_batch *pb)
 	return true;
 }
 
-/* Only after the TLB invalidate that covers every page in @pb. */
-static void verbatim_put_batch_release(struct verbatim_put_batch *pb)
+/*
+ * Invalidate the TLB of @vas, then release every page in @pb. The caller has
+ * written the PTEs of those pages to the page tables.
+ */
+static void verbatim_put_batch_flush(struct gsp_verbatim_vas *vas,
+				     struct verbatim_put_batch *pb)
 {
+	int ret;
+
+	dma_wmb();
+	ret = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+	if (ret)
+		pr_warn_ratelimited("vgsp-verbatim: FB reconcile TLB invalidate failed hVas=0x%x ret=%d (%u pages released)\n",
+				    vas->hw_vas.h_vas, ret, pb->n);
 	while (pb->n)
 		put_page(pb->pg[--pb->n]);
 }
@@ -1224,8 +1237,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	min_off = gsp_phys_gddr6_min_off(vgpu);
 	pte_low = (READ_ONCE(gsp_phys_verbatim_pte_mode) == 2u) ?
 		  0x5ULL : 0xdULL;
-	verbatim_put_batch_init(&pb,
-				vgsp_has_cap(vgpu, VGSP_CAP_FB_RECONCILE_BATCH));
+	verbatim_put_batch_init(&pb);
 
 	hash_for_each(vas->win_ht, bkt, w, node) {
 		bool win_dirty = false;
@@ -1281,10 +1293,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 							memcpy(w->pt.va,
 							       w->host_pte,
 							       sizeof(w->host_pte));
-						dma_wmb();
-						gsp_phys_hw_tlb_invalidate(
-							vas->hw_vas.h_vas);
-						verbatim_put_batch_release(&pb);
+						verbatim_put_batch_flush(vas, &pb);
 					}
 				}
 				w->pinned_dma[s] = 0;
@@ -1330,11 +1339,8 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 		}
 	}
 
-	if (vas_dirty || pb.n) {
-		dma_wmb();
-		gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
-		verbatim_put_batch_release(&pb);
-	}
+	if (vas_dirty || pb.n)
+		verbatim_put_batch_flush(vas, &pb);
 	verbatim_put_batch_free(&pb);
 	WRITE_ONCE(vas->synced_gddr6_gen, ggen);
 }
