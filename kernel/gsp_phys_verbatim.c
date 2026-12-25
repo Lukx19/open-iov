@@ -7371,6 +7371,18 @@ static bool verbatim_vas_has_gr_lane_locked(struct nv_vgpu_device *vgpu,
  * NVENC, NVDEC) register a non-stall event on the subdevice. Only the
  * engine's interrupt wakes those; without it they sleep until they time out.
  */
+/*
+ * Experiment (default off): after a WDDM guest's completion interrupt, raise
+ * the same non-stall vector once more this many milliseconds later, unless
+ * another completion re-arms it first. Tests whether a guest misses a
+ * completion that it reads before its fence is visible.
+ */
+static uint gsp_phys_verbatim_nonstall_echo_ms;
+module_param_named(gsp_phys_verbatim_nonstall_echo_ms,
+		   gsp_phys_verbatim_nonstall_echo_ms, uint, 0644);
+MODULE_PARM_DESC(gsp_phys_verbatim_nonstall_echo_ms,
+		 "WDDM guests: repeat the last completion's non-stall interrupt after this many ms (0 = off)");
+
 static bool verbatim_guest_wants_nonstall(const struct nv_vgpu_device *vgpu)
 {
 	return vgpu->is_gb10b || vgpu->is_wddm_guest ||
@@ -13833,8 +13845,17 @@ post_unlock:
 			if (vec == U32_MAX)
 				vec = READ_ONCE(vgpu->nonstall_vec_ce_any);
 		}
-		if (vec != U32_MAX)
+		if (vec != U32_MAX) {
+			u32 echo_ms = READ_ONCE(gsp_phys_verbatim_nonstall_echo_ms);
+
 			gsp_emu_raise_nonstall_irq(vgpu->gsp_comm_ctx, vec);
+			if (vgpu->is_wddm_guest && echo_ms) {
+				WRITE_ONCE(vgpu->verbatim_echo_vec, vec);
+				WRITE_ONCE(vgpu->verbatim_echo_due_ns,
+					   ktime_get_ns() +
+					   (u64)echo_ms * NSEC_PER_MSEC);
+			}
+		}
 	}
 	if (do_wake_event && wake_chan)
 		gsp_rm_post_channel_event_client_force_alt(vgpu, wake_client,
@@ -13853,6 +13874,24 @@ bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 					   GSP_VERBATIM_MAX_LANES);
 }
 
+/* Raise a due gsp_phys_verbatim_nonstall_echo_ms repeat for @vgpu. */
+static void verbatim_nonstall_echo(struct nv_vgpu_device *vgpu)
+{
+	static atomic_t echo_log = ATOMIC_INIT(0);
+	u64 due = READ_ONCE(vgpu->verbatim_echo_due_ns);
+
+	if (!due || ktime_get_ns() < due)
+		return;
+	WRITE_ONCE(vgpu->verbatim_echo_due_ns, 0);
+	if (!vgpu->gsp_comm_ctx)
+		return;
+	gsp_emu_raise_nonstall_irq(vgpu->gsp_comm_ctx,
+				   READ_ONCE(vgpu->verbatim_echo_vec));
+	if (atomic_inc_return(&echo_log) <= 8)
+		pr_info("vgsp-verbatim: non-stall echo vec=%u\n",
+			READ_ONCE(vgpu->verbatim_echo_vec));
+}
+
 bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
 {
 	/* Called exclusively on the single verbatim/sema polling kthread. */
@@ -13868,6 +13907,7 @@ bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
 
 	if (!vgpu || !atomic_read(&verbatim_active_lanes))
 		return false;
+	verbatim_nonstall_echo(vgpu);
 
 	/*
 	 * Pass 1 prioritizes inflight, burst-active, and USERD-latched lanes
