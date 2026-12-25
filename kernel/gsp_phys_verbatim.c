@@ -598,6 +598,23 @@ struct gsp_verbatim_selfmod_state {
 	bool gr_have_hi, gr_have_lo;
 };
 
+/*
+ * A deferred NV2080_CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO that the guest
+ * registered for the channel. The guest runs it with method 0x200 on the
+ * subchannel of its NV50_DEFERRED_API_CLASS object, data hApiHandle. Real RM
+ * then moves the channel to the new GPFIFO and USERD, and the guest writes
+ * only those from that point on.
+ */
+struct gsp_verbatim_chan_move {
+	u32 h_api_client;		/* client of the deferred-API object */
+	u32 h_api;			/* its handle; 0 = nothing registered */
+	bool armed;			/* its method reached the hardware */
+	u64 gpfifo_va;
+	u32 gpfifo_entries;
+	u64 userd_pa;
+	u32 userd_as;
+};
+
 struct gsp_verbatim_lane {
 	enum gsp_verbatim_lane_state state;
 	u32 slot;			/* 0..63 = GR0, 64..127 = async CE */
@@ -664,6 +681,7 @@ struct gsp_verbatim_lane {
 	u32 ring_frontier_put;		/* last frontier cursor when unlatched */
 	u32 ring_shadow_entries;	/* allocated slots in ring_shadow */
 	struct gsp_phys_gp_entry *ring_shadow; /* last-submitted raw entries */
+	struct gsp_verbatim_chan_move move;
 
 	struct gsp_verbatim_vas *vas;
 	struct gsp_phys_hw_lane hw;
@@ -8206,6 +8224,77 @@ out_unlock:
 	return promoted;
 }
 
+/*
+ * The guest registered a deferred UPDATE_CHANNEL_INFO for a channel. Keep it
+ * on the lane until the strip cuts the method that runs it. Returns -ENOENT
+ * when the channel has no lane, -EBUSY while an earlier move is still to be
+ * applied.
+ */
+int gsp_phys_verbatim_note_chan_move(struct nv_vgpu_device *vgpu,
+				     u32 h_api_client, u32 h_api,
+				     u32 h_client, u32 h_channel,
+				     u64 gpfifo_va, u32 gpfifo_entries,
+				     u64 userd_pa, u32 userd_as)
+{
+	struct gsp_verbatim_lane *lane;
+	int ret = 0;
+
+	if (!vgpu || !h_api || !h_channel)
+		return -EINVAL;
+	if (!atomic_read(&verbatim_state_refs))
+		return -ENOENT;
+
+	mutex_lock(&verbatim_lock);
+	lane = verbatim_lane_find_locked(vgpu, h_client, h_channel);
+	if (!lane || lane->state == VERBATIM_LANE_FAULTED) {
+		ret = -ENOENT;
+	} else if (lane->move.armed) {
+		ret = -EBUSY;
+	} else {
+		if (lane->move.h_api && lane->move.h_api != h_api)
+			pr_info("vgsp-verbatim: channel move api=0x%x replaces api=0x%x slot=%u hChan=0x%x\n",
+				h_api, lane->move.h_api, lane->slot,
+				lane->h_channel);
+		lane->move.h_api_client = h_api_client;
+		WRITE_ONCE(lane->move.h_api, h_api);
+		lane->move.gpfifo_va = gpfifo_va;
+		lane->move.gpfifo_entries = gpfifo_entries;
+		lane->move.userd_pa = userd_pa;
+		lane->move.userd_as = userd_as;
+	}
+	mutex_unlock(&verbatim_lock);
+	return ret;
+}
+
+/* REMOVE_API: forget a move whose method has not reached the hardware. */
+void gsp_phys_verbatim_drop_chan_move(struct nv_vgpu_device *vgpu,
+				      u32 h_api_client, u32 h_api)
+{
+	bool seen = false;
+	u32 i;
+
+	if (!vgpu || !h_api || !atomic_read(&verbatim_state_refs))
+		return;
+	/* Most deferred APIs are not moves: leave verbatim_lock alone then. */
+	for (i = 0; i < GSP_VERBATIM_MAX_LANES && !seen; i++)
+		seen = READ_ONCE(verbatim_lanes[i].move.h_api) == h_api;
+	if (!seen)
+		return;
+
+	mutex_lock(&verbatim_lock);
+	for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++) {
+		struct gsp_verbatim_lane *lane = &verbatim_lanes[i];
+
+		if (lane->state == VERBATIM_LANE_FREE || lane->vgpu != vgpu ||
+		    lane->move.h_api != h_api ||
+		    lane->move.h_api_client != h_api_client ||
+		    lane->move.armed)
+			continue;
+		memset(&lane->move, 0, sizeof(lane->move));
+	}
+	mutex_unlock(&verbatim_lock);
+}
+
 void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 			       u32 h_obj_old)
 {
@@ -9350,7 +9439,8 @@ static bool verbatim_patch_emit(struct gsp_phys_gp_entry **out_p,
 static struct gsp_phys_gp_entry *
 verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
 			       const struct gsp_phys_gp_entry *in_ents,
-			       u32 in_n, u32 max_out, u32 *out_n_p)
+			       u32 in_n, u32 max_out, u32 *out_n_p,
+			       bool *move_cut)
 {
 	static u32 sw_strip_log;
 	struct verbatim_pb_cache cache = { };
@@ -9560,6 +9650,11 @@ verbatim_strip_wddm_sw_methods(struct gsp_verbatim_lane *lane,
 					}
 					emit_from = dw_idx + 1u;
 					entry_patched = true;
+					/* The guest runs its channel move here. */
+					if (cur_mthd == 0x0200u &&
+					    lane->move.h_api &&
+					    cur_dw0 == lane->move.h_api)
+						*move_cut = true;
 					if (cur_mthd != 0x0000u) {
 						pr_info_ratelimited("vgsp-verbatim: WDDM-SW-STRIP non-SET_OBJECT slot=%u hc=0x%x hChan=0x%x subch=%u mthd=0x%x dw0=0x%x\n",
 								    lane->slot,
@@ -12222,6 +12317,107 @@ static void verbatim_pb_remirror_locked(struct gsp_verbatim_lane *lane)
 				    lane->slot, ret);
 }
 
+/*
+ * Apply a deferred UPDATE_CHANNEL_INFO once every batch submitted before it
+ * has completed. The host ring stays as it is; only the guest side changes.
+ * Start at the GP_GET that the guest left in the new USERD, as the hardware
+ * would. Entries the guest still had in the old ring are not run, as on the
+ * hardware.
+ */
+static void verbatim_lane_apply_move_locked(struct gsp_verbatim_lane *lane)
+{
+	struct nv_vgpu_device *vgpu = lane->vgpu;
+	struct gsp_verbatim_chan_move mv = lane->move;
+	u32 old_entries = lane->guest_gpfifo_entries;
+	u32 old_get = lane->guest_get, old_put = lane->guest_get;
+	u32 wp = 0, wg = 0, left = 0;
+	bool shadow = !!lane->ring_shadow;
+
+	memset(&lane->move, 0, sizeof(lane->move));
+	if (lane->guest_userd_latched)
+		verbatim_lane_userd_read32(lane, lane->guest_userd_pa,
+					   lane->guest_userd_as,
+					   GSP_VERBATIM_USERD_GPPUT_OFF,
+					   &old_put);
+	if (old_entries && old_put < old_entries)
+		left = (old_put + old_entries - old_get) % old_entries;
+
+	/* Readers without verbatim_lock check this flag before pa and as. */
+	WRITE_ONCE(lane->guest_userd_latched, false);
+	/* The cleared flag before the new pa and as; pairs with their smp_rmb(). */
+	smp_wmb();
+	verbatim_lane_unpin_userd_locked(lane);
+	verbatim_lane_unpin_ring_locked(lane);
+	WRITE_ONCE(lane->guest_gpfifo_va, mv.gpfifo_va);
+	WRITE_ONCE(lane->guest_gpfifo_entries, mv.gpfifo_entries);
+	WRITE_ONCE(lane->guest_userd_wire_pa, mv.userd_pa);
+	WRITE_ONCE(lane->guest_userd_wire_as, mv.userd_as);
+	WRITE_ONCE(lane->guest_userd_pa, mv.userd_pa);
+	WRITE_ONCE(lane->guest_userd_as, mv.userd_as);
+	if (mv.userd_as == GSP_VERBATIM_AP_FB && gsp_phys_gddr6_enabled())
+		verbatim_fb_ensure_sysmem_locked(vgpu, mv.userd_pa,
+						 (vgsp_exact_channels(vgpu) ||
+						  vgsp_perf_defaults(vgpu)) ?
+						 GSP_VERBATIM_USERD_SIZE :
+						 PAGE_SIZE,
+						 GDDR6_BLK_PT_PIN, 0, NULL,
+						 false);
+
+	if (verbatim_lane_userd_read32(lane, mv.userd_pa, mv.userd_as,
+				       GSP_VERBATIM_USERD_GPGET_OFF, &wg) ||
+	    wg >= mv.gpfifo_entries)
+		wg = 0;
+	if (verbatim_lane_userd_read32(lane, mv.userd_pa, mv.userd_as,
+				       GSP_VERBATIM_USERD_GPPUT_OFF, &wp) ||
+	    wp >= mv.gpfifo_entries)
+		wp = wg;
+
+	lane->guest_get = wg;
+	lane->guest_submitted = wg;
+	lane->burst_cursor = wg;
+	lane->ring_frontier_active = false;
+	lane->ring_frontier_put = 0;
+	lane->tail_deferred = false;
+	lane->pb_run_left = 0;
+	lane->pb_run_unknown = false;
+	lane->userd_initial_put = wp;
+	lane->userd_last_put = wp;
+	lane->userd_put_advanced = true;
+	lane->userd_recycled_put = 0;
+	lane->userd_lost = false;
+	lane->userd_last_adv_at = jiffies;
+	lane->userd_latched_pokes = atomic64_read(&verbatim_doorbell_pokes);
+	lane->userd_relatch_count = 0;
+	lane->userd_reject_n = 0;
+	/* GP_GET is ours from here on; wg is what the USERD holds. */
+	verbatim_lane_userd_write32(lane, mv.userd_pa, mv.userd_as,
+				    GSP_VERBATIM_USERD_GPGET_OFF, wg);
+	lane->userd_get = wg;
+	dma_wmb();
+
+	kvfree(lane->ring_shadow);
+	lane->ring_shadow = NULL;
+	lane->ring_shadow_entries = 0;
+	if (shadow && mv.gpfifo_entries <= 65536u) {
+		lane->ring_shadow = kvcalloc(mv.gpfifo_entries,
+					     sizeof(*lane->ring_shadow),
+					     GFP_KERNEL);
+		if (lane->ring_shadow)
+			lane->ring_shadow_entries = mv.gpfifo_entries;
+	}
+
+	/* pa and as first, then the flag, as in verbatim_latch_userd_locked(). */
+	smp_wmb();
+	WRITE_ONCE(lane->guest_userd_latched, true);
+	gsp_sema_service_channel_move(vgpu, lane->h_client, lane->h_channel,
+				      mv.gpfifo_va, mv.gpfifo_entries,
+				      mv.userd_pa, mv.userd_as);
+	pr_info("vgsp-verbatim: channel moved slot=%u hc=0x%x hChan=0x%x api=0x%x gpfifo=0x%llx/%u userd=0x%llx as=%u get=%u put=%u (old ring: %u entries not run)\n",
+		lane->slot, lane->h_client, lane->h_channel, mv.h_api,
+		mv.gpfifo_va, mv.gpfifo_entries, mv.userd_pa, mv.userd_as,
+		wg, wp, left);
+}
+
 static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 					u32 h_client, u32 h_channel,
 					u32 slot_hint)
@@ -12239,6 +12435,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 	u32 wake_gr3d = 0;
 	u32 guest_put = 0;
 	u32 rc_except = 0;
+	bool move_cut = false;
 	int ret;
 
 	if (!vgpu || !h_channel || !atomic_read(&verbatim_active_lanes))
@@ -12300,6 +12497,11 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		mutex_unlock(&verbatim_lock);
 		return false;
 	}
+
+	/* Everything before the move is done: follow the guest to the new ring. */
+	if (lane->move.armed && !lane->burst_active && !lane->inflight &&
+	    !lane->pipe_cnt)
+		verbatim_lane_apply_move_locked(lane);
 
 	/* Latch BAR1-aliased USERD on first activity (or upgrade from frontier). */
 	if (!lane->guest_userd_latched && !lane->inflight &&
@@ -13812,9 +14014,10 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			if (max_out > free_lim)
 				max_out = free_lim;
 
+			move_cut = false;
 			wddm_stripped = verbatim_strip_wddm_sw_methods(
 				lane, submit_ents, submit_n, max_out,
-				&submit_n);
+				&submit_n, &move_cut);
 			if (wddm_stripped)
 				submit_ents = wddm_stripped;
 
@@ -13913,6 +14116,12 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			goto post_unlock;
 		}
 
+		if (move_cut && !lane->move.armed) {
+			lane->move.armed = true;
+			pr_info("vgsp-verbatim: channel move reached the hardware slot=%u hc=0x%x hChan=0x%x api=0x%x; moving once the lane is idle\n",
+				lane->slot, lane->h_client, lane->h_channel,
+				lane->move.h_api);
+		}
 		if (!lane->guest_userd_latched && lane->ring_shadow)
 			verbatim_ring_shadow_record_locked(lane,
 				lane->burst_cursor, n_orig, n);

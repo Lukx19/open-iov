@@ -5050,6 +5050,88 @@ static bool gsp_rm_mem_object_alias(struct gsp_rm_emu *rm, u32 h_dst_client,
 }
 
 /*
+ * rpc_alloc_memory (memRegisterWithGsp): the guest tells GSP-RM about memory
+ * that the kernel RM allocated, as a page list. Windows registers the USERD
+ * of a channel move this way. Only an NV01_MEMORY_LIST_SYSTEM list is kept,
+ * as its contiguous head: base = first page, size = the pages that follow it
+ * without a gap. v13_01 and v30_02 put pteDesc at 48, v30_0A at 56; the
+ * pteDesc whose length matches pageCount is the one used.
+ */
+#define GSPRM_CLASS_MEMORY_LIST_SYSTEM	0x81u
+#define GSPRM_ALLOC_MEM_PTE_DESC_A	48u
+#define GSPRM_ALLOC_MEM_PTE_DESC_B	56u
+
+static void gsp_rm_note_alloc_memory(struct gsp_rm_emu *rm, const u8 *pl,
+				     u32 plen)
+{
+	static const u32 desc_offs[] = { GSPRM_ALLOC_MEM_PTE_DESC_A,
+					 GSPRM_ALLOC_MEM_PTE_DESC_B };
+	struct gsp_rm_mem_object *e;
+	u32 h_client, h_device, h_memory, h_class, pte_adjust, page_count;
+	u32 desc = 0, n = 0, run, i;
+	u64 length, pte0 = 0;
+
+	if (plen < GSPRM_ALLOC_MEM_PTE_DESC_A + 16u)
+		return;
+	memcpy(&h_client, pl + 0, 4);
+	memcpy(&h_device, pl + 4, 4);
+	memcpy(&h_memory, pl + 8, 4);
+	memcpy(&h_class, pl + 12, 4);
+	memcpy(&pte_adjust, pl + 20, 4);
+	memcpy(&length, pl + 32, 8);
+	memcpy(&page_count, pl + 40, 4);
+	if (h_class != GSPRM_CLASS_MEMORY_LIST_SYSTEM || !h_client ||
+	    !h_memory || !page_count)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(desc_offs) && !n; i++) {
+		u32 bits;
+
+		if (plen < desc_offs[i] + 16u)
+			break;
+		memcpy(&bits, pl + desc_offs[i], 4);
+		/* idr (bits 1:0) 0 means a list of PTEs; length is 31:16. */
+		if ((bits & 3u) || (bits >> 16) != page_count)
+			continue;
+		desc = desc_offs[i];
+		n = min_t(u32, page_count, (plen - desc - 8u) / 8u);
+	}
+	/* A sub-page start would need its own offset: not kept. */
+	if (!n || pte_adjust)
+		return;
+
+	memcpy(&pte0, pl + desc + 8u, 8);
+	for (run = 1; run < n; run++) {
+		u64 pte;
+
+		memcpy(&pte, pl + desc + 8u + run * 8u, 8);
+		if (pte != pte0 + run)
+			break;
+	}
+	if (!pte0 || pte0 > (U64_MAX >> PAGE_SHIFT))
+		return;
+
+	e = gsp_rm_mem_object_find(rm, h_client, h_memory);
+	if (!e)
+		e = gsp_rm_mem_object_slot(rm);
+	e->h_object = h_memory;
+	e->h_client = h_client;
+	e->h_parent = h_device;
+	e->class_id = h_class;
+	e->base = pte0 << PAGE_SHIFT;
+	e->size = (u64)run << PAGE_SHIFT;
+	if (length && length < e->size)
+		e->size = length;
+	e->address_space = GSPRM_MEM_AS_SYSMEM;
+	e->valid = true;
+	if (gsp_sema_dbg)
+		nv_vgpu_info(rm->vgpu,
+			     "vgsp-rm: mem-list hClient=0x%x hObject=0x%x base=0x%llx size=0x%llx pages=%u/%u\n",
+			     h_client, h_memory, e->base, e->size, run,
+			     page_count);
+}
+
+/*
  * CONT.438: resolve a GSP-client channel's client-allocated USERD.
  *
  * On GSP, bClientAllocatedUserD channels carry hUserdMemory[subdev]
@@ -7797,11 +7879,16 @@ static u64 gsp_rm_vgpu_surface_gpa(struct gsp_rm_emu *rm, u32 h_client,
 	struct gsp_rm_mem_object *e;
 	u32 i;
 
+	/* A page list keeps only its head, too little for a surface. */
 	e = gsp_rm_mem_object_find(rm, h_client, h_memory);
+	if (e && e->class_id == GSPRM_CLASS_MEMORY_LIST_SYSTEM)
+		e = NULL;
 	if (!e) {
 		for (i = 0; i < rm->mem_objects_n; i++) {
 			if (rm->mem_objects[i].valid &&
-			    rm->mem_objects[i].h_object == h_memory) {
+			    rm->mem_objects[i].h_object == h_memory &&
+			    rm->mem_objects[i].class_id !=
+			    GSPRM_CLASS_MEMORY_LIST_SYSTEM) {
 				e = &rm->mem_objects[i];
 				break;
 			}
@@ -8472,6 +8559,84 @@ static void gsp_rm_intr_vec(struct nv_vgpu_device *vgpu,
 	}
 }
 
+/*
+ * NV5080_CTRL_DEFERRED_API_V2 (0x50800103) and _INTERNAL (0x50800104) share
+ * one layout: hApiHandle @0, cmd @4, flags @8, hClientVA @12, hDeviceVA @16,
+ * api_bundle @24. NV2080_CTRL_FIFO_UPDATE_CHANNEL_INFO_PARAMS in the bundle:
+ * hClient @0, hChannel @4, hUserdMemory @8, gpFifoEntries @12,
+ * gpFifoOffset @16, userdOffset @24. REMOVE_API (0x50800102) is hApiHandle.
+ */
+#define GSPRM_CTRL_DEFAPI_REMOVE		0x50800102u
+#define GSPRM_CTRL_DEFAPI_V2			0x50800103u
+#define GSPRM_CTRL_DEFAPI_INTERNAL		0x50800104u
+#define GSPRM_DEFAPI_BUNDLE			24u
+#define GSPRM_CTRL_FIFO_UPDATE_CHANNEL_INFO	0x20801116u
+#define GSPRM_UCI_PARAMS_SIZE			32u
+#define GSPRM_UCI_MAX_ENTRIES			BIT(20)
+
+/*
+ * Physical RM moves the channel when the GPU reaches the deferred API, and
+ * vgsp is physical RM here. The control itself is answered as before.
+ */
+static void gsp_rm_note_deferred_api(struct gsp_emu_context *ctx,
+				     const struct gsp_rm_control_req *req,
+				     const u8 *params, u32 params_size)
+{
+	const u8 *b = params + GSPRM_DEFAPI_BUNDLE;
+	struct sema_channel_desc tmp = { };
+	u32 h_api, cmd, h_client, h_chan, h_userd, entries;
+	u64 gpfifo_va, userd_off;
+	int ret;
+
+	if (!ctx->vgpu || params_size < 8u)
+		return;
+	memcpy(&h_api, params, 4);
+	if (req->cmd == GSPRM_CTRL_DEFAPI_REMOVE) {
+		gsp_phys_verbatim_drop_chan_move(ctx->vgpu, req->hClient,
+						 h_api);
+		return;
+	}
+	if (req->cmd != GSPRM_CTRL_DEFAPI_V2 &&
+	    req->cmd != GSPRM_CTRL_DEFAPI_INTERNAL)
+		return;
+	memcpy(&cmd, params + 4, 4);
+	if (cmd != GSPRM_CTRL_FIFO_UPDATE_CHANNEL_INFO ||
+	    params_size < GSPRM_DEFAPI_BUNDLE + GSPRM_UCI_PARAMS_SIZE)
+		return;
+
+	memcpy(&h_client, b + 0, 4);
+	memcpy(&h_chan, b + 4, 4);
+	memcpy(&h_userd, b + 8, 4);
+	memcpy(&entries, b + 12, 4);
+	memcpy(&gpfifo_va, b + 16, 8);
+	memcpy(&userd_off, b + 24, 8);
+	if (!h_api || !h_client || !h_chan || !h_userd || entries < 2u ||
+	    entries > GSPRM_UCI_MAX_ENTRIES || !is_power_of_2(entries) ||
+	    !gpfifo_va || (gpfifo_va & 7u)) {
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-rm: channel move api=0x%x hChan=0x%x hUserd=0x%x gpfifo=0x%llx/%u refused: invalid parameters\n",
+			     h_api, h_chan, h_userd, gpfifo_va, entries);
+		return;
+	}
+
+	gsp_rm_resolve_channel_userd(ctx, &tmp, h_client, h_chan, h_userd,
+				     userd_off);
+	if (!tmp.userd_pa) {
+		nv_vgpu_info(ctx->vgpu,
+			     "vgsp-rm: channel move api=0x%x hChan=0x%x hUserd=0x%x not applied: USERD not resolved\n",
+			     h_api, h_chan, h_userd);
+		return;
+	}
+	ret = gsp_phys_verbatim_note_chan_move(ctx->vgpu, req->hClient, h_api,
+					       h_client, h_chan, gpfifo_va,
+					       entries, tmp.userd_pa,
+					       tmp.userd_as);
+	nv_vgpu_info(ctx->vgpu,
+		     "vgsp-rm: channel move api=0x%x hc=0x%x hChan=0x%x gpfifo=0x%llx/%u userd=0x%llx as=%u: %s (%d)\n",
+		     h_api, h_client, h_chan, gpfifo_va, entries, tmp.userd_pa,
+		     tmp.userd_as, ret ? "no lane takes it" : "pending", ret);
+}
+
 static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 					   const u8 *elem, size_t elem_bytes,
 					   u32 sequence)
@@ -8543,6 +8708,10 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 			     req.paramsSize, avail_params, hdr_sz, host_hdr,
 			     req.flags);
 	}
+	if (req.cmd >= GSPRM_CTRL_DEFAPI_REMOVE &&
+	    req.cmd <= GSPRM_CTRL_DEFAPI_INTERNAL)
+		gsp_rm_note_deferred_api(ctx, &req, req_data + hdr_sz,
+					 copy_in);
 
 	if (vgsp_is_host_client(ctx->vgpu) &&
 	    vgsp_host_disp_is_display_ctrl(req.cmd) &&
@@ -11689,6 +11858,10 @@ static void gsp_rm_handle_element(struct gsp_emu_context *ctx, const u8 *elem,
 					       0x80000000u);
 		return;
 
+	case GSPRM_RPC_FUNC_ALLOC_MEMORY:
+		gsp_rm_note_alloc_memory(rm, (const u8 *)hdr + sizeof(*hdr),
+					 hdr->length - sizeof(*hdr));
+		fallthrough;
 	default:
 		/*
 		 * Synchronous RPC: echo function+sequence with success so the

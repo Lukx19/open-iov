@@ -80,6 +80,10 @@ bool gsp_sema_service_channel_live(struct nv_vgpu_device *vgpu, u32 h_client,
 void gsp_sema_service_channel_mark_verbatim(struct nv_vgpu_device *vgpu,
 					    u32 h_client, u32 h_object,
 					    bool verbatim);
+void gsp_sema_service_channel_move(struct nv_vgpu_device *vgpu, u32 h_client,
+				   u32 h_object, u64 gpfifo_va,
+				   u32 gpfifo_entries, u64 userd_pa,
+				   u32 userd_as);
 int gsp_sema_fb_shadow_page_vgpu(struct nv_vgpu_device *vgpu, u64 fb_off,
 				 u64 *hpa_out, struct page **page_out);
 int gsp_sema_service_guest_read(struct nv_vgpu_device *vgpu, u64 pa, u32 ap,

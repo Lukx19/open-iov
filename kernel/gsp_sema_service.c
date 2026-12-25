@@ -4672,6 +4672,44 @@ void gsp_sema_service_channel_mark_verbatim(struct nv_vgpu_device *vgpu,
 		svc_fwd_hold_abort(vgpu, h_object);
 }
 
+/*
+ * The guest moved the channel to another GPFIFO and USERD (a deferred
+ * NV2080_CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO). The caller may hold
+ * verbatim_lock (L1), which comes before svc.chan_lock (L5).
+ */
+void gsp_sema_service_channel_move(struct nv_vgpu_device *vgpu, u32 h_client,
+				   u32 h_object, u64 gpfifo_va,
+				   u32 gpfifo_entries, u64 userd_pa,
+				   u32 userd_as)
+{
+	unsigned long flags;
+	int i;
+
+	if (!vgpu || !h_object)
+		return;
+
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
+		struct svc_channel *ch = &svc.chan[i];
+
+		if (!ch->valid || ch->vgpu != vgpu || ch->h_object != h_object)
+			continue;
+		if (h_client && ch->h_client && ch->h_client != h_client)
+			continue;
+		/* The same fields as gsp_sema_service_channel_add(). */
+		ch->gpfifo_va = gpfifo_va;
+		ch->gpfifo_entries = gpfifo_entries;
+		ch->userd_pa = userd_pa;
+		ch->userd_as = userd_as ? userd_as : SVC_APERTURE_SYS;
+		ch->userd_wire = ch->userd_as == SVC_APERTURE_FB ? userd_pa : 0;
+		ch->userd_decl_sys = userd_as == SVC_APERTURE_SYS &&
+				     userd_pa >= 0x10000000ULL;
+		ch->userd_wire_sys = ch->userd_decl_sys ? userd_pa : 0;
+		break;
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
+}
+
 int gsp_sema_fb_shadow_page_vgpu(struct nv_vgpu_device *vgpu, u64 fb_off,
 				 u64 *hpa_out, struct page **page_out)
 {

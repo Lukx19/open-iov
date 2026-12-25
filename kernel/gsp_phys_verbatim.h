@@ -73,6 +73,14 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 				      const void *params, u32 params_size);
 void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 			       u32 h_obj_old);
+/* A deferred NV2080_CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO (REMOVE_API drops it). */
+int gsp_phys_verbatim_note_chan_move(struct nv_vgpu_device *vgpu,
+				     u32 h_api_client, u32 h_api,
+				     u32 h_client, u32 h_channel,
+				     u64 gpfifo_va, u32 gpfifo_entries,
+				     u64 userd_pa, u32 userd_as);
+void gsp_phys_verbatim_drop_chan_move(struct nv_vgpu_device *vgpu,
+				      u32 h_api_client, u32 h_api);
 
 /* Synchronous guest MMU_INVALIDATE hook (called before clearing TRIGGER). */
 void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
