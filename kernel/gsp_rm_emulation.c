@@ -8505,6 +8505,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 		return;
 
 	memcpy(&req, req_data, sizeof(req));
+	gsp_emu_intr_trace(16, req.cmd, req.hObject, sequence);
 	hdr_sz = gsp_rm_detect_ctrl_hdr_size(rm, ctx, rpc_hdr, &req);
 	if (hdr_sz > avail_req)
 		hdr_sz = sizeof(req);
