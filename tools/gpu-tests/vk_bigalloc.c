@@ -66,6 +66,7 @@
 // Build: cc -std=gnu11 -O2 -o vk_bigalloc vk_bigalloc.c -lvulkan
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -373,18 +374,21 @@ static void bigalloc_fini(const struct gt_vk *vk, struct bigalloc *ba) {
 
 // The footprint phase: one more SIZE_MB buffer at a time from big[first] on,
 // each filled and sampled, until FILL_PCT of the heap is allocated or every
-// buffer slot is used. Returns 0, or -1 when a job failed.
+// buffer slot is used. The check fails when a job failed or was slow, and
+// when the driver refused the first buffer of the phase, which then tested
+// nothing. Returns 0, or -1 when a job failed.
 static int footprint(const struct gt_vk *vk, struct bigalloc *ba, const struct options *o,
                      unsigned int first) {
     const VkBufferUsageFlags usage =
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     VkDeviceSize size = (VkDeviceSize)o->size_mb << 20;
-    VkDeviceSize goal = o->heap / 100 * o->fill_pct;
+    VkDeviceSize goal = o->heap * o->fill_pct / 100;
     VkDeviceSize total = size * first;
     unsigned int k, n = 0, slow = 0;
     int bad = 0, rc = 0;
     double max_ms = 0;
     char stop[64] = "";
+    bool refused = false;
 
     for (k = first; k < BA_MAX_BUFFERS && total + size <= goal; k++) {
         double ms = 0;
@@ -393,6 +397,7 @@ static int footprint(const struct gt_vk *vk, struct bigalloc *ba, const struct o
         if (gt_vk_buffer_create(vk, size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                 &ba->big[k]) != 0) {
             snprintf(stop, sizeof(stop), ", the driver refused more memory");
+            refused = true;
             break;
         }
         total += size;
@@ -416,7 +421,7 @@ static int footprint(const struct gt_vk *vk, struct bigalloc *ba, const struct o
                     (unsigned long long)(total >> 20), ms, j);
         }
     }
-    gt_check("footprint-fill", rc == 0 && bad == 0 && slow == 0,
+    gt_check("footprint-fill", rc == 0 && bad == 0 && slow == 0 && !(refused && n == 0),
              "%u buffers filled, %llu MiB of the %llu MiB heap allocated, %u over %u ms, slowest "
              "%.1f ms, %d wrong samples%s",
              n, (unsigned long long)(total >> 20), (unsigned long long)(o->heap >> 20), slow,
