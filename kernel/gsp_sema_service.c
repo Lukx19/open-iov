@@ -10355,6 +10355,7 @@ static void svc_wddm_release_irq(struct nv_vgpu_device *vgpu, u32 irq_h)
 		}
 	}
 	spin_unlock_irqrestore(&svc.chan_lock, cflags);
+	gsp_emu_intr_trace(7, irq_h, nvec, 0);
 	if (nvec != U32_MAX)
 		gsp_emu_raise_nonstall_irq(vgpu->gsp_comm_ctx, nvec);
 }
@@ -10491,6 +10492,8 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 				    va, val);
 	rc = svc_write_ap(vgpu, addr, wap, &val, sizeof(val));
 	rb_ok = !rc && !svc_read_ap(vgpu, addr, wap, &back, sizeof(back));
+	if (vgpu && vgpu->is_wddm_guest)
+		gsp_emu_intr_trace(9, (u32)va, val, h);
 	/*
 	 * ISSUE-0002 diagnosis: record every release write into UVM's
 	 * sysmem semaphore range (0x792..), with the resolver provenance and
