@@ -35,11 +35,12 @@ typedef uint64_t u64;
 // do the L2 invalidates of a dropped MEM_OP_D entry the faster way, faults
 // the lanes of a frozen VA space mirror, matches RM replies to their
 // request once the firmware is seen to echo rpc.sequence, contains a host
-// lane that GSP-RM reports a channel error on and cuts every WDDM software
-// method on subchannels 5 and 6.
+// lane that GSP-RM reports a channel error on, cuts every WDDM software
+// method on subchannels 5 and 6 and keeps WDDM releases in their VA space.
 #define A4000_CAPS                                                                                 \
     (FULL_CAPS | VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |              \
-     VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP)
+     VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP |                     \
+     VGSP_CAP_WDDM_VAS_SCOPE)
 // Boards outside the GA10x table (vgsp_arch_caps()).
 #define TU104_CAPS                                                                                 \
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT | VGSP_CAP_SCRUB_EXEC |                        \
@@ -297,6 +298,28 @@ static const struct guest_case guests[] = {
     {"no host board, TU104 identity", 0x0000, 0x1ed3, TU104_CAPS},
 };
 
+// VGSP_CAP_WDDM_VAS_SCOPE was written for the RTX A4000 only; on every other
+// board a WDDM release keeps its all-VAS fan-out.
+static void check_wddm_vas_scope(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+        bool scope = vgsp_guest_has_cap(arch, b->dev, VGSP_CAP_WDDM_VAS_SCOPE);
+
+        snprintf(what, sizeof(what), "%s: WDDM releases stay in their VA space", b->name);
+        expect_true(what, scope == (b->dev == 0x24b0));
+    }
+    expect_u64("WDDM VA-space scope is bit 21", VGSP_CAP_WDDM_VAS_SCOPE, BIT(21));
+    expect_u64("WDDM VA-space scope has a bit of its own",
+               VGSP_CAP_WDDM_VAS_SCOPE &
+                   (FULL_CAPS | VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
+                    VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP |
+                    BIT(14) | BIT(15) | BIT(16) | BIT(20)),
+               0);
+}
+
 static void check_guests(void) {
     static const u32 bits[] = {
         VGSP_CAP_EXACT_CHANNELS, VGSP_CAP_WINDOWS,       VGSP_CAP_HW_VIDEO,
@@ -304,7 +327,7 @@ static void check_guests(void) {
         VGSP_CAP_SCRUB_EXEC,     VGSP_CAP_DIE_GR,        VGSP_CAP_SHARED_NOTIF,
         VGSP_CAP_FB_ORIGIN_2M,   VGSP_CAP_PERF_DEFAULTS, VGSP_CAP_EMU_KICK,
         VGSP_CAP_L2_INVAL_FAST,  VGSP_CAP_FROZEN_FAULT,  VGSP_CAP_RPC_SEQ_MATCH,
-        VGSP_CAP_CHAN_CONTAIN,   VGSP_CAP_WDDM_SW_STRIP,
+        VGSP_CAP_CHAN_CONTAIN,   VGSP_CAP_WDDM_SW_STRIP, VGSP_CAP_WDDM_VAS_SCOPE,
     };
     char what[128];
 
@@ -342,10 +365,12 @@ static const struct complete_case completes[] = {
     {"independent capabilities kept",
      VGSP_CAP_WINDOWS | VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR | VGSP_CAP_PERF_DEFAULTS |
          VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
-         VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP,
+         VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP |
+         VGSP_CAP_WDDM_VAS_SCOPE,
      VGSP_CAP_WINDOWS | VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR | VGSP_CAP_PERF_DEFAULTS |
          VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
-         VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP},
+         VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP |
+         VGSP_CAP_WDDM_VAS_SCOPE},
     {"A4000 set", A4000_CAPS, A4000_CAPS},
     {"full set", FULL_CAPS, FULL_CAPS},
 };
@@ -470,6 +495,7 @@ int main(void) {
     check_rpc_seq_match();
     check_chan_contain();
     check_wddm_sw_strip();
+    check_wddm_vas_scope();
     check_identity();
     check_guests();
     check_complete();

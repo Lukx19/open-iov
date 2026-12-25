@@ -2067,6 +2067,7 @@ struct sema_svc {
 	u64			pool_dual_log;		/* r539 fan-out log budget */
 	u64			pool_tracker_log;	/* r1642 tracker-slot budget */
 	u64			pool_vas_log;		/* r1648 all-VAS fan-out budget */
+	u64			pool_vas_wddm_skip;	/* fan-outs skipped (WDDM VAS scope) */
 	u64			pool_residue;	/* fresh-channel first releases whose
 						 * pool word read far ahead of the
 						 * payload (previous session's
@@ -9278,6 +9279,18 @@ static void svc_pool_write_all_vas(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	/* Exact channels: the owner's word is exact; the others are other clients'. */
 	if (vgsp_exact_channels(vgpu))
 		return;
+	/*
+	 * Windows: the same VA in another process's VA space is that process's
+	 * own memory (its kernel copy ring at 0x4036000 covers the paging
+	 * fences at 0x4038000), not another view of this semaphore.
+	 */
+	if (vgpu && vgpu->is_wddm_guest &&
+	    vgsp_has_cap(vgpu, VGSP_CAP_WDDM_VAS_SCOPE)) {
+		if (!svc.pool_vas_wddm_skip++)
+			pr_info("vgsp-sema: WDDM release va=0x%llx val=%u written in its own VA space only (no all-VAS fan-out)\n",
+				va, val);
+		return;
+	}
 	n = svc_walk_vaspaces_collect_ex(vgpu, va & ~(u64)(SEMA_PAGE_SIZE - 1),
 					 pas, aps, SVC_WALK_COLLECT_MAX,
 					 is_pool);
@@ -11340,13 +11353,14 @@ static void svc_rebuild(struct nv_vgpu_device *vgpu)
 	 * content" window. n approaching SVC_LEDGER_MAX or evict > 0 in a
 	 * client's window is the tell.
 	 */
-	pr_info("sema-svc:   ledger n=%u/%u stores=%llu evict=%llu resets=%llu diverges=%llu pinwins=%llu reloc_div=%llu rewrites=%llu pinrep=%llu alt_skip=%llu dual=%llu/%u\n",
+	pr_info("sema-svc:   ledger n=%u/%u stores=%llu evict=%llu resets=%llu diverges=%llu pinwins=%llu reloc_div=%llu rewrites=%llu pinrep=%llu alt_skip=%llu dual=%llu/%u wddm_vas_skip=%llu\n",
 		svc_ledger_n, SVC_LEDGER_MAX, svc_ledger_stores,
 		svc_ledger_evictions, svc_ledger_evict_resets,
 		svc_ledger_diverges, svc_ledger_pinwins,
 		svc_ledger_reloc_diverges, svc_ledger_rewrites,
 		svc_ledger_pin_repairs, svc_pool_alt_skipped,
-		svc.pool_dual_applied, svc_pool_boot_conflicts);
+		svc.pool_dual_applied, svc_pool_boot_conflicts,
+		svc.pool_vas_wddm_skip);
 	/*
 	 * P6b wave 1: guest-forwarding summary. Printed whenever any counter
 	 * moved (not only on requests) so a run that captured no candidate is
