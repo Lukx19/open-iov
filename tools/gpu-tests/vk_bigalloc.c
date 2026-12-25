@@ -514,29 +514,40 @@ static int run_rounds(const struct gt_vk *vk, struct bigalloc *ba, const struct 
     return rc;
 }
 
-// Size of the largest device-local heap, 0 when there is none.
+// Size of the heap the big buffers come from: the heap of the memory type
+// gt_vk_buffer_create() picks for them. 0 when there is none.
 static VkDeviceSize device_local_heap(const struct gt_vk *vk) {
-    VkDeviceSize best = 0;
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 4096,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkMemoryRequirements req;
+    VkBuffer probe;
+    uint32_t type;
 
-    for (uint32_t i = 0; i < vk->memory.memoryHeapCount; i++) {
-        const VkMemoryHeap *h = &vk->memory.memoryHeaps[i];
-
-        if ((h->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 && h->size > best) {
-            best = h->size;
-        }
+    if (vkCreateBuffer(vk->device, &bci, NULL, &probe) != VK_SUCCESS) {
+        return 0;
     }
-    return best;
+    vkGetBufferMemoryRequirements(vk->device, probe, &req);
+    vkDestroyBuffer(vk->device, probe, NULL);
+    type = gt_vk_memory_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type == GT_VK_NO_MEMORY_TYPE) {
+        return 0;
+    }
+    return vk->memory.memoryHeaps[vk->memory.memoryTypes[type].heapIndex].size;
 }
 
-// Cuts the rounds to what fits in 3/4 of the device-local heap. Returns 0, or
-// -1 when not even one round fits.
+// Cuts the rounds to what fits in 3/4 of that heap. Returns 0, or -1 when not
+// even one round fits.
 static int fit_rounds(const struct gt_vk *vk, struct options *o) {
-    VkDeviceSize usable = device_local_heap(vk) / 4 * 3;
     VkDeviceSize round = ((VkDeviceSize)o->size_mb << 20) * o->count;
-    VkDeviceSize fit = round ? usable / round : 0;
+    VkDeviceSize usable, fit;
 
     o->heap = device_local_heap(vk);
-
+    usable = o->heap / 4 * 3;
+    fit = round ? usable / round : 0;
     if (fit == 0) {
         return -1;
     }
@@ -544,7 +555,7 @@ static int fit_rounds(const struct gt_vk *vk, struct options *o) {
         fprintf(stderr,
                 "note: %u rounds of %u x %u MiB do not fit in 3/4 of the %llu MiB device-local "
                 "heap; running %llu\n",
-                o->rounds, o->count, o->size_mb, (unsigned long long)(device_local_heap(vk) >> 20),
+                o->rounds, o->count, o->size_mb, (unsigned long long)(o->heap >> 20),
                 (unsigned long long)fit);
         o->rounds = (unsigned int)fit;
     }
