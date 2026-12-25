@@ -1379,8 +1379,8 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	}
 	vas->fb_inval_backoff_ms = clamp_t(u32, vas->fb_inval_backoff_ms * 2u,
 					   10u, 1000u);
-	vas->fb_inval_retry_at = jiffies +
-				 msecs_to_jiffies(vas->fb_inval_backoff_ms);
+	WRITE_ONCE(vas->fb_inval_retry_at,
+		   jiffies + msecs_to_jiffies(vas->fb_inval_backoff_ms));
 }
 
 /*
@@ -11941,8 +11941,9 @@ static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
 
 /*
  * A lane whose VAS waits for a repeated FB reconcile TLB invalidate
- * (fb_inval_pending) starts no new burst; a burst already started goes on,
- * as its first parts run with the same translations. The poller goes on
+ * (fb_inval_pending) starts no new burst. On the RTX A4000 no part of a
+ * started burst is sent either; on other boards it goes on, as its first
+ * parts run with the same translations. The poller goes on
  * with the other lanes, and the reconcile retries at its back-off. True
  * while the lane may keep waiting; once the invalidates have failed for the
  * lane watchdog the lane is faulted and false is returned. Batches already
@@ -12861,7 +12862,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		bool append_tail = false, tail_decided = false, scan_ok = false;
 		bool want_tail_log = false;
 		bool was_partial = false;
-		bool frozen, l2_held = false;
+		bool frozen, l2_held = false, inval_held = false;
 		struct verbatim_tail_state tail_saved;
 		u64 perf_start_ns = ktime_get_ns();
 		u64 perf_first_ns = 0, perf_last_ns = 0;
@@ -12892,6 +12893,17 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		 */
 		if (lane->l2_wait_since &&
 		    ktime_get_ns() < lane->l2_retry_ns) {
+			mutex_unlock(&verbatim_lock);
+			goto post_unlock;
+		}
+		/*
+		 * RTX A4000: a burst held for a pending FB invalidate is
+		 * prepared again only once the reconcile may retry it.
+		 */
+		if (lane->burst_active && vgsp_exact_channels(vgpu) &&
+		    READ_ONCE(lane->vas->fb_inval_pending) &&
+		    time_before(jiffies,
+				READ_ONCE(lane->vas->fb_inval_retry_at))) {
 			mutex_unlock(&verbatim_lock);
 			goto post_unlock;
 		}
@@ -12998,6 +13010,13 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			    (u64)atomic64_read(&vgpu->gddr6_state_gen) !=
 			    ggen_before)
 				verbatim_fb_reconcile_all_vas_locked(vgpu);
+			if (inval_hold) {
+				/* The all-VAS pass may have retried it. */
+				mutex_lock(&lane->vas->mirror_lock);
+				inval_hold = READ_ONCE(lane->vas->fb_inval_pending);
+				inval_since = lane->vas->fb_inval_fail_since;
+				mutex_unlock(&lane->vas->mirror_lock);
+			}
 			if (inval_hold) {
 				if (!verbatim_inval_hold(lane, inval_since)) {
 					do_wake_event = true;
@@ -13734,8 +13753,16 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 							      memop_inval_ops,
 							      verbatim_l2_mode(vgpu));
 			l2_held = ret && verbatim_l2_holds(vgpu);
+			/*
+			 * RTX A4000: no part, first or later, goes to the
+			 * hardware while an FB reconcile invalidate is
+			 * pending. Held like an L2 invalidate, from the same
+			 * guest entry.
+			 */
+			inval_held = !l2_held && vgsp_exact_channels(vgpu) &&
+				     READ_ONCE(lane->vas->fb_inval_pending);
 			perf_first_ns = ktime_get_ns();
-			if (l2_held)
+			if (l2_held || inval_held)
 				ret = -EAGAIN;
 			else if (submit_n == 0 && !append_tail)
 				ret = 0;
@@ -13748,6 +13775,21 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			perf_last_ns = ktime_get_ns();
 			kvfree(patched);
 			kvfree(wddm_stripped);
+		}
+		if (inval_held) {
+			/* As for an L2 hold below: nothing of it was sent. */
+			if (lane->burst_partial && !was_partial)
+				verbatim_lane_set_inflight(lane, false);
+			lane->ce_cov_pending = false;
+			verbatim_tail_restore(lane, &tail_saved);
+			/*
+			 * On a timeout verbatim_tell_faulted_lanes() fails
+			 * the channel in a Linux guest, so nobody is woken.
+			 */
+			verbatim_inval_hold(lane,
+					    READ_ONCE(lane->vas->fb_inval_fail_since));
+			mutex_unlock(&verbatim_lock);
+			goto post_unlock;
 		}
 		if (l2_held) {
 			/*
