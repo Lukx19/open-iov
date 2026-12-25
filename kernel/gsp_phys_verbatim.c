@@ -678,6 +678,9 @@ struct gsp_verbatim_lane {
 	u32 pipe_cnt;
 	unsigned long last_event_at;
 	u64 last_activity_ns;		/* lockless monotonic ns of last active tick */
+	u64 stall_since_ns;		/* stall diagnostic: no progress since */
+	u32 stall_get, stall_seq, stall_sub, stall_put;
+	bool stall_logged;
 	u64 last_mid_irq_ns;		/* GB10B mid-batch non-stall IRQ pulse */
 	u64 batches_submitted;
 	u64 entries_submitted;
@@ -7383,6 +7386,17 @@ module_param_named(gsp_phys_verbatim_nonstall_echo_ms,
 MODULE_PARM_DESC(gsp_phys_verbatim_nonstall_echo_ms,
 		 "WDDM guests: repeat the last completion's non-stall interrupt after this many ms (0 = off)");
 
+/*
+ * Diagnostic (default off): log a WDDM lane that has work (guest GP_PUT
+ * ahead of GP_GET, or a batch in flight) but makes no progress for this
+ * many milliseconds, once per stall.
+ */
+static uint gsp_phys_verbatim_stall_ms;
+module_param_named(gsp_phys_verbatim_stall_ms, gsp_phys_verbatim_stall_ms,
+		   uint, 0644);
+MODULE_PARM_DESC(gsp_phys_verbatim_stall_ms,
+		 "WDDM guests: log a lane with work but no progress for this many ms (0 = off)");
+
 static bool verbatim_guest_wants_nonstall(const struct nv_vgpu_device *vgpu)
 {
 	return vgpu->is_gb10b || vgpu->is_wddm_guest ||
@@ -13892,6 +13906,107 @@ static void verbatim_nonstall_echo(struct nv_vgpu_device *vgpu)
 			READ_ONCE(vgpu->verbatim_echo_vec));
 }
 
+/* gsp_phys_verbatim_stall_ms: check one lane. Caller holds verbatim_lock. */
+static void verbatim_stall_check_locked(struct gsp_verbatim_lane *lane,
+					u64 now, u32 stall_ms)
+{
+	static atomic_t stall_log = ATOMIC_INIT(0);
+	struct gsp_emu_context *ectx = lane->vgpu->gsp_comm_ctx;
+	u32 put = 0, wput = 0, sem = 0, hget = 0, leaf0 = 0, top0 = 0;
+	int rc = -ENODATA, wrc = -ENODATA;
+	bool busy;
+
+	if (lane->guest_userd_latched)
+		rc = verbatim_lane_userd_read32(lane, lane->guest_userd_pa,
+						lane->guest_userd_as,
+						GSP_VERBATIM_USERD_GPPUT_OFF,
+						&put);
+	/* The read pins its page: read only the address the lane uses. */
+	else if (lane->guest_userd_wire_pa)
+		wrc = verbatim_lane_userd_read32(lane,
+						 lane->guest_userd_wire_pa,
+						 lane->guest_userd_wire_as,
+						 GSP_VERBATIM_USERD_GPPUT_OFF,
+						 &wput);
+	busy = lane->inflight || lane->burst_active ||
+	       (!rc && put != lane->guest_get) ||
+	       (!wrc && wput != lane->guest_get &&
+		wput < lane->guest_gpfifo_entries);
+	if (!busy) {
+		lane->stall_since_ns = 0;
+		lane->stall_logged = false;
+		return;
+	}
+	if (!lane->stall_since_ns || lane->stall_get != lane->guest_get ||
+	    lane->stall_seq != lane->inflight_seq ||
+	    lane->stall_sub != lane->guest_submitted ||
+	    lane->stall_put != put) {
+		lane->stall_since_ns = now;
+		lane->stall_get = lane->guest_get;
+		lane->stall_seq = lane->inflight_seq;
+		lane->stall_sub = lane->guest_submitted;
+		lane->stall_put = put;
+		lane->stall_logged = false;
+		return;
+	}
+	if (lane->stall_logged ||
+	    now - lane->stall_since_ns < (u64)stall_ms * NSEC_PER_MSEC)
+		return;
+	lane->stall_logged = true;
+	if (atomic_inc_return(&stall_log) > 64)
+		return;
+	if (lane->hw.c[GSP_PHYS_HW_C_SEM].va)
+		sem = READ_ONCE(*(u32 *)lane->hw.c[GSP_PHYS_HW_C_SEM].va);
+	if (lane->hw.c[GSP_PHYS_HW_C_USERD].va)
+		hget = READ_ONCE(*(u32 *)((u8 *)lane->hw.c[GSP_PHYS_HW_C_USERD].va +
+					  GSP_VERBATIM_USERD_GPGET_OFF));
+	if (ectx && ectx->bar0_vaddr) {
+		leaf0 = gsp_emu_shadow_read32(ectx,
+					      GSP_EMU_REG_CPU_INTR_LEAF_BASE);
+		top0 = gsp_emu_shadow_read32(ectx,
+					     GSP_EMU_REG_CPU_INTR_TOP_BASE);
+	}
+	pr_info("vgsp-verbatim: STALL slot=%u hw=%u ce=%u hc=0x%x hChan=0x%x pid=%u st=%u lazy=%u lat=%u ud=0x%llx/%u rc=%d put=%u wire=0x%llx/%u wrc=%d wput=%u last_put=%u get=%u sub=%u ud_get=%u infl=%u seq=%u gend=%u sem=%u hput=%u hget=%u burst=%u cur=%u tgt=%u tdef=%u pipe=%u frozen=%u leaf0=0x%x top0=0x%x ms=%llu\n",
+		lane->slot, lane->hw_slot, lane->is_ce, lane->h_client,
+		lane->h_channel, lane->process_id, lane->state,
+		lane->lazy_on_kick, lane->guest_userd_latched,
+		lane->guest_userd_pa, lane->guest_userd_as, rc, put,
+		lane->guest_userd_wire_pa, lane->guest_userd_wire_as, wrc,
+		wput, lane->userd_last_put, lane->guest_get,
+		lane->guest_submitted, lane->userd_get, lane->inflight,
+		lane->inflight_seq, lane->inflight_guest_end, sem,
+		lane->host_put, hget, lane->burst_active, lane->burst_cursor,
+		lane->burst_target_put, lane->tail_deferred, lane->pipe_cnt,
+		lane->frozen_held, leaf0, top0,
+		(now - lane->stall_since_ns) / NSEC_PER_MSEC);
+}
+
+/* gsp_phys_verbatim_stall_ms: check the WDDM lanes of @vgpu every 100 ms. */
+static void verbatim_stall_scan(struct nv_vgpu_device *vgpu)
+{
+	static u64 next_ns;
+	u32 stall_ms = READ_ONCE(gsp_phys_verbatim_stall_ms);
+	u64 now;
+	u32 i;
+
+	if (!stall_ms || !vgpu->is_wddm_guest)
+		return;
+	now = ktime_get_ns();
+	if (now < next_ns)
+		return;
+	next_ns = now + 100 * NSEC_PER_MSEC;
+	mutex_lock(&verbatim_lock);
+	for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++) {
+		struct gsp_verbatim_lane *l = &verbatim_lanes[i];
+
+		if ((l->state == VERBATIM_LANE_READY ||
+		     l->state == VERBATIM_LANE_PROMOTED) &&
+		    l->vgpu == vgpu && l->h_channel)
+			verbatim_stall_check_locked(l, now, stall_ms);
+	}
+	mutex_unlock(&verbatim_lock);
+}
+
 bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
 {
 	/* Called exclusively on the single verbatim/sema polling kthread. */
@@ -13908,6 +14023,7 @@ bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu)
 	if (!vgpu || !atomic_read(&verbatim_active_lanes))
 		return false;
 	verbatim_nonstall_echo(vgpu);
+	verbatim_stall_scan(vgpu);
 
 	/*
 	 * Pass 1 prioritizes inflight, burst-active, and USERD-latched lanes
