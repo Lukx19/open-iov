@@ -2218,6 +2218,7 @@ static void __exit nv_vgpu_exit(void)
 
 	gsp_phys_boot_debugfs_fini();
 	nv_vgpu_vdisp_debugfs_fini();
+	gsp_emu_itrace_fini();
 
 	if (mdev_owned) {
 		/*

@@ -18,7 +18,10 @@
 #include <linux/sched.h>
 #include <linux/ktime.h>
 #include <linux/eventfd.h>
+#include <linux/debugfs.h>
 #include <linux/moduleparam.h>
+#include <linux/rcupdate.h>
+#include <linux/seq_file.h>
 #include <linux/vmalloc.h>
 #include <asm/io.h>
 
@@ -1073,7 +1076,8 @@ static int gsp_emu_dispatch_rpc(struct gsp_emu_context *ctx,
 /*
  * Diagnostic (default off): a ring of the last interrupt events (raises,
  * MSI-X signals, guest writes of the CPU interrupt registers). Write 1 to
- * gsp_intr_trace to record, N > 1 to print the last N events, 0 to stop.
+ * gsp_intr_trace to record, 2 to stop recording and keep the ring, 0 to
+ * stop. /sys/kernel/debug/vgsp_intr_trace lists the ring, oldest first.
  */
 #define GSP_EMU_ITRACE_N	16384u
 
@@ -1082,48 +1086,60 @@ struct gsp_emu_itrace_ent {
 	u32 kind, a, b, c;
 };
 
-static struct gsp_emu_itrace_ent *gsp_emu_itrace;
+static struct gsp_emu_itrace_ent __rcu *gsp_emu_itrace;
 static atomic_t gsp_emu_itrace_pos = ATOMIC_INIT(0);
 static int gsp_emu_itrace_on;
+static struct dentry *gsp_emu_itrace_file;
+static DEFINE_MUTEX(gsp_emu_itrace_lock);
 
 void gsp_emu_intr_trace(u32 kind, u32 a, u32 b, u32 c)
 {
-	struct gsp_emu_itrace_ent *ring = READ_ONCE(gsp_emu_itrace);
-	struct gsp_emu_itrace_ent *e;
+	struct gsp_emu_itrace_ent *ring, *e;
 
-	if (!READ_ONCE(gsp_emu_itrace_on) || !ring)
+	if (READ_ONCE(gsp_emu_itrace_on) != 1)
 		return;
-	e = &ring[(u32)atomic_inc_return(&gsp_emu_itrace_pos) %
-		  GSP_EMU_ITRACE_N];
-	e->ns = ktime_get_ns();
-	e->kind = kind;
-	e->a = a;
-	e->b = b;
-	e->c = c;
+	rcu_read_lock();
+	ring = rcu_dereference(gsp_emu_itrace);
+	if (ring) {
+		e = &ring[(u32)atomic_inc_return(&gsp_emu_itrace_pos) %
+			  GSP_EMU_ITRACE_N];
+		e->ns = ktime_get_ns();
+		e->kind = kind;
+		e->a = a;
+		e->b = b;
+		e->c = c;
+	}
+	rcu_read_unlock();
 }
 
-static void gsp_emu_itrace_dump(u32 n)
+static int gsp_emu_itrace_show(struct seq_file *m, void *unused)
 {
 	static const char * const names[] = {
 		"?", "raise", "leaf-w1c", "leaf-en-set", "leaf-en-clr",
 		"top-en-set", "top-en-clr", "sema-irq", "msi", "sema-rel",
 	};
 	u32 end = (u32)atomic_read(&gsp_emu_itrace_pos), i;
+	const struct gsp_emu_itrace_ent *ring;
 
-	n = min(n, GSP_EMU_ITRACE_N - 1u);
-	for (i = end - n + 1u; i != end + 1u; i++) {
+	/* The file is removed before the ring is freed. */
+	ring = rcu_access_pointer(gsp_emu_itrace);
+	if (!ring)
+		return 0;
+	for (i = end + 1u; i != end + 1u + GSP_EMU_ITRACE_N; i++) {
 		const struct gsp_emu_itrace_ent *e =
-			&gsp_emu_itrace[i % GSP_EMU_ITRACE_N];
+			&ring[i % GSP_EMU_ITRACE_N];
 
 		if (!e->ns)
 			continue;
-		pr_info("vgsp-itrace: %llu.%06llu %s a=0x%x b=0x%x c=0x%x\n",
-			e->ns / NSEC_PER_SEC,
-			(e->ns % NSEC_PER_SEC) / NSEC_PER_USEC,
-			e->kind < ARRAY_SIZE(names) ? names[e->kind] : "?",
-			e->a, e->b, e->c);
+		seq_printf(m, "%llu.%06llu %s a=0x%x b=0x%x c=0x%x\n",
+			   e->ns / NSEC_PER_SEC,
+			   (e->ns % NSEC_PER_SEC) / NSEC_PER_USEC,
+			   e->kind < ARRAY_SIZE(names) ? names[e->kind] : "?",
+			   e->a, e->b, e->c);
 	}
+	return 0;
 }
+DEFINE_SHOW_ATTRIBUTE(gsp_emu_itrace);
 
 static int gsp_emu_itrace_set(const char *val, const struct kernel_param *kp)
 {
@@ -1132,22 +1148,41 @@ static int gsp_emu_itrace_set(const char *val, const struct kernel_param *kp)
 
 	if (ret)
 		return ret;
-	if (v && !gsp_emu_itrace) {
-		struct gsp_emu_itrace_ent *ring =
-			vzalloc(GSP_EMU_ITRACE_N * sizeof(*ring));
+	if (v > 2u)
+		return -EINVAL;
+	mutex_lock(&gsp_emu_itrace_lock);
+	if (v && !rcu_access_pointer(gsp_emu_itrace)) {
+		struct gsp_emu_itrace_ent *ring;
 
-		if (!ring)
+		ring = vzalloc(GSP_EMU_ITRACE_N * sizeof(*ring));
+		if (!ring) {
+			mutex_unlock(&gsp_emu_itrace_lock);
 			return -ENOMEM;
-		if (cmpxchg(&gsp_emu_itrace, NULL, ring))
-			vfree(ring);
-	}
-	if (v > 1u) {
-		WRITE_ONCE(gsp_emu_itrace_on, 0);
-		gsp_emu_itrace_dump(v);
-		v = 1u;
+		}
+		rcu_assign_pointer(gsp_emu_itrace, ring);
+		gsp_emu_itrace_file = debugfs_create_file("vgsp_intr_trace",
+							  0400, NULL, NULL,
+							  &gsp_emu_itrace_fops);
 	}
 	WRITE_ONCE(gsp_emu_itrace_on, (int)v);
+	mutex_unlock(&gsp_emu_itrace_lock);
 	return 0;
+}
+
+/* Module exit: remove the file before the ring goes. */
+void gsp_emu_itrace_fini(void)
+{
+	struct gsp_emu_itrace_ent *ring;
+
+	mutex_lock(&gsp_emu_itrace_lock);
+	WRITE_ONCE(gsp_emu_itrace_on, 0);
+	debugfs_remove(gsp_emu_itrace_file);
+	gsp_emu_itrace_file = NULL;
+	ring = rcu_replace_pointer(gsp_emu_itrace, NULL,
+				   lockdep_is_held(&gsp_emu_itrace_lock));
+	mutex_unlock(&gsp_emu_itrace_lock);
+	synchronize_rcu();
+	vfree(ring);
 }
 
 static const struct kernel_param_ops gsp_emu_itrace_ops = {
@@ -1156,7 +1191,7 @@ static const struct kernel_param_ops gsp_emu_itrace_ops = {
 };
 module_param_cb(gsp_intr_trace, &gsp_emu_itrace_ops, &gsp_emu_itrace_on, 0644);
 MODULE_PARM_DESC(gsp_intr_trace,
-		 "Interrupt event ring: 1 = record, N > 1 = print the last N events, 0 = off");
+		 "Interrupt event ring in debugfs vgsp_intr_trace: 1 = record, 2 = keep, 0 = off");
 
 void gsp_emu_inject_completion_interrupt(struct gsp_emu_context *ctx, u32 seq_id)
 {
