@@ -1188,6 +1188,34 @@ static bool verbatim_put_batch_grow(struct verbatim_put_batch *pb)
  * sets vas->fb_inval_pending and the next pass repeats the invalidate.
  * Returns false when the invalidate failed.
  */
+#if VGSP_DEBUG
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N FB reconcile TLB
+ * invalidates count as failed. The invalidate itself still runs.
+ */
+static unsigned int gsp_phys_verb_fb_inval_fail;
+vgsp_dbg_param_named(fb_inval_fail, gsp_phys_verb_fb_inval_fail, uint, 0644);
+vgsp_dbg_param_desc(fb_inval_fail,
+		    "count the next N FB reconcile TLB invalidates as failed");
+
+static int verbatim_fb_inval_inject(void)
+{
+	unsigned int left = READ_ONCE(gsp_phys_verb_fb_inval_fail);
+
+	if (!left)
+		return 0;
+	WRITE_ONCE(gsp_phys_verb_fb_inval_fail, left - 1);
+	pr_info_ratelimited("vgsp-verbatim: injected FB reconcile invalidate failure (%u left)\n",
+			    left - 1);
+	return -EIO;
+}
+#else
+static inline int verbatim_fb_inval_inject(void)
+{
+	return 0;
+}
+#endif
+
 static bool verbatim_put_batch_flush(struct gsp_verbatim_vas *vas,
 				     struct verbatim_put_batch *pb)
 {
@@ -1195,6 +1223,8 @@ static bool verbatim_put_batch_flush(struct gsp_verbatim_vas *vas,
 
 	dma_wmb();
 	ret = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+	if (!ret)
+		ret = verbatim_fb_inval_inject();
 	if (ret)
 		pr_warn_ratelimited("vgsp-verbatim: FB reconcile TLB invalidate failed hVas=0x%x ret=%d (%u pages released, retried on the next pass)\n",
 				    vas->hw_vas.h_vas, ret, pb->n);
@@ -11941,14 +11971,14 @@ static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
 
 /*
  * A lane whose VAS waits for a repeated FB reconcile TLB invalidate
- * (fb_inval_pending) starts no new burst. On the RTX A4000 no part of a
- * started burst is sent either; on other boards it goes on, as its first
- * parts run with the same translations. The poller goes on
- * with the other lanes, and the reconcile retries at its back-off. True
- * while the lane may keep waiting; once the invalidates have failed for the
- * lane watchdog the lane is faulted and false is returned. Batches already
- * submitted stay counted in flight, so their pages stay mapped until the
- * channel is freed. Caller holds verbatim_lock and has read
+ * (fb_inval_pending) starts no new burst. A burst already started goes on:
+ * holding it would mean undoing its parts, and not every burst state can be
+ * undone safely (pipelined batches, a burst with nothing sent). The poller
+ * goes on with the other lanes, and the reconcile retries at its back-off.
+ * True while the lane may keep waiting; once the invalidates have failed
+ * for the lane watchdog the lane is faulted and false is returned. Batches
+ * already submitted stay counted in flight, so their pages stay mapped
+ * until the channel is freed. Caller holds verbatim_lock and has read
  * @fail_since (fb_inval_fail_since) with fb_inval_pending under mirror_lock.
  */
 static bool verbatim_inval_hold(struct gsp_verbatim_lane *lane,
@@ -12862,7 +12892,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		bool append_tail = false, tail_decided = false, scan_ok = false;
 		bool want_tail_log = false;
 		bool was_partial = false;
-		bool frozen, l2_held = false, inval_held = false;
+		bool frozen, l2_held = false;
 		struct verbatim_tail_state tail_saved;
 		u64 perf_start_ns = ktime_get_ns();
 		u64 perf_first_ns = 0, perf_last_ns = 0;
@@ -12893,17 +12923,6 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		 */
 		if (lane->l2_wait_since &&
 		    ktime_get_ns() < lane->l2_retry_ns) {
-			mutex_unlock(&verbatim_lock);
-			goto post_unlock;
-		}
-		/*
-		 * RTX A4000: a burst held for a pending FB invalidate is
-		 * prepared again only once the reconcile may retry it.
-		 */
-		if (lane->burst_active && vgsp_exact_channels(vgpu) &&
-		    READ_ONCE(lane->vas->fb_inval_pending) &&
-		    time_before(jiffies,
-				READ_ONCE(lane->vas->fb_inval_retry_at))) {
 			mutex_unlock(&verbatim_lock);
 			goto post_unlock;
 		}
@@ -13753,16 +13772,8 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 							      memop_inval_ops,
 							      verbatim_l2_mode(vgpu));
 			l2_held = ret && verbatim_l2_holds(vgpu);
-			/*
-			 * RTX A4000: no part, first or later, goes to the
-			 * hardware while an FB reconcile invalidate is
-			 * pending. Held like an L2 invalidate, from the same
-			 * guest entry.
-			 */
-			inval_held = !l2_held && vgsp_exact_channels(vgpu) &&
-				     READ_ONCE(lane->vas->fb_inval_pending);
 			perf_first_ns = ktime_get_ns();
-			if (l2_held || inval_held)
+			if (l2_held)
 				ret = -EAGAIN;
 			else if (submit_n == 0 && !append_tail)
 				ret = 0;
@@ -13775,21 +13786,6 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			perf_last_ns = ktime_get_ns();
 			kvfree(patched);
 			kvfree(wddm_stripped);
-		}
-		if (inval_held) {
-			/* As for an L2 hold below: nothing of it was sent. */
-			if (lane->burst_partial && !was_partial)
-				verbatim_lane_set_inflight(lane, false);
-			lane->ce_cov_pending = false;
-			verbatim_tail_restore(lane, &tail_saved);
-			/*
-			 * On a timeout verbatim_tell_faulted_lanes() fails
-			 * the channel in a Linux guest, so nobody is woken.
-			 */
-			verbatim_inval_hold(lane,
-					    READ_ONCE(lane->vas->fb_inval_fail_since));
-			mutex_unlock(&verbatim_lock);
-			goto post_unlock;
 		}
 		if (l2_held) {
 			/*
