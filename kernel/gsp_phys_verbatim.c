@@ -682,6 +682,7 @@ struct gsp_verbatim_lane {
 	u32 ring_shadow_entries;	/* allocated slots in ring_shadow */
 	struct gsp_phys_gp_entry *ring_shadow; /* last-submitted raw entries */
 	struct gsp_verbatim_chan_move move;
+	u32 userd_seq;			/* odd while a latched USERD changes */
 
 	struct gsp_verbatim_vas *vas;
 	struct gsp_phys_hw_lane hw;
@@ -9707,6 +9708,8 @@ abort_entry:
 fail:
 	kvfree(out);
 	*out_n_p = in_n;
+	/* The original entries run, method included: no move here. */
+	*move_cut = false;
 	return NULL;
 }
 
@@ -10848,6 +10851,33 @@ static bool verbatim_scan_bar1_userd_locked(struct gsp_verbatim_lane *lane,
 }
 
 /*
+ * Lockless snapshot of a lane's USERD: false if it is not latched. Retries
+ * while verbatim_lane_userd_seq_begin()/_end() change pa and as.
+ */
+static bool verbatim_lane_userd_snapshot(const struct gsp_verbatim_lane *lane,
+					 u64 *pa, u32 *as, u64 *wire_pa)
+{
+	bool latched;
+	u32 seq;
+
+	do {
+		seq = READ_ONCE(lane->userd_seq);
+		/* The count before the fields; pairs with the writer's smp_wmb(). */
+		smp_rmb();
+		latched = READ_ONCE(lane->guest_userd_latched);
+		/* The flag before pa and as, as the latch publishes them. */
+		smp_rmb();
+		*pa = READ_ONCE(lane->guest_userd_pa);
+		*as = READ_ONCE(lane->guest_userd_as);
+		if (wire_pa)
+			*wire_pa = READ_ONCE(lane->guest_userd_wire_pa);
+		/* The fields before the second count read. */
+		smp_rmb();
+	} while ((seq & 1u) || READ_ONCE(lane->userd_seq) != seq);
+	return latched;
+}
+
+/*
  * Lockless read of the BAR1 USERD a lane latched for a guest channel. The
  * software completion path runs under svc.chan_lock (L5) and therefore may
  * not take verbatim_lock (L1); the latch's write order (pa, as, then
@@ -10869,12 +10899,8 @@ bool gsp_phys_verbatim_userd_lookup(struct nv_vgpu_device *vgpu,
 		    READ_ONCE(lane->vgpu) != vgpu ||
 		    READ_ONCE(lane->h_channel) != h_channel)
 			continue;
-		if (!READ_ONCE(lane->guest_userd_latched))
+		if (!verbatim_lane_userd_snapshot(lane, pa, as, NULL))
 			continue;
-		/* Pair with producer write barrier before reading shared payload */
-		smp_rmb();
-		*pa = READ_ONCE(lane->guest_userd_pa);
-		*as = READ_ONCE(lane->guest_userd_as);
 		return *pa != 0;
 	}
 	return false;
@@ -10890,6 +10916,8 @@ bool gsp_phys_verbatim_fb_userd_owned(struct nv_vgpu_device *vgpu,
 		return false;
 	for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++) {
 		const struct gsp_verbatim_lane *lane = &verbatim_lanes[i];
+		u64 lpa;
+		u32 las;
 
 		if (READ_ONCE(lane->state) == VERBATIM_LANE_FREE ||
 		    READ_ONCE(lane->vgpu) != vgpu)
@@ -10897,13 +10925,10 @@ bool gsp_phys_verbatim_fb_userd_owned(struct nv_vgpu_device *vgpu,
 		if (READ_ONCE(lane->h_channel) == h_channel &&
 		    (!h_client || READ_ONCE(lane->h_client) == h_client))
 			continue;
-		if (!READ_ONCE(lane->guest_userd_latched))
+		if (!verbatim_lane_userd_snapshot(lane, &lpa, &las, NULL) ||
+		    las != GSP_VERBATIM_AP_FB)
 			continue;
-		/* Pair with producer write barrier before reading shared payload */
-		smp_rmb();
-		if (READ_ONCE(lane->guest_userd_as) != GSP_VERBATIM_AP_FB)
-			continue;
-		if ((READ_ONCE(lane->guest_userd_pa) & ~0x1ffULL) == slot_base)
+		if ((lpa & ~0x1ffULL) == slot_base)
 			return true;
 	}
 	return false;
@@ -10951,8 +10976,9 @@ bool gsp_phys_verbatim_userd_alias_lookup(struct nv_vgpu_device *vgpu,
 
 	for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++) {
 		struct gsp_verbatim_lane *lane = &verbatim_lanes[i];
-		u64 lpa_page, alias;
+		u64 lpa_page, alias, lpa, lwire;
 		bool foreign = false;
+		u32 las;
 
 		if (READ_ONCE(lane->state) == VERBATIM_LANE_FREE ||
 		    READ_ONCE(lane->vgpu) != vgpu)
@@ -10961,17 +10987,13 @@ bool gsp_phys_verbatim_userd_alias_lookup(struct nv_vgpu_device *vgpu,
 			continue;
 		if (h_vaspace && READ_ONCE(lane->h_vaspace) != h_vaspace)
 			continue;
-		if (!READ_ONCE(lane->guest_userd_latched))
-			continue;
-		/* Pair with producer write barrier before reading shared payload */
-		smp_rmb();
-		if (READ_ONCE(lane->guest_userd_as) != GSP_VERBATIM_AP_FB)
+		if (!verbatim_lane_userd_snapshot(lane, &lpa, &las, &lwire) ||
+		    las != GSP_VERBATIM_AP_FB)
 			continue;
 		/* The lane must have latched this declared FB page itself. */
-		if ((READ_ONCE(lane->guest_userd_wire_pa) & ~0xfffULL) !=
-		    wire_page)
+		if ((lwire & ~0xfffULL) != wire_page)
 			continue;
-		lpa_page = READ_ONCE(lane->guest_userd_pa) & ~0xfffULL;
+		lpa_page = lpa & ~0xfffULL;
 		if (!lpa_page)
 			continue;
 		alias = lpa_page | (wire_pa & 0xfffULL);
@@ -10979,20 +11001,18 @@ bool gsp_phys_verbatim_userd_alias_lookup(struct nv_vgpu_device *vgpu,
 			continue;
 		for (j = 0; j < GSP_VERBATIM_MAX_LANES; j++) {
 			struct gsp_verbatim_lane *o = &verbatim_lanes[j];
+			u64 opa;
+			u32 oas;
 
 			if (READ_ONCE(o->state) == VERBATIM_LANE_FREE ||
 			    READ_ONCE(o->vgpu) != vgpu ||
 			    READ_ONCE(o->h_channel) == h_channel)
 				continue;
-			if (!READ_ONCE(o->guest_userd_latched))
+			if (!verbatim_lane_userd_snapshot(o, &opa, &oas,
+							  NULL) ||
+			    oas != GSP_VERBATIM_AP_FB)
 				continue;
-			/* Pair with producer write barrier before reading shared payload */
-			smp_rmb();
-			if (READ_ONCE(o->guest_userd_as) !=
-			    GSP_VERBATIM_AP_FB)
-				continue;
-			if ((READ_ONCE(o->guest_userd_pa) & ~0x1ffULL) ==
-			    (alias & ~0x1ffULL)) {
+			if ((opa & ~0x1ffULL) == (alias & ~0x1ffULL)) {
 				foreign = true;
 				break;
 			}
@@ -12318,11 +12338,34 @@ static void verbatim_pb_remirror_locked(struct gsp_verbatim_lane *lane)
 }
 
 /*
+ * A latched lane can change its USERD (a channel move, a no-advance re-latch).
+ * userd_seq is odd while pa and as change, so that readers without
+ * verbatim_lock never pair the new pa with the old aperture. Writers hold
+ * verbatim_lock, and the window holds plain stores only.
+ */
+static void verbatim_lane_userd_seq_begin(struct gsp_verbatim_lane *lane)
+{
+	preempt_disable();
+	WRITE_ONCE(lane->userd_seq, lane->userd_seq + 1u);
+	/* The odd count before the new pa and as. */
+	smp_wmb();
+}
+
+static void verbatim_lane_userd_seq_end(struct gsp_verbatim_lane *lane)
+{
+	/* The new pa and as before the even count. */
+	smp_wmb();
+	WRITE_ONCE(lane->userd_seq, lane->userd_seq + 1u);
+	preempt_enable();
+}
+
+/*
  * Apply a deferred UPDATE_CHANNEL_INFO once every batch submitted before it
  * has completed. The host ring stays as it is; only the guest side changes.
  * Start at the GP_GET that the guest left in the new USERD, as the hardware
  * would. Entries the guest still had in the old ring are not run, as on the
- * hardware.
+ * hardware. A new USERD that cannot be read, or holds indexes outside the
+ * new ring, leaves the lane on the old ring.
  */
 static void verbatim_lane_apply_move_locked(struct gsp_verbatim_lane *lane)
 {
@@ -12334,6 +12377,16 @@ static void verbatim_lane_apply_move_locked(struct gsp_verbatim_lane *lane)
 	bool shadow = !!lane->ring_shadow;
 
 	memset(&lane->move, 0, sizeof(lane->move));
+	if (verbatim_lane_userd_read32(lane, mv.userd_pa, mv.userd_as,
+				       GSP_VERBATIM_USERD_GPGET_OFF, &wg) ||
+	    verbatim_lane_userd_read32(lane, mv.userd_pa, mv.userd_as,
+				       GSP_VERBATIM_USERD_GPPUT_OFF, &wp) ||
+	    wg >= mv.gpfifo_entries || wp >= mv.gpfifo_entries) {
+		pr_warn("vgsp-verbatim: channel move refused slot=%u hc=0x%x hChan=0x%x api=0x%x userd=0x%llx as=%u get=%u put=%u entries=%u; the lane stays on the old ring\n",
+			lane->slot, lane->h_client, lane->h_channel, mv.h_api,
+			mv.userd_pa, mv.userd_as, wg, wp, mv.gpfifo_entries);
+		return;
+	}
 	if (lane->guest_userd_latched)
 		verbatim_lane_userd_read32(lane, lane->guest_userd_pa,
 					   lane->guest_userd_as,
@@ -12342,18 +12395,16 @@ static void verbatim_lane_apply_move_locked(struct gsp_verbatim_lane *lane)
 	if (old_entries && old_put < old_entries)
 		left = (old_put + old_entries - old_get) % old_entries;
 
-	/* Readers without verbatim_lock check this flag before pa and as. */
-	WRITE_ONCE(lane->guest_userd_latched, false);
-	/* The cleared flag before the new pa and as; pairs with their smp_rmb(). */
-	smp_wmb();
 	verbatim_lane_unpin_userd_locked(lane);
 	verbatim_lane_unpin_ring_locked(lane);
+	verbatim_lane_userd_seq_begin(lane);
 	WRITE_ONCE(lane->guest_gpfifo_va, mv.gpfifo_va);
 	WRITE_ONCE(lane->guest_gpfifo_entries, mv.gpfifo_entries);
 	WRITE_ONCE(lane->guest_userd_wire_pa, mv.userd_pa);
 	WRITE_ONCE(lane->guest_userd_wire_as, mv.userd_as);
 	WRITE_ONCE(lane->guest_userd_pa, mv.userd_pa);
 	WRITE_ONCE(lane->guest_userd_as, mv.userd_as);
+	verbatim_lane_userd_seq_end(lane);
 	if (mv.userd_as == GSP_VERBATIM_AP_FB && gsp_phys_gddr6_enabled())
 		verbatim_fb_ensure_sysmem_locked(vgpu, mv.userd_pa,
 						 (vgsp_exact_channels(vgpu) ||
@@ -12362,15 +12413,6 @@ static void verbatim_lane_apply_move_locked(struct gsp_verbatim_lane *lane)
 						 PAGE_SIZE,
 						 GDDR6_BLK_PT_PIN, 0, NULL,
 						 false);
-
-	if (verbatim_lane_userd_read32(lane, mv.userd_pa, mv.userd_as,
-				       GSP_VERBATIM_USERD_GPGET_OFF, &wg) ||
-	    wg >= mv.gpfifo_entries)
-		wg = 0;
-	if (verbatim_lane_userd_read32(lane, mv.userd_pa, mv.userd_as,
-				       GSP_VERBATIM_USERD_GPPUT_OFF, &wp) ||
-	    wp >= mv.gpfifo_entries)
-		wp = wg;
 
 	lane->guest_get = wg;
 	lane->guest_submitted = wg;
@@ -12390,8 +12432,10 @@ static void verbatim_lane_apply_move_locked(struct gsp_verbatim_lane *lane)
 	lane->userd_relatch_count = 0;
 	lane->userd_reject_n = 0;
 	/* GP_GET is ours from here on; wg is what the USERD holds. */
-	verbatim_lane_userd_write32(lane, mv.userd_pa, mv.userd_as,
-				    GSP_VERBATIM_USERD_GPGET_OFF, wg);
+	if (verbatim_lane_userd_write32(lane, mv.userd_pa, mv.userd_as,
+					GSP_VERBATIM_USERD_GPGET_OFF, wg))
+		pr_warn_ratelimited("vgsp-verbatim: channel move slot=%u: GP_GET write to the new USERD failed; the next completion writes it again\n",
+				    lane->slot);
 	lane->userd_get = wg;
 	dma_wmb();
 
@@ -12406,9 +12450,11 @@ static void verbatim_lane_apply_move_locked(struct gsp_verbatim_lane *lane)
 			lane->ring_shadow_entries = mv.gpfifo_entries;
 	}
 
-	/* pa and as first, then the flag, as in verbatim_latch_userd_locked(). */
-	smp_wmb();
-	WRITE_ONCE(lane->guest_userd_latched, true);
+	if (!lane->guest_userd_latched) {
+		/* pa and as first, then the flag, as in verbatim_latch_userd_locked(). */
+		smp_wmb();
+		WRITE_ONCE(lane->guest_userd_latched, true);
+	}
 	gsp_sema_service_channel_move(vgpu, lane->h_client, lane->h_channel,
 				      mv.gpfifo_va, mv.gpfifo_entries,
 				      mv.userd_pa, mv.userd_as);
@@ -12508,7 +12554,10 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 	    !lane->burst_active)
 		verbatim_latch_userd_locked(lane);
 
-	if (lane->guest_userd_latched) {
+	if (lane->move.armed) {
+		/* The guest has left the old ring: let its batches complete. */
+		guest_put = lane->guest_get;
+	} else if (lane->guest_userd_latched) {
 		/* Read current guest GP_PUT. */
 		if (verbatim_lane_userd_read32(lane,
 					       lane->guest_userd_pa,
@@ -12583,8 +12632,12 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 						lane->userd_relatch_count + 1u,
 						GSP_VERBATIM_USERD_RELATCH_MAX);
 					verbatim_lane_unpin_userd_locked(lane);
-					lane->guest_userd_pa = alt_off;
-					lane->guest_userd_as = GSP_VERBATIM_AP_FB;
+					verbatim_lane_userd_seq_begin(lane);
+					WRITE_ONCE(lane->guest_userd_pa,
+						   alt_off);
+					WRITE_ONCE(lane->guest_userd_as,
+						   GSP_VERBATIM_AP_FB);
+					verbatim_lane_userd_seq_end(lane);
 					lane->userd_relatch_count++;
 					lane->userd_initial_put = alt_put;
 					lane->userd_last_put = alt_put;
@@ -13114,11 +13167,13 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		u32 pipe_lim = min_t(u32, GSP_VERBATIM_PIPE_MAX,
 				     gsp_phys_hw_gb10b_tail_slots());
 		u32 cur_sub = use_pipe ? lane->guest_submitted : lane->guest_get;
-		bool can_sub = !lane->inflight ||
-			       (use_pipe &&
-				lane->pipe_cnt < pipe_lim &&
-				lane->vas &&
-				!READ_ONCE(lane->vas->unmap_deferred));
+		/* An armed move ends the old ring after the open burst. */
+		bool can_sub = (!lane->inflight ||
+				(use_pipe &&
+				 lane->pipe_cnt < pipe_lim &&
+				 lane->vas &&
+				 !READ_ONCE(lane->vas->unmap_deferred))) &&
+			       (!lane->move.armed || lane->burst_active);
 
 	/* The USERD may have been cleared while the last batch ran. */
 	if (can_sub && verbatim_lane_userd_recycled_locked(lane, guest_put)) {

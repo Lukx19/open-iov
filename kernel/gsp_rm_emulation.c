@@ -5060,6 +5060,7 @@ static bool gsp_rm_mem_object_alias(struct gsp_rm_emu *rm, u32 h_dst_client,
 #define GSPRM_CLASS_MEMORY_LIST_SYSTEM	0x81u
 #define GSPRM_ALLOC_MEM_PTE_DESC_A	48u
 #define GSPRM_ALLOC_MEM_PTE_DESC_B	56u
+#define GSPRM_WIRE_PAGE_SHIFT		12u	/* RM_PAGE_SHIFT on the wire */
 
 static void gsp_rm_note_alloc_memory(struct gsp_rm_emu *rm, const u8 *pl,
 				     u32 plen)
@@ -5108,7 +5109,7 @@ static void gsp_rm_note_alloc_memory(struct gsp_rm_emu *rm, const u8 *pl,
 		if (pte != pte0 + run)
 			break;
 	}
-	if (!pte0 || pte0 > (U64_MAX >> PAGE_SHIFT))
+	if (!pte0 || pte0 > (U64_MAX >> GSPRM_WIRE_PAGE_SHIFT))
 		return;
 
 	e = gsp_rm_mem_object_find(rm, h_client, h_memory);
@@ -5118,8 +5119,8 @@ static void gsp_rm_note_alloc_memory(struct gsp_rm_emu *rm, const u8 *pl,
 	e->h_client = h_client;
 	e->h_parent = h_device;
 	e->class_id = h_class;
-	e->base = pte0 << PAGE_SHIFT;
-	e->size = (u64)run << PAGE_SHIFT;
+	e->base = pte0 << GSPRM_WIRE_PAGE_SHIFT;
+	e->size = (u64)run << GSPRM_WIRE_PAGE_SHIFT;
 	if (length && length < e->size)
 		e->size = length;
 	e->address_space = GSPRM_MEM_AS_SYSMEM;
@@ -5199,7 +5200,8 @@ static void gsp_rm_resolve_channel_userd(struct gsp_emu_context *ctx,
 		return;
 	}
 	/* GP_GET @0x88 / GP_PUT @0x8c must lie inside the object. */
-	if (e->size && userd_offset + 0x90 > e->size) {
+	if (e->size && (userd_offset > e->size ||
+			e->size - userd_offset < 0x90)) {
 		pr_info_ratelimited("vgsp-rm: chan USERD client-alloc hObject=0x%x hUserd=0x%x off=0x%llx outside size=0x%llx; leaving USERD zero\n",
 				    h_object, h_userd,
 				    (unsigned long long)userd_offset,
@@ -5207,7 +5209,14 @@ static void gsp_rm_resolve_channel_userd(struct gsp_emu_context *ctx,
 		return;
 	}
 
-	pa = e->base + userd_offset;
+	if (check_add_overflow(e->base, userd_offset, &pa) ||
+	    pa > U64_MAX - 0x90) {
+		pr_info_ratelimited("vgsp-rm: chan USERD client-alloc hObject=0x%x hUserd=0x%x base=0x%llx off=0x%llx overflows; leaving USERD zero\n",
+				    h_object, h_userd,
+				    (unsigned long long)e->base,
+				    (unsigned long long)userd_offset);
+		return;
+	}
 	if (e->address_space == GSPRM_MEM_AS_VIDMEM &&
 	    pa + 0x90 > nv_vgpu_fb_emul_size(ctx->vgpu)) {
 		pr_info_ratelimited("vgsp-rm: chan USERD client-alloc hObject=0x%x hUserd=0x%x pa=0x%llx beyond emulated FB (0x%llx); leaving USERD zero\n",
@@ -8573,6 +8582,7 @@ static void gsp_rm_intr_vec(struct nv_vgpu_device *vgpu,
 #define GSPRM_CTRL_FIFO_UPDATE_CHANNEL_INFO	0x20801116u
 #define GSPRM_UCI_PARAMS_SIZE			32u
 #define GSPRM_UCI_MAX_ENTRIES			BIT(20)
+#define GSPRM_UCI_VA_LIMIT			BIT_ULL(57)	/* widest GPU VA */
 
 /*
  * Physical RM moves the channel when the GPU reaches the deferred API, and
@@ -8612,7 +8622,9 @@ static void gsp_rm_note_deferred_api(struct gsp_emu_context *ctx,
 	memcpy(&userd_off, b + 24, 8);
 	if (!h_api || !h_client || !h_chan || !h_userd || entries < 2u ||
 	    entries > GSPRM_UCI_MAX_ENTRIES || !is_power_of_2(entries) ||
-	    !gpfifo_va || (gpfifo_va & 7u)) {
+	    !gpfifo_va || (gpfifo_va & 7u) ||
+	    gpfifo_va >= GSPRM_UCI_VA_LIMIT ||
+	    GSPRM_UCI_VA_LIMIT - gpfifo_va < (u64)entries * 8u) {
 		nv_vgpu_info(ctx->vgpu,
 			     "vgsp-rm: channel move api=0x%x hChan=0x%x hUserd=0x%x gpfifo=0x%llx/%u refused: invalid parameters\n",
 			     h_api, h_chan, h_userd, gpfifo_va, entries);
