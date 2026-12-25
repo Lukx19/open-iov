@@ -4846,6 +4846,9 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 	vas->live_wins = 0;
 	vas->has_z_kind = false;
 	vas->promote_pending = false;
+	/* A rebuilt hardware VAS starts with an empty TLB. */
+	WRITE_ONCE(vas->fb_inval_pending, false);
+	vas->fb_inval_backoff_ms = 0;
 	verbatim_pd0_snap_free_all_locked(vas);
 	unpinned += verbatim_pt_cache_flush_locked(vas);
 	verbatim_scratch_free(vas);
@@ -11938,13 +11941,14 @@ static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
 
 /*
  * A lane whose VAS waits for a repeated FB reconcile TLB invalidate
- * (fb_inval_pending) submits nothing more. Its burst stays open, so no
- * entry already on the hardware is replayed. The poller goes on with the
- * other lanes, and the reconcile retries at its back-off. True while the
- * lane may keep waiting; once the invalidates have failed for the lane
- * watchdog the lane is faulted and false is returned. Caller holds
- * verbatim_lock and, for fb_inval_fail_since, has read fb_inval_pending
- * under mirror_lock.
+ * (fb_inval_pending) starts no new burst; a burst already started goes on,
+ * as its first parts run with the same translations. The poller goes on
+ * with the other lanes, and the reconcile retries at its back-off. True
+ * while the lane may keep waiting; once the invalidates have failed for the
+ * lane watchdog the lane is faulted and false is returned. Batches already
+ * submitted stay counted in flight, so their pages stay mapped until the
+ * channel is freed. Caller holds verbatim_lock and has read
+ * @fail_since (fb_inval_fail_since) with fb_inval_pending under mirror_lock.
  */
 static bool verbatim_inval_hold(struct gsp_verbatim_lane *lane,
 				unsigned long fail_since)
@@ -11958,9 +11962,6 @@ static bool verbatim_inval_hold(struct gsp_verbatim_lane *lane,
 	       lane->vas->hw_vas.h_vas, tmo_ms, lane->slot, lane->h_client,
 	       lane->h_channel);
 	verbatim_lane_fault_locked(lane);
-	/* As for a tail timeout: RTX A4000 parts already sent stay in flight. */
-	if (!vgsp_exact_channels(lane->vgpu))
-		verbatim_lane_set_inflight(lane, false);
 	return false;
 }
 
@@ -12899,6 +12900,8 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			u32 deb_ms = READ_ONCE(gsp_phys_verb_mirror_debounce_ms);
 			u64 ggen_before = (u64)atomic64_read(&vgpu->gddr6_state_gen);
 			bool skip_mirror = false, check_skip = false;
+			bool inval_hold;
+			unsigned long inval_since;
 			int smart = verbatim_pte_smart(vgpu);
 
 			/* Pre-submission incremental VAS mirror sync. */
@@ -12980,11 +12983,31 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 					usleep_range(500, 1000);
 				goto post_unlock;
 			}
+			/*
+			 * A TLB may still hold SYSMEM translations of
+			 * promoted memory: a new burst now could send its
+			 * writes to the BAR1 shadow. It waits, without any
+			 * burst state, for an invalidate to succeed; checked
+			 * under the lock the reconcile runs under.
+			 */
+			inval_hold = !ret &&
+				     READ_ONCE(lane->vas->fb_inval_pending);
+			inval_since = lane->vas->fb_inval_fail_since;
 			mutex_unlock(&lane->vas->mirror_lock);
 			if (!vgpu->is_gb10b &&
 			    (u64)atomic64_read(&vgpu->gddr6_state_gen) !=
 			    ggen_before)
 				verbatim_fb_reconcile_all_vas_locked(vgpu);
+			if (inval_hold) {
+				if (!verbatim_inval_hold(lane, inval_since)) {
+					do_wake_event = true;
+					wake_client = lane->h_client;
+					wake_chan = lane->h_channel;
+					wake_gr3d = lane->h_gr3d;
+				}
+				mutex_unlock(&verbatim_lock);
+				goto post_unlock;
+			}
 			if (ret) {
 				pr_warn_ratelimited("vgsp-verbatim: pre-submit sync_vas failed slot=%u ret=%d\n",
 						    lane->slot, ret);
@@ -13427,20 +13450,11 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		 */
 		{
 			bool whole = vgsp_exact_channels(vgpu);
-			bool miss = false, pb_retry, inval_hold;
-			unsigned long inval_since;
+			bool miss = false, pb_retry;
 			u64 miss_va = 0;
 
 			mutex_lock(&lane->vas->mirror_lock);
-			/*
-			 * A TLB may still hold SYSMEM translations of
-			 * promoted memory: submitting now could send this
-			 * lane's writes to the BAR1 shadow. Checked under the
-			 * lock the reconcile runs under.
-			 */
-			inval_hold = READ_ONCE(lane->vas->fb_inval_pending);
-			inval_since = lane->vas->fb_inval_fail_since;
-			for (i = 0; i < n && !miss && !inval_hold; i++) {
+			for (i = 0; i < n && !miss; i++) {
 				u32 e0 = lane->batch_buf[i].e0;
 				u32 e1 = lane->batch_buf[i].e1;
 				u32 len_dw = (e1 >> 10) & 0x1fffffu;
@@ -13460,13 +13474,12 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			 */
 			if (miss && !whole && !miss_va)
 				miss = false;
-			if (!miss && !inval_hold && whole &&
-			    verbatim_pb_miss_inject(lane)) {
+			if (!miss && whole && verbatim_pb_miss_inject(lane)) {
 				miss = true;
 				miss_va = 0;
 			}
 			was_partial = lane->burst_partial;
-			if (!miss && !inval_hold)
+			if (!miss)
 				verbatim_lane_set_partial(lane);
 			if (miss && !lane->pb_wait_since)
 				lane->pb_wait_since = jiffies;
@@ -13498,16 +13511,6 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			}
 			mutex_unlock(&lane->vas->mirror_lock);
 
-			if (inval_hold) {
-				if (!verbatim_inval_hold(lane, inval_since)) {
-					do_wake_event = true;
-					wake_client = lane->h_client;
-					wake_chan = lane->h_channel;
-					wake_gr3d = lane->h_gr3d;
-				}
-				mutex_unlock(&verbatim_lock);
-				goto post_unlock;
-			}
 			if (pb_retry) {
 				if (!lane->burst_partial)
 					WRITE_ONCE(lane->burst_active, false);
