@@ -18972,19 +18972,22 @@ static void gsp_phys_compr_info_log_gr(void)
 
 /*
  * NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO on the device. The R620 layout
- * is 88 bytes; older RMs end before cbcCoveragePerSlice (72 bytes), so an
- * 88-byte request the server refuses is sent again with 72. A request
- * without a server status (a lost reply included) is not retried.
+ * is 88 bytes and ends in cbcRegionSize. R570.144 has no cbcRegionSize: its
+ * struct ends in cbcCoveragePerSlice at 72 and is padded to 80 bytes (the
+ * size a stock 570.144 guest sends). Older RMs end at 72. The server checks
+ * the size exactly (status 0x1f otherwise), so a refused request is sent
+ * again with the next smaller layout. A request without a server status (a
+ * lost reply included) is not retried.
  */
 static void gsp_phys_compr_info_log_cbc(void __iomem *bar0)
 {
-	static const u32 sizes[] = { 88u, 72u };
+	static const u32 sizes[] = { 88u, 80u, 72u };
 	u8 buf[88];
 	u32 rpc = 0, st = 0;
 	unsigned int i;
 	int ret = -EINVAL;
 	u64 rsize = 0;
-	u32 policy;
+	u32 policy, coverage = 0;
 
 	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
 		memset(buf, 0, sizeof(buf));
@@ -19001,20 +19004,22 @@ static void gsp_phys_compr_info_log_cbc(void __iomem *bar0)
 		return;
 	}
 	policy = get_unaligned_le32(buf + 56);
+	if (sizes[i] >= 80u)
+		coverage = get_unaligned_le32(buf + 72);
 	if (sizes[i] >= 88u)
 		rsize = get_unaligned_le64(buf + 80);
 	gsp_phys_cbc.addr = get_unaligned_le64(buf + 8);
 	gsp_phys_cbc.size = get_unaligned_le64(buf + 0);
 	gsp_phys_cbc.aperture = get_unaligned_le32(buf + 16);
 	gsp_phys_cbc.valid = true;
-	pr_info("vgsp-compr: host compbit store: policy %s (%u), aperture %u, [0x%llx..0x%llx), backing store base 0x%llx, CBC base 0x%x, max line %u, %u comptags per line, line 0x%x B (0x%x per slice), fetch align 0x%x, CBC region 0x%llx B (%u B reply)\n",
+	pr_info("vgsp-compr: host compbit store: policy %s (%u), aperture %u, [0x%llx..0x%llx), backing store base 0x%llx, CBC base 0x%x, max line %u, %u comptags per line, line 0x%x B (0x%x per slice), fetch align 0x%x, coverage per slice 0x%x, CBC region 0x%llx B (%u B reply)\n",
 		gsp_phys_cbc_policy_str(policy), policy,
 		gsp_phys_cbc.aperture, gsp_phys_cbc.addr,
 		gsp_phys_cbc.addr + gsp_phys_cbc.size,
 		get_unaligned_le64(buf + 40), get_unaligned_le32(buf + 52),
 		get_unaligned_le32(buf + 20), get_unaligned_le32(buf + 24),
 		get_unaligned_le32(buf + 28), get_unaligned_le32(buf + 32),
-		get_unaligned_le32(buf + 36), rsize, sizes[i]);
+		get_unaligned_le32(buf + 36), coverage, rsize, sizes[i]);
 }
 
 /* FB_GET_INFO_V2 indices of the memory topology (ctrl2080fb.h). */
