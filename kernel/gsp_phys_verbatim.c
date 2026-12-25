@@ -525,6 +525,7 @@ struct gsp_verbatim_vas {
 	bool fb_inval_pending;
 	unsigned long fb_inval_retry_at;	/* jiffies: no retry before */
 	u32 fb_inval_backoff_ms;		/* 10 ms, doubling to 1 s */
+	unsigned long fb_inval_fail_since;	/* jiffies: first failure */
 	u64 inval_count;
 	u32 dbg_log;
 	u32 fm_log;
@@ -721,7 +722,6 @@ struct gsp_verbatim_lane {
 	u32 perf_guest_start;		/* guest cursor at submit */
 	u32 perf_host_put;		/* host ring put after submit */
 	unsigned long pb_wait_since;	/* bounded wait for unmapped PB VA */
-	unsigned long inval_wait_since;	/* bounded wait for an FB invalidate */
 	bool pb_retry_walk;		/* next pre-submit sync takes no shortcut */
 	bool frozen_held;		/* new work held back: its VAS is frozen */
 	unsigned long l2_wait_since;	/* holding a batch for its L2 invalidate */
@@ -1369,6 +1369,8 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	 * a failure the next tick runs the pass again and repeats the
 	 * invalidate.
 	 */
+	if (!inval_ok && !vas->fb_inval_pending)
+		vas->fb_inval_fail_since = jiffies;
 	WRITE_ONCE(vas->fb_inval_pending, !inval_ok);
 	if (inval_ok) {
 		vas->fb_inval_backoff_ms = 0;
@@ -11916,7 +11918,6 @@ static void verbatim_lane_fault_locked(struct gsp_verbatim_lane *lane)
 	WRITE_ONCE(lane->burst_active, false);
 	WRITE_ONCE(lane->tail_deferred, false);
 	lane->pb_wait_since = 0;
-	lane->inval_wait_since = 0;
 	lane->ring_frontier_active = false;
 	lane->ce_cov_pending = false;
 	lane->pb_run_left = 0;
@@ -11937,25 +11938,29 @@ static void verbatim_lane_fault_frozen_locked(struct gsp_verbatim_lane *lane)
 
 /*
  * A lane whose VAS waits for a repeated FB reconcile TLB invalidate
- * (fb_inval_pending) submits nothing. The poller goes on with the other
- * lanes, and the reconcile retries at its back-off. True while the lane may
- * keep waiting; after the lane watchdog the lane is faulted and false is
- * returned. Caller holds verbatim_lock.
+ * (fb_inval_pending) submits nothing more. Its burst stays open, so no
+ * entry already on the hardware is replayed. The poller goes on with the
+ * other lanes, and the reconcile retries at its back-off. True while the
+ * lane may keep waiting; once the invalidates have failed for the lane
+ * watchdog the lane is faulted and false is returned. Caller holds
+ * verbatim_lock and, for fb_inval_fail_since, has read fb_inval_pending
+ * under mirror_lock.
  */
-static bool verbatim_inval_hold(struct gsp_verbatim_lane *lane)
+static bool verbatim_inval_hold(struct gsp_verbatim_lane *lane,
+				unsigned long fail_since)
 {
 	u32 tmo_ms = clamp_t(u32, READ_ONCE(gsp_phys_verbatim_timeout_ms),
 			     500u, 1800000u);
 
-	if (!lane->inval_wait_since)
-		lane->inval_wait_since = jiffies;
-	if (time_before(jiffies,
-			lane->inval_wait_since + msecs_to_jiffies(tmo_ms)))
+	if (time_before(jiffies, fail_since + msecs_to_jiffies(tmo_ms)))
 		return true;
 	pr_err("vgsp-verbatim: FB reconcile TLB invalidate of hVas=0x%x still failing after %u ms; slot=%u hc=0x%x hChan=0x%x cannot run safely, faulting the lane\n",
 	       lane->vas->hw_vas.h_vas, tmo_ms, lane->slot, lane->h_client,
 	       lane->h_channel);
 	verbatim_lane_fault_locked(lane);
+	/* As for a tail timeout: RTX A4000 parts already sent stay in flight. */
+	if (!vgsp_exact_channels(lane->vgpu))
+		verbatim_lane_set_inflight(lane, false);
 	return false;
 }
 
@@ -13423,6 +13428,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 		{
 			bool whole = vgsp_exact_channels(vgpu);
 			bool miss = false, pb_retry, inval_hold;
+			unsigned long inval_since;
 			u64 miss_va = 0;
 
 			mutex_lock(&lane->vas->mirror_lock);
@@ -13433,6 +13439,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			 * lock the reconcile runs under.
 			 */
 			inval_hold = READ_ONCE(lane->vas->fb_inval_pending);
+			inval_since = lane->vas->fb_inval_fail_since;
 			for (i = 0; i < n && !miss && !inval_hold; i++) {
 				u32 e0 = lane->batch_buf[i].e0;
 				u32 e1 = lane->batch_buf[i].e1;
@@ -13453,7 +13460,8 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			 */
 			if (miss && !whole && !miss_va)
 				miss = false;
-			if (!miss && whole && verbatim_pb_miss_inject(lane)) {
+			if (!miss && !inval_hold && whole &&
+			    verbatim_pb_miss_inject(lane)) {
 				miss = true;
 				miss_va = 0;
 			}
@@ -13491,11 +13499,7 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			mutex_unlock(&lane->vas->mirror_lock);
 
 			if (inval_hold) {
-				if (verbatim_inval_hold(lane)) {
-					if (!lane->burst_partial)
-						WRITE_ONCE(lane->burst_active,
-							   false);
-				} else {
+				if (!verbatim_inval_hold(lane, inval_since)) {
 					do_wake_event = true;
 					wake_client = lane->h_client;
 					wake_chan = lane->h_channel;
@@ -13504,7 +13508,6 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				mutex_unlock(&verbatim_lock);
 				goto post_unlock;
 			}
-			lane->inval_wait_since = 0;
 			if (pb_retry) {
 				if (!lane->burst_partial)
 					WRITE_ONCE(lane->burst_active, false);
