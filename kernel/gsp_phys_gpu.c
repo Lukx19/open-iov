@@ -3345,29 +3345,14 @@ bool gsp_phys_fw_overridden(void)
 	return READ_ONCE(gsp_phys_fw_loaded_override);
 }
 
-static int gsp_phys_fw_load(void)
+/* @ovr: the copy of gsp_phys_fw that gsp_phys_fw_load() took. */
+static int gsp_phys_fw_load_name(const char *ovr)
 {
 	const char *sig_sec = gsp_phys_effective_sig_section();
 	const char *fw_name;
 	const Elf64_Ehdr *eh;
-	char ovr[NAME_MAX + 1];
-	ssize_t len;
 	int ret;
 
-	/*
-	 * gsp_phys_fw is writable through sysfs: take one copy under the
-	 * parameter lock and use it for the name, the fallback decision and
-	 * the recorded override, so they agree and the name stays valid.
-	 */
-	kernel_param_lock(THIS_MODULE);
-	len = strscpy(ovr, gsp_phys_fw_name ? gsp_phys_fw_name : "",
-		      sizeof(ovr));
-	kernel_param_unlock(THIS_MODULE);
-	if (len < 0) {
-		pr_err("vgsp-fw: gsp_phys_fw is longer than %zu bytes\n",
-		       sizeof(ovr) - 1);
-		return -ENAMETOOLONG;
-	}
 	fw_name = gsp_phys_effective_fw_name(ovr);
 	/* Naming the default or its fallback is not an override. */
 	WRITE_ONCE(gsp_phys_fw_loaded_override,
@@ -3456,6 +3441,26 @@ static int gsp_phys_fw_load(void)
 err:
 	gsp_phys_fw_unload();
 	return -EINVAL;
+}
+
+/*
+ * gsp_phys_fw is writable through sysfs: take one copy under the parameter
+ * lock and use it for the name, the fallback decision and the recorded
+ * override, so they agree and the name stays valid while it is used.
+ */
+static int gsp_phys_fw_load(void)
+{
+	char *ovr;
+	int ret;
+
+	kernel_param_lock(THIS_MODULE);
+	ovr = kstrdup(gsp_phys_fw_name ? gsp_phys_fw_name : "", GFP_KERNEL);
+	kernel_param_unlock(THIS_MODULE);
+	if (!ovr)
+		return -ENOMEM;
+	ret = gsp_phys_fw_load_name(ovr);
+	kfree(ovr);
+	return ret;
 }
 
 /*
