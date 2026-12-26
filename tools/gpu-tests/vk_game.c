@@ -78,6 +78,7 @@
 #define OVERLAP_ROUNDS 8192u
 #define OVERLAP_COPY_MIB 512u
 #define CHECK_BYTES 4096u
+#define OVERLAP_PATTERN 0x0ce0ce00u
 #define WAIT_NS (20ull * 1000 * 1000 * 1000)
 #define MIB (1024ull * 1024)
 
@@ -123,6 +124,17 @@ struct game {
 
 // ---- small helpers ----
 
+// Signed time in ns from tick a to tick b, modulo the valid bits of the counter: a counter that
+// wraps between the two still gives the right value, and b before a gives a negative one.
+static double ts_delta_ns(const struct game *g, uint64_t a, uint64_t b) {
+    uint64_t d = (b - a) & g->ts_mask;
+
+    if (d > (g->ts_mask >> 1)) {
+        return -((double)(g->ts_mask - d) + 1.0) * g->ts_ns;
+    }
+    return (double)d * g->ts_ns;
+}
+
 static int cmp_double(const void *a, const void *b) {
     double x = *(const double *)a;
     double y = *(const double *)b;
@@ -149,8 +161,10 @@ static void dbuf_destroy(const struct game *g, struct dbuf *b) {
     memset(b, 0, sizeof(*b));
 }
 
-// A device-local buffer of size bytes for storage, device addresses and transfers.
-static int dbuf_create(const struct game *g, VkDeviceSize size, int quiet, struct dbuf *b) {
+// A device-local buffer of size bytes for storage, device addresses and transfers; shared
+// concurrently by the nfam queue families in fams when nfam >= 2, else exclusive.
+static int dbuf_create_shared(const struct game *g, VkDeviceSize size, int quiet, uint32_t nfam,
+                              const uint32_t *fams, struct dbuf *b) {
     VkDevice d = g->vk.device;
     VkMemoryRequirements req;
     VkBufferCreateInfo bci = {
@@ -158,7 +172,9 @@ static int dbuf_create(const struct game *g, VkDeviceSize size, int quiet, struc
         .size = size,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .sharingMode = nfam >= 2 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = nfam >= 2 ? nfam : 0,
+        .pQueueFamilyIndices = nfam >= 2 ? fams : NULL,
     };
     VkMemoryAllocateFlagsInfo flags = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
@@ -204,6 +220,10 @@ static int dbuf_create(const struct game *g, VkDeviceSize size, int quiet, struc
     return 0;
 }
 
+static int dbuf_create(const struct game *g, VkDeviceSize size, int quiet, struct dbuf *b) {
+    return dbuf_create_shared(g, size, quiet, 0, NULL, b);
+}
+
 static VkResult alloc_cbs(const struct game *g, uint32_t n, VkCommandBuffer *cbs) {
     VkCommandBufferAllocateInfo cai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -221,9 +241,18 @@ static int begin_cb(VkCommandBuffer cb) {
     return gt_vk_ok(vkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer");
 }
 
-static void record_flops(const struct game *g, VkCommandBuffer cb, uint32_t groups,
-                         uint32_t rounds) {
-    struct flops_push push = {.address = g->out.address, .n = rounds, .x = 1.0f};
+// Records one dispatch of groups x 256 invocations; with rounds > 0 it writes output slice slot
+// (groups x 256 floats), so dispatches that may run at the same time never write the same bytes.
+static void record_flops(const struct game *g, VkCommandBuffer cb, uint32_t groups, uint32_t rounds,
+                         uint32_t slot) {
+    const VkDeviceSize slice = (VkDeviceSize)groups * 256u * sizeof(float);
+    struct flops_push push = {.address = g->out.address + slot * slice, .n = rounds, .x = 1.0f};
+
+    if (rounds > 0 && (slot + 1u) * slice > g->out.size) {
+        // A caller bug: never let the shader write past the buffer.
+        push.n = 0;
+        push.address = g->out.address;
+    }
 
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->pipeline);
     vkCmdPushConstants(cb, g->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
@@ -314,20 +343,16 @@ static int submit_mode(struct game *g, VkCommandBuffer *cbs, uint32_t count, VkQ
         goto out;
     }
     for (uint32_t i = 0; i < count; i++) {
-        uint64_t s = ts[2u * i] & g->ts_mask;
-        uint64_t e = ts[2u * i + 1u] & g->ts_mask;
-
-        if (e < s) {
+        if (ts_delta_ns(g, ts[2u * i], ts[2u * i + 1u]) < 0) {
             bad++;
         }
+        // The next start may come before this end (the GPU overlaps them): a negative gap.
         if (i + 1 < count) {
-            uint64_t n = ts[2u * i + 2u] & g->ts_mask;
-
-            gap[i] = ((double)n - (double)e) * g->ts_ns / 1e3;
+            gap[i] = ts_delta_ns(g, ts[2u * i + 1u], ts[2u * i + 2u]) / 1e3;
         }
     }
-    double span_us = ((double)(ts[2u * count - 1u] & g->ts_mask) - (double)(ts[0] & g->ts_mask)) *
-                     g->ts_ns / 1e3 / count;
+    // Batch time: first start to last end, divided by the count (not a per-buffer duration).
+    double span_us = ts_delta_ns(g, ts[0], ts[2u * count - 1u]) / 1e3 / count;
     double g50 = quantile(gap, count - 1u, 0.5);
     double g90 = quantile(gap, count - 1u, 0.9);
     if (!report) {
@@ -345,7 +370,7 @@ static int submit_mode(struct game *g, VkCommandBuffer *cbs, uint32_t count, VkQ
     snprintf(key, sizeof(key), "game_submit_%s_span_us", name);
     gt_bench(key, span_us, "us");
     printf("submit %s: %u command buffers, CPU %.2f us each, GPU gap median %.2f p90 %.2f us, "
-           "span %.2f us per command buffer\n",
+           "batch time %.2f us per command buffer\n",
            name, count, cpu_ms * 1e3 / count, g50, g90, span_us);
     rc = 0;
 out:
@@ -381,7 +406,7 @@ static int test_submit(struct game *g) {
             goto out;
         }
         vkCmdWriteTimestamp(cbs[i], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 2u * i);
-        record_flops(g, cbs[i], 1, 0);
+        record_flops(g, cbs[i], 1, 0, 0);
         vkCmdWriteTimestamp(cbs[i], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 2u * i + 1u);
         if (gt_vk_ok(vkEndCommandBuffer(cbs[i]), "vkEndCommandBuffer") != 0) {
             goto out;
@@ -426,7 +451,7 @@ static int frame_gpu_ms(struct game *g, double *ms) {
         vkResetQueryPool(g->vk.device, qp, 0, 2);
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
         for (uint32_t k = 0; k < FRAME_SUBMITS; k++) {
-            record_flops(g, cb, FRAME_GROUPS, FRAME_ROUNDS);
+            record_flops(g, cb, FRAME_GROUPS, FRAME_ROUNDS, k);
         }
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
         if (gt_vk_cmd_submit_wait(&g->vk, 0, cb) != 0) {
@@ -438,7 +463,7 @@ static int frame_gpu_ms(struct game *g, double *ms) {
     if (gt_vk_ok(r, "vkGetQueryPoolResults") != 0) {
         goto out;
     }
-    *ms = ((double)(ts[1] & g->ts_mask) - (double)(ts[0] & g->ts_mask)) * g->ts_ns / 1e6;
+    *ms = ts_delta_ns(g, ts[0], ts[1]) / 1e6;
     rc = 0;
 out:
     vkDestroyQueryPool(g->vk.device, qp, NULL);
@@ -481,7 +506,7 @@ static int test_frames(struct game *g) {
         if (begin_cb(cbs[i]) != 0) {
             goto out;
         }
-        record_flops(g, cbs[i], FRAME_GROUPS, FRAME_ROUNDS);
+        record_flops(g, cbs[i], FRAME_GROUPS, FRAME_ROUNDS, i);
         if (gt_vk_ok(vkEndCommandBuffer(cbs[i]), "vkEndCommandBuffer") != 0) {
             goto out;
         }
@@ -674,9 +699,11 @@ static int obj_create(const struct game *g, enum obj_kind k, struct obj *o) {
     switch (k) {
     case O_FENCE: {
         VkFenceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VkFence h;
+        VkFence h = VK_NULL_HANDLE;
         r = vkCreateFence(d, &ci, NULL, &h);
-        o->h1 = (uint64_t)(uintptr_t)h;
+        if (r == VK_SUCCESS) {
+            o->h1 = (uint64_t)(uintptr_t)h;
+        }
         break;
     }
     case O_SEMAPHORE:
@@ -689,16 +716,20 @@ static int obj_create(const struct game *g, enum obj_kind k, struct obj *o) {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
             .pNext = k == O_TIMELINE ? &ti : NULL,
         };
-        VkSemaphore h;
+        VkSemaphore h = VK_NULL_HANDLE;
         r = vkCreateSemaphore(d, &ci, NULL, &h);
-        o->h1 = (uint64_t)(uintptr_t)h;
+        if (r == VK_SUCCESS) {
+            o->h1 = (uint64_t)(uintptr_t)h;
+        }
         break;
     }
     case O_EVENT: {
         VkEventCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
-        VkEvent h;
+        VkEvent h = VK_NULL_HANDLE;
         r = vkCreateEvent(d, &ci, NULL, &h);
-        o->h1 = (uint64_t)(uintptr_t)h;
+        if (r == VK_SUCCESS) {
+            o->h1 = (uint64_t)(uintptr_t)h;
+        }
         break;
     }
     case O_QUERY_POOL: {
@@ -707,9 +738,11 @@ static int obj_create(const struct game *g, enum obj_kind k, struct obj *o) {
             .queryType = VK_QUERY_TYPE_TIMESTAMP,
             .queryCount = 64,
         };
-        VkQueryPool h;
+        VkQueryPool h = VK_NULL_HANDLE;
         r = vkCreateQueryPool(d, &ci, NULL, &h);
-        o->h1 = (uint64_t)(uintptr_t)h;
+        if (r == VK_SUCCESS) {
+            o->h1 = (uint64_t)(uintptr_t)h;
+        }
         break;
     }
     case O_COMMAND_POOL: {
@@ -717,9 +750,11 @@ static int obj_create(const struct game *g, enum obj_kind k, struct obj *o) {
             .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
             .queueFamilyIndex = g->vk.queue_family,
         };
-        VkCommandPool h;
+        VkCommandPool h = VK_NULL_HANDLE;
         r = vkCreateCommandPool(d, &ci, NULL, &h);
-        o->h1 = (uint64_t)(uintptr_t)h;
+        if (r == VK_SUCCESS) {
+            o->h1 = (uint64_t)(uintptr_t)h;
+        }
         break;
     }
     case O_DESCRIPTOR_POOL: {
@@ -730,9 +765,11 @@ static int obj_create(const struct game *g, enum obj_kind k, struct obj *o) {
             .poolSizeCount = 1,
             .pPoolSizes = &size,
         };
-        VkDescriptorPool h;
+        VkDescriptorPool h = VK_NULL_HANDLE;
         r = vkCreateDescriptorPool(d, &ci, NULL, &h);
-        o->h1 = (uint64_t)(uintptr_t)h;
+        if (r == VK_SUCCESS) {
+            o->h1 = (uint64_t)(uintptr_t)h;
+        }
         break;
     }
     case O_BUFFER: {
@@ -742,9 +779,11 @@ static int obj_create(const struct game *g, enum obj_kind k, struct obj *o) {
             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
-        VkBuffer h;
+        VkBuffer h = VK_NULL_HANDLE;
         r = vkCreateBuffer(d, &ci, NULL, &h);
-        o->h1 = (uint64_t)(uintptr_t)h;
+        if (r == VK_SUCCESS) {
+            o->h1 = (uint64_t)(uintptr_t)h;
+        }
         break;
     }
     case O_MEM_64K:
@@ -753,10 +792,12 @@ static int obj_create(const struct game *g, enum obj_kind k, struct obj *o) {
     case O_MEM_256M:
     case O_HOST_1M: {
         static const VkDeviceSize sizes[] = {64 * 1024, MIB, 16 * MIB, 256 * MIB, MIB};
-        VkDeviceMemory h;
+        VkDeviceMemory h = VK_NULL_HANDLE;
         int rc = mem_alloc(g, sizes[k - O_MEM_64K],
                            k == O_HOST_1M ? host : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &h);
-        o->h1 = (uint64_t)(uintptr_t)h;
+        if (rc == 0) {
+            o->h1 = (uint64_t)(uintptr_t)h;
+        }
         return rc;
     }
     case O_IMAGE_1K:
@@ -867,8 +908,8 @@ static int test_objects(struct game *g) {
 
 // ---- vram ----
 
-// Fills a with value, copies its first half onto its second half with time stamps 0 and 1
-// around the copy, and copies CHECK_BYTES of the end into host buffer h.
+// Fills the first half of a with value and waits for it; then copies the first half onto the
+// second half between time stamps 0 and 1, and copies CHECK_BYTES of the end into host buffer h.
 static int vram_round(struct game *g, struct dbuf *a, uint32_t value, VkQueryPool qp,
                       struct gt_vk_buffer *h, double *gbs) {
     VkCommandBuffer cb;
@@ -887,11 +928,19 @@ static int vram_round(struct game *g, struct dbuf *a, uint32_t value, VkQueryPoo
     };
     uint64_t ts[2];
 
-    vkResetQueryPool(g->vk.device, qp, 0, 2);
+    // The fill finishes before the timed submission, so the time stamps see only the copy.
     if (gt_vk_cmd_begin(&g->vk, &cb) != 0) {
         return -1;
     }
     vkCmdFillBuffer(cb, a->buffer, 0, half, value);
+    if (gt_vk_cmd_submit_wait(&g->vk, 0, cb) != 0) {
+        return -1;
+    }
+    vkResetQueryPool(g->vk.device, qp, 0, 2);
+    if (gt_vk_cmd_begin(&g->vk, &cb) != 0) {
+        return -1;
+    }
+    // Makes the fill of the earlier submission visible to the copy.
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
                          &mb, 0, NULL, 0, NULL);
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
@@ -910,7 +959,7 @@ static int vram_round(struct game *g, struct dbuf *a, uint32_t value, VkQueryPoo
     if (gt_vk_ok(r, "vkGetQueryPoolResults") != 0) {
         return -1;
     }
-    double ns = ((double)(ts[1] & g->ts_mask) - (double)(ts[0] & g->ts_mask)) * g->ts_ns;
+    double ns = ts_delta_ns(g, ts[0], ts[1]);
     // A copy reads and writes half the chunk.
     *gbs = ns > 0 ? 2.0 * (double)half / ns : 0;
     const uint32_t *w = h->map;
@@ -928,26 +977,30 @@ static int test_vram(struct game *g) {
     struct gt_vk_buffer h;
     VkQueryPool qp = VK_NULL_HANDLE;
     VkDeviceSize heap = 0;
-    uint32_t n = 0, want, bad = 0, errors = 0, stop_chunk = 0;
-    int stop_pass = -1;
+    uint32_t n = 0, want, bad = 0, errors = 0, stop_chunk = 0, mt, nslow = 0;
+    int stop_pass = -1, slow_idx = -1;
     double t_start = gt_now_ms();
     const VkMemoryPropertyFlags hostf =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     int rc = -1;
 
-    for (uint32_t i = 0; i < g->vk.memory.memoryHeapCount; i++) {
-        const VkMemoryHeap *mh = &g->vk.memory.memoryHeaps[i];
-
-        if ((mh->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mh->size > heap) {
-            heap = mh->size;
-        }
+    // The heap of the memory type the chunks are allocated from (dbuf_create's choice).
+    mt = gt_vk_memory_type(&g->vk, UINT32_MAX, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt == GT_VK_NO_MEMORY_TYPE) {
+        gt_skip("vram: no device-local memory type");
+        return 0;
     }
+    heap = g->vk.memory.memoryHeaps[g->vk.memory.memoryTypes[mt].heapIndex].size;
     want = (uint32_t)(heap / 100u * VRAM_HEAP_PERCENT / (VRAM_CHUNK_MIB * MIB));
     if (want > VRAM_MAX_CHUNKS) {
         want = VRAM_MAX_CHUNKS;
     }
     if (g->opt.quick && want > 4) {
         want = 4;
+    }
+    if (want == 0) {
+        gt_skip("vram: the device-local heap is smaller than one chunk");
+        return 0;
     }
     if (gt_vk_buffer_create(&g->vk, CHECK_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostf, &h)) {
         return -1;
@@ -972,16 +1025,25 @@ static int test_vram(struct game *g) {
             bad += pass == 1 && r > 0;
         }
     }
-report:
-    memcpy(sorted, gbs, n * sizeof(*gbs));
-    double med = quantile(sorted, n, 0.5);
-    double slow_mib = -1;
-    for (uint32_t i = 0; i < n && errors == 0; i++) {
+report:;
+    // Rates exist only when both passes measured every chunk (gbs holds the second pass).
+    int complete = errors == 0 && n == want;
+    double med = 0, top = 0;
+    if (complete) {
+        memcpy(sorted, gbs, n * sizeof(*gbs));
+        med = quantile(sorted, n, 0.5);
+        top = sorted[n - 1];
+    }
+    // A chunk is slow below half the fastest one, so a slowdown of most chunks still shows.
+    for (uint32_t i = 0; i < n && complete; i++) {
         if (g->opt.verbose) {
-            fprintf(stderr, "vram: chunk %u (%u MiB) %.1f GB/s\n", i, i * VRAM_CHUNK_MIB, gbs[i]);
+            fprintf(stderr, "vram: chunk %u %.1f GB/s\n", i, gbs[i]);
         }
-        if (slow_mib < 0 && gbs[i] < med / 2) {
-            slow_mib = (double)i * VRAM_CHUNK_MIB;
+        if (gbs[i] < top / 2) {
+            nslow++;
+            if (slow_idx < 0) {
+                slow_idx = (int)i;
+            }
         }
     }
     if (stop_pass >= 0) {
@@ -992,15 +1054,18 @@ report:
     gt_check("vram", errors == 0 && bad == 0 && n == want,
              "%u of %u chunks of %u MiB (heap %llu MiB), %u with wrong data", n, want,
              VRAM_CHUNK_MIB, (unsigned long long)(heap / MIB), bad);
-    if (errors == 0 && n > 0) {
+    if (complete) {
+        // Chunks are numbered in allocation order; where the driver placed them is not known,
+        // so the index times the chunk size is only a rough position in the heap.
         gt_bench("game_vram_chunks", n, "count");
         gt_bench("game_vram_min_gbs", sorted[0], "GB/s");
         gt_bench("game_vram_median_gbs", med, "GB/s");
-        gt_bench("game_vram_max_gbs", sorted[n - 1], "GB/s");
-        gt_bench("game_vram_slow_mib", slow_mib, "MiB");
-        printf("vram: %u chunks of %u MiB: copy %.1f / %.1f / %.1f GB/s (min/median/max), "
-               "first slow chunk at %.0f MiB\n",
-               n, VRAM_CHUNK_MIB, sorted[0], med, sorted[n - 1], slow_mib);
+        gt_bench("game_vram_max_gbs", top, "GB/s");
+        gt_bench("game_vram_slow_chunks", nslow, "count");
+        gt_bench("game_vram_first_slow_chunk", slow_idx, "index");
+        printf("vram: %u chunks of %u MiB: copy %.1f / %.1f / %.1f GB/s (min/median/max); "
+               "%u below half the fastest, the first is chunk %d of the allocation order\n",
+               n, VRAM_CHUNK_MIB, sorted[0], med, top, nslow, slow_idx);
     }
     rc = 0;
 out:
@@ -1015,6 +1080,43 @@ out:
 }
 
 // ---- overlap ----
+
+// Fills dst with value on the compute queue, or (check) copies its last CHECK_BYTES into h and
+// returns 1 unless every word there equals value.
+static int overlap_data(struct game *g, const struct dbuf *dst, uint32_t value, int check,
+                        struct gt_vk_buffer *h) {
+    VkCommandBuffer cb;
+    VkBufferCopy back = {.srcOffset = dst->size - CHECK_BYTES, .size = CHECK_BYTES};
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+    };
+
+    if (gt_vk_cmd_begin(&g->vk, &cb) != 0) {
+        return -1;
+    }
+    if (check) {
+        vkCmdCopyBuffer(cb, dst->buffer, h->buffer, 1, &back);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                             &mb, 0, NULL, 0, NULL);
+    } else {
+        vkCmdFillBuffer(cb, dst->buffer, 0, VK_WHOLE_SIZE, value);
+    }
+    if (gt_vk_cmd_submit_wait(&g->vk, 0, cb) != 0) {
+        return -1;
+    }
+    if (check) {
+        const uint32_t *w = h->map;
+
+        for (uint32_t i = 0; i < CHECK_BYTES / 4; i++) {
+            if (w[i] != value) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
 
 static int overlap_submit(const struct game *g, VkQueue q, VkCommandBuffer cb, VkFence fence) {
     VkSubmitInfo si = {
@@ -1065,10 +1167,19 @@ static int overlap_run(const struct game *g, VkCommandBuffer comp, VkQueue cq, V
 
 // Best of three (after one warm-up round) of compute alone, copy alone and both; name is "same"
 // (copy on a second queue of the compute family) or "ce" (copy on the transfer-only family).
-static int overlap_pair(const struct game *g, const char *name, VkCommandBuffer comp, VkQueue cq,
-                        VkCommandBuffer copy, VkFence *fences) {
+// Wall-clock speedup of compute and copy submitted together over the two alone, best of three
+// rounds each after a warm-up. It shows that the work overlapped, not which engines ran it. dst is
+// cleared first and must hold the source pattern afterwards.
+static int overlap_pair(struct game *g, const char *name, VkCommandBuffer comp, VkQueue cq,
+                        VkCommandBuffer copy, VkFence *fences, const struct dbuf *dst,
+                        struct gt_vk_buffer *h) {
     double alone_c = 1e30, alone_x = 1e30, both = 1e30, ms;
     char key[96];
+    int data;
+
+    if (overlap_data(g, dst, 0, 0, h) != 0) {
+        return -1;
+    }
 
     for (int round = 0; round < 4; round++) {
         if (overlap_run(g, comp, cq, copy, 1, 0, fences, &ms) != 0) {
@@ -1084,8 +1195,13 @@ static int overlap_pair(const struct game *g, const char *name, VkCommandBuffer 
         }
         both = round && ms < both ? ms : both;
     }
+    data = overlap_data(g, dst, OVERLAP_PATTERN, 1, h);
+    if (data < 0) {
+        return -1;
+    }
     snprintf(key, sizeof(key), "overlap-%s", name);
-    gt_check(key, 1, "compute %.2f ms, copy %.2f ms, both %.2f ms", alone_c, alone_x, both);
+    gt_check(key, data == 0, "compute %.2f ms, copy %.2f ms, both %.2f ms, copied data %s", alone_c,
+             alone_x, both, data == 0 ? "right" : "wrong");
     snprintf(key, sizeof(key), "game_overlap_%s_compute_ms", name);
     gt_bench(key, alone_c, "ms");
     snprintf(key, sizeof(key), "game_overlap_%s_copy_ms", name);
@@ -1094,8 +1210,9 @@ static int overlap_pair(const struct game *g, const char *name, VkCommandBuffer 
     gt_bench(key, both, "ms");
     snprintf(key, sizeof(key), "game_overlap_%s_ratio", name);
     gt_bench(key, (alone_c + alone_x) / both, "ratio");
-    printf("overlap %s: compute %.2f ms, copy %.2f ms, both at once %.2f ms (ratio %.2f)\n", name,
-           alone_c, alone_x, both, (alone_c + alone_x) / both);
+    printf("overlap %s: compute %.2f ms, copy %.2f ms, both at once %.2f ms "
+           "(wall-clock speedup %.2f)\n",
+           name, alone_c, alone_x, both, (alone_c + alone_x) / both);
     return 0;
 }
 
@@ -1115,10 +1232,28 @@ static int test_overlap(struct game *g) {
     VkFence fences[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     struct dbuf src = {0}, dst = {0};
+    struct gt_vk_buffer h = {0};
     const VkDeviceSize size = (VkDeviceSize)OVERLAP_COPY_MIB * MIB;
-    int rc = -1, cbs_ok = 0;
+    const VkMemoryPropertyFlags hostf =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    // Both families use src and dst: concurrent sharing, so no ownership transfer is needed.
+    const uint32_t fams[2] = {g->vk.queue_family, g->vk.xfer_family};
+    const uint32_t nfam = g->vk.xfer_queue != VK_NULL_HANDLE ? 2u : 0u;
+    int rc = -1, cbs_ok = 0, h_ok = 0;
 
-    if (dbuf_create(g, size, 0, &src) != 0 || dbuf_create(g, size, 0, &dst) != 0) {
+    if (g->vk.queue_count < 2 && g->vk.xfer_queue == VK_NULL_HANDLE) {
+        gt_skip("overlap: no second queue and no transfer-only queue family");
+        return 0;
+    }
+    if (dbuf_create_shared(g, size, 0, nfam, fams, &src) != 0 ||
+        dbuf_create_shared(g, size, 0, nfam, fams, &dst) != 0) {
+        goto out;
+    }
+    if (gt_vk_buffer_create(&g->vk, CHECK_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostf, &h)) {
+        goto out;
+    }
+    h_ok = 1;
+    if (overlap_data(g, &src, OVERLAP_PATTERN, 0, &h) != 0) {
         goto out;
     }
     if (gt_vk_ok(alloc_cbs(g, 2, cbs), "vkAllocateCommandBuffers") != 0) {
@@ -1148,20 +1283,20 @@ static int test_overlap(struct game *g) {
     if (begin_cb(cbs[0]) != 0) {
         goto out;
     }
-    record_flops(g, cbs[0], OVERLAP_GROUPS, OVERLAP_ROUNDS);
+    record_flops(g, cbs[0], OVERLAP_GROUPS, OVERLAP_ROUNDS, 0);
     if (gt_vk_ok(vkEndCommandBuffer(cbs[0]), "vkEndCommandBuffer") != 0 ||
         record_copy(cbs[1], &src, &dst) != 0 || (xcb && record_copy(xcb, &src, &dst) != 0)) {
         goto out;
     }
     if (g->vk.queue_count >= 2) {
-        if (overlap_pair(g, "same", cbs[0], g->vk.queues[1], cbs[1], fences) != 0) {
+        if (overlap_pair(g, "same", cbs[0], g->vk.queues[1], cbs[1], fences, &dst, &h) != 0) {
             goto out;
         }
     } else {
         gt_skip("overlap same: the compute family has one queue");
     }
     if (xcb != VK_NULL_HANDLE) {
-        if (overlap_pair(g, "ce", cbs[0], g->vk.xfer_queue, xcb, fences) != 0) {
+        if (overlap_pair(g, "ce", cbs[0], g->vk.xfer_queue, xcb, fences, &dst, &h) != 0) {
             goto out;
         }
     } else {
@@ -1170,7 +1305,6 @@ static int test_overlap(struct game *g) {
     rc = 0;
 out:
     if (rc != 0) {
-        gt_check("overlap", 0, "setup or submission failed");
         gt_vk_idle_or_exit(g->vk.device);
     }
     for (int i = 0; i < 2; i++) {
@@ -1183,6 +1317,9 @@ out:
     }
     if (xcb != VK_NULL_HANDLE) {
         vkFreeCommandBuffers(g->vk.device, g->vk.xfer_pool, 1, &xcb);
+    }
+    if (h_ok) {
+        gt_vk_buffer_destroy(&g->vk, &h);
     }
     dbuf_destroy(g, &src);
     dbuf_destroy(g, &dst);
@@ -1216,7 +1353,6 @@ static int game_init(struct game *g) {
     VkPhysicalDeviceFeatures2 features = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
         .pNext = &f12,
-        .features = {.shaderInt64 = VK_TRUE},
     };
     const struct gt_vk_config cfg = {
         .app_name = "vk_game",
@@ -1241,12 +1377,13 @@ static int game_init(struct game *g) {
     }
     g->ts_ns = (double)g->vk.properties.limits.timestampPeriod;
     {
-        VkQueueFamilyProperties fam[16];
-        uint32_t count = 16;
-        uint32_t bits;
+        uint32_t count = 0;
+        VkQueueFamilyProperties *fam = gt_vk_families(g->vk.physical, &count);
+        uint32_t bits = fam != NULL && g->vk.queue_family < count
+                            ? fam[g->vk.queue_family].timestampValidBits
+                            : 0;
 
-        vkGetPhysicalDeviceQueueFamilyProperties(g->vk.physical, &count, fam);
-        bits = g->vk.queue_family < count ? fam[g->vk.queue_family].timestampValidBits : 0;
+        free(fam);
         if (bits == 0) {
             game_fini(g);
             return gt_skip("the queue family has no time stamps");
@@ -1353,14 +1490,14 @@ int main(int argc, char **argv) {
     if ((g.opt.tests & T_FRAMES) && test_frames(&g) != 0) {
         gt_check("frames", 0, "setup or submission failed");
     }
-    if (g.opt.tests & T_OBJECTS) {
-        test_objects(&g);
+    if ((g.opt.tests & T_OBJECTS) && test_objects(&g) != 0) {
+        gt_check("objects", 0, "setup failed");
     }
     if ((g.opt.tests & T_VRAM) && test_vram(&g) != 0) {
         gt_check("vram", 0, "setup failed");
     }
-    if (g.opt.tests & T_OVERLAP) {
-        test_overlap(&g);
+    if ((g.opt.tests & T_OVERLAP) && test_overlap(&g) != 0) {
+        gt_check("overlap", 0, "setup failed");
     }
     game_fini(&g);
     return gt_exit_code();

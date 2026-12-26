@@ -116,6 +116,25 @@ static inline int gt_vk_pick_physical(struct gt_vk *vk) {
     return 0;
 }
 
+// The queue families of physical, in a malloc'ed array of *count entries (NULL when there are
+// none or on no memory); the caller frees it.
+static inline VkQueueFamilyProperties *gt_vk_families(VkPhysicalDevice physical, uint32_t *count) {
+    VkQueueFamilyProperties *f;
+
+    *count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, count, NULL);
+    if (*count == 0) {
+        return NULL;
+    }
+    f = calloc(*count, sizeof(*f));
+    if (f == NULL) {
+        *count = 0;
+        return NULL;
+    }
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, count, f);
+    return f;
+}
+
 static inline int gt_vk_pick_family(struct gt_vk *vk, uint32_t want_queues) {
     VkQueueFamilyProperties families[16];
     uint32_t count = 16;
@@ -236,17 +255,17 @@ static inline int gt_vk_init(struct gt_vk *vk, const struct gt_vk_config *cfg) {
     uint32_t nqci = 1;
     vk->xfer_family = UINT32_MAX;
     if (cfg->transfer_queue) {
-        VkQueueFamilyProperties families[16];
-        uint32_t count = 16;
+        uint32_t count = 0;
+        VkQueueFamilyProperties *families = gt_vk_families(vk->physical, &count);
         const VkQueueFlags gc = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
 
-        vkGetPhysicalDeviceQueueFamilyProperties(vk->physical, &count, families);
-        for (uint32_t i = 0; i < count && vk->xfer_family == UINT32_MAX; i++) {
+        for (uint32_t i = 0; families != NULL && i < count && vk->xfer_family == UINT32_MAX; i++) {
             if ((families[i].queueFlags & VK_QUEUE_TRANSFER_BIT) != 0 &&
                 (families[i].queueFlags & gc) == 0 && families[i].queueCount > 0) {
                 vk->xfer_family = i;
             }
         }
+        free(families);
         if (vk->xfer_family != UINT32_MAX) {
             qci[1] = qci[0];
             qci[1].queueFamilyIndex = vk->xfer_family;
