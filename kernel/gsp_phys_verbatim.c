@@ -333,7 +333,14 @@ MODULE_PARM_DESC(gsp_phys_verb_mirror_debounce_ms,
 
 #define GSP_GDDR6_BLK_SHIFT		16u	/* 64 KiB coherence blocks */
 #define GSP_GDDR6_BLK_SIZE		(1ULL << GSP_GDDR6_BLK_SHIFT)
-#define GSP_GDDR6_BLK_MAX		65536u	/* up to 4 GiB guest VIDMEM */
+/*
+ * Limit of the per-guest block table, which is sized from the guest's FB
+ * (one byte and one epoch per block): 64 GiB of guest VIDMEM. It was 4 GiB,
+ * which left the rest of a larger guest in the sysmem shadow for good.
+ */
+#define GSP_GDDR6_BLK_MAX		1048576u
+/* Longest run moved by one copy, so its byte length fits in u32: 256 MiB. */
+#define GSP_GDDR6_RUN_MAX		4096u
 
 enum gsp_gddr6_blk_state {
 	GDDR6_BLK_SYSMEM = 0,	/* authoritative in vgpu->bars[1].vaddr */
@@ -1621,11 +1628,13 @@ static int verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 		for (b = b0; b <= b1 + 1u; b++) {
 			bool is_fb = (b <= b1) && (blk[b] == GDDR6_BLK_GDDR6);
 
-			if (is_fb) {
+			if (is_fb && run_cnt < GSP_GDDR6_RUN_MAX) {
 				if (!run_cnt)
 					run_start = b;
 				run_cnt++;
-			} else if (run_cnt) {
+				continue;
+			}
+			if (run_cnt) {
 				u64 roff = (u64)run_start << GSP_GDDR6_BLK_SHIFT;
 				u32 rlen = run_cnt << GSP_GDDR6_BLK_SHIFT;
 				int rc;
@@ -1637,7 +1646,8 @@ static int verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 					if (!ret)
 						ret = rc;
 				} else {
-					for (k = run_start; k < b; k++)
+					for (k = run_start;
+					     k < run_start + run_cnt; k++)
 						WRITE_ONCE(blk[k], min_state);
 					atomic_sub((int)run_cnt,
 						   &vgpu->gddr6_active_blks);
@@ -1646,6 +1656,10 @@ static int verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 					*demoted = true;
 				}
 				run_cnt = 0;
+			}
+			if (is_fb) {
+				run_start = b;
+				run_cnt = 1u;
 			}
 		}
 		/* Publish preceding stores before advancing shared index/flag */
@@ -4828,25 +4842,34 @@ static void verbatim_host_vas_demote_unshared_gddr6(struct nv_vgpu_device *vgpu,
 				    GSP_VERBATIM_AP_FB))
 				demote = true;
 		}
-		if (demote) {
+		if (demote && run_cnt < GSP_GDDR6_RUN_MAX) {
 			if (!run_cnt)
 				run_start = b;
 			run_cnt++;
-		} else if (run_cnt) {
+			continue;
+		}
+		if (run_cnt) {
 			u64 roff = (u64)run_start << GSP_GDDR6_BLK_SHIFT;
 			u32 rlen = run_cnt << GSP_GDDR6_BLK_SHIFT;
+			u8 *shadow = (u8 *)vgpu->bars[1].vaddr + roff;
 			u32 k;
 
-			(void)gsp_phys_gddr6_copy_from_fb(
-				vgpu->gddr6_slice_off,
-				vgpu->gddr6_slice_bytes, roff,
-				(u8 *)vgpu->bars[1].vaddr + roff, rlen);
-			for (k = 0; k < run_cnt; k++)
-				WRITE_ONCE(blk[run_start + k],
-					   GDDR6_BLK_SYSMEM);
-			atomic_sub((int)run_cnt, &vgpu->gddr6_active_blks);
-			atomic64_add(run_cnt, &verbatim_gddr6_demotes);
+			/* A run that fails to copy back stays in GDDR6. */
+			if (!gsp_phys_gddr6_copy_from_fb(vgpu->gddr6_slice_off,
+							 vgpu->gddr6_slice_bytes,
+							 roff, shadow, rlen)) {
+				for (k = 0; k < run_cnt; k++)
+					WRITE_ONCE(blk[run_start + k],
+						   GDDR6_BLK_SYSMEM);
+				atomic_sub((int)run_cnt,
+					   &vgpu->gddr6_active_blks);
+				atomic64_add(run_cnt, &verbatim_gddr6_demotes);
+			}
 			run_cnt = 0;
+		}
+		if (demote) {
+			run_start = b;
+			run_cnt = 1u;
 		}
 	}
 	/* Publish SYSMEM state before dropping lock. */
