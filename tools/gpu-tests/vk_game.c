@@ -1081,6 +1081,20 @@ out:
 
 // ---- overlap ----
 
+// The overlap buffers pass between queues with only a host fence wait in between. The fence makes
+// the earlier writes available; this barrier makes them visible to the transfers that follow (read
+// after write and write after write).
+static void overlap_acquire(VkCommandBuffer cb) {
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+    };
+
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         1, &mb, 0, NULL, 0, NULL);
+}
+
 // Fills dst with value on the compute queue, or (check) copies its last CHECK_BYTES into h and
 // returns 1 unless every word there equals value.
 static int overlap_data(struct game *g, const struct dbuf *dst, uint32_t value, int check,
@@ -1096,6 +1110,7 @@ static int overlap_data(struct game *g, const struct dbuf *dst, uint32_t value, 
     if (gt_vk_cmd_begin(&g->vk, &cb) != 0) {
         return -1;
     }
+    overlap_acquire(cb);
     if (check) {
         vkCmdCopyBuffer(cb, dst->buffer, h->buffer, 1, &back);
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
@@ -1222,6 +1237,7 @@ static int record_copy(VkCommandBuffer cb, const struct dbuf *src, const struct 
     if (begin_cb(cb) != 0) {
         return -1;
     }
+    overlap_acquire(cb);
     vkCmdCopyBuffer(cb, src->buffer, dst->buffer, 1, &cp);
     return gt_vk_ok(vkEndCommandBuffer(cb), "vkEndCommandBuffer");
 }
