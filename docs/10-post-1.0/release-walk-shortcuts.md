@@ -34,8 +34,13 @@ incremental walk is not used on GB10B.
 
 The release path has its own filter: it leaves out a VAS that is at the
 generation of its last walk, has no lane in flight and no unread table. A
-walk that skipped a window, left a table out or failed its commit publishes
-an older generation, so the next release walks that VAS again.
+walk that left a table out, saw a table being written, reused a PD0 snapshot
+with leaf tables or failed its commit publishes an older generation, so the
+next release walks that VAS again. A walk that skipped windows publishes its
+generation like a settled walk: its skips rest on a walk that read every leaf
+less than 100 ms before, and the repeated releases of one paging operation
+then leave the VAS out. Keeping such a VAS due as well doubled the walks of
+the Windows first VRAM sweep and cancelled the gain (section 4).
 
 ## 3. Incremental walk
 
@@ -78,16 +83,17 @@ section 2 has let the VAS in.
 
 A walk that cannot skip starts a new tag epoch, so a skip always rests on a
 compare made by that walk or a later one. A walk that leaves a table unread
-also starts a new epoch. A VAS whose walk skipped a window stays due: the
-release path does not skip it as unchanged until a walk reads every leaf.
-So does a VAS whose commit failed. Besides the older generation, such a
-walk sets a due flag that both release filters and the pre-submit check
-honour, so a release that sampled the generation before the walk does not
-take the VAS as current; the pre-submit debounce does not skip a due VAS.
-A due VAS is never settled, so its next walk reuses no PD0 snapshot with
-leaf tables; the incremental rules above still apply to each of its PDEs. A TLB invalidate that failed, asked for or done by the commit
-after a new PDE, is repeated by the next walk; the pre-submit debounce does
-not skip that walk either.
+also starts a new epoch. A VAS stays due, and the release path does not take
+it as unchanged, while a table was written during its last walk, a PD0
+snapshot with leaf tables stood in for a read, or its commit failed. Besides
+the older generation, such a walk sets a due flag that both release filters
+and the pre-submit check honour, so a release that sampled the generation
+before the walk does not take the VAS as current; the pre-submit debounce does
+not skip a due VAS. A due VAS is never settled, so its next walk reuses no PD0
+snapshot with leaf tables; the incremental rules above still apply to each of
+its PDEs. A TLB invalidate that failed, asked for or done by the commit after
+a new PDE, is repeated by the next walk; the pre-submit debounce does not skip
+that walk either.
 
 PDEs without a window whose tables mapped nothing are remembered per VAS
 (`empty_memo_ht`, at most 4096 entries) under the same rules. An entry is

@@ -7811,9 +7811,11 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	vas->sync_count++;
 	/*
 	 * Also kept as a flag: a release that sampled the generation before
-	 * this walk could otherwise take pte_gen_start - 1 as current.
+	 * this walk could otherwise take pte_gen_start - 1 as current. A walk
+	 * that skipped windows is current like a settled PD0 walk: its skips
+	 * rest on a walk that read every leaf less than 100 ms before.
 	 */
-	due = incr_skips || incr_audits || incr_unstable || incr_reused ||
+	due = incr_unstable || incr_reused ||
 	      (!is_gb10b && (ret || pin_errs || win_errs));
 	vas->walk_due = due;
 	if (incr_rec && !ret && !read_incomplete && !pin_errs && !win_errs) {
@@ -7834,9 +7836,9 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	} else {
 		vas->sync_incomplete = false;
 		/*
-		 * Leaves not compared, or written during the walk, stay due:
-		 * no generation shortcut skips the VAS until a walk reads
-		 * every leaf (within 100 ms).
+		 * Leaves written during the walk, or under a reused PD0
+		 * snapshot, stay due: no generation shortcut skips the VAS
+		 * until a walk reads them.
 		 */
 		if (!ret)
 			vas->synced_pte_gen = due ? pte_gen_start - 1 :
