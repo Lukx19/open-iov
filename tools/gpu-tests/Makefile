@@ -26,7 +26,7 @@ CLANG_FORMAT ?= clang-format
 GLSLANG ?= glslangValidator
 
 VK_PROGS := vk_chain vk_sync vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_cuda vk_churn \
-	vk_bigalloc vk_raster
+	vk_bigalloc vk_raster vk_game
 GL_PROGS := gl_tri gl_rate
 CUDA_PROGS := vram_scan nv_video
 # Shader sources: NAME.comp becomes NAME_spv.h, NAME.vert and NAME.frag become

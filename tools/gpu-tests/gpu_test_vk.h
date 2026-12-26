@@ -32,6 +32,8 @@ struct gt_vk_config {
     uint32_t device_extension_count;
     // Feature structures chained into VkDeviceCreateInfo.pNext (may be NULL).
     const void *features_next;
+    // Also create one queue of a transfer-only family (copy engine) when the device has one.
+    int transfer_queue;
 };
 
 struct gt_vk {
@@ -44,6 +46,11 @@ struct gt_vk {
     uint32_t queue_count;
     VkQueue queues[GT_VK_MAX_QUEUES];
     VkCommandPool pool;
+    // With gt_vk_config.transfer_queue: the transfer-only family, its queue and a command pool
+    // for it; xfer_queue is VK_NULL_HANDLE when there is no such family.
+    uint32_t xfer_family;
+    VkQueue xfer_queue;
+    VkCommandPool xfer_pool;
 };
 
 struct gt_vk_buffer {
@@ -162,6 +169,9 @@ static inline void gt_vk_fini(struct gt_vk *vk) {
         if (vk->pool != VK_NULL_HANDLE) {
             vkDestroyCommandPool(vk->device, vk->pool, NULL);
         }
+        if (vk->xfer_pool != VK_NULL_HANDLE) {
+            vkDestroyCommandPool(vk->device, vk->xfer_pool, NULL);
+        }
         vkDestroyDevice(vk->device, NULL);
     }
     if (vk->instance != VK_NULL_HANDLE) {
@@ -215,17 +225,40 @@ static inline int gt_vk_init(struct gt_vk *vk, const struct gt_vk_config *cfg) {
     for (uint32_t i = 0; i < GT_VK_MAX_QUEUES; i++) {
         priorities[i] = 1.0f;
     }
-    VkDeviceQueueCreateInfo qci = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = vk->queue_family,
-        .queueCount = vk->queue_count,
-        .pQueuePriorities = priorities,
+    VkDeviceQueueCreateInfo qci[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = vk->queue_family,
+            .queueCount = vk->queue_count,
+            .pQueuePriorities = priorities,
+        },
     };
+    uint32_t nqci = 1;
+    vk->xfer_family = UINT32_MAX;
+    if (cfg->transfer_queue) {
+        VkQueueFamilyProperties families[16];
+        uint32_t count = 16;
+        const VkQueueFlags gc = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+
+        vkGetPhysicalDeviceQueueFamilyProperties(vk->physical, &count, families);
+        for (uint32_t i = 0; i < count && vk->xfer_family == UINT32_MAX; i++) {
+            if ((families[i].queueFlags & VK_QUEUE_TRANSFER_BIT) != 0 &&
+                (families[i].queueFlags & gc) == 0 && families[i].queueCount > 0) {
+                vk->xfer_family = i;
+            }
+        }
+        if (vk->xfer_family != UINT32_MAX) {
+            qci[1] = qci[0];
+            qci[1].queueFamilyIndex = vk->xfer_family;
+            qci[1].queueCount = 1;
+            nqci = 2;
+        }
+    }
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = cfg->features_next,
-        .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &qci,
+        .queueCreateInfoCount = nqci,
+        .pQueueCreateInfos = qci,
         .enabledExtensionCount = cfg->device_extension_count,
         .ppEnabledExtensionNames = cfg->device_extensions,
     };
@@ -247,6 +280,16 @@ static inline int gt_vk_init(struct gt_vk *vk, const struct gt_vk_config *cfg) {
         vk->pool = VK_NULL_HANDLE;
         gt_vk_fini(vk);
         return -1;
+    }
+    if (vk->xfer_family != UINT32_MAX) {
+        pci.queueFamilyIndex = vk->xfer_family;
+        vkGetDeviceQueue(vk->device, vk->xfer_family, 0, &vk->xfer_queue);
+        if (gt_vk_ok(vkCreateCommandPool(vk->device, &pci, NULL, &vk->xfer_pool),
+                     "vkCreateCommandPool") != 0) {
+            vk->xfer_pool = VK_NULL_HANDLE;
+            gt_vk_fini(vk);
+            return -1;
+        }
     }
     return 0;
 }
