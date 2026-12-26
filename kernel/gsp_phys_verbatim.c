@@ -5476,6 +5476,87 @@ static void verbatim_win_set_dual(struct gsp_verbatim_win *w,
 	w->fast_shape = 6u;
 }
 
+/*
+ * empty_audit=1 (VGSP_DEBUG builds): a PDE the empty-PDE check would skip is
+ * merged anyway, and a merge that finds an entry is counted as a miss.
+ */
+static unsigned int gsp_phys_verb_empty_audit;
+vgsp_dbg_param_named(empty_audit, gsp_phys_verb_empty_audit, uint, 0644);
+vgsp_dbg_param_desc(empty_audit,
+		    "1 = merge PDEs the empty-PDE check would skip and report each one that maps a page");
+static atomic64_t verbatim_empty_audit_same = ATOMIC64_INIT(0);
+static atomic64_t verbatim_empty_audit_miss = ATOMIC64_INIT(0);
+
+static void verbatim_empty_audit_note(const struct gsp_verbatim_vas *vas,
+				      u32 pde_index, bool audited, bool empty)
+{
+	s64 n;
+
+	if (!audited)
+		return;
+	if (empty) {
+		n = atomic64_inc_return(&verbatim_empty_audit_same);
+		if (!(n & 65535))
+			pr_info("vgsp-verbatim: empty_audit: %lld empty, %lld not\n",
+				(long long)n,
+				(long long)atomic64_read(&verbatim_empty_audit_miss));
+		return;
+	}
+	n = atomic64_inc_return(&verbatim_empty_audit_miss);
+	pr_warn_ratelimited("vgsp-verbatim: empty_audit: the empty-PDE check would have skipped a mapped window hc=0x%x hVas=0x%x pde=%u; %lld not empty, %lld empty\n",
+			    vas->h_client, vas->h_vaspace, pde_index,
+			    (long long)n,
+			    (long long)atomic64_read(&verbatim_empty_audit_same));
+}
+
+static const u64 verbatim_zero_pt[512];
+
+/* True when the leaf table @pa (aperture @ap), if the PDE names one, is all zero. */
+static bool verbatim_leaf_zero_locked(struct gsp_verbatim_vas *vas, u64 pa,
+				      int ap, size_t len)
+{
+	if (ap < 0 || !verbatim_pa_valid(pa, ap))
+		return true;
+	return verbatim_leaf_cmp_locked(vas, pa, ap, verbatim_zero_pt, len) == 0;
+}
+
+/*
+ * True when a full merge of the PDE pair would find no entry: no 2 MiB huge or
+ * sparse leaf, and every leaf table it names is all zero (no valid and no
+ * sparse PTE). The walk then leaves the window as the merge would, without
+ * the clear, the reads and the 512-entry merge. A table that cannot be
+ * compared directly is not taken as empty. Not used on GB10B.
+ */
+static bool verbatim_pde_empty_locked(struct gsp_verbatim_vas *vas, u64 big,
+				      u64 small, bool is_v3, bool *audited)
+{
+	int bap = verbatim_pde_ap(big);
+	int sap = verbatim_pde_ap(small);
+
+	if ((vas->vgpu && vas->vgpu->is_gb10b) || (big & 1ULL) ||
+	    (big & 0xfULL) == 0x8ULL || (small & 0xfULL) == 0x8ULL)
+		return false;
+	if (!(small & 1ULL) &&
+	    !verbatim_leaf_zero_locked(vas,
+				       verbatim_entry_addr_ex(small,
+							      sap == (int)GSP_VERBATIM_AP_FB,
+							      is_v3),
+				       sap, sizeof(verbatim_zero_pt)))
+		return false;
+	if (!verbatim_leaf_zero_locked(vas,
+				       verbatim_dual_pde_big_addr_ex(big,
+								     bap == (int)GSP_VERBATIM_AP_FB,
+								     is_v3),
+				       bap, sizeof_field(struct gsp_verbatim_sync_scratch,
+							 pt64k)))
+		return false;
+	if (READ_ONCE(gsp_phys_verb_empty_audit)) {
+		*audited = true;
+		return false;
+	}
+	return true;
+}
+
 /* A new mirror window with its host page table (none on GB10B), or NULL. */
 static struct gsp_verbatim_win *verbatim_win_alloc(bool is_gb10b)
 {
@@ -5772,6 +5853,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					bool win_deferred = false;
 					bool win_pin_err = false;
 					bool dual_audited = false;
+					bool empty_audited = false;
 
 					/* Hard skip host-private VA holes ([4,4.5) GiB and [1008,1009.5625) GiB). */
 					if ((pde_index >= GSP_VERBATIM_RSVD_PDE_LO &&
@@ -5942,6 +6024,14 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 					pd0_can_snap = false;
 					pd0_all_huge = false;
+					if (verbatim_pde_empty_locked(vas, big, small,
+								      is_v3,
+								      &empty_audited)) {
+						verbatim_dual_audit_note(vas, w,
+									 dual_audited,
+									 false);
+						continue;
+					}
 					memset(sc->eff_pte, 0,
 					       sizeof(sc->eff_pte));
 
@@ -6009,12 +6099,17 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 									big, small);
 							}
 						}
+						verbatim_empty_audit_note(vas, pde_index,
+									  empty_audited,
+									  true);
 						/* A window shape 6 matched is now empty. */
 						verbatim_dual_audit_note(vas, w,
 									 dual_audited,
 									 false);
 						continue;
 					}
+					verbatim_empty_audit_note(vas, pde_index,
+								  empty_audited, false);
 
 					if (w) {
 						if (!w->live) {
