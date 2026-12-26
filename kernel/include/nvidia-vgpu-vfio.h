@@ -151,6 +151,7 @@ struct nv_vgpu_device {
 	struct nv_vgpu_migration_state migration;
 
 	struct work_struct init_work;
+	bool init_queued;	/* init_work was queued (under @lock) */
 	struct work_struct cleanup_work;
 
 	void *gsp_comm_ctx;

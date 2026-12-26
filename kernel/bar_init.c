@@ -15,10 +15,57 @@ module_param_named(bar1_full, nv_vgpu_bar1_full, bool, 0644);
 MODULE_PARM_DESC(bar1_full,
 	"Expose the full emulated FB size as the BAR1 aperture (default 0 = physical 256 MiB; A/B for the display instance-memory mapping)");
 
+/* Free the BAR shadows and unmap the BARs. */
+static void nv_vgpu_bar_unmap(struct nv_vgpu_device *vgpu)
+{
+	void *shadow = vgpu->bars[1].vaddr;
+	int i;
+
+	/* Free the emulated vidmem buffer (vzalloc'd, not ioremap'd) */
+	if (shadow) {
+		/*
+		 * The debug writers (fill_vidmem, poke_vidmem) write under
+		 * the driver lock: one in progress ends before the shadow
+		 * goes, a later one finds no shadow.
+		 */
+		mutex_lock(&nv_vgpu_driver.lock);
+		WRITE_ONCE(vgpu->bars[1].vaddr, NULL);
+		mutex_unlock(&nv_vgpu_driver.lock);
+		vfree(shadow);
+	}
+
+	/* Free the emulated BAR3 shadow (vzalloc'd, not ioremap'd) */
+	if (vgpu->bars[3].vaddr) {
+		vfree(vgpu->bars[3].vaddr);
+		vgpu->bars[3].vaddr = NULL;
+	}
+
+	/* Free the emulated BAR2 shadow (emulation-only mode) */
+	if (vgpu->bars[2].emulated && vgpu->bars[2].vaddr) {
+		vfree(vgpu->bars[2].vaddr);
+		vgpu->bars[2].vaddr = NULL;
+	}
+
+	for (i = 0; i < NV_VGPU_MAX_REGIONS; i++) {
+		if (i == 1 || i == 3)
+			continue; /* shadow buffers already freed above */
+		if (i == 2 && vgpu->bars[2].emulated)
+			continue; /* shadow buffer already freed above */
+		if (vgpu->bars[i].vaddr) {
+			iounmap(vgpu->bars[i].vaddr);
+			vgpu->bars[i].vaddr = NULL;
+		}
+		vgpu->bars[i].mapped = false;
+		vgpu->bars[i].trapped = false;
+		vgpu->bars[i].iova = 0;
+	}
+}
+
 int nv_vgpu_bar_init(struct nv_vgpu_device *vgpu)
 {
 	struct pci_dev *pdev = vgpu->pdev;
 	struct nv_vgpu_bar *bar;
+	void *shadow;
 	u64 bar_addr;
 	u64 bar_size;
 	int i, ret;
@@ -110,9 +157,13 @@ int nv_vgpu_bar_init(struct nv_vgpu_device *vgpu)
 		 * GPU's VRAM. Allocated lazily on first use to keep mdev create
 		 * cheap; sized by the mdev type (512M/1G/2G).
 		 */
-		vgpu->bars[1].vaddr = vzalloc(nv_vgpu_fb_emul_size(vgpu));
-		if (!vgpu->bars[1].vaddr)
-			return -ENOMEM;
+		shadow = vzalloc(nv_vgpu_fb_emul_size(vgpu));
+		if (!shadow) {
+			ret = -ENOMEM;
+			goto err_unmap;
+		}
+		/* The zeroed shadow before its pointer (fill_vidmem's acquire). */
+		smp_store_release(&vgpu->bars[1].vaddr, shadow);
 		nv_vgpu_info(vgpu, "BAR1: gpa=0x%llx, size=0x%llx (emulated, %llu MiB), emulated vidmem=%p",
 			     bar_addr, vgpu->bars[1].size,
 			     (unsigned long long)(nv_vgpu_fb_emul_size(vgpu) >> 20),
@@ -137,15 +188,18 @@ int nv_vgpu_bar_init(struct nv_vgpu_device *vgpu)
 			vgpu->bars[2].vaddr = ioremap_wc(bar_addr, bar_size);
 			if (!vgpu->bars[2].vaddr) {
 				nv_vgpu_err(vgpu, "Failed to map BAR2");
-				return -ENOMEM;
+				ret = -ENOMEM;
+				goto err_unmap;
 			}
 			nv_vgpu_info(vgpu, "BAR2: gpa=0x%llx, size=0x%llx, vaddr=%p (real, claim mode)",
 				     bar_addr, bar_size, vgpu->bars[2].vaddr);
 		} else {
 			vgpu->bars[2].vaddr = vzalloc(bar_size);
 			vgpu->bars[2].emulated = true;
-			if (!vgpu->bars[2].vaddr)
-				return -ENOMEM;
+			if (!vgpu->bars[2].vaddr) {
+				ret = -ENOMEM;
+				goto err_unmap;
+			}
 			nv_vgpu_info(vgpu, "BAR2: gpa=0x%llx, size=0x%llx, emulated shadow=%p",
 				     bar_addr, bar_size, vgpu->bars[2].vaddr);
 		}
@@ -163,8 +217,10 @@ int nv_vgpu_bar_init(struct nv_vgpu_device *vgpu)
 		 * instance memory window. 32MB to match the GSCI-reported BAR3.
 		 */
 		vgpu->bars[3].vaddr = vzalloc(bar_size);
-		if (!vgpu->bars[3].vaddr)
-			return -ENOMEM;
+		if (!vgpu->bars[3].vaddr) {
+			ret = -ENOMEM;
+			goto err_unmap;
+		}
 		nv_vgpu_info(vgpu, "BAR3: gpa=0x%llx, size=0x%llx, emulated shadow=%p",
 			     bar_addr, bar_size, vgpu->bars[3].vaddr);
 	}
@@ -172,7 +228,7 @@ int nv_vgpu_bar_init(struct nv_vgpu_device *vgpu)
 	ret = nv_vgpu_bar_emul_init(vgpu);
 	if (ret) {
 		nv_vgpu_err(vgpu, "BAR emulation init failed: %d", ret);
-		return ret;
+		goto err_unmap;
 	}
 
 	ret = nv_vgpu_bar1_mmu_init(vgpu);
@@ -189,12 +245,15 @@ int nv_vgpu_bar_init(struct nv_vgpu_device *vgpu)
 	vgpu->fb_size = pci_resource_len(pdev, 1);
 
 	return 0;
+
+err_unmap:
+	/* The callers free the device without nv_vgpu_bar_cleanup(). */
+	nv_vgpu_bar_unmap(vgpu);
+	return ret;
 }
 
 void nv_vgpu_bar_cleanup(struct nv_vgpu_device *vgpu)
 {
-	int i;
-
 	if (vgpu->dry_run) {
 		nv_vgpu_info(vgpu, "DRY-RUN: BAR cleanup (no hardware resources to release)");
 		return;
@@ -205,37 +264,7 @@ void nv_vgpu_bar_cleanup(struct nv_vgpu_device *vgpu)
 	nv_vgpu_bar_emul_cleanup(vgpu);
 	nv_vgpu_bar1_mmu_cleanup(vgpu);
 
-	/* Free the emulated vidmem buffer (vzalloc'd, not ioremap'd) */
-	if (vgpu->bars[1].vaddr) {
-		vfree(vgpu->bars[1].vaddr);
-		vgpu->bars[1].vaddr = NULL;
-	}
-
-	/* Free the emulated BAR3 shadow (vzalloc'd, not ioremap'd) */
-	if (vgpu->bars[3].vaddr) {
-		vfree(vgpu->bars[3].vaddr);
-		vgpu->bars[3].vaddr = NULL;
-	}
-
-	/* Free the emulated BAR2 shadow (emulation-only mode) */
-	if (vgpu->bars[2].emulated && vgpu->bars[2].vaddr) {
-		vfree(vgpu->bars[2].vaddr);
-		vgpu->bars[2].vaddr = NULL;
-	}
-
-	for (i = 0; i < NV_VGPU_MAX_REGIONS; i++) {
-		if (i == 1 || i == 3)
-			continue; /* shadow buffers already freed above */
-		if (i == 2 && vgpu->bars[2].emulated)
-			continue; /* shadow buffer already freed above */
-		if (vgpu->bars[i].vaddr) {
-			iounmap(vgpu->bars[i].vaddr);
-			vgpu->bars[i].vaddr = NULL;
-		}
-		vgpu->bars[i].mapped = false;
-		vgpu->bars[i].trapped = false;
-		vgpu->bars[i].iova = 0;
-	}
+	nv_vgpu_bar_unmap(vgpu);
 }
 
 int nv_vgpu_bar_trap(struct nv_vgpu_device *vgpu, int bar_idx)

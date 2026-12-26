@@ -84,6 +84,21 @@ MODULE_PARM_DESC(vdisp_pci_subdev,
 static int nv_vgpu_mdev_create(struct mdev_device *mdev);
 static void nv_vgpu_mdev_remove(struct mdev_device *mdev);
 static void nv_vgpu_device_init_work(struct work_struct *work);
+
+/*
+ * Queue the device init once: from create, or from an open that came first.
+ * Under the device lock, so a caller that finds it queued can flush it.
+ */
+static void nv_vgpu_queue_init(struct nv_vgpu_device *vgpu)
+{
+	mutex_lock(&vgpu->lock);
+	if (!vgpu->init_queued) {
+		vgpu->init_queued = true;
+		schedule_work(&vgpu->init_work);
+	}
+	mutex_unlock(&vgpu->lock);
+}
+
 static void nv_vgpu_device_cleanup_work(struct work_struct *work);
 
 /* VFIO device operations */
@@ -906,7 +921,7 @@ vgpu->pdev = pci_dev_get(pdev);
 	}
 	vgpu->vfio_dev_registered = true;
 
-	schedule_work(&vgpu->init_work);
+	nv_vgpu_queue_init(vgpu);
 
 	return 0;
 
@@ -1008,12 +1023,27 @@ static void nv_vgpu_vfio_dev_release(struct vfio_device *vdev)
 static int nv_vgpu_vfio_dev_open(struct vfio_device *vdev)
 {
 	struct nv_vgpu_device *vgpu = container_of(vdev, struct nv_vgpu_device, vfio_dev);
+	enum nv_vgpu_state state;
 
 	/*
 	 * Ensure asynchronous BAR/emulation init completes before QEMU queries
-	 * or mmaps BAR0/BAR1/BAR3 immediately after mdev creation.
+	 * or mmaps BAR0/BAR1/BAR3 immediately after mdev creation. An open
+	 * between the registration and the queueing in create queues it here.
 	 */
+	nv_vgpu_queue_init(vgpu);
 	flush_work(&vgpu->init_work);
+	mutex_lock(&vgpu->lock);
+	state = vgpu->state;
+	mutex_unlock(&vgpu->lock);
+	/*
+	 * Only a device whose init completed: a failed init freed what it had
+	 * set up, and one cancelled by a removal never ran.
+	 */
+	if (state != NV_VGPU_STATE_READY) {
+		nv_vgpu_err(vgpu, "VFIO open refused: device not initialized (state %d)",
+			    state);
+		return -EIO;
+	}
 	pr_info("vgsp: VFIO device open\n");
 	vgpu->stall_vec_gsp = U32_MAX;
 	atomic_set(&vgpu->vfio_closing, 0);
@@ -4281,10 +4311,15 @@ static int nv_vgpu_fill_vidmem_set(const char *val, const struct kernel_param *k
 
 	mutex_lock(&nv_vgpu_driver.lock);
 	list_for_each_entry(vgpu, &nv_vgpu_driver.devices, list) {
-		u8 *base = vgpu->bars[1].vaddr;
-		size_t size = vgpu->bars[1].size;
-		size_t o;
+		size_t size, o;
+		u8 *base;
 
+		/* Initialized, as for poke_vidmem: the BARs are set up. */
+		if (atomic_read(&vgpu->vfio_dev_open_count) <= 0)
+			continue;
+		/* Pairs with nv_vgpu_bar_init(): the shadow and its size. */
+		base = smp_load_acquire(&vgpu->bars[1].vaddr);
+		size = vgpu->bars[1].size;
 		if (!base || !size)
 			continue;
 		for (o = 0; o + 4 <= size; o += 4)
