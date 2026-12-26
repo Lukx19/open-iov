@@ -10822,9 +10822,17 @@ int gsp_phys_backend_rpc(u32 function, const void *req, u32 req_len,
 	}
 
 have_backend_reply:
-	pr_info("vgsp-boot: backend rpc fn%u reply: payload=%u B seqNum=%u rpc.seq=%u rpc_result=0x%x private=0x%x checksum=0x%08x\n",
-		function, rec.payload_len, rec.seq_num, rec.rpc_sequence,
-		rec.rpc_result, rec.rpc_result_private, rec.checksum);
+	/* Per call: like the rm-call ctrl line, dynamic debug once GR ran. */
+	if (rec.rpc_result || !boot_stage.rmcall_gr_exec_ok)
+		pr_info("vgsp-boot: backend rpc fn%u reply: payload=%u B seqNum=%u rpc.seq=%u rpc_result=0x%x private=0x%x checksum=0x%08x\n",
+			function, rec.payload_len, rec.seq_num,
+			rec.rpc_sequence, rec.rpc_result,
+			rec.rpc_result_private, rec.checksum);
+	else
+		pr_debug("vgsp-boot: backend rpc fn%u reply: payload=%u B seqNum=%u rpc.seq=%u rpc_result=0x%x private=0x%x checksum=0x%08x\n",
+			 function, rec.payload_len, rec.seq_num,
+			 rec.rpc_sequence, rec.rpc_result,
+			 rec.rpc_result_private, rec.checksum);
 
 	if (rec.rpc_result != 0) {
 		pr_err("vgsp-boot: backend rpc fn%u server rpc_result=0x%x (not success)\n",
@@ -12553,9 +12561,17 @@ static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 	}
 	gsp_phys_rx_record_free(&rec);
 
-	if (!boot_stage.rmcall_gr_exec_ok || cmd != 0x0080180cu)
+	/*
+	 * A running guest issues thousands of these a minute. Once GR has
+	 * run, a successful one is logged only through dynamic debug, so the
+	 * host log cannot fill the disk; bring-up and failures stay visible.
+	 */
+	if (status || !boot_stage.rmcall_gr_exec_ok)
 		pr_info("vgsp-boot: rm-call: %s ctrl 0x%x (hObject=0x%x, params %u B) status=0x%x\n",
 			what, cmd, h_object, params_len, status);
+	else
+		pr_debug("vgsp-boot: rm-call: %s ctrl 0x%x (hObject=0x%x, params %u B) status=0x%x\n",
+			 what, cmd, h_object, params_len, status);
 	if (status != 0) {
 		pr_err("vgsp-boot: rm-call: %s server status=0x%x (%s)\n",
 		       what, status, gsp_phys_rmcall_status_str(status));

@@ -734,6 +734,14 @@ action - log it in the cycle record.
 | `gsp-phys-guest-gpa` | 0200 | Write `0x<hex>`: pin one 4 KB-aligned guest GPA for triggers 6/7; one GPA per boot, a different GPA is refused. |
 | `gsp-phys-guest-ram` | 0200 | Write `<path> <gpa_base> <offset> <size>`: configure the guest RAM backing file and one GPA window (file path fixed for the module cycle); `-` clears. |
 
+Once a real GR submission has run, the per-call success lines
+`rm-call: ... ctrl ... status=0x0` and `backend rpc fnN reply: ...` go to
+dynamic debug instead of the kernel log, because a running guest issues
+thousands of them a minute and they filled the host disk. Failures and
+bring-up keep logging. To see them again, as root:
+`echo 'file gsp_phys_booter.c format "rm-call:" +p' > /sys/kernel/debug/dynamic_debug/control`
+(and `format "backend rpc" +p` for the replies; `-p` turns them off).
+
 ### 10.5 Reading `gsp-phys-state`
 
 The first lines say whether the device snapshot is meaningful at all
