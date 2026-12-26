@@ -741,6 +741,8 @@ thousands of them a minute and they filled the host disk. Failures and
 bring-up keep logging. To see them again, as root:
 `echo 'file gsp_phys_booter.c format "rm-call:" +p' > /sys/kernel/debug/dynamic_debug/control`
 (and `format "backend rpc" +p` for the replies; `-p` turns them off).
+Loading the module with `dyndbg=+p` turns them on as well, so keep that for
+short debugging loads.
 
 ### 10.5 Reading `gsp-phys-state`
 
