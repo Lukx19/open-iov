@@ -28695,7 +28695,8 @@ static void svc_gl_cover_log(struct nv_vgpu_device *vgpu, const u8 *buf,
 	static u8 cbalt[SEMA_PAGE_SIZE];
 	const u8 *cbp;
 	u32 cbm[16], cbfirst[8];
-	u32 vbase = 0, vpa = 0, vap = 0, vbase_fb = 0;
+	u32 vbase = 0, vap = 0, vbase_fb = 0;
+	u64 vpa = 0;
 	static u32 idx[SVC_GL_COVER_IDX_MAX];
 	u32 nidx = 0, i, nsamp, nvert = 0, nwle0 = 0, ninside = 0;
 	u32 nclip = 0, nbad = 0;
@@ -28741,7 +28742,7 @@ static void svc_gl_cover_log(struct nv_vgpu_device *vgpu, const u8 *buf,
 		if (!w[0] && !w[1] && !w[2])
 			continue;
 		vbase = cand[i];
-		vpa = (u32)pa;
+		vpa = pa;
 		vap = ap;
 	}
 	if (!vbase) {
@@ -28751,7 +28752,7 @@ static void svc_gl_cover_log(struct nv_vgpu_device *vgpu, const u8 *buf,
 		vbase = 0x44ff000u;
 		vbase_fb = 1;
 		if (svc_gl_cover_resolve(vgpu, vbase, &pa, &ap)) {
-			vpa = (u32)pa;
+			vpa = pa;
 			vap = ap;
 		}
 	}
@@ -28859,7 +28860,7 @@ static void svc_gl_cover_log(struct nv_vgpu_device *vgpu, const u8 *buf,
 		ds = ioread32(bar0 + 0x00405840u);
 	}
 
-	pr_info("sema-gl: GL-COVER h=0x%x push=0x%llx topo=%u isz=%u first=%u count=%u iva=0x%llx stride=%u voff=%u vbase=0x%x%s vpa=0x%x ap=%d nidx=%u cbsrc=0x%llx cbpa=0x%llx cbssrc=%d cbvalid=%u\n",
+	pr_info("sema-gl: GL-COVER h=0x%x push=0x%llx topo=%u isz=%u first=%u count=%u iva=0x%llx stride=%u voff=%u vbase=0x%x%s vpa=0x%llx ap=%d nidx=%u cbsrc=0x%llx cbpa=0x%llx cbssrc=%d cbvalid=%u\n",
 		h_object, push_va, topo, isz, first, count, iva, stride,
 		voff, vbase, vbase_fb ? "(fallback)" : "", vpa, vap, nidx,
 		svc_gl_cb_last_va, svc_gl_cb_last_pa, svc_gl_cb_last_ssrc,
