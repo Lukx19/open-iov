@@ -1015,6 +1015,13 @@ static void verbatim_gddr6_vgpu_release_l2b(struct nv_vgpu_device *vgpu)
 		gsp_phys_gddr6_slice_quarantine(vgpu);
 	else if (had_slice)
 		gsp_phys_gddr6_slice_free(vgpu);
+	/*
+	 * Readers that scan the table without verbatim_gddr6_lock (BAR1
+	 * faults, fills on the semaphore-service thread) do so under
+	 * rcu_read_lock(): wait for them before the free.
+	 */
+	if (blk || epoch)
+		synchronize_rcu();
 	kvfree(blk);
 	kvfree(epoch);
 }
@@ -1772,15 +1779,17 @@ static bool verbatim_fb_frozen_maps(struct nv_vgpu_device *vgpu, u32 b0, u32 b1)
 {
 	const u8 *blk;
 	u32 blk_count, b;
+	bool maps = false;
 
 	if (!READ_ONCE(vgpu->gddr6_slice_unsafe))
 		return false;
+	rcu_read_lock();
 	blk = READ_ONCE(vgpu->gddr6_blk);
 	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
-	for (b = b0; blk && b <= b1 && b < blk_count; b++)
-		if (READ_ONCE(blk[b]) == GDDR6_BLK_GDDR6)
-			return true;
-	return false;
+	for (b = b0; blk && b <= b1 && b < blk_count && !maps; b++)
+		maps = READ_ONCE(blk[b]) == GDDR6_BLK_GDDR6;
+	rcu_read_unlock();
+	return maps;
 }
 
 /*
@@ -2287,6 +2296,7 @@ bool gsp_phys_verbatim_fb_needs_sysmem_epoch(struct nv_vgpu_device *vgpu,
 	u8 *blk;
 	u64 *epoch;
 	u32 blk_count, b0, b1, b;
+	bool needs = false;
 
 	if (!vgpu || !len || !gsp_phys_gddr6_enabled())
 		return false;
@@ -2304,33 +2314,33 @@ bool gsp_phys_verbatim_fb_needs_sysmem_epoch(struct nv_vgpu_device *vgpu,
 	    GSP_GDDR6_BLK_MAX)
 		return false;
 
+	rcu_read_lock();
 	blk = READ_ONCE(vgpu->gddr6_blk);
 	epoch = READ_ONCE(vgpu->gddr6_bar1_epoch);
 	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
-	if (!blk || !epoch || !blk_count)
-		return pin_bar1;
+	if (!blk || !epoch || !blk_count) {
+		needs = pin_bar1;
+		goto out;
+	}
 
 	b0 = (u32)(max_t(u64, fb_off, min_off) >> GSP_GDDR6_BLK_SHIFT);
 	b1 = (u32)((fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
 	if (b0 >= blk_count)
-		return false;
+		goto out;
 	if (b1 >= blk_count)
 		b1 = blk_count - 1u;
 
-	for (b = b0; b <= b1; b++) {
+	for (b = b0; b <= b1 && !needs; b++) {
 		u8 st = READ_ONCE(blk[b]);
 
-		if (st == GDDR6_BLK_GDDR6)
-			return true;
-		if (pin_bar1) {
-			if (st == GDDR6_BLK_SYSMEM)
-				return true;
-			if (st == GDDR6_BLK_BAR1_PIN &&
-			    READ_ONCE(epoch[b]) < bar1_epoch)
-				return true;
-		}
+		needs = st == GDDR6_BLK_GDDR6 ||
+			(pin_bar1 && (st == GDDR6_BLK_SYSMEM ||
+				      (st == GDDR6_BLK_BAR1_PIN &&
+				       READ_ONCE(epoch[b]) < bar1_epoch)));
 	}
-	return false;
+out:
+	rcu_read_unlock();
+	return needs;
 }
 
 bool gsp_phys_verbatim_fb_needs_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
@@ -2570,16 +2580,17 @@ void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
 	if (fb_off + len < fb_off || fb_off + len <= min_off)
 		return;
 
+	rcu_read_lock();
 	blk = READ_ONCE(vgpu->gddr6_blk);
 	epoch = READ_ONCE(vgpu->gddr6_bar1_epoch);
 	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
 	if (!blk || !epoch || !blk_count)
-		return;
+		goto out;
 
 	b0 = (u32)(max_t(u64, fb_off, min_off) >> GSP_GDDR6_BLK_SHIFT);
 	b1 = (u32)((fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
 	if (b0 >= blk_count)
-		return;
+		goto out;
 	if (b1 >= blk_count)
 		b1 = blk_count - 1u;
 
@@ -2592,6 +2603,8 @@ void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
 		    READ_ONCE(epoch[b]) < ep)
 			WRITE_ONCE(epoch[b], ep);
 	}
+out:
+	rcu_read_unlock();
 }
 #endif
 
@@ -2630,6 +2643,7 @@ bool gsp_phys_verbatim_fb_sysmem_pinned(struct nv_vgpu_device *vgpu,
 	u64 min_off;
 	u8 *blk;
 	u32 blk_count, b0, b1, b;
+	bool pinned;
 
 	if (!vgpu || !len)
 		return true;
@@ -2640,14 +2654,14 @@ bool gsp_phys_verbatim_fb_sysmem_pinned(struct nv_vgpu_device *vgpu,
 	b1 = (u32)((fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
 	if (b0 >= GSP_GDDR6_BLK_MAX)
 		return true;
+	rcu_read_lock();
 	blk = READ_ONCE(vgpu->gddr6_blk);
 	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
-	if (!blk || b1 >= blk_count)
-		return false;
-	for (b = b0; b <= b1; b++)
-		if (READ_ONCE(blk[b]) != GDDR6_BLK_PT_PIN)
-			return false;
-	return true;
+	pinned = blk && b1 < blk_count;
+	for (b = b0; pinned && b <= b1; b++)
+		pinned = READ_ONCE(blk[b]) == GDDR6_BLK_PT_PIN;
+	rcu_read_unlock();
+	return pinned;
 }
 
 /* Move [fb_off, fb_off + len) to the vidmem shadow and pin it there. */
@@ -2675,7 +2689,7 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 	u64 min_off;
 	u8 *blk;
 	u32 blk_count, b0, b1, b;
-	bool handled = false;
+	bool handled = false, all_gddr6;
 
 	if (!vgpu || !len || !gsp_phys_gddr6_enabled() ||
 	    !atomic_read(&vgpu->gddr6_active_blks))
@@ -2685,19 +2699,17 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 	    fb_off + len > nv_vgpu_fb_emul_size(vgpu))
 		return false;
 
-	blk = READ_ONCE(vgpu->gddr6_blk);
-	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
-	if (!blk || !blk_count)
-		return false;
-
 	b0 = (u32)(fb_off >> GSP_GDDR6_BLK_SHIFT);
 	b1 = (u32)((fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
-	if (b1 >= blk_count)
+	rcu_read_lock();
+	blk = READ_ONCE(vgpu->gddr6_blk);
+	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
+	all_gddr6 = blk && b1 < blk_count;
+	for (b = b0; all_gddr6 && b <= b1; b++)
+		all_gddr6 = READ_ONCE(blk[b]) == GDDR6_BLK_GDDR6;
+	rcu_read_unlock();
+	if (!all_gddr6)
 		return false;
-	for (b = b0; b <= b1; b++) {
-		if (READ_ONCE(blk[b]) != GDDR6_BLK_GDDR6)
-			return false;
-	}
 
 	if (vgsp_exact_channels(vgpu))
 		verbatim_fb_wait_unused(vgpu, fb_off, len);
@@ -2733,18 +2745,17 @@ bool gsp_phys_verbatim_fb_has_bar1_pins(const struct nv_vgpu_device *vgpu)
 {
 	const u8 *blk;
 	u32 cnt, b;
+	bool pins = false;
 
 	if (!vgpu || !gsp_phys_gddr6_enabled())
 		return false;
+	rcu_read_lock();
 	blk = READ_ONCE(vgpu->gddr6_blk);
 	cnt = READ_ONCE(vgpu->gddr6_blk_count);
-	if (!blk || !cnt)
-		return false;
-	for (b = 0; b < cnt; b++) {
-		if (READ_ONCE(blk[b]) == GDDR6_BLK_BAR1_PIN)
-			return true;
-	}
-	return false;
+	for (b = 0; blk && b < cnt && !pins; b++)
+		pins = READ_ONCE(blk[b]) == GDDR6_BLK_BAR1_PIN;
+	rcu_read_unlock();
+	return pins;
 }
 
 void gsp_phys_verbatim_fb_unpin_bar1_before(struct nv_vgpu_device *vgpu,
