@@ -443,10 +443,15 @@ struct gsp_verbatim_win {
 	bool installed;
 	bool live;		/* currently has valid mirrored mapping(s) */
 	bool promote_pending;	/* deferred SYSMEM -> GDDR6 promote on next L1 sync */
-	/* 2 = 2M huge leaf, 3 = 64K leaf table, 4 = 4K leaf table, 5 = all sparse */
+	/*
+	 * 2 = 2M huge leaf, 3 = 64K leaf table, 4 = 4K leaf table, 5 = all
+	 * sparse, 6 = both a 64K and a 4K leaf table (dual PDE)
+	 */
 	u8 fast_shape;
-	u64 fast_big;		/* big PDE (shape 2/3) or small PDE (shape 4) */
+	u64 fast_big;		/* big PDE (shape 2/3/6) or small PDE (shape 4) */
+	u64 fast_small;		/* small PDE (shape 6) */
 	u64 fast_pt64k[32];
+	u64 *fast_pt4k;		/* 4K leaf table of shape 6, kmalloc'd on first use */
 	u64 pte_hash;
 	u32 gen;
 	struct gsp_phys_hw_pt pt;
@@ -4966,6 +4971,7 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 			}
 		}
 		gsp_phys_hw_pt_free(&w->pt);
+		kfree(w->fast_pt4k);
 		kvfree(w);
 		wins++;
 	}
@@ -5324,6 +5330,147 @@ static void verbatim_walk_audit(const struct gsp_verbatim_vas *vas, u32 added,
 			    (long long)hits);
 }
 
+/*
+ * Compare guest leaf table @pa (aperture @ap) with @expected without a read
+ * through the pinning path: 0 when equal, 1 when different, < 0 when it cannot
+ * be compared directly (as the unchanged-table fast paths do).
+ */
+static int verbatim_leaf_cmp_locked(struct gsp_verbatim_vas *vas, u64 pa,
+				    int ap, const void *expected, size_t len)
+{
+	const bool is_gb10b = vas->vgpu && vas->vgpu->is_gb10b;
+
+	if (!verbatim_pa_valid(pa, ap))
+		return -ENOENT;
+	if ((is_gb10b || (vas->vgpu && vas->vgpu->is_wddm_guest)) &&
+	    ap == (int)GSP_VERBATIM_AP_SYS)
+		return verbatim_pt_cache_cmp_locked(vas, pa, expected, len);
+	if (ap == (int)GSP_VERBATIM_AP_FB)
+		return verbatim_pt_fb_cmp_locked(vas, pa, expected, len);
+	return -ENOENT;
+}
+
+/* Leaf table addresses of a dual PDE, or false when either is not valid. */
+static bool verbatim_dual_tables(u64 big, u64 small, bool is_v3, u64 *bpa,
+				 int *bap, u64 *spa, int *sap)
+{
+	if ((big & 1ULL) || (small & 1ULL) || (big & 0xfULL) == 0x8ULL ||
+	    (small & 0xfULL) == 0x8ULL)
+		return false;
+	*bap = verbatim_pde_ap(big);
+	*sap = verbatim_pde_ap(small);
+	if (*bap < 0 || *sap < 0)
+		return false;
+	*bpa = verbatim_dual_pde_big_addr_ex(big,
+					     *bap == (int)GSP_VERBATIM_AP_FB,
+					     is_v3);
+	*spa = verbatim_entry_addr_ex(small, *sap == (int)GSP_VERBATIM_AP_FB,
+				      is_v3);
+	return verbatim_pa_valid(*bpa, *bap) && verbatim_pa_valid(*spa, *sap);
+}
+
+/*
+ * dual_audit=1 (VGSP_DEBUG builds): a window that shape 6 would skip is merged
+ * anyway, and a merge that finds its entries changed is counted as a miss.
+ */
+static unsigned int gsp_phys_verb_dual_audit;
+vgsp_dbg_param_named(dual_audit, gsp_phys_verb_dual_audit, uint, 0644);
+vgsp_dbg_param_desc(dual_audit,
+		    "1 = merge dual-PDE windows the shape-6 shortcut would skip and report each one whose entries changed");
+static atomic64_t verbatim_dual_audit_same = ATOMIC64_INIT(0);
+static atomic64_t verbatim_dual_audit_miss = ATOMIC64_INIT(0);
+
+static void verbatim_dual_audit_note(const struct gsp_verbatim_vas *vas,
+				     const struct gsp_verbatim_win *w,
+				     bool audited, bool same)
+{
+	s64 n;
+
+	if (!audited)
+		return;
+	if (same) {
+		n = atomic64_inc_return(&verbatim_dual_audit_same);
+		if (!(n & 8191))
+			pr_info("vgsp-verbatim: dual_audit: %lld unchanged, %lld changed\n",
+				(long long)n,
+				(long long)atomic64_read(&verbatim_dual_audit_miss));
+		return;
+	}
+	n = atomic64_inc_return(&verbatim_dual_audit_miss);
+	pr_warn_ratelimited("vgsp-verbatim: dual_audit: shape-6 shortcut would have kept a stale window hc=0x%x hVas=0x%x pde=%u; %lld changed, %lld unchanged\n",
+			    vas->h_client, vas->h_vaspace, w->pde_index,
+			    (long long)n,
+			    (long long)atomic64_read(&verbatim_dual_audit_same));
+}
+
+/*
+ * Fast path 4 (shape 6): a window whose PDE names both a 64 KiB and a 4 KiB
+ * leaf table. When both PDEs and both tables are what the last full merge
+ * saw, the merged entries in w->guest_pte still hold: mark the window seen
+ * and return true. A table that cannot be compared directly counts as
+ * changed. Not used on GB10B.
+ */
+static bool verbatim_win_dual_unchanged_locked(struct gsp_verbatim_vas *vas,
+					       struct gsp_verbatim_win *w,
+					       u64 big, u64 small, bool is_v3,
+					       u32 *win_seen, bool *audited)
+{
+	u64 bpa, spa;
+	int bap, sap;
+
+	if (!w || !w->installed || (vas->vgpu && vas->vgpu->is_gb10b) ||
+	    w->fast_shape != 6u || !w->fast_pt4k || w->fast_big != big ||
+	    w->fast_small != small ||
+	    !verbatim_dual_tables(big, small, is_v3, &bpa, &bap, &spa, &sap))
+		return false;
+	if (verbatim_leaf_cmp_locked(vas, bpa, bap, w->fast_pt64k,
+				     sizeof(w->fast_pt64k)) != 0 ||
+	    verbatim_leaf_cmp_locked(vas, spa, sap, w->fast_pt4k,
+				     sizeof(u64) * 512u) != 0)
+		return false;
+	if (READ_ONCE(gsp_phys_verb_dual_audit)) {
+		*audited = true;
+		return false;
+	}
+	if (!w->live) {
+		w->live = true;
+		vas->live_wins++;
+	}
+	w->gen = vas->sync_gen;
+	(*win_seen)++;
+	return true;
+}
+
+/*
+ * Remember the two leaf tables the full merge just read for a dual-PDE
+ * window (sc->pt64k and sc->pt4k), so the next walk can compare them instead
+ * of merging (shape 6). Shape 0 when the PDE is not a plain dual one, on
+ * GB10B, or when the copy of the 4 KiB table cannot be allocated.
+ */
+static void verbatim_win_set_dual(struct gsp_verbatim_win *w,
+				  const struct gsp_verbatim_sync_scratch *sc,
+				  u64 big, u64 small, bool is_v3, bool is_gb10b)
+{
+	u64 bpa, spa;
+	int bap, sap;
+
+	w->fast_shape = 0u;
+	if (is_gb10b ||
+	    !verbatim_dual_tables(big, small, is_v3, &bpa, &bap, &spa, &sap))
+		return;
+	if (!w->fast_pt4k) {
+		w->fast_pt4k = kmalloc_array(ARRAY_SIZE(sc->pt4k), sizeof(u64),
+					     GFP_KERNEL | __GFP_NOWARN);
+		if (!w->fast_pt4k)
+			return;
+	}
+	memcpy(w->fast_pt4k, sc->pt4k, sizeof(sc->pt4k));
+	memcpy(w->fast_pt64k, sc->pt64k, sizeof(sc->pt64k));
+	w->fast_big = big;
+	w->fast_small = small;
+	w->fast_shape = 6u;
+}
+
 /* A new mirror window with its host page table (none on GB10B), or NULL. */
 static struct gsp_verbatim_win *verbatim_win_alloc(bool is_gb10b)
 {
@@ -5619,6 +5766,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					bool win_dirty = false;
 					bool win_deferred = false;
 					bool win_pin_err = false;
+					bool dual_audited = false;
 
 					/* Hard skip host-private VA holes ([4,4.5) GiB and [1008,1009.5625) GiB). */
 					if ((pde_index >= GSP_VERBATIM_RSVD_PDE_LO &&
@@ -5772,6 +5920,15 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						}
 					}
 
+					if (verbatim_win_dual_unchanged_locked(vas, w, big,
+									       small, is_v3,
+									       &win_seen,
+									       &dual_audited)) {
+						pd0_all_huge = false;
+						pd0_fast_wins++;
+						continue;
+					}
+
 					pd0_can_snap = false;
 					pd0_all_huge = false;
 					memset(sc->eff_pte, 0,
@@ -5855,6 +6012,9 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						    memcmp(w->guest_pte,
 							   sc->eff_pte,
 							   sizeof(sc->eff_pte)) == 0) {
+							verbatim_dual_audit_note(vas, w,
+										 dual_audited,
+										 true);
 							if (all_sparse) {
 								w->fast_shape = 5u;
 							} else if (small_empty && (big & 1ULL)) {
@@ -5874,10 +6034,14 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 								w->fast_shape = 4u;
 								w->fast_big = small;
 							} else {
-								w->fast_shape = 0u;
+								verbatim_win_set_dual(w, sc, big,
+										      small, is_v3,
+										      is_gb10b);
 							}
 							continue;
 						}
+						verbatim_dual_audit_note(vas, w, dual_audited,
+									 false);
 						if (w->fast_shape == 5u)
 							w->fast_shape = 0u;
 					} else {
@@ -6434,7 +6598,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						w->fast_shape = 4u;
 						w->fast_big = small;
 					} else {
-						w->fast_shape = 0u;
+						verbatim_win_set_dual(w, sc, big, small,
+								      is_v3, is_gb10b);
 					}
 
 					if (!w->installed) {
