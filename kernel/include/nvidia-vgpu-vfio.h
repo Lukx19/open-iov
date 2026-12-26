@@ -20,6 +20,7 @@ struct address_space;
 struct mm_struct;
 struct page;
 struct vm_area_struct;
+struct gsp_gddr6_wcnt;
 
 #define VGSP_VERSION "1.0.9"
 #define VGSP_NAME "vgsp"
@@ -151,6 +152,7 @@ struct nv_vgpu_device {
 	struct nv_vgpu_migration_state migration;
 
 	struct work_struct init_work;
+	bool init_queued;	/* init_work was queued (under @lock) */
 	struct work_struct cleanup_work;
 
 	void *gsp_comm_ctx;
@@ -254,6 +256,8 @@ struct nv_vgpu_device {
 	u8 *gddr6_blk;
 	u64 *gddr6_bar1_epoch;
 	u32 gddr6_blk_count;
+	/* Software write counts per block, for the incremental mirror walk. */
+	struct gsp_gddr6_wcnt *gddr6_wcnt;
 	atomic_t gddr6_active_blks;
 	atomic64_t gddr6_state_gen;
 

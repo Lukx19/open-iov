@@ -437,6 +437,22 @@ struct gsp_verbatim_pt_page {
 	bool from_shmem;		/* true = put_page(); false = vfio_unpin_pages() */
 };
 
+/*
+ * Write counts of the FB-shadow blocks that hold a PDE's leaf tables, read
+ * before the tables (see struct gsp_gddr6_wcnt). @tables: bit 0 = the 64 KiB
+ * table (cnt[0]), bit 1 = the 4 KiB table (cnt[1]); GSP_VERBATIM_INCR_BUSY
+ * is set in a tag that could not be taken because a store was in progress.
+ * @epoch is the VAS's incr_epoch at the read.
+ */
+#define GSP_VERBATIM_INCR_BUSY	0x100u
+
+struct gsp_verbatim_incr_tag {
+	u32 id;
+	u32 epoch;
+	u32 cnt[2];
+	u32 tables;
+};
+
 struct gsp_verbatim_win {
 	struct hlist_node node;
 	u32 pde_index;
@@ -448,12 +464,22 @@ struct gsp_verbatim_win {
 	 * sparse, 6 = both a 64K and a 4K leaf table (dual PDE)
 	 */
 	u8 fast_shape;
+	/*
+	 * Incremental walk: a walk compared the leaf tables of this window,
+	 * read after @incr_tag, with what is mapped and found them the same,
+	 * for the PDE pair @incr_big / @incr_small. In the first cache line:
+	 * every walk of a WDDM guest reads it.
+	 */
+	bool incr_ok;
 	u64 fast_big;		/* big PDE (shape 2/3/6) or small PDE (shape 4) */
 	u64 fast_small;		/* small PDE (shape 6) */
 	u64 fast_pt64k[32];
 	u64 *fast_pt4k;		/* 4K leaf table of shape 6, kmalloc'd on first use */
 	u64 pte_hash;
 	u32 gen;
+	u64 incr_big;
+	u64 incr_small;
+	struct gsp_verbatim_incr_tag incr_tag;
 	struct gsp_phys_hw_pt pt;
 	u64 guest_pte[512];
 	u64 host_pte[512];
@@ -540,6 +566,23 @@ struct gsp_verbatim_vas {
 	u64 last_full_sync_ns;
 	u64 synced_pte_gen;
 	u64 synced_gddr6_gen;
+	/*
+	 * Incremental walk (WDDM): the range-less generation at the start of
+	 * the last complete walk, valid when @incr_rl_valid. A walk that
+	 * leaves a table unread moves @incr_epoch, which voids every saved tag.
+	 */
+	u64 incr_rl_gen;
+	bool incr_rl_valid;
+	u32 incr_epoch;
+	/* PDEs without a window whose tables were all zero at a saved tag. */
+	DECLARE_HASHTABLE(empty_memo_ht, GSP_VERBATIM_PD0_SNAP_BITS);
+	u32 empty_memo_cnt;
+	u32 empty_memo_sweep_epoch;	/* epoch of the last sweep at the cap */
+	bool empty_memo_swept;
+	/* a TLB invalidate of the commit failed; the next walk repeats it */
+	bool tlb_inval_retry;
+	/* the last walk left a table unchecked or failed: walk again */
+	bool walk_due;
 	/* an FB reconcile TLB invalidate failed; the next pass repeats it */
 	bool fb_inval_pending;
 	unsigned long fb_inval_retry_at;	/* jiffies: no retry before */
@@ -839,6 +882,12 @@ static atomic_t verbatim_exempt_refs = ATOMIC_INIT(0);
 static atomic_t verbatim_state_refs = ATOMIC_INIT(0);
 static atomic64_t verbatim_doorbell_pokes = ATOMIC64_INIT(0);
 static atomic64_t verbatim_pte_gen = ATOMIC64_INIT(1);
+/*
+ * Moves with every dirty mark that names no range: RM calls, guest TLB
+ * flushes, block moves. While it stays put, the only page-table writes since
+ * a walk are software-engine writes, which the block write counts record.
+ */
+static atomic64_t verbatim_pte_rl_gen = ATOMIC64_INIT(1);
 static u64 verbatim_pte_dirty_ns;
 /* Non-stall interrupts seen on the card; written by the verbatim thread. */
 static u64 verbatim_hw_nonstall_gen;
@@ -869,6 +918,71 @@ static atomic64_t verbatim_gddr6_promotes = ATOMIC64_INIT(0);
 static atomic64_t verbatim_gddr6_demotes = ATOMIC64_INIT(0);
 static atomic64_t verbatim_gddr6_zero_fast = ATOMIC64_INIT(0);
 static u32 verbatim_gddr6_log_cnt;
+
+/*
+ * Write counts of the software engine, one per 64 KiB block of the vidmem
+ * shadow (gsp_phys_verbatim_fb_write_begin() and _end() around each store).
+ * The low byte of an entry is the number of stores in progress, the upper
+ * bits count the stores that ended. The mirror walk reads a page table's
+ * entry before the table and saves it only with no store in progress: while
+ * the entry stays the same, no software write reached the table. @id differs
+ * between two tables, so an entry saved from an earlier one never matches.
+ */
+#define GSP_GDDR6_WCNT_BUSY	0xffu
+#define GSP_GDDR6_WCNT_ONE	0x100u
+struct gsp_gddr6_wcnt {
+	u32 id;
+	u32 count;
+	atomic_t cnt[];
+};
+
+static atomic_t verbatim_wcnt_ids = ATOMIC_INIT(0);
+
+/*
+ * Called once the vidmem shadow exists, before any store into it, so a
+ * store's begin and end always find the same table. Without the table (no
+ * memory) nothing is counted and the incremental walk never skips.
+ */
+void gsp_phys_verbatim_wcnt_init(struct nv_vgpu_device *vgpu, u64 fb_size)
+{
+	struct gsp_gddr6_wcnt *wc;
+	u32 count;
+
+	if (!vgpu || !fb_size || READ_ONCE(vgpu->gddr6_wcnt))
+		return;
+	count = (u32)min_t(u64, DIV_ROUND_UP(fb_size, GSP_GDDR6_BLK_SIZE),
+			   GSP_GDDR6_BLK_MAX);
+	wc = kvzalloc(struct_size(wc, cnt, count), GFP_KERNEL);
+	if (!wc)
+		return;
+	WRITE_ONCE(wc->id, (u32)atomic_inc_return(&verbatim_wcnt_ids));
+	wc->count = count;
+	/* Publish preceding stores before advancing shared index/flag */
+	smp_wmb();
+	WRITE_ONCE(vgpu->gddr6_wcnt, wc);
+}
+
+/* A guest reset: tags saved before it never match again. */
+void gsp_phys_verbatim_wcnt_rename(struct nv_vgpu_device *vgpu)
+{
+	struct gsp_gddr6_wcnt *wc = vgpu ? READ_ONCE(vgpu->gddr6_wcnt) : NULL;
+
+	if (wc)
+		WRITE_ONCE(wc->id, (u32)atomic_inc_return(&verbatim_wcnt_ids));
+}
+
+/* With the vidmem shadow, when no store can be in progress. */
+void gsp_phys_verbatim_wcnt_free(struct nv_vgpu_device *vgpu)
+{
+	struct gsp_gddr6_wcnt *wc;
+
+	if (!vgpu || !vgpu->gddr6_wcnt)
+		return;
+	wc = vgpu->gddr6_wcnt;
+	WRITE_ONCE(vgpu->gddr6_wcnt, NULL);
+	synchronize_rcu();
+	kvfree(wc);
+}
 
 static int verbatim_gddr6_vgpu_ensure_l2b(struct nv_vgpu_device *vgpu,
 					  u64 fb_size)
@@ -1016,6 +1130,11 @@ static void verbatim_gddr6_vgpu_release_l2b(struct nv_vgpu_device *vgpu)
 	else if (had_slice)
 		gsp_phys_gddr6_slice_free(vgpu);
 	/*
+	 * The write counters live as long as the vidmem shadow
+	 * (gsp_phys_verbatim_wcnt_init()); a new id voids every saved tag.
+	 */
+	gsp_phys_verbatim_wcnt_rename(vgpu);
+	/*
 	 * Readers that scan the table without verbatim_gddr6_lock (BAR1
 	 * faults, fills on the semaphore-service thread) do so under
 	 * rcu_read_lock(): wait for them before the free.
@@ -1162,6 +1281,7 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 				memcpy(w->pt.va, w->host_pte,
 				       sizeof(w->host_pte));
 			w->fast_shape = 0u;
+			w->incr_ok = false;
 			vas_dirty = true;
 		}
 	}
@@ -2464,10 +2584,13 @@ static int verbatim_fb_access_in_place(struct nv_vgpu_device *vgpu, u64 fb_off,
 		u8 *shadow = (u8 *)vgpu->bars[1].vaddr + off;
 
 		if (!gsp_phys_verbatim_fb_needs_sysmem(vgpu, off, n, false)) {
-			if (write)
+			if (write) {
+				gsp_phys_verbatim_fb_write_begin(vgpu, off, n);
 				memcpy(shadow, p, n);
-			else
+				gsp_phys_verbatim_fb_write_end(vgpu, off, n);
+			} else {
 				memcpy(p, shadow, n);
+			}
 		} else if (write) {
 			ret = gsp_phys_gddr6_copy_to_fb(vgpu->gddr6_slice_off,
 							vgpu->gddr6_slice_bytes,
@@ -2511,10 +2634,13 @@ int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 	if (ret)
 		return ret;
 	base = (u8 *)vgpu->bars[1].vaddr + fb_off;
-	if (write)
+	if (write) {
+		gsp_phys_verbatim_fb_write_begin(vgpu, fb_off, len);
 		memcpy(base, buf, len);
-	else
+		gsp_phys_verbatim_fb_write_end(vgpu, fb_off, len);
+	} else {
 		memcpy(buf, base, len);
+	}
 	mutex_unlock(&verbatim_gddr6_lock);
 	return 0;
 }
@@ -2541,12 +2667,14 @@ int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,
 	if (ret)
 		return ret;
 	base = (u8 *)vgpu->bars[1].vaddr + fb_off;
+	gsp_phys_verbatim_fb_write_begin(vgpu, fb_off, len);
 	if (zero) {
 		memset(base, 0, len);
 	} else {
 		for (o = 0; o < len; o += pat_len)
 			memcpy(base + o, pat, min(len - o, pat_len));
 	}
+	gsp_phys_verbatim_fb_write_end(vgpu, fb_off, len);
 	mutex_unlock(&verbatim_gddr6_lock);
 	return 0;
 }
@@ -3345,6 +3473,17 @@ void gsp_phys_verbatim_note_pte_dirty(void)
 	WRITE_ONCE(verbatim_pte_dirty_ns, ktime_get_ns());
 	/* Publish preceding stores before advancing shared index/flag */
 	smp_wmb();
+	atomic64_inc(&verbatim_pte_rl_gen);
+	/* A walk that sees the new generation sees the range-less mark. */
+	smp_wmb();
+	atomic64_inc(&verbatim_pte_gen);
+}
+
+void gsp_phys_verbatim_note_pte_dirty_ranged(void)
+{
+	WRITE_ONCE(verbatim_pte_dirty_ns, ktime_get_ns());
+	/* Publish preceding stores before advancing shared index/flag */
+	smp_wmb();
 	atomic64_inc(&verbatim_pte_gen);
 }
 
@@ -3356,7 +3495,73 @@ void gsp_phys_verbatim_note_pte_flushed(void)
 {
 	/* Publish preceding stores before advancing shared index/flag */
 	smp_wmb();
+	atomic64_inc(&verbatim_pte_rl_gen);
+	/* A walk that sees the new generation sees the range-less mark. */
+	smp_wmb();
 	atomic64_inc(&verbatim_pte_gen);
+}
+
+/* Adds one in-progress store (@end false) or ends one, for each block. */
+static void verbatim_fb_write_mark(struct nv_vgpu_device *vgpu, u64 fb_off,
+				   u64 len, bool end)
+{
+	struct gsp_gddr6_wcnt *wc;
+	u64 b, b1;
+
+	if (!vgpu || !len || fb_off > U64_MAX - len)
+		return;
+	rcu_read_lock();
+	wc = READ_ONCE(vgpu->gddr6_wcnt);
+	b = fb_off >> GSP_GDDR6_BLK_SHIFT;
+	b1 = (fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT;
+	if (wc && b < wc->count) {
+		if (b1 >= wc->count)
+			b1 = wc->count - 1u;
+		for (; b <= b1; b++) {
+			int v = atomic_read(&wc->cnt[b]);
+			int nv;
+
+			/*
+			 * A table that was replaced between begin and end
+			 * has no store in progress to end: the count still
+			 * moves. A full busy byte is not raised further.
+			 */
+			do {
+				u32 busy = (u32)v & GSP_GDDR6_WCNT_BUSY;
+
+				if (end)
+					nv = (int)((u32)v + GSP_GDDR6_WCNT_ONE -
+						   (busy ? 1u : 0u));
+				else
+					nv = (int)((u32)v +
+						   (busy == GSP_GDDR6_WCNT_BUSY ?
+						    0u : 1u));
+			} while (!atomic_try_cmpxchg(&wc->cnt[b], &v, nv));
+		}
+	}
+	rcu_read_unlock();
+}
+
+void gsp_phys_verbatim_fb_write_begin(struct nv_vgpu_device *vgpu, u64 fb_off,
+				      u64 len)
+{
+	verbatim_fb_write_mark(vgpu, fb_off, len, false);
+	/*
+	 * The busy mark before the store: a walk that sees the store and then
+	 * reads the count sees the mark (the audit's second read).
+	 */
+	smp_mb();
+}
+
+void gsp_phys_verbatim_fb_write_end(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    u64 len)
+{
+	/*
+	 * The store before the count: a walk that read the count before the
+	 * store finds a new one next time and compares again.
+	 */
+	smp_mb();
+	verbatim_fb_write_mark(vgpu, fb_off, len, true);
 }
 
 /*
@@ -3909,6 +4114,94 @@ static void verbatim_pd0_snap_free_all_locked(struct gsp_verbatim_vas *vas)
 		hash_del(&ps->node);
 		kvfree(ps);
 	}
+}
+
+/* Most empty-PDE memo entries one VAS keeps (about 200 KiB). */
+#define GSP_VERBATIM_EMPTY_MEMO_MAX	4096u
+
+struct gsp_verbatim_empty_memo {
+	struct hlist_node node;
+	u32 pde_index;
+	u32 seen_gen;	/* vas->sync_gen of the last walk that visited it */
+	u64 big;
+	u64 small;
+	struct gsp_verbatim_incr_tag tag;
+};
+
+static struct gsp_verbatim_empty_memo *
+verbatim_empty_memo_find_locked(struct gsp_verbatim_vas *vas, u32 pde_index)
+{
+	struct gsp_verbatim_empty_memo *me;
+
+	hash_for_each_possible(vas->empty_memo_ht, me, node, pde_index) {
+		if (me->pde_index == pde_index)
+			return me;
+	}
+	return NULL;
+}
+
+static void verbatim_empty_memo_drop_locked(struct gsp_verbatim_vas *vas,
+					    struct gsp_verbatim_empty_memo *me)
+{
+	hash_del(&me->node);
+	kfree(me);
+	vas->empty_memo_cnt--;
+}
+
+/*
+ * The memo is full: drop entries of an earlier epoch, which never match
+ * again. At most once per epoch, so a full memo of live entries costs one
+ * pass.
+ */
+static void verbatim_empty_memo_sweep_locked(struct gsp_verbatim_vas *vas)
+{
+	struct gsp_verbatim_empty_memo *me;
+	struct hlist_node *tmp;
+	u32 bkt;
+
+	if (vas->empty_memo_swept && vas->empty_memo_sweep_epoch ==
+	    vas->incr_epoch)
+		return;
+	vas->empty_memo_swept = true;
+	vas->empty_memo_sweep_epoch = vas->incr_epoch;
+	hash_for_each_safe(vas->empty_memo_ht, bkt, tmp, me, node) {
+		if (me->tag.epoch != vas->incr_epoch)
+			verbatim_empty_memo_drop_locked(vas, me);
+	}
+}
+
+/* Remember that the tables of @pde_index were all zero at @tag. */
+static void verbatim_empty_memo_put_locked(struct gsp_verbatim_vas *vas,
+					   struct gsp_verbatim_empty_memo *me,
+					   u32 pde_index, u64 big, u64 small,
+					   const struct gsp_verbatim_incr_tag *tag)
+{
+	if (!me) {
+		if (vas->empty_memo_cnt >= GSP_VERBATIM_EMPTY_MEMO_MAX)
+			verbatim_empty_memo_sweep_locked(vas);
+		if (vas->empty_memo_cnt >= GSP_VERBATIM_EMPTY_MEMO_MAX)
+			return;
+		me = kmalloc(sizeof(*me), GFP_KERNEL | __GFP_NOWARN);
+		if (!me)
+			return;
+		me->pde_index = pde_index;
+		hash_add(vas->empty_memo_ht, &me->node, pde_index);
+		vas->empty_memo_cnt++;
+	}
+	me->big = big;
+	me->small = small;
+	me->tag = *tag;
+	me->seen_gen = vas->sync_gen;
+}
+
+static void verbatim_empty_memo_free_all(struct gsp_verbatim_vas *vas)
+{
+	struct gsp_verbatim_empty_memo *me;
+	struct hlist_node *tmp;
+	u32 bkt;
+
+	hash_for_each_safe(vas->empty_memo_ht, bkt, tmp, me, node)
+		verbatim_empty_memo_drop_locked(vas, me);
 }
 
 /* Blackwell GMMU v3 2 MiB sparse dual-PDE big half (AP=INVALID, PCF=SPARSE_ATS_NOT_ALLOWED). */
@@ -4847,6 +5140,7 @@ static void verbatim_vas_release(struct kref *kref)
 		container_of(kref, struct gsp_verbatim_vas, ref);
 
 	verbatim_scratch_free(vas);
+	verbatim_empty_memo_free_all(vas);
 	kvfree(vas);
 	atomic_dec(&verbatim_state_refs);
 }
@@ -5058,7 +5352,10 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 	/* A rebuilt hardware VAS starts with an empty TLB. */
 	WRITE_ONCE(vas->fb_inval_pending, false);
 	vas->fb_inval_backoff_ms = 0;
+	vas->tlb_inval_retry = false;
 	verbatim_pd0_snap_free_all_locked(vas);
+	verbatim_empty_memo_free_all(vas);
+	vas->incr_rl_valid = false;
 	unpinned += verbatim_pt_cache_flush_locked(vas);
 	verbatim_scratch_free(vas);
 
@@ -5467,6 +5764,52 @@ static void verbatim_dual_audit_note(const struct gsp_verbatim_vas *vas,
 			    (long long)atomic64_read(&verbatim_dual_audit_same));
 }
 
+/* The walk found @w unchanged: it is live and seen by this walk. */
+static __always_inline void verbatim_win_mark_seen(struct gsp_verbatim_vas *vas,
+						   struct gsp_verbatim_win *w)
+{
+	if (!w->live) {
+		w->live = true;
+		vas->live_wins++;
+	}
+	w->gen = vas->sync_gen;
+}
+
+/*
+ * Fast path 2 (shape 3): the window's only leaf table is a 64 KiB one, and
+ * it still holds what the last merge saw (w->fast_pt64k).
+ */
+static __always_inline bool
+verbatim_win_fast64k_same_locked(struct gsp_verbatim_vas *vas,
+				 struct gsp_verbatim_win *w, u64 big,
+				 bool is_v3, bool is_gb10b,
+				 struct gsp_verbatim_sync_scratch *sc)
+{
+	int bap = verbatim_pde_ap(big);
+	int cmp = -1;
+	u64 tpa;
+
+	if (bap < 0)
+		return false;
+	tpa = verbatim_dual_pde_big_addr_ex(big, bap == (int)GSP_VERBATIM_AP_FB,
+					    is_v3);
+	if (!verbatim_pa_valid(tpa, bap))
+		return false;
+	if ((is_gb10b || (vas->vgpu && vas->vgpu->is_wddm_guest)) &&
+	    bap == (int)GSP_VERBATIM_AP_SYS)
+		cmp = verbatim_pt_cache_cmp_locked(vas, tpa, w->fast_pt64k,
+						   sizeof(w->fast_pt64k));
+	else if (bap == (int)GSP_VERBATIM_AP_FB)
+		cmp = verbatim_pt_fb_cmp_locked(vas, tpa, w->fast_pt64k,
+						sizeof(w->fast_pt64k));
+	if (cmp == 0)
+		return true;
+	return cmp < 0 &&
+	       !verbatim_guest_read_locked(vas->vgpu, vas, tpa, (u32)bap,
+					   sc->pt64k, sizeof(sc->pt64k), true) &&
+	       !memcmp(w->fast_pt64k, sc->pt64k, sizeof(sc->pt64k));
+}
+
 /*
  * Fast path 4 (shape 6): a window whose PDE names both a 64 KiB and a 4 KiB
  * leaf table. When both PDEs and both tables are what the last full merge
@@ -5474,10 +5817,11 @@ static void verbatim_dual_audit_note(const struct gsp_verbatim_vas *vas,
  * and return true. A table that cannot be compared directly counts as
  * changed. Not used on GB10B.
  */
-static bool verbatim_win_dual_unchanged_locked(struct gsp_verbatim_vas *vas,
-					       struct gsp_verbatim_win *w,
-					       u64 big, u64 small, bool is_v3,
-					       u32 *win_seen, bool *audited)
+static __always_inline bool
+verbatim_win_dual_unchanged_locked(struct gsp_verbatim_vas *vas,
+				   struct gsp_verbatim_win *w, u64 big,
+				   u64 small, bool is_v3, u32 *win_seen,
+				   bool *audited)
 {
 	u64 bpa, spa;
 	int bap, sap;
@@ -5639,6 +5983,404 @@ static bool verbatim_pde_empty_locked(struct gsp_verbatim_vas *vas, u64 big,
 	return true;
 }
 
+/*
+ * Read the write counts of the leaf tables @big / @small name into @t, before
+ * the walk reads the tables. True when @t can tag the pair: every table lies
+ * in a pinned and counted block of the vidmem shadow and no store is in
+ * progress. Otherwise the PDE is always compared. The counts of the video
+ * memory tables are read either way (@blk_out, @n_out): the walk checks them
+ * after its compare (verbatim_incr_settle()).
+ */
+static bool verbatim_incr_tag_get(struct gsp_verbatim_vas *vas, u64 big,
+				  u64 small, bool is_v3,
+				  struct gsp_verbatim_incr_tag *t, u32 *blk_out,
+				  u32 *n_out)
+{
+	struct gsp_gddr6_wcnt *wc;
+	u64 pa[2];
+	u32 len[2], blk[2], n = 0, nt = 0, n2, i;
+	bool ok = true;
+
+	memset(t, 0, sizeof(*t));
+	if (n_out)
+		*n_out = 0;
+	if (!(big & 1ULL) && (big & 0xfULL) != 0x8ULL &&
+	    (small & 0xfULL) != 0x8ULL && verbatim_pde_ap(big) >= 0) {
+		if (verbatim_pde_ap(big) == (int)GSP_VERBATIM_AP_FB) {
+			pa[n] = verbatim_dual_pde_big_addr_ex(big, true, is_v3);
+			len[n++] = sizeof_field(struct gsp_verbatim_sync_scratch,
+						pt64k);
+		} else {
+			ok = false;
+		}
+		t->tables |= 1u;
+	}
+	if (!(small & 1ULL) && verbatim_pde_ap(small) >= 0) {
+		if (verbatim_pde_ap(small) == (int)GSP_VERBATIM_AP_FB) {
+			pa[n] = verbatim_entry_addr_ex(small, true, is_v3);
+			len[n++] = sizeof_field(struct gsp_verbatim_sync_scratch,
+						pt4k);
+		} else {
+			ok = false;
+		}
+		t->tables |= 2u;
+	}
+	if (!t->tables)
+		return false;
+	/* The counted tables, in order; one outside a block is not tagged. */
+	for (i = 0; i < n; i++) {
+		u64 last = pa[i] + len[i] - 1ULL;
+		u32 b = (u32)(pa[i] >> GSP_GDDR6_BLK_SHIFT);
+
+		if ((last >> GSP_GDDR6_BLK_SHIFT) != b) {
+			ok = false;
+			continue;
+		}
+		if (!verbatim_fb_pt_pinned(vas->vgpu, pa[i], len[i]))
+			ok = false;
+		blk[nt++] = b;
+	}
+	rcu_read_lock();
+	wc = READ_ONCE(vas->vgpu->gddr6_wcnt);
+	/* Keep the tables that have a counter, in order. */
+	for (i = 0, n2 = 0; i < nt; i++)
+		if (wc && blk[i] < wc->count)
+			blk[n2++] = blk[i];
+	nt = n2;
+	if (nt < n)
+		ok = false;
+	if (nt) {
+		t->id = READ_ONCE(wc->id);
+		for (i = 0; i < nt; i++) {
+			t->cnt[i] = (u32)atomic_read(&wc->cnt[blk[i]]);
+			/* A store in progress: no tag until it ends. */
+			if (t->cnt[i] & GSP_GDDR6_WCNT_BUSY) {
+				t->tables |= GSP_VERBATIM_INCR_BUSY;
+				ok = false;
+			}
+			if (blk_out)
+				blk_out[i] = blk[i];
+		}
+		if (n_out)
+			*n_out = nt;
+	}
+	rcu_read_unlock();
+	/* The counts before the tables: pairs with fb_write_begin(). */
+	smp_rmb();
+	t->epoch = vas->incr_epoch;
+	return ok;
+}
+
+/*
+ * incr_audit=1 (VGSP_DEBUG builds): a window or empty PDE the incremental
+ * walk would skip is compared anyway, and one that changed is a miss.
+ */
+static unsigned int gsp_phys_verb_incr_audit;
+vgsp_dbg_param_named(incr_audit, gsp_phys_verb_incr_audit, uint, 0644);
+vgsp_dbg_param_desc(incr_audit,
+		    "1 = compare the windows the incremental walk would skip and report each one that changed");
+static atomic64_t verbatim_incr_audit_cand = ATOMIC64_INIT(0);
+static atomic64_t verbatim_incr_audit_same = ATOMIC64_INIT(0);
+static atomic64_t verbatim_incr_skips = ATOMIC64_INIT(0);
+static atomic64_t verbatim_incr_audit_miss = ATOMIC64_INIT(0);
+static atomic64_t verbatim_incr_audit_conc = ATOMIC64_INIT(0);
+static atomic64_t verbatim_incr_audit_unr = ATOMIC64_INIT(0);
+
+/* One PDE pair of the incremental walk. */
+struct verbatim_incr_pde {
+	struct gsp_verbatim_incr_tag tag;
+	struct gsp_verbatim_empty_memo *me;	/* memo entry of a windowless PDE */
+	u64 big;
+	u64 small;
+	u32 pde_index;
+	bool is_v3;
+	bool rec;	/* the walk records tags (WDDM, PTE-smart mode 1) */
+	bool tag_ok;
+	bool audited;	/* incr_audit: a skip candidate, being compared */
+	bool snapped;	/* incr_audit: @now was read after the compare */
+	bool moved;	/* incr_audit: @now differs from @tag */
+	struct gsp_verbatim_incr_tag now;
+	u32 blk[2];	/* the counted blocks of @tag, in its order */
+	u32 ntrack;	/* how many: checked after the compare */
+	bool *unstable;	/* the walk: a table was written during it */
+};
+
+/*
+ * True when a software write to the tables began after the walk read their
+ * counts, or one is in progress: the compare cannot tell such a write from a
+ * miss, so the candidate is inconclusive. The counts are read once, after the
+ * compare, and kept for the log.
+ */
+static bool verbatim_incr_audit_concurrent(struct gsp_verbatim_vas *vas,
+					   struct verbatim_incr_pde *ip)
+{
+	if (!ip->snapped) {
+		/* The table reads of the compare before the counts. */
+		smp_rmb();
+		ip->snapped = true;
+		ip->moved = !verbatim_incr_tag_get(vas, ip->big, ip->small,
+						   ip->is_v3, &ip->now, NULL,
+						   NULL) ||
+			    memcmp(&ip->now, &ip->tag, sizeof(ip->now)) != 0;
+	}
+	return ip->moved;
+}
+
+static void verbatim_incr_audit_note_slow(struct gsp_verbatim_vas *vas,
+					  struct verbatim_incr_pde *ip,
+					  bool same)
+{
+	u32 pde_index = ip->pde_index;
+	s64 n;
+
+	if (!ip->audited)
+		return;
+	ip->audited = false;
+	if (!same && verbatim_incr_audit_concurrent(vas, ip)) {
+		atomic64_inc(&verbatim_incr_audit_conc);
+		return;
+	}
+	if (same) {
+		n = atomic64_inc_return(&verbatim_incr_audit_same);
+		if (!(n & 65535))
+			pr_info("vgsp-verbatim: incr_audit: %lld candidates, %lld unchanged, %lld inconclusive (written meanwhile), %lld unread, %lld changed\n",
+				(long long)atomic64_read(&verbatim_incr_audit_cand),
+				(long long)n,
+				(long long)atomic64_read(&verbatim_incr_audit_conc),
+				(long long)atomic64_read(&verbatim_incr_audit_unr),
+				(long long)atomic64_read(&verbatim_incr_audit_miss));
+		return;
+	}
+	n = atomic64_inc_return(&verbatim_incr_audit_miss);
+	pr_warn_ratelimited("vgsp-verbatim: incr_audit: the incremental walk would have kept a stale window hc=0x%x hVas=0x%x pde=%u; %lld changed, %lld unchanged\n",
+			    vas->h_client, vas->h_vaspace, pde_index,
+			    (long long)n,
+			    (long long)atomic64_read(&verbatim_incr_audit_same));
+}
+
+/* The audit's outcome of a candidate; inline, as the walk calls it often. */
+static __always_inline void
+verbatim_incr_audit_note(struct gsp_verbatim_vas *vas,
+			 struct verbatim_incr_pde *ip, bool same)
+{
+	if (ip->audited)
+		verbatim_incr_audit_note_slow(vas, ip, same);
+}
+
+static __always_inline void
+verbatim_incr_pde_init(struct gsp_verbatim_vas *vas,
+		       struct verbatim_incr_pde *ip, bool rec, u32 pde_index,
+		       u64 big, u64 small, bool is_v3, bool *unstable)
+{
+	ip->me = NULL;
+	ip->big = big;
+	ip->small = small;
+	ip->pde_index = pde_index;
+	ip->is_v3 = is_v3;
+	ip->audited = false;
+	ip->snapped = false;
+	ip->unstable = unstable;
+	ip->rec = rec;
+	if (!rec) {
+		ip->tag_ok = false;
+		ip->ntrack = 0;
+		return;
+	}
+	ip->tag_ok = verbatim_incr_tag_get(vas, big, small, is_v3, &ip->tag,
+					   ip->blk, &ip->ntrack);
+	/* The compare can read a table half written: keep the VAS due. */
+	if (ip->tag.tables & GSP_VERBATIM_INCR_BUSY)
+		*unstable = true;
+}
+
+/*
+ * After the compare: a store that began after the counts were read can have
+ * changed the tables during it. Then no tag is saved and the VAS stays due,
+ * so the next release walks it again whether or not a lane is in flight.
+ * Checked for every counted table, also of a pair that cannot be tagged.
+ */
+static __always_inline void
+verbatim_incr_settle(struct gsp_verbatim_vas *vas, struct verbatim_incr_pde *ip)
+{
+	struct gsp_gddr6_wcnt *wc;
+	bool moved = false;
+	u32 i, n;
+
+	if (!ip->ntrack)
+		return;
+	n = ip->ntrack;
+	/* The table reads of the compare before the counts. */
+	smp_rmb();
+	rcu_read_lock();
+	wc = READ_ONCE(vas->vgpu->gddr6_wcnt);
+	if (!wc || READ_ONCE(wc->id) != ip->tag.id)
+		moved = true;
+	for (i = 0; i < n && !moved; i++)
+		moved = (u32)atomic_read(&wc->cnt[ip->blk[i]]) !=
+			ip->tag.cnt[i];
+	rcu_read_unlock();
+	if (moved) {
+		ip->tag_ok = false;
+		*ip->unstable = true;
+	}
+}
+
+/* incr_audit: a candidate whose tables could not be read has no outcome. */
+static __always_inline void
+verbatim_incr_audit_unread(struct verbatim_incr_pde *ip)
+{
+	if (!ip->audited)
+		return;
+	ip->audited = false;
+	atomic64_inc(&verbatim_incr_audit_unr);
+}
+
+/*
+ * True when @w can be taken as unchanged without a compare: its last equal
+ * compare was for this PDE pair at the same write counts. Marks it seen. With
+ * @audit it is compared anyway (ip->audited).
+ */
+static __always_inline bool
+verbatim_incr_win_hit(struct gsp_verbatim_vas *vas, struct gsp_verbatim_win *w,
+		      struct verbatim_incr_pde *ip, bool on, bool audit,
+		      u32 *win_seen)
+{
+	bool cand;
+
+	/* Without tags (other guests) no window has incr_ok set. */
+	if (!w || !ip->rec)
+		return false;
+	cand = on && ip->tag_ok && w->installed && w->live && w->incr_ok &&
+	       w->incr_big == ip->big && w->incr_small == ip->small &&
+	       !memcmp(&w->incr_tag, &ip->tag, sizeof(ip->tag));
+	if (!cand || audit) {
+		/* Saved again by the next equal compare. */
+		if (w->incr_ok)
+			w->incr_ok = false;
+		ip->audited = cand;
+		if (cand)
+			atomic64_inc(&verbatim_incr_audit_cand);
+		return false;
+	}
+	w->gen = vas->sync_gen;
+	(*win_seen)++;
+	return true;
+}
+
+/* As verbatim_incr_win_hit(), for a PDE without a window that was empty. */
+static __always_inline bool
+verbatim_incr_memo_hit_locked(struct gsp_verbatim_vas *vas,
+			      struct verbatim_incr_pde *ip, bool on, bool audit)
+{
+	struct gsp_verbatim_empty_memo *me;
+
+	if (!ip->tag_ok)
+		return false;
+	me = verbatim_empty_memo_find_locked(vas, ip->pde_index);
+	ip->me = me;
+	/*
+	 * Only an entry the previous walk visited: one left alone by walks
+	 * that never reached its PDE could match a count that wrapped.
+	 */
+	if (!on || !me || me->seen_gen + 1u != vas->sync_gen ||
+	    me->big != ip->big || me->small != ip->small ||
+	    memcmp(&me->tag, &ip->tag, sizeof(ip->tag)))
+		return false;
+	me->seen_gen = vas->sync_gen;
+	if (audit) {
+		ip->audited = true;
+		atomic64_inc(&verbatim_incr_audit_cand);
+		return false;
+	}
+	return true;
+}
+
+/*
+ * The walk compared the tables of @w, read after the tag: they are mapped.
+ * Not saved for a window with only a 64 KiB table (shape 3), whose compare
+ * is 256 bytes.
+ */
+static __always_inline void
+verbatim_incr_same(struct gsp_verbatim_vas *vas, struct gsp_verbatim_win *w,
+		   struct verbatim_incr_pde *ip)
+{
+	verbatim_incr_settle(vas, ip);
+	if (w && ip->tag_ok && ip->tag.tables != 1u) {
+		w->incr_tag = ip->tag;
+		w->incr_big = ip->big;
+		w->incr_small = ip->small;
+		w->incr_ok = true;
+	}
+	verbatim_incr_audit_note(vas, ip, true);
+}
+
+/*
+ * The PDE maps nothing: remember it when it has no window. A window that
+ * was a skip candidate has changed.
+ */
+static __always_inline void
+verbatim_incr_empty_locked(struct gsp_verbatim_vas *vas,
+			   const struct gsp_verbatim_win *w,
+			   struct verbatim_incr_pde *ip)
+{
+	verbatim_incr_settle(vas, ip);
+	if (!w && ip->tag_ok)
+		verbatim_empty_memo_put_locked(vas, ip->me, ip->pde_index,
+					       ip->big, ip->small, &ip->tag);
+	verbatim_incr_audit_note(vas, ip, !w);
+}
+
+/*
+ * incr_audit: a skip candidate whose merge differs from what is mapped. Log
+ * the first changed entry and the write counts saved and now, to find the
+ * writer the counts missed.
+ */
+static void verbatim_incr_audit_diff_slow(struct gsp_verbatim_vas *vas,
+					  const struct gsp_verbatim_win *w,
+					  const u64 *eff_pte,
+					  struct verbatim_incr_pde *ip)
+{
+	const struct gsp_verbatim_incr_tag *now = &ip->now;
+	u32 s, first = 512u, n = 0;
+
+	if (!ip->audited || verbatim_incr_audit_concurrent(vas, ip))
+		return;
+	for (s = 0; s < 512u; s++) {
+		if (w->guest_pte[s] == eff_pte[s])
+			continue;
+		if (first == 512u)
+			first = s;
+		n++;
+	}
+	pr_warn_ratelimited("vgsp-verbatim: incr_audit: pde=%u big=0x%llx small=0x%llx shape=%u: %u entries changed, first %u 0x%llx -> 0x%llx; tag id=%u epoch=%u tables=%u cnt=%u/%u, now id=%u epoch=%u cnt=%u/%u\n",
+			    ip->pde_index, ip->big, ip->small, w->fast_shape, n,
+			    first, first < 512u ? w->guest_pte[first] : 0ULL,
+			    first < 512u ? eff_pte[first] : 0ULL,
+			    ip->tag.id, ip->tag.epoch, ip->tag.tables,
+			    ip->tag.cnt[0], ip->tag.cnt[1], now->id, now->epoch,
+			    now->cnt[0], now->cnt[1]);
+}
+
+static __always_inline void
+verbatim_incr_audit_diff(struct gsp_verbatim_vas *vas,
+			 const struct gsp_verbatim_win *w, const u64 *eff_pte,
+			 struct verbatim_incr_pde *ip)
+{
+	if (ip->audited)
+		verbatim_incr_audit_diff_slow(vas, w, eff_pte, ip);
+}
+
+/* The PDE maps a page: a memo entry for it no longer holds. */
+static __always_inline void
+verbatim_incr_mapped_locked(struct gsp_verbatim_vas *vas,
+			    struct verbatim_incr_pde *ip)
+{
+	if (!ip->me)
+		return;
+	verbatim_empty_memo_drop_locked(vas, ip->me);
+	ip->me = NULL;
+}
+
 /* A new mirror window with its host page table (none on GB10B), or NULL. */
 static struct gsp_verbatim_win *verbatim_win_alloc(bool is_gb10b)
 {
@@ -5660,12 +6402,13 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	struct gsp_verbatim_sync_scratch *sc = vas->scratch;
 	struct gsp_verbatim_unpin_vec unpins = { };
 	u32 n_new_ops = 0;
-	bool need_tlb_inval = force_tlb_inval;
+	bool need_tlb_inval = force_tlb_inval || vas->tlb_inval_retry;
 	bool lanes_busy = (atomic_read(&vas->inflight_lanes) > 0);
 	bool defer_unmap = lanes_busy && !vas->unmap_force;
 	bool read_incomplete = false;
 	u64 sync_start_ns = ktime_get_ns();
 	u64 pte_gen_start = (u64)atomic64_read(&verbatim_pte_gen);
+	u64 rl_gen_start;
 	bool pte_smart_settled = false;
 	bool audit_settled = false;
 	bool promote_later;
@@ -5674,7 +6417,28 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	u32 root_entries, root_ap, i3;
 	u32 pinned_now = 0, pin_errs = 0, dirty_wins = 0, vanished = 0;
 	u32 win_errs = 0;	/* windows left out: cap or allocation */
+	u32 incr_skips = 0;	/* windows and empty PDEs not compared */
+	u32 incr_audits = 0;	/* incr_audit: compared, would be skipped */
+	bool incr_rec, incr_on, incr_audit;
+	bool incr_unstable = false;	/* a table was written during the walk */
+	bool incr_reused = false;	/* a PD0 snapshot stood in for leaves */
+	/*
+	 * Per PDE, set by verbatim_incr_pde_init(). Kept out of the PDE loop:
+	 * kernels that zero stack variables would clear it for every slot.
+	 */
+	struct verbatim_incr_pde ip;
+	bool pd0_reuse;		/* PD0 snapshots may stand in for a read */
+	bool due;
+	u32 win_cap = verbatim_win_cap(vas->vgpu);
+	u32 first_added_pde = 0;
+	u64 first_added_va = 0;
+	u64 added_va[4] = { };
+	u32 win_seen = 0;
+	int ret = 0;
 
+	/* Pairs with the barrier between the two generations of a mark. */
+	smp_rmb();
+	rl_gen_start = (u64)atomic64_read(&verbatim_pte_rl_gen);
 	/* Frozen: a channel that was not freed may use what is mapped. */
 	if (vas->hw_stuck)
 		return -EIO;
@@ -5688,7 +6452,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	      verbatim_pte_smart(vas->vgpu) != 0 &&
 	      vas->last_full_sync_ns &&
 	      sync_start_ns - vas->last_full_sync_ns < 100000000ULL)) &&
-	    !force_tlb_inval && vas->last_sync_ns &&
+	    !force_tlb_inval && vas->last_sync_ns && !vas->walk_due &&
 	    vas->synced_pte_gen == pte_gen_start) {
 		u64 dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
 		u64 settle_ns = (u64)READ_ONCE(gsp_phys_verb_pte_settle_ms) *
@@ -5703,15 +6467,32 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 				audit_settled = true;
 		}
 	}
-	u32 win_cap = verbatim_win_cap(vas->vgpu);
-	u32 first_added_pde = 0;
-	u64 first_added_va = 0;
-	u64 added_va[4] = { };
-	u32 win_seen = 0;
-	int ret = 0;
-
 	if (!vas->hw_vas.active || !vas->guest_pdb_pa || !sc)
 		return -EAGAIN;
+	pd0_reuse = pte_smart_settled;
+	/*
+	 * Incremental walk (WDDM, PTE-smart mode 1): within 100 ms of a walk
+	 * that read every leaf, and while no range-less dirty mark followed
+	 * the start of the last complete walk, a window whose leaf tables
+	 * still have the write counts of its last equal compare is unchanged.
+	 * Page-table writes that no mark announces are seen by the next
+	 * walk that reads every leaf, as with the PTE-smart shortcut.
+	 */
+	incr_rec = !is_gb10b && vas->vgpu && vas->vgpu->is_wddm_guest &&
+		   verbatim_pte_smart(vas->vgpu) == 1;
+	/* A cleared last_sync_ns asks for a walk that reads every leaf. */
+	incr_on = incr_rec && !force_tlb_inval && vas->incr_rl_valid &&
+		  vas->incr_rl_gen == rl_gen_start && vas->last_sync_ns &&
+		  vas->last_full_sync_ns &&
+		  sync_start_ns - vas->last_full_sync_ns < 100000000ULL;
+	incr_audit = incr_on && READ_ONCE(gsp_phys_verb_incr_audit);
+	/*
+	 * Any other walk starts a new epoch: only what it and later walks
+	 * compare can be skipped, never a tag or empty-PDE memo it did not
+	 * see again (a PDE that was gone while the tables were written).
+	 */
+	if (incr_rec && !incr_on)
+		vas->incr_epoch++;
 	/* Pair with producer write barrier before reading shared payload */
 	smp_rmb();
 	/*
@@ -5744,8 +6525,13 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		win_cap = sc->ops_cap;
 
 	vas->sync_gen++;
-	if (!vas->sync_gen)
+	if (!vas->sync_gen) {
 		vas->sync_gen = 1u;
+		/* A memo seen 2^32 walks ago must not look recent. */
+		vas->incr_epoch++;
+	}
+	/* Set again only by a walk that ends complete. */
+	vas->incr_rl_valid = false;
 
 	root_entries = min_t(u32, vas->guest_pdb_entries,
 			     READ_ONCE(gsp_phys_verb_full_mirror) ?
@@ -5895,15 +6681,27 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 				      ap0 == (int)GSP_VERBATIM_AP_SYS))) {
 					pd0_can_snap = true;
 					pd0_all_huge = true;
+					/* A range-less mark since the walk began. */
+					if (pd0_reuse && !is_gb10b &&
+					    (u64)atomic64_read_acquire(&verbatim_pte_rl_gen) !=
+					    rl_gen_start)
+						pd0_reuse = false;
 					ps = verbatim_pd0_snap_find_locked(
 						vas, pd0_key);
 					if (!verbatim_pd0_snap_cmp_locked(vas,
 									  ps,
 									  pd0_pa,
 									  ap0,
-									  pte_smart_settled)) {
+									  pd0_reuse)) {
 						ps->sync_gen = vas->sync_gen;
 						win_seen += ps->win_count;
+						/*
+						 * Leaf tables not read: the VAS
+						 * stays due, and the next walk
+						 * (not settled) reads them.
+						 */
+						incr_reused |= incr_rec &&
+							       !ps->all_huge_2m;
 						continue;
 					}
 					if (ps)
@@ -5975,6 +6773,32 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						 (small & 0xfULL) == 0x8ULL);
 
 					w = verbatim_vas_find_win(vas, pde_index);
+					/*
+					 * A range-less mark since the walk
+					 * began: compare the rest, as a walk
+					 * that reads every leaf would.
+					 */
+					if (incr_on &&
+					    (u64)atomic64_read_acquire(&verbatim_pte_rl_gen) !=
+					    rl_gen_start) {
+						incr_on = false;
+						incr_audit = false;
+					}
+					verbatim_incr_pde_init(vas, &ip, incr_rec,
+							       pde_index, big, small,
+							       is_v3, &incr_unstable);
+					if (verbatim_incr_win_hit(vas, w, &ip, incr_on,
+								  incr_audit,
+								  &win_seen)) {
+						/* Not compared: no PD0 snapshot. */
+						pd0_can_snap = false;
+						pd0_all_huge = false;
+						incr_skips++;
+						continue;
+					}
+					/* incr_audit: schedule as if it was skipped. */
+					if (ip.audited)
+						incr_audits++;
 					if (all_sparse && w && w->installed &&
 					    w->fast_shape == 5u) {
 						if (!w->live) {
@@ -6003,51 +6827,17 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						/* Fast-path 2: unchanged 64 KiB leaf table (256 B compare). */
 						if (!(big & 1ULL) &&
 						    w->fast_shape == 3u &&
-						    w->fast_big == big) {
-							bap = verbatim_pde_ap(big);
-							if (bap >= 0) {
-								u64 tpa = verbatim_dual_pde_big_addr_ex(
-									big,
-									bap == (int)GSP_VERBATIM_AP_FB,
-									is_v3);
-
-								if (verbatim_pa_valid(tpa, bap)) {
-									int cmp = -1;
-
-									if ((is_gb10b || (vas->vgpu && vas->vgpu->is_wddm_guest)) &&
-									    bap == (int)GSP_VERBATIM_AP_SYS)
-										cmp = verbatim_pt_cache_cmp_locked(
-											vas, tpa,
-											w->fast_pt64k,
-											sizeof(w->fast_pt64k));
-									else if (bap == (int)GSP_VERBATIM_AP_FB)
-										cmp = verbatim_pt_fb_cmp_locked(
-											vas, tpa,
-											w->fast_pt64k,
-											sizeof(w->fast_pt64k));
-
-									if (cmp == 0 ||
-									    (cmp < 0 &&
-									     !verbatim_guest_read_locked(
-										vas->vgpu, vas, tpa,
-										(u32)bap,
-										sc->pt64k,
-										sizeof(sc->pt64k),
-										true) &&
-									     memcmp(w->fast_pt64k,
-										    sc->pt64k,
-										    sizeof(sc->pt64k)) == 0)) {
-										if (!w->live) {
-											w->live = true;
-											vas->live_wins++;
-										}
-										w->gen = vas->sync_gen;
-										win_seen++;
-										pd0_fast_wins++;
-										continue;
-									}
-								}
-							}
+						    w->fast_big == big &&
+						    verbatim_win_fast64k_same_locked(vas, w,
+										     big, is_v3,
+										     is_gb10b,
+										     sc)) {
+							verbatim_win_mark_seen(vas, w);
+							win_seen++;
+							pd0_fast_wins++;
+							/* No tag for a lone 64 KiB table. */
+							verbatim_incr_same(vas, w, &ip);
+							continue;
 						}
 					} else if (w && w->installed &&
 						   big_empty &&
@@ -6084,6 +6874,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 								w->gen = vas->sync_gen;
 								win_seen++;
 								pd0_fast_wins++;
+								verbatim_incr_same(vas, w, &ip);
 								continue;
 							}
 						}
@@ -6101,14 +6892,26 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						pd0_can_snap = false;
 						pd0_all_huge = false;
 						pd0_fast_wins++;
+						verbatim_incr_same(vas, w, &ip);
 						continue;
 					}
 
 					pd0_can_snap = false;
 					pd0_all_huge = false;
+					/* A PDE without a window, empty at the same counts. */
+					if (!w && verbatim_incr_memo_hit_locked(vas, &ip,
+										incr_on,
+										incr_audit)) {
+						incr_skips++;
+						continue;
+					}
+					/* incr_audit: schedule as if it was skipped. */
+					if (!w && ip.audited)
+						incr_audits++;
 					if (verbatim_pde_empty_locked(vas, big, small,
 								      is_v3,
 								      &empty_audited)) {
+						verbatim_incr_empty_locked(vas, w, &ip);
 						verbatim_wddm_pde_skip_note(vas,
 									    pde_index,
 									    big, small);
@@ -6117,6 +6920,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 									 false);
 						continue;
 					}
+					verbatim_incr_mapped_locked(vas, &ip);
 					memset(sc->eff_pte, 0,
 					       sizeof(sc->eff_pte));
 
@@ -6131,6 +6935,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					 */
 					if (rd < 0) {
 						read_incomplete = true;
+						verbatim_incr_audit_unread(&ip);
 						continue;
 					}
 					if (rd > 0)
@@ -6163,12 +6968,15 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 					if (rd < 0) {
 						read_incomplete = true;
+						verbatim_incr_audit_unread(&ip);
 						continue;
 					}
 					if (rd > 0)
 						any_valid = true;
 
 					if (!any_valid) {
+						/* The merge found nothing: as empty. */
+						verbatim_incr_empty_locked(vas, w, &ip);
 						verbatim_wddm_pde_skip_note(vas,
 									    pde_index,
 									    big, small);
@@ -6198,6 +7006,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							verbatim_dual_audit_note(vas, w,
 										 dual_audited,
 										 true);
+							verbatim_incr_same(vas, w, &ip);
 							if (all_sparse) {
 								w->fast_shape = 5u;
 							} else if (small_empty && (big & 1ULL)) {
@@ -6225,9 +7034,19 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						}
 						verbatim_dual_audit_note(vas, w, dual_audited,
 									 false);
+						verbatim_incr_audit_diff(vas, w,
+									 sc->eff_pte,
+									 &ip);
+						verbatim_incr_audit_note(vas, &ip,
+									 false);
+						verbatim_incr_settle(vas, &ip);
 						if (w->fast_shape == 5u)
 							w->fast_shape = 0u;
 					} else {
+						/* A memoized empty PDE now maps a page. */
+						verbatim_incr_audit_note(vas, &ip,
+									 false);
+						verbatim_incr_settle(vas, &ip);
 						if (vas->nwins >= win_cap) {
 							verbatim_win_cap_warn(vas, win_cap,
 									      pde_index);
@@ -6873,6 +7692,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							  vas->sync_gen))
 				continue;
 			w->live = false;
+			w->incr_ok = false;
 			if (vas->live_wins)
 				vas->live_wins--;
 			verbatim_pd0_snap_inval_locked(vas, w->pde_index >> 8);
@@ -6949,6 +7769,12 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						  need_tlb_inval);
 		if (!ret && need_tlb_inval)
 			verbatim_fb_inval_covered_locked(vas);
+		/*
+		 * An invalidate that failed, asked for or done by the commit
+		 * itself after a new PDE, is repeated by the next walk.
+		 */
+		if (!is_gb10b)
+			vas->tlb_inval_retry = ret != 0;
 		for (i = 0; i < n_new_ops; i++) {
 			if (sc->new_ops[i].done)
 				sc->new_wins[i]->installed = true;
@@ -6961,8 +7787,10 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 
 		if (ret && vas->hw_vas.active) {
 			irc = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
-			if (!irc)
+			if (!irc) {
 				verbatim_fb_inval_covered_locked(vas);
+				vas->tlb_inval_retry = false;
+			}
 		}
 		/* Never unpin pages the GPU may still cache. */
 		if (irc)
@@ -6981,12 +7809,38 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		verbatim_fb_reconcile_one_vas_locked(vas);
 
 	vas->sync_count++;
+	/*
+	 * Also kept as a flag: a release that sampled the generation before
+	 * this walk could otherwise take pte_gen_start - 1 as current.
+	 */
+	due = incr_skips || incr_audits || incr_unstable || incr_reused ||
+	      (!is_gb10b && (ret || pin_errs || win_errs));
+	vas->walk_due = due;
+	if (incr_rec && !ret && !read_incomplete && !pin_errs && !win_errs) {
+		vas->incr_rl_gen = rl_gen_start;
+		vas->incr_rl_valid = true;
+	} else if (incr_rec) {
+		vas->incr_epoch++;
+	}
+	if (incr_skips) {
+		s64 n = atomic64_add_return(incr_skips, &verbatim_incr_skips);
+
+		if ((n >> 22) != ((n - incr_skips) >> 22))
+			pr_info("vgsp-verbatim: incremental walk: %lld window and empty-PDE compares skipped\n",
+				(long long)n);
+	}
 	if (read_incomplete) {
 		verbatim_sync_note_unread(vas);
 	} else {
 		vas->sync_incomplete = false;
+		/*
+		 * Leaves not compared, or written during the walk, stay due:
+		 * no generation shortcut skips the VAS until a walk reads
+		 * every leaf (within 100 ms).
+		 */
 		if (!ret)
-			vas->synced_pte_gen = pte_gen_start;
+			vas->synced_pte_gen = due ? pte_gen_start - 1 :
+						    pte_gen_start;
 	}
 	/*
 	 * A page that could not be pinned, or a window that could not be
@@ -6998,11 +7852,18 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		vas->synced_pte_gen = pte_gen_start - 1;
 		verbatim_pd0_snap_inval_all_locked(vas);
 	}
+	/*
+	 * A commit that failed left windows out, or a skipped leaf unchecked:
+	 * keep the VAS due, also when it was current when the walk began.
+	 */
+	if (ret && !is_gb10b)
+		vas->synced_pte_gen = pte_gen_start - 1;
 	if (!ret) {
 		vas->last_sync_start_ns = sync_start_ns;
 		vas->last_sync_ns = ktime_get_ns();
 		if (!read_incomplete && !pin_errs && !win_errs &&
-		    !pte_smart_settled)
+		    !pte_smart_settled && !incr_skips && !incr_audits &&
+		    !incr_unstable)
 			vas->last_full_sync_ns = sync_start_ns;
 	}
 	if (audit_settled && !ret && !read_incomplete && !pin_errs &&
@@ -7328,6 +8189,7 @@ verbatim_vas_upsert_locked(struct nv_vgpu_device *vgpu, u32 h_client,
 	hash_init(vas->win_ht);
 	hash_init(vas->pt_cache_ht);
 	hash_init(vas->pd0_snap_ht);
+	hash_init(vas->empty_memo_ht);
 	vas->vgpu = vgpu;
 	vas->h_client = h_client;
 	vas->h_vaspace = h_vaspace;
@@ -7715,6 +8577,9 @@ void gsp_phys_verbatim_vas_note(struct nv_vgpu_device *vgpu, u32 h_client,
 	    !pdb_pa || !num_entries)
 		return;
 
+	atomic64_inc(&verbatim_pte_rl_gen);
+	/* A walk that sees the new generation sees the range-less mark. */
+	smp_wmb();
 	atomic64_inc(&verbatim_pte_gen);
 
 	mutex_lock(&verbatim_lock);
@@ -8908,9 +9773,17 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 	struct gsp_verbatim_vas *vas;
 	u32 n = 0, i;
 
+	/*
+	 * The guest's CPU may have written its tables: the next walk compares
+	 * every window, also when no lane runs now.
+	 */
+	smp_wmb();
+	atomic64_inc(&verbatim_pte_rl_gen);
 	if (!vgpu || !atomic_read(&verbatim_active_lanes))
 		return;
 
+	/* A walk that sees the new generation sees the range-less mark. */
+	smp_wmb();
 	atomic64_inc(&verbatim_pte_gen);
 
 	/* Briefly take L1 to collect & refcount matching active VASes. */
@@ -8959,9 +9832,10 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
  * writes fresh valid PDEs/PTEs without issuing MMU_INVALIDATE (Turing does not
  * cache negative entries), so an already-submitted physical GPU lane waiting
  * on the paging fence would otherwise wake and fault before hostVas mirrors
- * the new PDE/PTE. Returns -EAGAIN when a guest table could not be read, so a
- * host mapping may still be stale; the release path logs that and still
- * writes the fence (holding it makes the guest reset the GPU).
+ * the new PDE/PTE. Returns -EAGAIN when a guest table could not be read, or
+ * the error of a walk that failed, so a host mapping may still be stale; the
+ * release path logs that and still writes the fence (holding it makes the
+ * guest reset the GPU).
  *
  * Lock order: briefly takes L1 (verbatim_lock) to collect & refcount VASes,
  * drops L1, then syncs each VAS under L2 (vas->mirror_lock). Must NOT be
@@ -8992,6 +9866,7 @@ int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 			continue;
 		if (READ_ONCE(vas->synced_pte_gen) == pte_gen &&
 		    !READ_ONCE(vas->sync_incomplete) &&
+		    !READ_ONCE(vas->walk_due) &&
 		    (!atomic_read(&vas->inflight_lanes) ||
 		     (deb_ms && vas->last_sync_ns &&
 		      now_ns >= vas->last_sync_ns &&
@@ -9009,10 +9884,15 @@ int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 		mutex_lock(&vas->mirror_lock);
 		if (!vas->dead && vas->hw_vas.active &&
 		    (vas->synced_pte_gen != pte_gen || vas->sync_incomplete ||
+		     vas->walk_due ||
 		     atomic_read(&vas->inflight_lanes) > 0)) {
-			(void)gsp_phys_verbatim_sync_vas_locked(vas, false,
-								false);
-			if (vas->sync_incomplete)
+			int rc = gsp_phys_verbatim_sync_vas_locked(vas, false,
+								   false);
+
+			/* A frozen VAS keeps what is mapped on purpose. */
+			if (rc && !vas->hw_stuck && !ret)
+				ret = rc;
+			else if (vas->sync_incomplete && !ret)
 				ret = -EAGAIN;
 		}
 		mutex_unlock(&vas->mirror_lock);
@@ -12497,11 +13377,17 @@ static bool verbatim_can_skip_mirror_locked(struct nv_vgpu_device *vgpu,
 	 */
 	now_ns = ktime_get_ns();
 	delta = now_ns >= vas->last_sync_ns ? (now_ns - vas->last_sync_ns) : 0;
-	if (deb_ms && delta < (u64)deb_ms * 1000000ULL)
+	/*
+	 * A failed TLB invalidate, or a VAS a walk left due, waits for the
+	 * walk that repeats it.
+	 */
+	if (deb_ms && delta < (u64)deb_ms * 1000000ULL &&
+	    !vas->tlb_inval_retry && !vas->walk_due)
 		return true;
 
 	if (vgpu->is_gb10b || !vgpu->is_wddm_guest || !smart ||
 	    vas->synced_pte_gen != (u64)atomic64_read(&verbatim_pte_gen) ||
+	    vas->walk_due ||
 	    delta >= 100000000ULL || !vas->last_full_sync_ns ||
 	    now_ns < vas->last_full_sync_ns ||
 	    now_ns - vas->last_full_sync_ns >= 100000000ULL)
@@ -15416,8 +16302,10 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 		if (check_pt) {
 			u32 ptu = verbatim_pt_cache_unmap_locked(vas, iova, end);
 
-			if (ptu)
+			if (ptu) {
 				verbatim_pd0_snap_inval_all_locked(vas);
+				vas->incr_epoch++;
+			}
 			pt_unpinned += ptu;
 		}
 		if (!check_data) {
@@ -15518,6 +16406,7 @@ void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 					memcpy(w->pt.va, w->host_pte,
 					       sizeof(w->host_pte));
 				w->fast_shape = 0u;
+				w->incr_ok = false;
 				w->pte_hash = 0;
 				vas_dirty = true;
 			}

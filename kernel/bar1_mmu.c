@@ -680,9 +680,15 @@ static bool nv_vgpu_bar1_latch_root(struct nv_vgpu_device *vgpu, u64 pdb_gpa)
 			vgpu->bar1_pd2_ap = pd2_ap;
 			vgpu->bar1_pdb_bar3_off = found_bar3_off;
 			if (found_bar3_off != ~0ULL && bar1_base &&
-			    bar1_base + sizeof(pd3) <= fb_size)
+			    bar1_base + sizeof(pd3) <= fb_size) {
+				gsp_phys_verbatim_fb_write_begin(vgpu,
+								 bar1_base,
+								 sizeof(pd3));
 				memcpy((u8 *)vgpu->bars[1].vaddr + bar1_base,
 				       pd3, sizeof(pd3));
+				gsp_phys_verbatim_fb_write_end(vgpu, bar1_base,
+							       sizeof(pd3));
+			}
 			/* Publish preceding stores before advancing shared index/flag */
 			smp_wmb();
 			WRITE_ONCE(vgpu->bar1_pd2_valid, true);

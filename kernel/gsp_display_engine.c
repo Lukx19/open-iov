@@ -79,6 +79,7 @@
 #include "nvidia-vgpu-vfio.h"
 #include "bar_emulation.h"
 #include "gsp_display_engine.h"
+#include "gsp_phys_verbatim.h"
 #include "gsp_rm_emulation.h"
 #include "gsp_sema_service.h"
 #include "vgsp_host_video.h"
@@ -415,7 +416,11 @@ static void gsp_disp_surf_present(struct nv_vgpu_device *vgpu,
 			if (rc)
 				break;
 		}
+		gsp_phys_verbatim_fb_write_begin(vgpu, doff + (u64)y * spitch,
+						 row_bytes);
 		memcpy(fb + doff + (u64)y * spitch, row, row_bytes);
+		gsp_phys_verbatim_fb_write_end(vgpu, doff + (u64)y * spitch,
+					       row_bytes);
 	}
 	kfree(row);
 	if (present_logs < 4 || (present_logs & 63) == 0) {
@@ -546,7 +551,9 @@ static int gsp_disp_notifier_write(struct nv_vgpu_device *vgpu, u64 pa,
 	if (target == 1) {
 		if (!gsp_disp_fb_off(vgpu, pa, len, &off))
 			return -ENOENT;
+		gsp_phys_verbatim_fb_write_begin(vgpu, off, len);
 		memcpy((u8 *)vgpu->bars[1].vaddr + off, buf, len);
+		gsp_phys_verbatim_fb_write_end(vgpu, off, len);
 		return 0;
 	}
 	return gsp_disp_write(vgpu, pa, buf, len);

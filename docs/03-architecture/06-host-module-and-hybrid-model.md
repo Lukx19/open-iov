@@ -48,6 +48,12 @@ sequenceDiagram
   ORCH->>SYS: destroy mdev after the VM stops
 ```
 
+The BARs, interrupts and emulation context are set up by a work item that
+mdev create queues, once, under the device lock. A VFIO open queues it
+itself if it comes first and waits for it. The open succeeds only once the
+setup has completed. If the setup failed, everything it allocated is freed
+again and the open fails with `-EIO`.
+
 The full interaction and scheduling detail is in
 [`10-interaction-and-scheduling.md`](10-interaction-and-scheduling.md); the
 end-to-end maps are in
@@ -330,7 +336,7 @@ emulated device inspectable without rebuilding:
 | `dump_vidmem=<off>,<len>` / `summary` | dump/scan the VRAM shadow |
 | `poke_guest=<gpa>,<v>` | write a 32-bit value to guest physical memory |
 | `poke_fill=<gpa>,<v>,<n>` | fill a range |
-| `fill_vidmem=<v>` | fill the VRAM shadow |
+| `fill_vidmem=<v>` | fill the VRAM shadow of each open vGPU |
 | `sema_probe=<gpu_va>[,count]` | probe a semaphore VA and nearby state in guest memory |
 | `sema_map_add=<va>,<pa>` | teach the service one verified `{GPU VA -> guest PA}` pair |
 | `dump_guest=<gpa>,<len>` | dump guest physical memory (length capped) |

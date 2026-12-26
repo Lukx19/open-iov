@@ -91,6 +91,24 @@ void gsp_phys_verbatim_note_pte_dirty(void);
 /* All earlier guest page table writes are complete; none follow this event. */
 void gsp_phys_verbatim_note_pte_flushed(void);
 /*
+ * As gsp_phys_verbatim_note_pte_dirty(), for a software-engine write whose
+ * video-memory part was already counted (gsp_phys_verbatim_fb_write_begin()).
+ */
+void gsp_phys_verbatim_note_pte_dirty_ranged(void);
+/*
+ * The host writes [@fb_off, @fb_off + @len) of the vidmem shadow: begin is
+ * called right before the store and end, with the same range, right after
+ * it. Each 64 KiB block touched is marked busy in between and counted.
+ */
+/* Write counters of the vidmem shadow: with it (init, free), guest reset. */
+void gsp_phys_verbatim_wcnt_init(struct nv_vgpu_device *vgpu, u64 fb_size);
+void gsp_phys_verbatim_wcnt_free(struct nv_vgpu_device *vgpu);
+void gsp_phys_verbatim_wcnt_rename(struct nv_vgpu_device *vgpu);
+void gsp_phys_verbatim_fb_write_begin(struct nv_vgpu_device *vgpu, u64 fb_off,
+				      u64 len);
+void gsp_phys_verbatim_fb_write_end(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    u64 len);
+/*
  * Sync all active host VASes for @vgpu if guest page tables changed (WDDM
  * paging fence). -EAGAIN when a guest page table could not be read: the
  * mapping may be stale, so the fence must not be released yet.

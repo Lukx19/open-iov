@@ -2693,10 +2693,14 @@ static int svc_write(struct nv_vgpu_device *vgpu, u64 gpa, void *buf, size_t len
 
 static u32 svc_cur_vas;
 
+/*
+ * The engine's video-memory stores are counted per block where they happen
+ * (gsp_phys_verbatim_fb_write_begin()), so this mark needs no range.
+ */
 static inline void svc_note_pte_dirty(struct nv_vgpu_device *vgpu)
 {
 	(void)vgpu;
-	gsp_phys_verbatim_note_pte_dirty();
+	gsp_phys_verbatim_note_pte_dirty_ranged();
 }
 
 /* NV_ADDR_SYSMEM / NV_ADDR_FBMEM as carried in the channel alloc params. */
@@ -2809,7 +2813,9 @@ static int svc_write_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 
 		if (!base || !svc_span_ok(addr, len, size))
 			return -EINVAL;
+		gsp_phys_verbatim_fb_write_begin(vgpu, addr, len);
 		memcpy(base + addr, buf, len);
+		gsp_phys_verbatim_fb_write_end(vgpu, addr, len);
 		return 0;
 	}
 	/* SESSION 153-CONT-34: emulated BAR0 shadow (register window). */
@@ -3632,7 +3638,9 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
 		if ((svc.chan[k].userd_pa & ~0xffffULL) == base_pa)
 			block_shared = true;
 	}
+	gsp_phys_verbatim_fb_write_begin(vgpu, userd_pa, 0x200);
 	memset((u8 *)vgpu->bars[1].vaddr + userd_pa, 0, 0x200);
+	gsp_phys_verbatim_fb_write_end(vgpu, userd_pa, 0x200);
 	/*
 	 * Unslotted UVM CE channels write GP_PUT at the 64 KiB block base
 	 * (+0x000) even when RM declared a slotted offset (+0x800..+0x1200
@@ -3642,8 +3650,11 @@ static void svc_zero_fb_userd_locked(struct nv_vgpu_device *vgpu,
 	 */
 	if (base_pa && base_pa != userd_pa && !block_shared &&
 	    ((userd_pa & 0xfffULL) != 0 || (userd_pa & 0xffffULL) == 0x1000ULL) &&
-	    base_pa + 0x200ULL <= fbsz)
+	    base_pa + 0x200ULL <= fbsz) {
+		gsp_phys_verbatim_fb_write_begin(vgpu, base_pa, 0x200);
 		memset((u8 *)vgpu->bars[1].vaddr + base_pa, 0, 0x200);
+		gsp_phys_verbatim_fb_write_end(vgpu, base_pa, 0x200);
+	}
 }
 
 static bool svc_ce_uvm_pool_channel(const struct svc_channel *ch);
@@ -10523,10 +10534,13 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	 * and the guest resets the GPU, while the stale window keeps its pages
 	 * pinned, so the risk stays inside this guest's own memory.
 	 */
-	if (sync_verbatim_vas && vgpu && vgpu->is_wddm_guest &&
-	    gsp_phys_verbatim_sync_all_vas(vgpu))
-		pr_warn_ratelimited("sema-svc: writing WDDM release va=0x%llx val=0x%x while a guest page table is unread\n",
-				    va, val);
+	if (sync_verbatim_vas && vgpu && vgpu->is_wddm_guest) {
+		int vrc = gsp_phys_verbatim_sync_all_vas(vgpu);
+
+		if (vrc)
+			pr_warn_ratelimited("sema-svc: writing WDDM release va=0x%llx val=0x%x while a host mapping may be stale (%d)\n",
+					    va, val, vrc);
+	}
 	rc = svc_write_ap(vgpu, addr, wap, &val, sizeof(val));
 	rb_ok = !rc && !svc_read_ap(vgpu, addr, wap, &back, sizeof(back));
 	/*
@@ -12623,10 +12637,12 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 				return SVC_FB_UNREADY;
 			svc_fill_note_sysmem(vgpu, &touched_sysmem,
 					     touched_sysmem_out);
+			gsp_phys_verbatim_fb_write_begin(vgpu, addr, total);
 			for (o = 0; o + 8 <= total; o += 8)
 				memcpy(base + addr + o, pat, 8);
 			if (o < total)
 				memcpy(base + addr + o, pat, total - o);
+			gsp_phys_verbatim_fb_write_end(vgpu, addr, total);
 		}
 		if (done_out)
 			*done_out = (u64)total;
@@ -12757,6 +12773,9 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 					svc_fill_note_sysmem(vgpu,
 							     &touched_sysmem,
 							     touched_sysmem_out);
+					gsp_phys_verbatim_fb_write_begin(vgpu,
+									 wpa,
+									 run);
 					if (value == 0) {
 						memset(base + wpa, 0, run);
 					} else {
@@ -12767,6 +12786,9 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 							memcpy(base + wpa + i,
 							       pat, run - i);
 					}
+					gsp_phys_verbatim_fb_write_end(vgpu,
+								       wpa,
+								       run);
 				}
 				for (po = 0; po < run; ) {
 					u32 poff = (u32)((va0 + o + po) &
@@ -12815,7 +12837,11 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 				}
 				svc_fill_note_sysmem(vgpu, &touched_sysmem,
 						     touched_sysmem_out);
+				gsp_phys_verbatim_fb_write_begin(vgpu, wpa,
+								 chunk);
 				memcpy(base + wpa, bounce, chunk);
+				gsp_phys_verbatim_fb_write_end(vgpu, wpa,
+							       chunk);
 			}
 		} else {
 			svc_fill_note_sysmem(vgpu, &touched_sysmem,
@@ -16085,8 +16111,14 @@ static void svc_screen_blit_work_fn(struct work_struct *w)
 			      svc_screen_blit_spitch);
 		if (rc)
 			break;
+		gsp_phys_verbatim_fb_write_begin(vgpu, svc_screen_blit_doff +
+						 (u64)y * svc_screen_blit_dpitch,
+						 w4);
 		memcpy(base + svc_screen_blit_doff + (u64)y *
 		       svc_screen_blit_dpitch, row, w4);
+		gsp_phys_verbatim_fb_write_end(vgpu, svc_screen_blit_doff +
+					       (u64)y * svc_screen_blit_dpitch,
+					       w4);
 		bytes += w4;
 	}
 	kfree(row);
@@ -22965,7 +22997,10 @@ src_page_done:
 									chunk,
 									false))
 					SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
+				gsp_phys_verbatim_fb_write_begin(vgpu, pa,
+								 chunk);
 				memcpy(base + pa, bounce, chunk);
+				gsp_phys_verbatim_fb_write_end(vgpu, pa, chunk);
 			} else if (svc_write(vgpu, pa, bounce, chunk)) {
 				SVC_COPY_TRUNC_RET(-EIO);
 			}
@@ -22996,7 +23031,9 @@ src_page_done:
 			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, dst + o,
 								chunk, false))
 				SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
+			gsp_phys_verbatim_fb_write_begin(vgpu, dst + o, chunk);
 			memcpy(base + dst + o, bounce, chunk);
+			gsp_phys_verbatim_fb_write_end(vgpu, dst + o, chunk);
 			svc_note_pte_dirty(vgpu);
 			if (audit && (!o || o + chunk == total))
 				svc_copy_audit_chunk(vgpu, dst_orig, o, bounce,
@@ -23228,7 +23265,9 @@ static int svc_grce_land_write(struct nv_vgpu_device *vgpu, u64 pa_page,
 
 		if (!base || pa + bytes > svc_fb_shadow_size(vgpu))
 			return -EINVAL;
+		gsp_phys_verbatim_fb_write_begin(vgpu, pa, bytes);
 		memcpy(base + pa, data, bytes);
+		gsp_phys_verbatim_fb_write_end(vgpu, pa, bytes);
 		return 0;
 	}
 	{
@@ -23478,7 +23517,9 @@ write_landing:
 
 		if (!base || pa + bytes > svc_fb_shadow_size(vgpu))
 			return -EINVAL;
+		gsp_phys_verbatim_fb_write_begin(vgpu, pa, bytes);
 		memcpy(base + pa, data, bytes);
+		gsp_phys_verbatim_fb_write_end(vgpu, pa, bytes);
 	} else {
 		u32 o;
 
@@ -56344,6 +56385,7 @@ bool gsp_sema_gr_fetch_sys_into(u64 va, u64 fb_pa, u64 *gpa_out)
 	u8 *base, *dst;
 	u32 wfb[8] = { 0 }, wsys[8] = { 0 };
 	u32 k;
+	int rc;
 
 	if (!vgpu || !gpa_out)
 		return false;
@@ -56363,7 +56405,11 @@ bool gsp_sema_gr_fetch_sys_into(u64 va, u64 fb_pa, u64 *gpa_out)
 	(void)svc_read_ap(vgpu, gpa, SVC_APERTURE_SYS, wsys, sizeof(wsys));
 	for (k = 0; k < 8u; k++)
 		memcpy(&wfb[k], dst + (size_t)k * 4u, 4);
-	if (svc_read_ap(vgpu, gpa, SVC_APERTURE_SYS, dst, SEMA_PAGE_SIZE))
+	gsp_phys_verbatim_fb_write_begin(vgpu, fb_pa, SEMA_PAGE_SIZE);
+	rc = svc_read_ap(vgpu, gpa, SVC_APERTURE_SYS, dst, SEMA_PAGE_SIZE);
+	/* Also after a failed read: part of the page may have landed. */
+	gsp_phys_verbatim_fb_write_end(vgpu, fb_pa, SEMA_PAGE_SIZE);
+	if (rc)
 		return false;
 	*gpa_out = gpa;
 	if (back_log < 64u) {
@@ -74126,6 +74172,8 @@ int gsp_sema_service_vidmem_write(u64 off, const void *src, size_t len)
 	if (len > size - off)
 		len = (size_t)(size - off);
 	memcpy(base + off, src, len);
+	/* No vGPU for the write counts here: the next walk compares all. */
+	gsp_phys_verbatim_note_pte_dirty();
 	return (int)len;
 }
 
