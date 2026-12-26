@@ -333,7 +333,12 @@ MODULE_PARM_DESC(gsp_phys_verb_mirror_debounce_ms,
 
 #define GSP_GDDR6_BLK_SHIFT		16u	/* 64 KiB coherence blocks */
 #define GSP_GDDR6_BLK_SIZE		(1ULL << GSP_GDDR6_BLK_SHIFT)
-#define GSP_GDDR6_BLK_MAX		65536u	/* up to 4 GiB guest VIDMEM */
+/*
+ * Limit of the per-guest block table, which is sized from the guest's FB
+ * (one byte and one epoch per block): 64 GiB of guest VIDMEM. It was 4 GiB,
+ * which left the rest of a larger guest in the sysmem shadow for good.
+ */
+#define GSP_GDDR6_BLK_MAX		1048576u
 
 enum gsp_gddr6_blk_state {
 	GDDR6_BLK_SYSMEM = 0,	/* authoritative in vgpu->bars[1].vaddr */
@@ -2751,6 +2756,120 @@ static int verbatim_pt_cache_read_locked(struct gsp_verbatim_vas *vas,
 					 u64 pa, void *buf, size_t len);
 
 /*
+ * Page-table tracking for software writes to the vidmem shadow (see
+ * gsp_phys_verbatim_fb_may_hold_pt()). The mirror reads each guest page
+ * table in video memory through verbatim_guest_read_locked(), which first
+ * pins its blocks as GDDR6_BLK_PT_PIN; that state is only cleared when the
+ * block table goes. A read that left a block unmarked turns the shortcut off
+ * for good (verbatim_pt_untracked); a read below the GDDR6 floor, where no
+ * block is tracked, raises verbatim_pt_floor, under which every write counts
+ * as a page-table write even if the floor parameter is lowered later.
+ */
+static atomic64_t verbatim_pt_floor = ATOMIC64_INIT(0);
+static bool verbatim_pt_untracked;
+
+static void verbatim_pt_set_untracked(const char *why)
+{
+	if (!READ_ONCE(verbatim_pt_untracked)) {
+		WRITE_ONCE(verbatim_pt_untracked, true);
+		pr_info("vgsp-verbatim: page-table tracking off (%s): every software write to the vidmem shadow now counts as a page-table write\n",
+			why);
+	}
+}
+
+/* Raise verbatim_pt_floor to at least @floor. */
+static void verbatim_pt_raise_floor(u64 floor)
+{
+	s64 cur = atomic64_read(&verbatim_pt_floor);
+
+	while ((u64)cur < floor) {
+		s64 old = atomic64_cmpxchg(&verbatim_pt_floor, cur, (s64)floor);
+
+		if (old == cur)
+			break;
+		cur = old;
+	}
+}
+
+/*
+ * Record that the mirror reads the guest page table at [pa, pa + len) in
+ * video memory, right before the read. Pairs with the barrier in
+ * gsp_phys_verbatim_fb_may_hold_pt(): either the writer sees the mark, or
+ * this read sees the written bytes.
+ */
+static void verbatim_pt_note_read(struct nv_vgpu_device *vgpu, u64 pa,
+				  size_t len)
+{
+	u64 min_off, end = pa + len;
+	const u8 *blk;
+	u32 blk_count, b0, b1, b;
+
+	if (!vgpu || vgpu->is_gb10b || !len)
+		return;
+	if (!gsp_phys_gddr6_enabled()) {
+		verbatim_pt_set_untracked("a page table was read while GDDR6 was off");
+		goto out;
+	}
+	min_off = gsp_phys_gddr6_min_off(vgpu);
+	if (pa < min_off)
+		verbatim_pt_raise_floor(min_t(u64, end, min_off));
+	if (end <= min_off)
+		goto out;
+	blk = READ_ONCE(vgpu->gddr6_blk);
+	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
+	if (!blk || !blk_count) {
+		verbatim_pt_set_untracked("a page table was read before the block table existed");
+		goto out;
+	}
+	b0 = (u32)(max_t(u64, pa, min_off) >> GSP_GDDR6_BLK_SHIFT);
+	b1 = (u32)((end - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
+	/* Blocks past the table count as page tables in the writer's check. */
+	if (b1 >= blk_count)
+		b1 = blk_count - 1u;
+	for (b = b0; b <= b1; b++) {
+		if (READ_ONCE(blk[b]) != GDDR6_BLK_PT_PIN) {
+			verbatim_pt_set_untracked("a page-table block was not pinned");
+			break;
+		}
+	}
+out:
+	smp_mb();	/* the mark before the read */
+}
+
+/*
+ * True if a software write to [fb_off, fb_off + len) of the vidmem shadow may
+ * change a guest page table that a host mirror has read, so the PTE
+ * generation must move. False only for tracked video memory with no
+ * page-table block: such a write changes no mirrored mapping, since a new
+ * table becomes reachable only through an entry written into a table that is
+ * already tracked. Call it before and again after the write.
+ */
+bool gsp_phys_verbatim_fb_may_hold_pt(struct nv_vgpu_device *vgpu, u64 fb_off,
+				      size_t len)
+{
+	const u8 *blk;
+	u32 blk_count, b0, b1, b;
+
+	if (!vgpu || vgpu->is_gb10b || !len || fb_off + len < fb_off ||
+	    READ_ONCE(verbatim_pt_untracked) || !gsp_phys_gddr6_enabled())
+		return true;
+	if (fb_off < gsp_phys_gddr6_min_off(vgpu) ||
+	    fb_off < (u64)atomic64_read(&verbatim_pt_floor))
+		return true;
+	blk = READ_ONCE(vgpu->gddr6_blk);
+	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
+	b0 = (u32)(fb_off >> GSP_GDDR6_BLK_SHIFT);
+	b1 = (u32)((fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
+	if (!blk || b1 >= blk_count)
+		return true;
+	smp_mb();	/* the caller's write before the check */
+	for (b = b0; b <= b1; b++)
+		if (READ_ONCE(blk[b]) == GDDR6_BLK_PT_PIN)
+			return true;
+	return false;
+}
+
+/*
  * Move a guest page-table range out of GDDR6 (and pin it with @pin_pt) before
  * it is read through the shadow. Returns true when a block of it is still
  * in GDDR6 after a failed copy back: its shadow is old and must not be read.
@@ -2808,6 +2927,8 @@ static int verbatim_guest_read_locked(struct nv_vgpu_device *vgpu,
 						       len, pin_pt))
 				return -EIO;
 		}
+		if (pin_pt)
+			verbatim_pt_note_read(vgpu, pa, len);
 	}
 	return gsp_sema_service_guest_read(vgpu, pa, ap, buf, len);
 }

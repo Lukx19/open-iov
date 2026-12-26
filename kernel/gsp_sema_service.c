@@ -12295,17 +12295,23 @@ static bool svc_fill_floor_walk(struct nv_vgpu_device *vgpu, u64 va0,
 }
 
 /*
- * A fill is about to write outside GDDR6 (the shadow FB or guest RAM) for
- * the first time: bump the PTE generation before the write, and tell the
- * caller right away. svc_fill() then bumps it again after the write, also
- * when a later span of the fill fails (SVC_FB_UNREADY, -ENOENT, -EIO)
- * after this one was written. Called right before the store, after the
- * shadow FB was found ready, so a span that is not ready marks nothing.
+ * A fill is about to write, or has just written, [off, off + len) outside
+ * GDDR6: the shadow FB (@vid) or guest RAM. If a guest page table may be
+ * there, bump the PTE generation, once per fill, and tell the caller right
+ * away; svc_fill() then bumps it again after the write, also when a later
+ * span of the fill fails (SVC_FB_UNREADY, -ENOENT, -EIO) after this one was
+ * written. Shadow FB with no page-table block the mirror has read is skipped
+ * (gsp_phys_verbatim_fb_may_hold_pt()). Called right before the store, after
+ * the shadow FB was found ready, so a span that is not ready marks nothing,
+ * and again right after it, so a table read that raced the store is seen.
  */
-static void svc_fill_note_sysmem(struct nv_vgpu_device *vgpu, bool *touched,
+static void svc_fill_note_sysmem(struct nv_vgpu_device *vgpu, u64 off,
+				 size_t len, bool vid, bool *touched,
 				 bool *touched_out)
 {
 	if (*touched)
+		return;
+	if (vid && !gsp_phys_verbatim_fb_may_hold_pt(vgpu, off, len))
 		return;
 	*touched = true;
 	svc_note_pte_dirty(vgpu);
@@ -12621,12 +12627,16 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, addr,
 								total, false))
 				return SVC_FB_UNREADY;
-			svc_fill_note_sysmem(vgpu, &touched_sysmem,
+			svc_fill_note_sysmem(vgpu, addr, total, true,
+					     &touched_sysmem,
 					     touched_sysmem_out);
 			for (o = 0; o + 8 <= total; o += 8)
 				memcpy(base + addr + o, pat, 8);
 			if (o < total)
 				memcpy(base + addr + o, pat, total - o);
+			svc_fill_note_sysmem(vgpu, addr, total, true,
+					     &touched_sysmem,
+					     touched_sysmem_out);
 		}
 		if (done_out)
 			*done_out = (u64)total;
@@ -12754,7 +12764,8 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 							*done_out = (u64)o;
 						return SVC_FB_UNREADY;
 					}
-					svc_fill_note_sysmem(vgpu,
+					svc_fill_note_sysmem(vgpu, wpa, run,
+							     true,
 							     &touched_sysmem,
 							     touched_sysmem_out);
 					if (value == 0) {
@@ -12767,6 +12778,10 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 							memcpy(base + wpa + i,
 							       pat, run - i);
 					}
+					svc_fill_note_sysmem(vgpu, wpa, run,
+							     true,
+							     &touched_sysmem,
+							     touched_sysmem_out);
 				}
 				for (po = 0; po < run; ) {
 					u32 poff = (u32)((va0 + o + po) &
@@ -12813,12 +12828,17 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 						*done_out = (u64)o;
 					return SVC_FB_UNREADY;
 				}
-				svc_fill_note_sysmem(vgpu, &touched_sysmem,
+				svc_fill_note_sysmem(vgpu, wpa, chunk, true,
+						     &touched_sysmem,
 						     touched_sysmem_out);
 				memcpy(base + wpa, bounce, chunk);
+				svc_fill_note_sysmem(vgpu, wpa, chunk, true,
+						     &touched_sysmem,
+						     touched_sysmem_out);
 			}
 		} else {
-			svc_fill_note_sysmem(vgpu, &touched_sysmem,
+			svc_fill_note_sysmem(vgpu, wpa, chunk, false,
+					     &touched_sysmem,
 					     touched_sysmem_out);
 			if (svc_write(vgpu, wpa, bounce, chunk)) {
 				if (done_out)

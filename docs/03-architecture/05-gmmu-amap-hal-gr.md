@@ -56,9 +56,13 @@ on silicon; not vendor-guaranteed stable across future architectures):
   pages above `gsp_phys_gddr6_min_off` (`32 MiB`) are promoted into real
   physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with L2-cacheable
   `VIDMEM` leaf PTEs (`300.6 GB/s` D2D) and per-64 KiB residency tracking
-  (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). The table covers the first
-  4 GiB of guest video memory (`GSP_GDDR6_BLK_MAX` blocks); memory above it
-  stays in the shadow and is never promoted or pinned. Setting
+  (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). The table is sized from the
+  guest's video memory, up to 64 GiB (`GSP_GDDR6_BLK_MAX` blocks); memory
+  above that stays in the shadow and is never promoted or pinned. Every
+  guest page table the mirror reads in video memory is pinned `PT_PIN`
+  first, so a software fill of shadow blocks that hold no `PT_PIN` block
+  does not move the PTE generation (no mirror re-walk on the next release);
+  any write the tracking cannot vouch for still does. Setting
   `bDisableCompbitBacking = 1` in `MEMSYS_GET_STATIC_CONFIG` routes 3D OpenGL/
   Vulkan surfaces directly into uncompressed physical GDDR6 (`ed723114`).
 
