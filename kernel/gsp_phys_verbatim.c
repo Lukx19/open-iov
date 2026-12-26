@@ -5301,6 +5301,18 @@ static void verbatim_walk_audit(const struct gsp_verbatim_vas *vas, u32 added,
 			    (long long)hits);
 }
 
+/* A new mirror window with its host page table (none on GB10B), or NULL. */
+static struct gsp_verbatim_win *verbatim_win_alloc(bool is_gb10b)
+{
+	struct gsp_verbatim_win *w = kvzalloc(sizeof(*w), GFP_KERNEL);
+
+	if (w && !is_gb10b && gsp_phys_hw_pt_alloc(&w->pt)) {
+		kvfree(w);
+		w = NULL;
+	}
+	return w;
+}
+
 static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					     bool force_tlb_inval,
 					     bool allow_promote)
@@ -5323,6 +5335,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		      0x5ULL : 0xdULL;
 	u32 root_entries, root_ap, i3;
 	u32 pinned_now = 0, pin_errs = 0, dirty_wins = 0, vanished = 0;
+	u32 win_errs = 0;	/* windows left out: cap or allocation */
 
 	/* Frozen: a channel that was not freed may use what is mapped. */
 	if (vas->hw_stuck)
@@ -5848,16 +5861,13 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						if (vas->nwins >= win_cap) {
 							verbatim_win_cap_warn(vas, win_cap,
 									      pde_index);
+							win_errs++;
 							continue;
 						}
-						w = kvzalloc(sizeof(*w), GFP_KERNEL);
+						w = verbatim_win_alloc(is_gb10b);
+						win_errs += !w;
 						if (!w)
 							continue;
-						if (!is_gb10b &&
-						    gsp_phys_hw_pt_alloc(&w->pt)) {
-							kvfree(w);
-							continue;
-						}
 						w->pde_index = pde_index;
 						w->gen = vas->sync_gen;
 						w->live = true;
@@ -6608,21 +6618,24 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 			vas->synced_pte_gen = pte_gen_start;
 	}
 	/*
-	 * A page that could not be pinned left a guest PTE out of the host
-	 * table. Keep the VAS due for a walk that reads every leaf again, so
-	 * neither a generation shortcut nor a PD0 snapshot skips the retry.
+	 * A page that could not be pinned, or a window that could not be
+	 * allocated, left a guest PTE out of the host table. Keep the VAS due
+	 * for a walk that reads every leaf again, so neither a generation
+	 * shortcut nor a PD0 snapshot skips the retry.
 	 */
-	if (pin_errs && !is_gb10b) {
+	if ((pin_errs || win_errs) && !is_gb10b) {
 		vas->synced_pte_gen = pte_gen_start - 1;
 		verbatim_pd0_snap_inval_all_locked(vas);
 	}
 	if (!ret) {
 		vas->last_sync_start_ns = sync_start_ns;
 		vas->last_sync_ns = ktime_get_ns();
-		if (!read_incomplete && !pin_errs && !pte_smart_settled)
+		if (!read_incomplete && !pin_errs && !win_errs &&
+		    !pte_smart_settled)
 			vas->last_full_sync_ns = sync_start_ns;
 	}
-	if (audit_settled && !ret && !read_incomplete)
+	if (audit_settled && !ret && !read_incomplete && !pin_errs &&
+	    !win_errs)
 		verbatim_walk_audit(vas, n_new_ops, dirty_wins, vanished);
 	vas->last_root_entries = root_entries;
 	vas->last_added = n_new_ops;
@@ -12086,7 +12099,7 @@ static bool verbatim_can_skip_mirror_locked(struct nv_vgpu_device *vgpu,
 					    int smart, bool *check_skip_out)
 {
 	struct gsp_verbatim_vas *vas = lane->vas;
-	u64 delta, dirty_ns, settle_ns;
+	u64 delta, dirty_ns, settle_ns, now_ns;
 	u32 settle_ms;
 
 	if (vgsp_is_host_client(vgpu) || lane->batches_submitted == 0 ||
@@ -12107,16 +12120,20 @@ static bool verbatim_can_skip_mirror_locked(struct nv_vgpu_device *vgpu,
 			return false;
 	}
 
-	delta = perf_start_ns >= vas->last_sync_ns ?
-		(perf_start_ns - vas->last_sync_ns) : 0;
+	/*
+	 * Clock read here, under mirror_lock: perf_start_ns was taken before
+	 * the lock and may be old by now.
+	 */
+	now_ns = ktime_get_ns();
+	delta = now_ns >= vas->last_sync_ns ? (now_ns - vas->last_sync_ns) : 0;
 	if (deb_ms && delta < (u64)deb_ms * 1000000ULL)
 		return true;
 
 	if (vgpu->is_gb10b || !vgpu->is_wddm_guest || !smart ||
 	    vas->synced_pte_gen != (u64)atomic64_read(&verbatim_pte_gen) ||
 	    delta >= 100000000ULL || !vas->last_full_sync_ns ||
-	    perf_start_ns < vas->last_full_sync_ns ||
-	    perf_start_ns - vas->last_full_sync_ns >= 100000000ULL)
+	    now_ns < vas->last_full_sync_ns ||
+	    now_ns - vas->last_full_sync_ns >= 100000000ULL)
 		return false;
 
 	dirty_ns = READ_ONCE(verbatim_pte_dirty_ns);
