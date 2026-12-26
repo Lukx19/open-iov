@@ -194,12 +194,19 @@ guest RAM:
   capabilities on root-complex-integrated endpoints.
 * **Interrupt latency (x86_64):** Most of a small job's round trip is the
   guest handling the completion interrupt. Two QEMU settings shorten it:
-  * For every guest, pass `-global kvm-pit.lost_tick_policy=discard`. With
-    the default reinject policy, KVM keeps AVIC/APICv off for the whole VM.
+  * On AMD hosts (AVIC), pass `-global kvm-pit.lost_tick_policy=discard`.
+    With the default reinject policy, KVM keeps AVIC off for the whole VM
+    (`APICV_INHIBIT_REASON_PIT_REINJ`; Intel APICv has no such inhibit).
+    Modern Windows and Linux guests do not keep time with PIT ticks; a
+    legacy guest that does can lose time with `discard`.
   * For Windows guests, enable the Hyper-V enlightenments, including
-    `hv-avic`, which keeps AVIC/APICv on:
+    `hv-avic`, which tells Windows not to use SynIC AutoEOI, so KVM can
+    keep AVIC/APICv on:
     `-cpu host,hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,hv-synic,hv-stimer,hv-time,hv-frequencies,hv-ipi,hv-tlbflush,hv-avic`.
-    In libvirt, use `<hyperv>` and `<timer name='pit' tickpolicy='discard'/>`.
+    In libvirt, enable the same features in `<features><hyperv mode='custom'>`
+    (`<avic state='on'/>` needs libvirt 8.10 or later), and in `<clock>` add
+    `<timer name='hypervclock' present='yes'/>` (that is `hv-time`, which
+    `stimer` needs) and `<timer name='pit' tickpolicy='discard'/>`.
 
   Measured on an RTX A4000 host (Ryzen 7950X3D, AVIC on), 10 runs:
   * Windows 11 Vulkan dispatch-and-wait went from 476 to 283 us (median).
