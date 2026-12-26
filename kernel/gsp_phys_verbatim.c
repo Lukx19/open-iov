@@ -4911,6 +4911,11 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 		    vas->hw_vas.vas_slot < GSP_VERBATIM_MAX_VAS)
 			set_bit(vas->hw_vas.vas_slot, verbatim_vas_slots_kept);
 		gsp_phys_hw_vas_abandon(&vas->hw_vas);
+		/* The windows stay for the GPU; their CPU-only copies go. */
+		hash_for_each(vas->win_ht, bkt, w, node) {
+			kfree(w->fast_pt4k);
+			w->fast_pt4k = NULL;
+		}
 		hash_init(vas->win_ht);
 		bitmap_zero(vas->gr_va_slots, GSP_VERBATIM_GR_VA_SLOTS);
 		bitmap_zero(vas->ce_va_slots, GSP_VERBATIM_CE_VA_SLOTS);
@@ -5924,6 +5929,12 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 									       small, is_v3,
 									       &win_seen,
 									       &dual_audited)) {
+						/*
+						 * A PD0 snapshot must not stand in for the two
+						 * leaf compares: keep this PD0 out of it, as a
+						 * full merge does.
+						 */
+						pd0_can_snap = false;
 						pd0_all_huge = false;
 						pd0_fast_wins++;
 						continue;
@@ -5998,6 +6009,10 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 									big, small);
 							}
 						}
+						/* A window shape 6 matched is now empty. */
+						verbatim_dual_audit_note(vas, w,
+									 dual_audited,
+									 false);
 						continue;
 					}
 
