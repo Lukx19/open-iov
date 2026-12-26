@@ -161,10 +161,8 @@ static void dbuf_destroy(const struct game *g, struct dbuf *b) {
     memset(b, 0, sizeof(*b));
 }
 
-// A device-local buffer of size bytes for storage, device addresses and transfers; shared
-// concurrently by the nfam queue families in fams when nfam >= 2, else exclusive.
-static int dbuf_create_shared(const struct game *g, VkDeviceSize size, int quiet, uint32_t nfam,
-                              const uint32_t *fams, struct dbuf *b) {
+// A device-local buffer of size bytes for storage, device addresses and transfers.
+static int dbuf_create(const struct game *g, VkDeviceSize size, int quiet, struct dbuf *b) {
     VkDevice d = g->vk.device;
     VkMemoryRequirements req;
     VkBufferCreateInfo bci = {
@@ -172,9 +170,7 @@ static int dbuf_create_shared(const struct game *g, VkDeviceSize size, int quiet
         .size = size,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        .sharingMode = nfam >= 2 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = nfam >= 2 ? nfam : 0,
-        .pQueueFamilyIndices = nfam >= 2 ? fams : NULL,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
     VkMemoryAllocateFlagsInfo flags = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
@@ -218,10 +214,6 @@ static int dbuf_create_shared(const struct game *g, VkDeviceSize size, int quiet
     bdai.buffer = b->buffer;
     b->address = vkGetBufferDeviceAddress(d, &bdai);
     return 0;
-}
-
-static int dbuf_create(const struct game *g, VkDeviceSize size, int quiet, struct dbuf *b) {
-    return dbuf_create_shared(g, size, quiet, 0, NULL, b);
 }
 
 static VkResult alloc_cbs(const struct game *g, uint32_t n, VkCommandBuffer *cbs) {
@@ -1081,56 +1073,26 @@ out:
 
 // ---- overlap ----
 
-// The overlap buffers pass between queues with only a host fence wait in between. The fence makes
-// the earlier writes available; this barrier makes them visible to the transfers that follow (read
-// after write and write after write).
+// A queue with a command pool of its family. Every data step of an overlap pair (fill, clear,
+// copy, readback) runs on the pair's copy queue, on buffers of that pair only, so submission order
+// on that one queue and overlap_acquire order them; the compute work on queue 0 touches none of
+// them.
+struct oqueue {
+    VkQueue queue;
+    VkCommandPool pool;
+};
+
+// Makes the transfers of earlier submissions on the same queue visible to the transfers that
+// follow (read after write and write after write).
 static void overlap_acquire(VkCommandBuffer cb) {
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
     };
 
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                         1, &mb, 0, NULL, 0, NULL);
-}
-
-// Fills dst with value on the compute queue, or (check) copies its last CHECK_BYTES into h and
-// returns 1 unless every word there equals value.
-static int overlap_data(struct game *g, const struct dbuf *dst, uint32_t value, int check,
-                        struct gt_vk_buffer *h) {
-    VkCommandBuffer cb;
-    VkBufferCopy back = {.srcOffset = dst->size - CHECK_BYTES, .size = CHECK_BYTES};
-    VkMemoryBarrier mb = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
-    };
-
-    if (gt_vk_cmd_begin(&g->vk, &cb) != 0) {
-        return -1;
-    }
-    overlap_acquire(cb);
-    if (check) {
-        vkCmdCopyBuffer(cb, dst->buffer, h->buffer, 1, &back);
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
-                             &mb, 0, NULL, 0, NULL);
-    } else {
-        vkCmdFillBuffer(cb, dst->buffer, 0, VK_WHOLE_SIZE, value);
-    }
-    if (gt_vk_cmd_submit_wait(&g->vk, 0, cb) != 0) {
-        return -1;
-    }
-    if (check) {
-        const uint32_t *w = h->map;
-
-        for (uint32_t i = 0; i < CHECK_BYTES / 4; i++) {
-            if (w[i] != value) {
-                return 1;
-            }
-        }
-    }
-    return 0;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+                         &mb, 0, NULL, 0, NULL);
 }
 
 static int overlap_submit(const struct game *g, VkQueue q, VkCommandBuffer cb, VkFence fence) {
@@ -1146,6 +1108,77 @@ static int overlap_submit(const struct game *g, VkQueue q, VkCommandBuffer cb, V
         return -1;
     }
     return 0;
+}
+
+// Fills buf with value on oq, or (check) copies its last CHECK_BYTES into h and returns 1 unless
+// every word there equals value.
+static int overlap_data(struct game *g, const struct oqueue *oq, const struct dbuf *buf,
+                        uint32_t value, int check, struct gt_vk_buffer *h) {
+    VkCommandBufferAllocateInfo cai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = oq->pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkBufferCopy back = {.srcOffset = buf->size - CHECK_BYTES, .size = CHECK_BYTES};
+    VkMemoryBarrier to_host = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkResult r;
+    int rc = -1;
+
+    if (gt_vk_ok(vkAllocateCommandBuffers(g->vk.device, &cai, &cb), "vkAllocateCommandBuffers") !=
+        0) {
+        return -1;
+    }
+    if (begin_cb(cb) != 0) {
+        goto out;
+    }
+    overlap_acquire(cb);
+    if (check) {
+        vkCmdCopyBuffer(cb, buf->buffer, h->buffer, 1, &back);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                             &to_host, 0, NULL, 0, NULL);
+    } else {
+        vkCmdFillBuffer(cb, buf->buffer, 0, VK_WHOLE_SIZE, value);
+    }
+    if (gt_vk_ok(vkEndCommandBuffer(cb), "vkEndCommandBuffer") != 0) {
+        goto out;
+    }
+    if (gt_vk_ok(vkCreateFence(g->vk.device, &fci, NULL, &fence), "vkCreateFence") != 0) {
+        fence = VK_NULL_HANDLE;
+        goto out;
+    }
+    if (overlap_submit(g, oq->queue, cb, fence) != 0) {
+        goto out;
+    }
+    r = vkWaitForFences(g->vk.device, 1, &fence, VK_TRUE, WAIT_NS);
+    if (gt_vk_ok(r, "vkWaitForFences") != 0) {
+        gt_vk_idle_or_exit(g->vk.device);
+        goto out;
+    }
+    rc = 0;
+    if (check) {
+        const uint32_t *w = h->map;
+
+        for (uint32_t i = 0; i < CHECK_BYTES / 4; i++) {
+            if (w[i] != value) {
+                rc = 1;
+                break;
+            }
+        }
+    }
+out:
+    if (fence != VK_NULL_HANDLE) {
+        vkDestroyFence(g->vk.device, fence, NULL);
+    }
+    vkFreeCommandBuffers(g->vk.device, oq->pool, 1, &cb);
+    return rc;
 }
 
 // Runs comp on queue 0 and/or copy on queue cq; wall time in ms.
@@ -1180,39 +1213,74 @@ static int overlap_run(const struct game *g, VkCommandBuffer comp, VkQueue cq, V
     return 0;
 }
 
-// Best of three (after one warm-up round) of compute alone, copy alone and both; name is "same"
-// (copy on a second queue of the compute family) or "ce" (copy on the transfer-only family).
-// Wall-clock speedup of compute and copy submitted together over the two alone, best of three
-// rounds each after a warm-up. It shows that the work overlapped, not which engines ran it. dst is
-// cleared first and must hold the source pattern afterwards.
-static int overlap_pair(struct game *g, const char *name, VkCommandBuffer comp, VkQueue cq,
-                        VkCommandBuffer copy, VkFence *fences, const struct dbuf *dst,
-                        struct gt_vk_buffer *h) {
-    double alone_c = 1e30, alone_x = 1e30, both = 1e30, ms;
-    char key[96];
-    int data;
+static int record_copy(VkCommandBuffer cb, const struct dbuf *src, const struct dbuf *dst) {
+    VkBufferCopy cp = {.size = src->size};
 
-    if (overlap_data(g, dst, 0, 0, h) != 0) {
+    if (begin_cb(cb) != 0) {
         return -1;
     }
+    overlap_acquire(cb);
+    vkCmdCopyBuffer(cb, src->buffer, dst->buffer, 1, &cp);
+    return gt_vk_ok(vkEndCommandBuffer(cb), "vkEndCommandBuffer");
+}
 
+// Wall-clock speedup of compute and copy submitted together over the two alone, best of three
+// rounds each after a warm-up; name is "same" (copy on a second queue of the compute family) or
+// "ce" (copy on the transfer-only family). It shows that the work overlapped, not which engines
+// ran it. The pair's own dst is cleared first and must hold the source pattern afterwards.
+static int overlap_pair(struct game *g, const char *name, VkCommandBuffer comp,
+                        const struct oqueue *oq, VkFence *fences) {
+    VkCommandBufferAllocateInfo cai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = oq->pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    const VkDeviceSize size = (VkDeviceSize)OVERLAP_COPY_MIB * MIB;
+    const VkMemoryPropertyFlags hostf =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    double alone_c = 1e30, alone_x = 1e30, both = 1e30, ms;
+    struct dbuf src = {0}, dst = {0};
+    struct gt_vk_buffer h = {0};
+    VkCommandBuffer copy = VK_NULL_HANDLE;
+    char key[96];
+    int rc = -1, h_ok = 0, data;
+
+    // Only this pair's queue family uses src, dst and h, so they need no ownership transfer.
+    if (dbuf_create(g, size, 0, &src) != 0 || dbuf_create(g, size, 0, &dst) != 0) {
+        goto out;
+    }
+    if (gt_vk_buffer_create(&g->vk, CHECK_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostf, &h)) {
+        goto out;
+    }
+    h_ok = 1;
+    if (gt_vk_ok(vkAllocateCommandBuffers(g->vk.device, &cai, &copy), "vkAllocateCommandBuffers") !=
+        0) {
+        copy = VK_NULL_HANDLE;
+        goto out;
+    }
+    if (record_copy(copy, &src, &dst) != 0 ||
+        overlap_data(g, oq, &src, OVERLAP_PATTERN, 0, &h) != 0 ||
+        overlap_data(g, oq, &dst, 0, 0, &h) != 0) {
+        goto out;
+    }
     for (int round = 0; round < 4; round++) {
-        if (overlap_run(g, comp, cq, copy, 1, 0, fences, &ms) != 0) {
-            return -1;
+        if (overlap_run(g, comp, oq->queue, copy, 1, 0, fences, &ms) != 0) {
+            goto out;
         }
         alone_c = round && ms < alone_c ? ms : alone_c;
-        if (overlap_run(g, comp, cq, copy, 0, 1, fences, &ms) != 0) {
-            return -1;
+        if (overlap_run(g, comp, oq->queue, copy, 0, 1, fences, &ms) != 0) {
+            goto out;
         }
         alone_x = round && ms < alone_x ? ms : alone_x;
-        if (overlap_run(g, comp, cq, copy, 1, 1, fences, &ms) != 0) {
-            return -1;
+        if (overlap_run(g, comp, oq->queue, copy, 1, 1, fences, &ms) != 0) {
+            goto out;
         }
         both = round && ms < both ? ms : both;
     }
-    data = overlap_data(g, dst, OVERLAP_PATTERN, 1, h);
+    data = overlap_data(g, oq, &dst, OVERLAP_PATTERN, 1, &h);
     if (data < 0) {
-        return -1;
+        goto out;
     }
     snprintf(key, sizeof(key), "overlap-%s", name);
     gt_check(key, data == 0, "compute %.2f ms, copy %.2f ms, both %.2f ms, copied data %s", alone_c,
@@ -1228,91 +1296,62 @@ static int overlap_pair(struct game *g, const char *name, VkCommandBuffer comp, 
     printf("overlap %s: compute %.2f ms, copy %.2f ms, both at once %.2f ms "
            "(wall-clock speedup %.2f)\n",
            name, alone_c, alone_x, both, (alone_c + alone_x) / both);
-    return 0;
-}
-
-static int record_copy(VkCommandBuffer cb, const struct dbuf *src, const struct dbuf *dst) {
-    VkBufferCopy cp = {.size = src->size};
-
-    if (begin_cb(cb) != 0) {
-        return -1;
+    rc = 0;
+out:
+    if (rc != 0) {
+        gt_vk_idle_or_exit(g->vk.device);
     }
-    overlap_acquire(cb);
-    vkCmdCopyBuffer(cb, src->buffer, dst->buffer, 1, &cp);
-    return gt_vk_ok(vkEndCommandBuffer(cb), "vkEndCommandBuffer");
+    if (copy != VK_NULL_HANDLE) {
+        vkFreeCommandBuffers(g->vk.device, oq->pool, 1, &copy);
+    }
+    if (h_ok) {
+        gt_vk_buffer_destroy(&g->vk, &h);
+    }
+    dbuf_destroy(g, &src);
+    dbuf_destroy(g, &dst);
+    return rc;
 }
 
 static int test_overlap(struct game *g) {
-    VkCommandBuffer cbs[2];
-    VkCommandBuffer xcb = VK_NULL_HANDLE;
+    VkCommandBuffer comp;
     VkFence fences[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    struct dbuf src = {0}, dst = {0};
-    struct gt_vk_buffer h = {0};
-    const VkDeviceSize size = (VkDeviceSize)OVERLAP_COPY_MIB * MIB;
-    const VkMemoryPropertyFlags hostf =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    // Both families use src and dst: concurrent sharing, so no ownership transfer is needed.
-    const uint32_t fams[2] = {g->vk.queue_family, g->vk.xfer_family};
-    const uint32_t nfam = g->vk.xfer_queue != VK_NULL_HANDLE ? 2u : 0u;
-    int rc = -1, cbs_ok = 0, h_ok = 0;
+    int rc = -1, comp_ok = 0;
 
     if (g->vk.queue_count < 2 && g->vk.xfer_queue == VK_NULL_HANDLE) {
         gt_skip("overlap: no second queue and no transfer-only queue family");
         return 0;
     }
-    if (dbuf_create_shared(g, size, 0, nfam, fams, &src) != 0 ||
-        dbuf_create_shared(g, size, 0, nfam, fams, &dst) != 0) {
+    if (gt_vk_ok(alloc_cbs(g, 1, &comp), "vkAllocateCommandBuffers") != 0) {
         goto out;
     }
-    if (gt_vk_buffer_create(&g->vk, CHECK_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostf, &h)) {
-        goto out;
-    }
-    h_ok = 1;
-    if (overlap_data(g, &src, OVERLAP_PATTERN, 0, &h) != 0) {
-        goto out;
-    }
-    if (gt_vk_ok(alloc_cbs(g, 2, cbs), "vkAllocateCommandBuffers") != 0) {
-        goto out;
-    }
-    cbs_ok = 1;
-    if (g->vk.xfer_queue != VK_NULL_HANDLE) {
-        VkCommandBufferAllocateInfo cai = {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            .commandPool = g->vk.xfer_pool,
-            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            .commandBufferCount = 1,
-        };
-
-        if (gt_vk_ok(vkAllocateCommandBuffers(g->vk.device, &cai, &xcb),
-                     "vkAllocateCommandBuffers") != 0) {
-            xcb = VK_NULL_HANDLE;
-            goto out;
-        }
-    }
+    comp_ok = 1;
     for (int i = 0; i < 2; i++) {
         if (gt_vk_ok(vkCreateFence(g->vk.device, &fci, NULL, &fences[i]), "vkCreateFence")) {
             fences[i] = VK_NULL_HANDLE;
             goto out;
         }
     }
-    if (begin_cb(cbs[0]) != 0) {
+    if (begin_cb(comp) != 0) {
         goto out;
     }
-    record_flops(g, cbs[0], OVERLAP_GROUPS, OVERLAP_ROUNDS, 0);
-    if (gt_vk_ok(vkEndCommandBuffer(cbs[0]), "vkEndCommandBuffer") != 0 ||
-        record_copy(cbs[1], &src, &dst) != 0 || (xcb && record_copy(xcb, &src, &dst) != 0)) {
+    record_flops(g, comp, OVERLAP_GROUPS, OVERLAP_ROUNDS, 0);
+    if (gt_vk_ok(vkEndCommandBuffer(comp), "vkEndCommandBuffer") != 0) {
         goto out;
     }
     if (g->vk.queue_count >= 2) {
-        if (overlap_pair(g, "same", cbs[0], g->vk.queues[1], cbs[1], fences, &dst, &h) != 0) {
+        struct oqueue oq = {.queue = g->vk.queues[1], .pool = g->vk.pool};
+
+        if (overlap_pair(g, "same", comp, &oq, fences) != 0) {
             goto out;
         }
     } else {
         gt_skip("overlap same: the compute family has one queue");
     }
-    if (xcb != VK_NULL_HANDLE) {
-        if (overlap_pair(g, "ce", cbs[0], g->vk.xfer_queue, xcb, fences, &dst, &h) != 0) {
+    if (g->vk.xfer_queue != VK_NULL_HANDLE) {
+        struct oqueue oq = {.queue = g->vk.xfer_queue, .pool = g->vk.xfer_pool};
+
+        if (overlap_pair(g, "ce", comp, &oq, fences) != 0) {
             goto out;
         }
     } else {
@@ -1328,17 +1367,9 @@ out:
             vkDestroyFence(g->vk.device, fences[i], NULL);
         }
     }
-    if (cbs_ok) {
-        vkFreeCommandBuffers(g->vk.device, g->vk.pool, 2, cbs);
+    if (comp_ok) {
+        vkFreeCommandBuffers(g->vk.device, g->vk.pool, 1, &comp);
     }
-    if (xcb != VK_NULL_HANDLE) {
-        vkFreeCommandBuffers(g->vk.device, g->vk.xfer_pool, 1, &xcb);
-    }
-    if (h_ok) {
-        gt_vk_buffer_destroy(&g->vk, &h);
-    }
-    dbuf_destroy(g, &src);
-    dbuf_destroy(g, &dst);
     return rc;
 }
 
