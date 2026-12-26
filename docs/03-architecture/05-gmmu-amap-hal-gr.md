@@ -61,6 +61,24 @@ on silicon; not vendor-guaranteed stable across future architectures):
   stays in the shadow and is never promoted or pinned. Setting
   `bDisableCompbitBacking = 1` in `MEMSYS_GET_STATIC_CONFIG` routes 3D OpenGL/
   Vulkan surfaces directly into uncompressed physical GDDR6 (`ed723114`).
+  The host mirror maps everything with 4 KiB leaf PTEs. On boards with
+  `VGSP_CAP_BIG_PAGES` (RTX A4000 only), `gsp_phys_verb_big_pages=1`
+  (default 0, set at module load) also installs a 64 KiB page table in each
+  window's dual PDE; every 64 KiB group whose sixteen 4 KiB host PTEs map one
+  aligned 64 KiB run of GDDR6 with equal bits gets one 64 KiB PTE, every
+  other group a zero entry, so the MMU uses the 4 KiB PTEs there (the UVM
+  rule: a valid big PTE wins, a zero one activates the 4 KiB PTEs). A new
+  window gets its final 64 KiB PTEs before its `DMA_UPDATE_PDE_2`. In an
+  installed window a 64 KiB PTE that stays valid is rewritten in place
+  before the TLB invalidate; a range that switches between page sizes
+  follows UVM's merge/split order so the TLBs never hold both sizes: its
+  64 KiB PTE first becomes the unmapped PTE (`PRIV` only, which stops the
+  walk), the TLB invalidate completes, the 4 KiB backing it replaced is put
+  only then, and only then the new value (valid, or 0 for the 4 KiB PTEs)
+  is written and invalidated again. Until an invalidate succeeds the range
+  faults instead. The per-window state exists only in VASes that use
+  64 KiB PTEs; after the RM refuses a dual PDE once, the VAS installs
+  4 KiB PTs only.
 * **Compression diagnostics (`VGSP_CAP_COMPR_INFO`, RTX A4000 only, no
   parameter):** guests run without framebuffer compression:
   `verbatim_sanitize_kind()` maps the compressible kinds `0x08`-`0x0e` to

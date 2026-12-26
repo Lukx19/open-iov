@@ -3535,6 +3535,93 @@ static void gsp_phys_rm_session_begin(void)
 }
 
 /*
+ * Memory that an RM session may still reach, because the FREE of its VAS
+ * failed or a channel of it was not freed, is parked here and released
+ * once that session is confirmed gone on the same GPU, like a quarantined
+ * GDDR6 slice. gsp_phys_rm_gone_dev is the GPU of gsp_phys_rm_gone_gen.
+ */
+static struct device *gsp_phys_rm_gone_dev;
+static LIST_HEAD(gsp_phys_hw_keep_list);
+static DEFINE_MUTEX(gsp_phys_hw_keep_lock);
+
+static bool gsp_phys_hw_keep_gone(const struct gsp_phys_hw_keep *k)
+{
+	return k->dev && k->dev == READ_ONCE(gsp_phys_rm_gone_dev) &&
+	       gsp_phys_rm_session_gone(k->rm_gen);
+}
+
+static void gsp_phys_hw_keep_release(struct gsp_phys_hw_keep *k)
+{
+	struct device *dev = k->dev;
+
+	k->release(k);	/* frees k */
+	put_device(dev);
+}
+
+/* Release what parked memory the confirmed gone RM session could reach. */
+static void gsp_phys_hw_keep_reclaim(void)
+{
+	struct gsp_phys_hw_keep *k, *tmp;
+	LIST_HEAD(gone);
+	u32 freed = 0, kept = 0;
+
+	mutex_lock(&gsp_phys_hw_keep_lock);
+	list_for_each_entry_safe(k, tmp, &gsp_phys_hw_keep_list, list) {
+		if (gsp_phys_hw_keep_gone(k))
+			list_move_tail(&k->list, &gone);
+		else
+			kept++;
+	}
+	mutex_unlock(&gsp_phys_hw_keep_lock);
+	list_for_each_entry_safe(k, tmp, &gone, list) {
+		list_del(&k->list);
+		gsp_phys_hw_keep_release(k);
+		freed++;
+	}
+	if (freed)
+		pr_info("vgsp-verbatim: %u kept VAS records of a confirmed gone RM session freed (%u still kept)\n",
+			freed, kept);
+}
+
+/*
+ * Note in @k the GPU and the RM session that memory allocated now belongs
+ * to. Pair with gsp_phys_hw_keep_park() or gsp_phys_hw_keep_drop().
+ */
+void gsp_phys_hw_keep_init(struct gsp_phys_hw_keep *k)
+{
+	INIT_LIST_HEAD(&k->list);
+	k->dev = boot_stage.pdev ? get_device(&boot_stage.pdev->dev) : NULL;
+	k->rm_gen = READ_ONCE(gsp_phys_rm_gen);
+	k->release = NULL;
+}
+
+/* @k was not needed: the memory it covers was freed normally. */
+void gsp_phys_hw_keep_drop(struct gsp_phys_hw_keep *k)
+{
+	put_device(k->dev);
+	k->dev = NULL;
+}
+
+/*
+ * Take over @k, whose memory the RM session noted in it may still reach,
+ * and call @release once that session is confirmed gone on its GPU (now,
+ * if it already is). Needs no memory; without a GPU it is never released.
+ */
+void gsp_phys_hw_keep_park(struct gsp_phys_hw_keep *k,
+			   void (*release)(struct gsp_phys_hw_keep *k))
+{
+	k->release = release;
+	mutex_lock(&gsp_phys_hw_keep_lock);
+	if (!gsp_phys_hw_keep_gone(k)) {
+		list_add_tail(&k->list, &gsp_phys_hw_keep_list);
+		mutex_unlock(&gsp_phys_hw_keep_lock);
+		return;
+	}
+	mutex_unlock(&gsp_phys_hw_keep_lock);
+	gsp_phys_hw_keep_release(k);
+}
+
+/*
  * Ampere GA10x (RTX 3090 GA102 MAIN=0x196000 > Turing's 0x140000 PATCH offset)
  * golden9K layout: shifts PATCH..RTV past a full 2 MiB MAIN window while
  * keeping the entire ctx window inside the 16 MiB per-lane slice
@@ -9817,6 +9904,9 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 	/* GSP-RM shut down: nothing of this session runs any more. */
 	WRITE_ONCE(gsp_phys_rm_gone_gen, gsp_phys_rm_gen);
 	pr_info("vgsp-boot: RM session %u confirmed gone\n", gsp_phys_rm_gen);
+	WRITE_ONCE(gsp_phys_rm_gone_dev,
+		   boot_stage.pdev ? &boot_stage.pdev->dev : NULL);
+	gsp_phys_hw_keep_reclaim();
 
 	if (boot_stage.is_gb10b || vgsp_arch_is_ga10x_or_ada(boot_stage.arch)) {
 		pr_info("vgsp-boot: %s UNLOADING_GUEST_DRIVER done: GSP-RM suspended (MAILBOX0=0x%08x) after %u ms\n",
@@ -68811,6 +68901,43 @@ static int gsp_phys_hw_pde2_locked(void __iomem *bar0, u32 h_vas,
 				       &rpc, &status, what);
 }
 
+/*
+ * VER2 dual PDE naming a 4 KiB PT and a 64 KiB PT, both in coherent system
+ * memory: the MMU uses a valid 64 KiB PTE and the 4 KiB PTEs below a zero one.
+ * *@rejected is set when the RM answered with an error status: it did not
+ * take the PDE. Any other failure (no reply in time, a transport error)
+ * leaves open whether it did.
+ */
+static int gsp_phys_hw_pde2_dual_locked(void __iomem *bar0, u32 h_vas,
+					u32 pde_index, u64 pt_pa, u64 big_pa,
+					const char *what, bool *rejected)
+{
+	struct gsp_phys_rmcall_update_pde2_params p;
+	u32 rpc = 0, status = 0;
+	int ret;
+
+	*rejected = false;
+	if (vgsp_arch_is_blackwell(boot_stage.arch) || !big_pa) {
+		*rejected = true;	/* nothing was sent */
+		return -EINVAL;
+	}
+
+	memset(&p, 0, sizeof(p));
+	p.pde_index = cpu_to_le32(pde_index);
+	p.flags = cpu_to_le32(GSP_PHYS_RMCALL_PDE2_FLAG_FLUSH);
+	p.pt[0].phys_addr = cpu_to_le64(pt_pa);
+	p.pt[0].aperture = cpu_to_le32(GSP_PHYS_RMCALL_PDE2_APERTURE_SYS_COH);
+	p.pt[1].phys_addr = cpu_to_le64(big_pa);
+	p.pt[1].aperture = cpu_to_le32(GSP_PHYS_RMCALL_PDE2_APERTURE_SYS_COH);
+	p.h_va_space = cpu_to_le32(h_vas);
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_device,
+				      GSP_PHYS_RMCALL_CTRL_DMA_UPDATE_PDE_2,
+				      &p, sizeof(p), sizeof(p), &p, sizeof(p),
+				      &rpc, &status, what);
+	*rejected = ret && (rpc || status);
+	return ret;
+}
+
 static int gsp_phys_hw_inval_tlb_locked(void __iomem *bar0, u32 h_vas,
 					const char *what)
 {
@@ -68993,6 +69120,17 @@ int gsp_phys_hw_pt_alloc(struct gsp_phys_hw_pt *pt)
 void gsp_phys_hw_pt_free(struct gsp_phys_hw_pt *pt)
 {
 	gsp_phys_hw_pages_free(pt, 1u);
+}
+
+/* Free @pt, allocated by gsp_phys_hw_pt_alloc() for the GPU @dev. */
+void gsp_phys_hw_pt_free_dev(struct device *dev, struct gsp_phys_hw_pt *pt)
+{
+	if (!pt || !pt->va)
+		return;
+	if (dev)
+		dma_free_coherent(dev, GSP_PHYS_PAGE_SIZE, pt->va, pt->dma);
+	pt->va = NULL;
+	pt->dma = 0;
 }
 
 static void gsp_phys_bw_parse_kgr_ctxbufs(const __le32 *w)
@@ -70773,10 +70911,22 @@ err_chunks:
 	return ret;
 }
 
-int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
-				u32 n_ops, bool tlb_inval)
+/*
+ * Install @n_ops windows with DMA_UPDATE_PDE_2. With @big (VER2), an op whose
+ * big[i].pt_dma is set names that 64 KiB PT next to its 4 KiB PT. When the RM
+ * answers that PDE with an error and takes the 4 KiB PT alone, big[i].refused
+ * is set and the rest of the call names 4 KiB PTs only. When it gives no
+ * answer, big[i].unknown is set and the call stops there, with nothing else
+ * sent for that window. Replies are matched by function only, so a late
+ * answer could still be taken for a later control's. Without @big this is
+ * gsp_phys_hw_vas_commit_ptes().
+ */
+int gsp_phys_hw_vas_commit_ptes_big(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
+				    struct gsp_phys_hw_big_op *big, u32 n_ops,
+				    bool tlb_inval)
 {
 	void __iomem *bar0;
+	bool dual = big && !vgsp_arch_is_blackwell(boot_stage.arch);
 	u32 i;
 	int ret = 0;
 
@@ -70793,8 +70943,14 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 	for (i = 0; i < n_ops; i++) {
 		char what[48];
 		bool bw = vgsp_arch_is_blackwell(boot_stage.arch);
+		int dual_ret = 0;
 
 		ops[i].done = false;
+		if (big) {
+			big[i].done = false;
+			big[i].refused = false;
+			big[i].unknown = false;
+		}
 		if (bw && !ops[i].huge_pte &&
 		    ops[i].pt_va && ops[i].leaf_ptes) {
 			memcpy(ops[i].pt_va, ops[i].leaf_ptes,
@@ -70803,9 +70959,45 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 		}
 		scnprintf(what, sizeof(what), "verbatim PDE_2 win=%u",
 			  ops[i].pde_index);
-		ret = gsp_phys_hw_pde2_locked(bar0, h_vas, ops[i].pde_index,
-					      (u64)ops[i].pt_dma,
-					      ops[i].huge_pte, what);
+		if (dual && big[i].pt_dma && ops[i].pt_dma) {
+			bool rejected;
+
+			/* The caller's 64 KiB PTEs before the MMU can walk them. */
+			dma_wmb();
+			dual_ret = gsp_phys_hw_pde2_dual_locked(bar0, h_vas,
+								ops[i].pde_index,
+								(u64)ops[i].pt_dma,
+								(u64)big[i].pt_dma,
+								what, &rejected);
+			big[i].done = !dual_ret;
+			if (dual_ret && !rejected) {
+				/*
+				 * The RM may have taken it: send nothing else
+				 * for this window, so the PDE it ends with is
+				 * either the old one or this one.
+				 */
+				big[i].unknown = true;
+				ret = dual_ret;
+				pr_err("vgsp-verbatim: PDE_2 win=%u with a 64 KiB PT got no answer (%d); its install state is unknown\n",
+				       ops[i].pde_index, dual_ret);
+				break;
+			}
+			if (dual_ret)
+				pr_warn_ratelimited("vgsp-verbatim: PDE_2 win=%u with a 64 KiB PT refused (%d); installing the 4 KiB PT only\n",
+						    ops[i].pde_index, dual_ret);
+		}
+		if (big && big[i].done)
+			ret = 0;
+		else
+			ret = gsp_phys_hw_pde2_locked(bar0, h_vas,
+						      ops[i].pde_index,
+						      (u64)ops[i].pt_dma,
+						      ops[i].huge_pte, what);
+		if (!ret && dual_ret) {
+			/* The RM took this window without the 64 KiB PT. */
+			big[i].refused = true;
+			dual = false;
+		}
 		if (ret) {
 			pr_err("vgsp-verbatim: DMA_UPDATE_PDE_2 failed hVas=0x%x pdeIndex=%u ret=%d\n",
 			       h_vas, ops[i].pde_index, ret);
@@ -70828,6 +71020,13 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 	}
 	mutex_unlock(&gsp_phys_rm_lock);
 	return ret;
+}
+
+int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
+				u32 n_ops, bool tlb_inval)
+{
+	return gsp_phys_hw_vas_commit_ptes_big(h_vas, ops, NULL, n_ops,
+					       tlb_inval);
 }
 
 int gsp_phys_hw_tlb_invalidate(u32 h_vas)

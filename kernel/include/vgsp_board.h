@@ -115,6 +115,10 @@ enum vgsp_gpu_arch {
  *	mirror is frozen (a channel on it was not freed) is faulted when it has
  *	new work, and its channel is failed in the guest. Without it the lane
  *	keeps its work back and is still polled. Written for the RTX A4000.
+ * VGSP_CAP_BIG_PAGES: with gsp_phys_verb_big_pages=1, each 64 KiB run of
+ *	guest video memory that the host mirror maps into GDDR6 also gets one
+ *	64 KiB host PTE next to its sixteen 4 KiB PTEs (default: 4 KiB PTEs
+ *	only, as on the other boards). Written for the RTX A4000 only.
  * VGSP_CAP_RPC_SEQ_MATCH: once one harmless RM control proves at boot that
  *	GSP-RM echoes rpc.sequence, every host RM request carries its own
  *	sequence and a reply is taken only by the request it answers; a late
@@ -148,6 +152,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_EMU_KICK		BIT(11)
 #define VGSP_CAP_L2_INVAL_FAST		BIT(12)
 #define VGSP_CAP_FROZEN_FAULT		BIT(13)
+#define VGSP_CAP_BIG_PAGES		BIT(14)
 #define VGSP_CAP_COMPR_INFO		BIT(15)
 #define VGSP_CAP_ZBC_TABLE		BIT(16)
 #define VGSP_CAP_RPC_SEQ_MATCH		BIT(17)
@@ -291,8 +296,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vbios_fw = "ga104_vbios.bin",
 			.caps = VGSP_GA10X_FULL_CAPS | VGSP_CAP_EMU_KICK |
 				VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
-				VGSP_CAP_COMPR_INFO | VGSP_CAP_ZBC_TABLE |
-				VGSP_CAP_RPC_SEQ_MATCH,
+				VGSP_CAP_BIG_PAGES | VGSP_CAP_COMPR_INFO |
+				VGSP_CAP_ZBC_TABLE | VGSP_CAP_RPC_SEQ_MATCH,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},
