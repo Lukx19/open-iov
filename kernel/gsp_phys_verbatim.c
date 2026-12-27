@@ -1173,7 +1173,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 {
 	struct nv_vgpu_device *vgpu;
 	struct gsp_verbatim_win *w;
-	struct verbatim_put_entry put_stack[64];
+	struct verbatim_put_entry put_stack[32];
 	struct verbatim_put_entry *puts = put_stack;
 	u64 ggen, min_off, pte_low;
 	u8 *blk;
