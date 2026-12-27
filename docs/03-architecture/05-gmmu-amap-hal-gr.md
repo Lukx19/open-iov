@@ -66,15 +66,20 @@ on silicon; not vendor-guaranteed stable across future architectures):
   back to the shadow copies at most 256 MiB at a time. A block in which a
   VAS mirror reads a guest page table is pinned (`PT_PIN`) so the walk can
   trust the shadow. Each block counts the mirrors that read a table in it.
-  A mirror drops its counts at teardown, and also after each walk that
-  went through its whole table tree with `verbatim_lock` held, for blocks
-  where that walk found none of its tables any more: the guest freed or
-  moved them. A PD0 snapshot or a fast compare, which checks a table in
-  the shadow without reading it, counts as found, and is taken only while
-  the table's block is counted for the mirror; otherwise the walk reads
-  the table, which pins and counts it again. The sweep runs on the
-  version 2 page-table format only (measured on GA104). The
-  USERD block of a channel is pinned the same way and counted per channel
+  A mirror drops its counts at teardown, and also after a walk that went
+  through its whole table tree with `verbatim_lock` held, for blocks where
+  that walk found none of its tables any more: the guest freed or moved
+  them. Such a walk starts at least 100 ms after the start of the last walk
+  of the mirror that swept (`VERBATIM_PT_SWEEP_NS`); only it records the
+  blocks it finds, and other walks only compare, so a small job's walk stays
+  short. A freed table stays pinned until the next sweep that completes,
+  which an idle mirror or failing walks can put off. A PD0 snapshot or a
+  fast compare, which checks a table in the shadow without reading it,
+  counts as found, and is taken only while the table's block is counted for
+  the mirror; otherwise the walk reads the table, which pins and counts it
+  again. The sweep runs on the version 2 page-table format only (measured on
+  GA104).
+  The USERD block of a channel is pinned the same way and counted per channel
   from its allocation until the RM frees the channel or its client (at
   most 512 channels per vGPU; a handle that already has a count, or one
   past the limit, keeps its block pinned for good). A

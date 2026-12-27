@@ -322,6 +322,13 @@ MODULE_PARM_DESC(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_RSVD_EXT_VA_HI	gsp_phys_hw_va_ext_end()
 #define GSP_VERBATIM_RSVD_EXT_PDE_LO	((u32)(GSP_VERBATIM_RSVD_EXT_VA_LO >> 21))
 #define GSP_VERBATIM_RSVD_EXT_PDE_HI	((u32)((GSP_VERBATIM_RSVD_EXT_VA_HI >> 21) - 1u))
+/*
+ * Least time between two sweeps of the page-table blocks of one VA space
+ * (verbatim_pt_ref_sweep()): marking stores only in a sweep's walk.
+ */
+#define VERBATIM_PT_SWEEP_NS		(100ULL * NSEC_PER_MSEC)
+/* Blocks one walk remembers as counted and pinned (power of two). */
+#define VERBATIM_PT_OK_WAYS		8u
 #define GSP_VERBATIM_CUDA_POOL_VA_LO	0x200000000ULL    /* 8 GiB */
 #define GSP_VERBATIM_CUDA_POOL_VA_HI	0x300000000ULL    /* 12 GiB */
 
@@ -430,6 +437,17 @@ struct gsp_verbatim_pd0_snap {
 	u32 win_count;			/* live installed windows in this PD0 */
 	bool valid;			/* all non-empty slots installed (shape 2/3/4) */
 	bool all_huge_2m;		/* all non-empty slots are 2 MiB huge leaves */
+	/*
+	 * The tables of this snapshot were found counted and pinned in
+	 * pt_epoch ref_epoch, against this block table, count table, floor
+	 * and GDDR6 switch (verbatim_pd0_snap_ref_ok()).
+	 */
+	bool ref_ok;
+	bool ref_en;
+	u32 ref_epoch;
+	u8 *ref_blk;
+	u8 *ref_tab;
+	u64 ref_min_off;
 	u64 snap[512];			/* exact 4 KiB snapshot of guest PD0 */
 };
 
@@ -568,13 +586,27 @@ struct gsp_verbatim_vas {
 	/*
 	 * Blocks in which the mirror read a page table (verbatim_pt_ref_add()),
 	 * counted in vgpu->gddr6_pt_ref of generation pt_ref_gen. Each entry
-	 * holds the last sync_gen whose walk found a table there
-	 * (verbatim_pt_ref_sweep()). pt_ref_last is the last block marked in
-	 * this walk, plus one (0: none).
+	 * holds the last pt_epoch in which a walk found a table there
+	 * (verbatim_pt_ref_sweep()). A walk that may sweep starts a new
+	 * epoch, at most once each VERBATIM_PT_SWEEP_NS after the last sweep
+	 * (pt_sweep_ns): other walks find each entry current and store
+	 * nothing. pt_ref_last is the last block marked in this walk, plus
+	 * one (0: none).
 	 */
 	struct xarray pt_blks;
 	u32 pt_ref_gen;
 	u32 pt_ref_last;
+	u32 pt_epoch;
+	u64 pt_sweep_ns;
+	/*
+	 * Blocks this walk found counted and pinned (verbatim_pt_shortcut_ok()),
+	 * plus one, by the low bits of the block, with the block table they
+	 * were read from. A counted block stays pinned while the mirror lives.
+	 */
+	u32 pt_ok[VERBATIM_PT_OK_WAYS];
+	u8 *pt_ok_blk;
+	/* A shortcut was allowed on a block not in PT_PIN (floor, switch). */
+	bool pt_soft;
 	u64 inval_count;
 	u32 dbg_log;
 	u32 fm_log;
@@ -1080,8 +1112,8 @@ static bool verbatim_pt_ref_mark(struct gsp_verbatim_vas *vas, unsigned long b)
 	if (!ent)
 		return false;
 	/* Replacing a present entry allocates nothing and cannot fail. */
-	if (xa_to_value(ent) != vas->sync_gen)
-		xa_store(&vas->pt_blks, b, xa_mk_value(vas->sync_gen),
+	if (xa_to_value(ent) != vas->pt_epoch)
+		xa_store(&vas->pt_blks, b, xa_mk_value(vas->pt_epoch),
 			 GFP_KERNEL);
 	return true;
 }
@@ -1153,7 +1185,7 @@ static bool verbatim_pt_ref_add(struct gsp_verbatim_vas *vas, u64 pa,
 		if (xa_empty(&vas->pt_blks))
 			vas->pt_ref_gen = vgpu->gddr6_pt_ref_gen;
 		if (vas->pt_ref_gen != vgpu->gddr6_pt_ref_gen ||
-		    xa_insert(&vas->pt_blks, b, xa_mk_value(vas->sync_gen),
+		    xa_insert(&vas->pt_blks, b, xa_mk_value(vas->pt_epoch),
 			      GFP_KERNEL))
 			ref[b] |= VGSP_PT_REF_OTHER;	/* cannot count it */
 		else if ((ref[b] & VGSP_PT_REF_MAX) < VGSP_PT_REF_MAX)
@@ -1246,7 +1278,7 @@ static void verbatim_pt_ref_sweep(struct gsp_verbatim_vas *vas)
 	u8 *ref = NULL;
 
 	xa_for_each(&vas->pt_blks, b, ent) {
-		if (xa_to_value(ent) == vas->sync_gen)
+		if (xa_to_value(ent) == vas->pt_epoch)
 			continue;
 		if (!locked) {
 			mutex_lock(&verbatim_gddr6_lock);
@@ -1298,6 +1330,7 @@ static void verbatim_pt_ref_drop(struct gsp_verbatim_vas *vas, bool keep)
 out:
 	xa_destroy(&vas->pt_blks);
 	vas->pt_ref_last = 0;
+	memset(vas->pt_ok, 0, sizeof(vas->pt_ok));
 }
 
 /* The USERD record of a channel, or NULL. Caller holds verbatim_lock. */
@@ -4539,10 +4572,36 @@ static int verbatim_pt_cache_cmp_locked(struct gsp_verbatim_vas *vas,
 static bool verbatim_pt_shortcut_ok(struct gsp_verbatim_vas *vas, u64 pa,
 				    size_t len)
 {
-	bool seen = verbatim_pt_ref_seen(vas, pa);
+	u64 b = pa >> GSP_GDDR6_BLK_SHIFT;
+	u32 *way = &vas->pt_ok[b & (VERBATIM_PT_OK_WAYS - 1u)];
+	/* As the sweep: the version 2 format only, measured on GA104. */
+	bool one = ((pa + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT) == b &&
+		   !vgsp_arch_is_blackwell(vas->vgpu->arch);
+	u8 *blk = READ_ONCE(vas->vgpu->gddr6_blk);
 
-	return seen && (vas->vgpu->is_gb10b ||
-			verbatim_fb_pt_pinned(vas->vgpu, pa, len));
+	/* Already found so in this walk: marked, and still pinned. */
+	if (one && *way == b + 1ULL && blk == vas->pt_ok_blk)
+		return true;
+	if (!verbatim_pt_ref_seen(vas, pa) ||
+	    !(vas->vgpu->is_gb10b ||
+	      verbatim_fb_pt_pinned(vas->vgpu, pa, len)))
+		return false;
+	/*
+	 * Remember only a block really in PT_PIN: one below the floor or with
+	 * GDDR6 off may become movable when either changes at run time.
+	 */
+	if (!verbatim_fb_blocks_settled(vas->vgpu, pa, len, true)) {
+		vas->pt_soft = true;
+		return true;
+	}
+	if (one && b < U32_MAX) {
+		if (blk != vas->pt_ok_blk) {
+			memset(vas->pt_ok, 0, sizeof(vas->pt_ok));
+			vas->pt_ok_blk = blk;
+		}
+		*way = (u32)(b + 1ULL);
+	}
+	return true;
 }
 
 static int verbatim_pt_fb_cmp_locked(struct gsp_verbatim_vas *vas,
@@ -6172,6 +6231,41 @@ static bool verbatim_pt_ref_seen_pd0(struct gsp_verbatim_vas *vas, u64 pd0_pa,
 }
 
 /*
+ * verbatim_pt_ref_seen_pd0() for the snapshot @ps, once in each pt_epoch: a
+ * block that the mirror counts stays counted until its sweep, which keeps
+ * the blocks marked in the current epoch, and a block in PT_PIN stays so
+ * while it is counted. Other walks in the epoch skip the 256 entries. A
+ * result that relied on a block outside PT_PIN (below the floor, GDDR6 off)
+ * holds for this walk only. The version 2 format only.
+ */
+static bool verbatim_pd0_snap_ref_ok(struct gsp_verbatim_vas *vas,
+				     struct gsp_verbatim_pd0_snap *ps,
+				     u64 pd0_pa, int ap0, bool is_v3)
+{
+	struct nv_vgpu_device *vgpu = vas->vgpu;
+	u8 *blk = READ_ONCE(vgpu->gddr6_blk);
+	u8 *tab = READ_ONCE(vgpu->gddr6_pt_ref_off) ? NULL :
+		  READ_ONCE(vgpu->gddr6_pt_ref);
+	u64 min_off = gsp_phys_gddr6_min_off(vgpu);
+	bool en = gsp_phys_gddr6_enabled();
+	bool ok;
+
+	if (!is_v3 && ps->ref_ok && ps->ref_epoch == vas->pt_epoch &&
+	    ps->ref_blk == blk && ps->ref_tab == tab &&
+	    ps->ref_min_off == min_off && ps->ref_en == en)
+		return true;
+	vas->pt_soft = false;
+	ok = verbatim_pt_ref_seen_pd0(vas, pd0_pa, ap0, ps->snap, is_v3);
+	ps->ref_ok = ok && !vas->pt_soft;
+	ps->ref_epoch = vas->pt_epoch;
+	ps->ref_blk = blk;
+	ps->ref_tab = tab;
+	ps->ref_min_off = min_off;
+	ps->ref_en = en;
+	return ok;
+}
+
+/*
  * Merge the 4 KiB small leaf table named by @small into the sync scratch
  * eff_pte[].  Returns -EIO when the table could not be read, otherwise 1 when
  * any entry was valid or sparse and 0 when none was.
@@ -6651,6 +6745,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	 * version 2 page-table format, measured on GA104.
 	 */
 	const bool pt_sweep = allow_promote && !is_gb10b && !is_v3;
+	bool sweep_walk = false;
 	struct gsp_verbatim_sync_scratch *sc = vas->scratch;
 	struct gsp_verbatim_unpin_vec unpins = { };
 	u32 n_new_ops = 0;
@@ -6744,6 +6839,18 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		vas->sync_gen = 1u;
 	/* Each walk marks the table blocks it finds again. */
 	vas->pt_ref_last = 0;
+	memset(vas->pt_ok, 0, sizeof(vas->pt_ok));
+	/*
+	 * A walk that may sweep starts a new epoch, so that each table it
+	 * finds is stored again; a walk in the same epoch only compares.
+	 * Sweeping less often only keeps a freed table pinned a little longer.
+	 */
+	if (pt_sweep && (!vas->pt_sweep_ns ||
+			 sync_start_ns - vas->pt_sweep_ns >=
+			 VERBATIM_PT_SWEEP_NS)) {
+		vas->pt_epoch++;
+		sweep_walk = true;
+	}
 
 	root_entries = min_t(u32, vas->guest_pdb_entries,
 			     READ_ONCE(gsp_phys_verb_full_mirror) ?
@@ -6901,8 +7008,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 									  pd0_pa,
 									  ap0,
 									  pte_smart_settled) &&
-					    verbatim_pt_ref_seen_pd0(vas, pd0_pa,
-								     ap0, ps->snap,
+					    verbatim_pd0_snap_ref_ok(vas, ps,
+								     pd0_pa, ap0,
 								     is_v3)) {
 						ps->sync_gen = vas->sync_gen;
 						win_seen += ps->win_count;
@@ -7853,6 +7960,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						ps->all_huge_2m = pd0_all_huge;
 						memcpy(ps->snap, sc->pd0,
 						       sizeof(ps->snap));
+						ps->ref_ok = false;
 						ps->valid = true;
 					}
 				}
@@ -7988,8 +8096,10 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	 */
 	if (!ret && !is_gb10b)
 		verbatim_fb_reconcile_one_vas_locked(vas);
-	if (pt_sweep && !ret && !read_incomplete)
+	if (sweep_walk && !ret && !read_incomplete) {
 		verbatim_pt_ref_sweep(vas);
+		vas->pt_sweep_ns = sync_start_ns;
+	}
 
 	vas->sync_count++;
 	if (read_incomplete) {
