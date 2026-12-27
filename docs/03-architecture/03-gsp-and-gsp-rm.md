@@ -161,8 +161,15 @@ Each host request waits on the status queue for a reply with the same RPC
     fails; the session leaves `strict` for `no-echo` (logged) and later
     requests are matched by function, as on every other board. From then
     on a reply that still carries a sequence answers a request sent while
-    the session was strict and is dropped. A continuation frame of a
-    strict reply must carry N + i, or the reply fails as incomplete.
+    the session was strict and is dropped. A request takes the head and
+    every continuation frame of its reply only with a sequence of its
+    range N .. N + frames - 1; a frame with another sequence is dropped
+    as above and the wait goes on, and the reply fails as incomplete
+    only when no frame of the range comes in time. R620 answers with N,
+    N + 1, ...; 570.144 GSP-RM stamps
+    the head and the continuation frames of the reply to a request of
+    several frames with the sequence of its last frame (seen with the
+    80,904-byte `PERF_LIMITS_SET_STATUS_V2`).
   * If not, the session becomes `no-echo`. Requests carry 0 again and
     replies are matched by function, as before. A late reply to the probe
     is dropped for the rest of the session: one that echoes the probe's
