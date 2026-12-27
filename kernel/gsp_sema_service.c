@@ -12350,6 +12350,8 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 	size_t o;
 	bool shadow = false;
 	bool gddr6_zeroed = false;
+	bool shadow_zeroed = false;
+	bool zeroed;
 	bool touched_sysmem = false;
 	u64 va0 = addr;		/* original destination VA (fills, C2) */
 
@@ -12640,9 +12642,15 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 
 		if (!base || addr + total > size)
 			return -EINVAL;
-		if (value == 0 &&
-		    gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, addr, total)) {
-			/* Zeroed directly in physical host GDDR6. */
+		zeroed = value == 0 &&
+			 gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, addr, total,
+							    &shadow_zeroed);
+		/* Also when it failed after writing the shadow. */
+		if (shadow_zeroed)
+			svc_fill_note_sysmem(vgpu, &touched_sysmem,
+					     touched_sysmem_out);
+		if (zeroed) {
+			/* Zeroed where each block lives, none moved. */
 			gddr6_zeroed = true;
 		} else {
 			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, addr,
@@ -12768,11 +12776,17 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 						*done_out = (u64)o;
 					return -EINVAL;
 				}
-				if (value == 0 &&
-				    gsp_phys_verbatim_fb_zero_if_gddr6(vgpu,
-								       wpa,
-								       run)) {
-					/* Zeroed directly in physical GDDR6. */
+				zeroed = value == 0 &&
+					 gsp_phys_verbatim_fb_zero_if_gddr6(vgpu,
+									    wpa,
+									    run,
+									    &shadow_zeroed);
+				if (shadow_zeroed)
+					svc_fill_note_sysmem(vgpu,
+							     &touched_sysmem,
+							     touched_sysmem_out);
+				if (zeroed) {
+					/* Zeroed where each block lives. */
 					gddr6_zeroed = true;
 				} else {
 					if (gsp_phys_verbatim_fb_require_sysmem(
@@ -12826,10 +12840,15 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 					*done_out = (u64)o;
 				return -EINVAL;
 			}
-			if (value == 0 &&
-			    gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, wpa,
-							       chunk)) {
-				/* Zeroed directly in physical host GDDR6. */
+			zeroed = value == 0 &&
+				 gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, wpa,
+								    chunk,
+								    &shadow_zeroed);
+			if (shadow_zeroed)
+				svc_fill_note_sysmem(vgpu, &touched_sysmem,
+						     touched_sysmem_out);
+			if (zeroed) {
+				/* Zeroed where each block lives, none moved. */
 				gddr6_zeroed = true;
 			} else {
 				if (gsp_phys_verbatim_fb_require_sysmem(vgpu,

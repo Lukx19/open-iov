@@ -69,7 +69,13 @@ on silicon; not vendor-guaranteed stable across future architectures):
   a freed page) are promoted again by a later walk with `verbatim_lock`:
   after 100 ms, and each further move of the same window doubles the wait,
   up to 3.2 s, so a block that the software path keeps using does not move
-  back and forth. A block in which a VAS mirror reads a guest page table is
+  back and forth. A software zero fill of a range with a block in GDDR6
+  zeroes the blocks in GDDR6 on the GPU and the others in the shadow,
+  without moving one, so a freed ring that ends next to a pinned block (its
+  USERD) no longer sends a whole range back to the shadow. A range that is
+  partly in the shadow is zeroed in place only past the checks a move makes;
+  when a frozen VAS maps a block of it or a batch is still running, the fill
+  takes the old path, which may move blocks back to the shadow. A block in which a VAS mirror reads a guest page table is
   pinned (`PT_PIN`) so the walk can trust the shadow. Each block counts the
   mirrors that read a table in it.
   A mirror drops its counts at teardown, and also after a walk that went

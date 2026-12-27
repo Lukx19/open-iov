@@ -154,7 +154,7 @@ bool gsp_phys_verbatim_fb_sysmem_pinned(struct nv_vgpu_device *vgpu,
 int gsp_phys_verbatim_fb_pin_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 				    size_t len);
 bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
-					u64 fb_off, size_t len);
+					u64 fb_off, size_t len, bool *shadow);
 bool gsp_phys_verbatim_fb_has_bar1_pins(const struct nv_vgpu_device *vgpu);
 void gsp_phys_verbatim_fb_unpin_bar1_before(struct nv_vgpu_device *vgpu,
 					    u64 epoch);

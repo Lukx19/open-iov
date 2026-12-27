@@ -3394,7 +3394,7 @@ int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,
 
 	if (!pat_len)
 		return -EINVAL;
-	if (zero && gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, fb_off, len))
+	if (zero && gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, fb_off, len, NULL))
 		return 0;
 	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len);
 	if (ret)
@@ -3550,39 +3550,56 @@ int gsp_phys_verbatim_fb_pin_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 	return ret;
 }
 
+/*
+ * Zero [fb_off, fb_off + len) of the guest's video memory without moving a
+ * block, when a block of it is in GDDR6: the runs of blocks in GDDR6 on the
+ * GPU, the others in the vidmem shadow, with no block moving meanwhile.
+ * *@shadow says whether the shadow was written, also when false is
+ * returned (page tables there are noted dirty before the first write).
+ * False, with nothing done that the caller must undo, when no block is in
+ * GDDR6 or a step failed: the caller then fills the shadow. A range that
+ * ends in a pinned block (a freed channel's ring next to its USERD) so no
+ * longer demotes the rest. A range with blocks outside GDDR6 keeps the
+ * refusals of a demotion: a frozen VAS maps it, or a batch did not finish.
+ */
 bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
-					u64 fb_off, size_t len)
+					u64 fb_off, size_t len, bool *shadow)
 {
-	u64 min_off;
-	u8 *blk;
+	u64 off, end = fb_off + len, run_end;
+	u8 *blk, *base;
 	u32 blk_count, b0, b1, b;
-	bool handled = false, all_gddr6;
+	bool handled = false, any_gddr6 = false, mixed = false, gd;
 
+	if (shadow)
+		*shadow = false;
 	if (!vgpu || !len || !gsp_phys_gddr6_enabled() ||
-	    !atomic_read(&vgpu->gddr6_active_blks))
+	    !atomic_read(&vgpu->gddr6_active_blks) || !vgpu->bars[1].vaddr)
 		return false;
-	min_off = gsp_phys_gddr6_min_off(vgpu);
-	if (fb_off < min_off || fb_off + len < fb_off ||
-	    fb_off + len > nv_vgpu_fb_emul_size(vgpu))
+	if (end < fb_off || end > nv_vgpu_fb_emul_size(vgpu) ||
+	    len > U32_MAX)
 		return false;
 
 	b0 = (u32)(fb_off >> GSP_GDDR6_BLK_SHIFT);
-	b1 = (u32)((fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
+	b1 = (u32)((end - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
 	rcu_read_lock();
 	blk = READ_ONCE(vgpu->gddr6_blk);
 	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
-	all_gddr6 = blk && b1 < blk_count;
-	for (b = b0; all_gddr6 && b <= b1; b++)
-		all_gddr6 = READ_ONCE(blk[b]) == GDDR6_BLK_GDDR6;
+	for (b = b0; blk && b1 < blk_count && b <= b1; b++) {
+		if (READ_ONCE(blk[b]) == GDDR6_BLK_GDDR6)
+			any_gddr6 = true;
+		else
+			mixed = true;
+	}
 	rcu_read_unlock();
-	if (!all_gddr6)
+	if (!any_gddr6)
 		return false;
 
 	if (vgsp_exact_channels(vgpu))
 		verbatim_fb_wait_unused(vgpu, fb_off, len);
 	mutex_lock(&verbatim_lock);
-	if (vgsp_exact_channels(vgpu) &&
-	    !verbatim_fb_quiesce_range_locked(vgpu, b0, b1, 0)) {
+	if ((mixed && verbatim_fb_frozen_maps(vgpu, b0, b1)) ||
+	    (vgsp_exact_channels(vgpu) &&
+	     !verbatim_fb_quiesce_range_locked(vgpu, b0, b1, 0))) {
 		mutex_unlock(&verbatim_lock);
 		return false;
 	}
@@ -3590,22 +3607,40 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 	blk = vgpu->gddr6_blk;
 	if (!blk || !vgpu->gddr6_slice_valid || b1 >= vgpu->gddr6_blk_count)
 		goto out_unlock;
-	for (b = b0; b <= b1; b++) {
+	/* A block that left GDDR6 since the check skipped its refusals. */
+	for (b = b0; !mixed && b <= b1; b++)
 		if (blk[b] != GDDR6_BLK_GDDR6)
 			goto out_unlock;
+	if (!vgsp_exact_channels(vgpu) &&
+	    !verbatim_fb_quiesce_gpu_locked(vgpu) && mixed)
+		goto out_unlock;
+	base = (u8 *)vgpu->bars[1].vaddr;
+	for (off = fb_off; off < end; off = run_end) {
+		gd = blk[off >> GSP_GDDR6_BLK_SHIFT] == GDDR6_BLK_GDDR6;
+		run_end = min(end, round_down(off, GSP_GDDR6_BLK_SIZE) +
+				   GSP_GDDR6_BLK_SIZE);
+		while (run_end < end &&
+		       (blk[run_end >> GSP_GDDR6_BLK_SHIFT] ==
+			GDDR6_BLK_GDDR6) == gd)
+			run_end = min(end, run_end + GSP_GDDR6_BLK_SIZE);
+		if (!gd) {
+			if (shadow && !*shadow)
+				gsp_phys_verbatim_note_pte_dirty();
+			if (shadow)
+				*shadow = true;
+			memset(base + off, 0, run_end - off);
+		} else if (gsp_phys_gddr6_zero_fb(vgpu->gddr6_slice_off,
+						  vgpu->gddr6_slice_bytes, off,
+						  (u32)(run_end - off))) {
+			goto out_unlock;
+		}
 	}
-	if (!vgsp_exact_channels(vgpu))
-		verbatim_fb_quiesce_gpu_locked(vgpu);
-	if (!gsp_phys_gddr6_zero_fb(vgpu->gddr6_slice_off,
-				    vgpu->gddr6_slice_bytes, fb_off,
-				    (u32)len)) {
-		/*
-		 * The kind table keeps its entries: a compressible PTE of
-		 * the page may still be live and compress it again.
-		 */
-		atomic64_inc(&verbatim_gddr6_zero_fast);
-		handled = true;
-	}
+	/*
+	 * The kind table keeps its entries: a compressible PTE of the page
+	 * may still be live and compress it again.
+	 */
+	atomic64_inc(&verbatim_gddr6_zero_fast);
+	handled = true;
 out_unlock:
 	mutex_unlock(&verbatim_gddr6_lock);
 	mutex_unlock(&verbatim_lock);
