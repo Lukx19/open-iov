@@ -272,6 +272,15 @@ struct vgsp_host_ioremap_slot {
 	unsigned long size;
 };
 
+#define VGSP_HOST_MAX_NISO_DMA		64U
+
+struct vgsp_host_niso_dma {
+	bool valid;
+	u64 fb_page;
+	struct page *pg;
+	dma_addr_t dma;
+};
+
 struct vgsp_host_disp_handle {
 	bool in_use;
 	bool shared_phys;
@@ -408,6 +417,7 @@ struct vgsp_host_video_dev {
 	u8 *disp_inst_tx;
 	bool disp_inst_active;
 	u32 disp_niso_coh_count;
+	struct vgsp_host_niso_dma niso_dma[VGSP_HOST_MAX_NISO_DMA];
 	atomic64_t disp_inst_syncs;
 
 	/* Physical NV_PDISP channel flip-completion event forwarder. */
@@ -993,6 +1003,106 @@ static bool vgsp_host_is_single_page_niso(u32 w0, u64 base, u64 lim,
 	return (base >> PAGE_SHIFT) == ((base + span - 1ULL) >> PAGE_SHIFT);
 }
 
+static void vgsp_host_niso_dma_clear(struct vgsp_host_video_dev *hdev)
+{
+	u32 i;
+
+	if (!hdev)
+		return;
+	mutex_lock(&hdev->disp_inst_lock);
+	for (i = 0; i < VGSP_HOST_MAX_NISO_DMA; i++) {
+		if (!hdev->niso_dma[i].valid)
+			continue;
+		if (hdev->phys_pdev && hdev->niso_dma[i].dma)
+			dma_unmap_page(&hdev->phys_pdev->dev,
+				       hdev->niso_dma[i].dma, PAGE_SIZE,
+				       DMA_BIDIRECTIONAL);
+		if (hdev->niso_dma[i].pg)
+			put_page(hdev->niso_dma[i].pg);
+		memset(&hdev->niso_dma[i], 0, sizeof(hdev->niso_dma[i]));
+	}
+	mutex_unlock(&hdev->disp_inst_lock);
+}
+
+static int vgsp_host_niso_dma_map_locked(struct vgsp_host_video_dev *hdev,
+					 u64 fb_page, struct page *pg,
+					 u64 *addr_out)
+{
+	struct device *dma_dev;
+	dma_addr_t dma;
+	u32 i, free_idx = VGSP_HOST_MAX_NISO_DMA;
+
+	if (gsp_phys_dma_domain_identity() == 1) {
+		*addr_out = (u64)page_to_phys(pg);
+		return 0;
+	}
+	if (!hdev || !hdev->phys_pdev || !pg)
+		return -ENODEV;
+
+	for (i = 0; i < VGSP_HOST_MAX_NISO_DMA; i++) {
+		if (hdev->niso_dma[i].valid) {
+			if (hdev->niso_dma[i].fb_page == fb_page &&
+			    hdev->niso_dma[i].pg == pg) {
+				*addr_out = (u64)hdev->niso_dma[i].dma;
+				return 0;
+			}
+		} else if (free_idx == VGSP_HOST_MAX_NISO_DMA) {
+			free_idx = i;
+		}
+	}
+	if (free_idx >= VGSP_HOST_MAX_NISO_DMA)
+		return -ENOSPC;
+
+	dma_dev = &hdev->phys_pdev->dev;
+	get_page(pg);
+	dma = dma_map_page(dma_dev, pg, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+	if (dma_mapping_error(dma_dev, dma)) {
+		put_page(pg);
+		return -ENOMEM;
+	}
+	hdev->niso_dma[free_idx].valid = true;
+	hdev->niso_dma[free_idx].fb_page = fb_page;
+	hdev->niso_dma[free_idx].pg = pg;
+	hdev->niso_dma[free_idx].dma = dma;
+	*addr_out = (u64)dma;
+	return 0;
+}
+
+static bool vgsp_host_rewrite_niso_ctxdma_locked(struct vgsp_host_video_dev *hdev,
+						 struct nv_vgpu_device *vgpu,
+						 u8 *e, u32 w0, u64 base,
+						 u64 lim)
+{
+	struct page *pg;
+	u64 dma_page = 0, addr_base, addr_lim, pbase256, plim256;
+	u32 w8, w16;
+
+	pg = vmalloc_to_page((u8 *)vgpu->bars[1].vaddr + base);
+	if (!pg || !pfn_valid(page_to_pfn(pg)))
+		return false;
+	if (vgsp_host_niso_dma_map_locked(hdev, base & PAGE_MASK, pg,
+					  &dma_page))
+		return false;
+
+	addr_base = dma_page + (base & ~PAGE_MASK);
+	addr_lim = addr_base + (lim - base);
+	pbase256 = addr_base >> 8;
+	plim256 = addr_lim >> 8;
+	if (plim256 >= (1ULL << 39))
+		return false;
+
+	w8 = (vgsp_get_le32(e + 8) & ~0x7fU) |
+	     (upper_32_bits(pbase256) & 0x7fU);
+	w16 = (vgsp_get_le32(e + 16) & ~0x7fU) |
+	      (upper_32_bits(plim256) & 0x7fU);
+	vgsp_put_le32((w0 & ~0x3U) | 3U, e + 0);
+	vgsp_put_le32(lower_32_bits(pbase256), e + 4);
+	vgsp_put_le32(w8, e + 8);
+	vgsp_put_le32(lower_32_bits(plim256), e + 12);
+	vgsp_put_le32(w16, e + 16);
+	return true;
+}
+
 void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu)
 {
 	struct vgsp_host_video_dev *hdev;
@@ -1013,7 +1123,7 @@ void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu)
 	vgsp_host_sync_bar2_to_fb(vgpu);
 
 	fb_sz = nv_vgpu_fb_emul_size(vgpu);
-	niso_coherent = (gsp_phys_dma_domain_identity() == 1);
+	niso_coherent = !!hdev->phys_pdev;
 
 	for (pass = 0; pass < 2U; pass++) {
 		u64 pin_bases[32];
@@ -1164,36 +1274,12 @@ void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu)
 			    vgsp_host_is_single_page_niso(w0, base, lim,
 							  fb_pa, fb_sz) &&
 			    !gsp_phys_verbatim_fb_needs_sysmem(vgpu, base,
-							       span, false)) {
-				struct page *pg = vmalloc_to_page(
-					(u8 *)vgpu->bars[1].vaddr + base);
-
-				if (pg && pfn_valid(page_to_pfn(pg))) {
-					u64 hpa_base = (u64)page_to_phys(pg) +
-						       (base & ~PAGE_MASK);
-					u64 hpa_lim = hpa_base + (lim - base);
-
-					pbase256 = hpa_base >> 8;
-					plim256 = hpa_lim >> 8;
-					if (plim256 < (1ULL << 39)) {
-						vgsp_put_le32((w0 & ~0x3U) | 3U,
-							      e + 0);
-						vgsp_put_le32(lower_32_bits(pbase256),
-							      e + 4);
-						vgsp_put_le32(
-							(vgsp_get_le32(e + 8) & ~0x7fU) |
-							(upper_32_bits(pbase256) & 0x7fU),
-							e + 8);
-						vgsp_put_le32(lower_32_bits(plim256),
-							      e + 12);
-						vgsp_put_le32(
-							(vgsp_get_le32(e + 16) & ~0x7fU) |
-							(upper_32_bits(plim256) & 0x7fU),
-							e + 16);
-						niso_coh_ctxdmas++;
-						continue;
-					}
-				}
+							       span, false) &&
+			    vgsp_host_rewrite_niso_ctxdma_locked(hdev, vgpu,
+								 e, w0, base,
+								 lim)) {
+				niso_coh_ctxdmas++;
+				continue;
 			}
 
 			pbase256 = (hdev->host_vram_pma_base + base) >> 8;
@@ -5111,6 +5197,7 @@ void vgsp_host_on_reset(struct nv_vgpu_device *vgpu)
 		}
 	}
 	mutex_unlock(&hdev->disp_lock);
+	vgsp_host_niso_dma_clear(hdev);
 }
 
 /*
@@ -5880,6 +5967,7 @@ void vgsp_host_video_stop(void)
 	WRITE_ONCE(g_host_dev, NULL);
 	vgsp_host_destroy_hybrid_bar0(hdev);
 	vgsp_host_cleanup_vgpu_client(hdev);
+	vgsp_host_niso_dma_clear(hdev);
 	kvfree(hdev->scanout_hash_pool);
 	hdev->scanout_hash_pool = NULL;
 	kvfree(hdev->bar2_last_valid);

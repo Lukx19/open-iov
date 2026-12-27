@@ -428,7 +428,7 @@ struct gsp_verbatim_win {
 	u64 guest_pte[512];
 	u64 host_pte[512];
 	struct page *pinned[512];
-	dma_addr_t pinned_dma[512];	/* GB10B SMMUv3 dev IOVA */
+	dma_addr_t pinned_dma[512];	/* physical-GPU IOMMU dev IOVA */
 	u64 pinned_pa[512];		/* 4K aligned SYS GPA/IOVA or FB off */
 	u8 pinned_ap[512];		/* 0=none, 1=SYS, 2=FB */
 	u64 pinned_pa_min;		/* inclusive min pinned_pa in window */
@@ -931,6 +931,95 @@ static bool verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
 	}
 }
 
+static inline u32 verbatim_sanitize_kind_v3(u32 kind);
+static inline u64 verbatim_gb10b_pte_low12(u64 guest_pte, bool is_huge);
+
+/*
+ * On hosts where the physical GPU sits behind a translated IOMMU domain
+ * (such as Linux 7.5 Intel VT-d default DMA-FQ after upstream removal of
+ * IDENTMAP_GFX), raw host physical addresses in discrete GMMU SYSMEM PTEs
+ * are interpreted as IOVAs and fault in DMAR. Map pinned discrete pages
+ * through dma_map_page() when not in an identity domain, and unmap them
+ * strictly after host TLB invalidation or VAS teardown.
+ */
+static inline bool verbatim_need_dma_map(void)
+{
+	return gsp_phys_dma_domain_identity() != 1;
+}
+
+static int verbatim_discrete_dma_map(struct page *pg, u64 hpa,
+				     u64 *addr_out, dma_addr_t *dma_out)
+{
+	struct device *dma_dev;
+	dma_addr_t dma;
+
+	if (!verbatim_need_dma_map()) {
+		*addr_out = hpa;
+		*dma_out = 0;
+		return 0;
+	}
+	dma_dev = gsp_phys_hw_dma_dev();
+	if (!dma_dev || !pg)
+		return -ENODEV;
+	dma = dma_map_page(dma_dev, pg, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+	if (dma_mapping_error(dma_dev, dma))
+		return -ENOMEM;
+	*addr_out = (u64)dma;
+	*dma_out = dma;
+	return 0;
+}
+
+static inline void verbatim_discrete_dma_unmap(dma_addr_t dma)
+{
+	struct device *dma_dev;
+
+	if (!dma)
+		return;
+	dma_dev = gsp_phys_hw_dma_dev();
+	if (dma_dev)
+		dma_unmap_page(dma_dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+}
+
+static int verbatim_discrete_finish_pin(bool is_gb10b, int prc,
+					struct page **pg_io, u64 hpa,
+					u64 *addr_out, dma_addr_t *dma_out)
+{
+	if (is_gb10b || prc || !*pg_io)
+		return prc;
+	prc = verbatim_discrete_dma_map(*pg_io, hpa, addr_out, dma_out);
+	if (prc) {
+		put_page(*pg_io);
+		*pg_io = NULL;
+	}
+	return prc;
+}
+
+static void verbatim_put_batch_flush(struct page **pgs, dma_addr_t *dmas,
+				     u32 *n_put)
+{
+	while (*n_put) {
+		u32 idx = --(*n_put);
+
+		verbatim_discrete_dma_unmap(dmas[idx]);
+		put_page(pgs[idx]);
+	}
+}
+
+static inline __le64 verbatim_encode_fb_sys_pte(bool is_bw, u64 guest_pte,
+						u64 dev_addr, u64 pte_low,
+						u32 kind)
+{
+	u64 val;
+
+	if (is_bw)
+		val = verbatim_gb10b_pte_low12(guest_pte, false) |
+		      (dev_addr & 0x000ffffffffff000ULL);
+	else
+		val = pte_low | (guest_pte & 0x60ULL) |
+		      ((dev_addr >> 12) << 8) | ((u64)kind << 56);
+	return cpu_to_le64(val);
+}
+
 /*
  * Flip any mirrored host GDDR6 PTEs in [b0..b1] back to SYSMEM inside one
  * already-locked VAS (caller holds L2 vas->mirror_lock).
@@ -946,10 +1035,11 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 	const u8 *blk;
 	u32 blk_count;
 	u32 bkt, s;
-	bool vas_dirty = false;
+	bool is_bw, vas_dirty = false;
 
 	if (!vas || !vas->vgpu || !vas->hw_vas.active)
 		return;
+	is_bw = vgsp_arch_is_blackwell(vas->vgpu->arch);
 	blk = READ_ONCE(vas->vgpu->gddr6_blk);
 	blk_count = READ_ONCE(vas->vgpu->gddr6_blk_count);
 
@@ -957,7 +1047,8 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 		bool win_dirty = false;
 
 		for (s = 0; s < 512u; s++) {
-			u64 g_pa, hpa = 0, e;
+			u64 g_pa, hpa = 0, dev_addr = 0, e;
+			dma_addr_t dev_dma = 0;
 			struct page *pg = NULL;
 			u32 kind, b;
 
@@ -975,15 +1066,20 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 							 &hpa, &pg) ||
 			    !pg)
 				continue;
+			if (verbatim_discrete_dma_map(pg, hpa, &dev_addr,
+						      &dev_dma)) {
+				put_page(pg);
+				continue;
+			}
 			e = w->guest_pte[s];
 			kind = (u32)((le64_to_cpu(w->host_pte[s]) >> 56) &
 				     0xffu);
-			w->host_pte[s] = cpu_to_le64(
-				pte_low |
-				(e & 0x60ULL) |
-				((hpa >> 12) << 8) |
-				((u64)kind << 56));
+			w->host_pte[s] = verbatim_encode_fb_sys_pte(is_bw, e,
+								    dev_addr,
+								    pte_low,
+								    kind);
 			w->pinned[s] = pg;
+			w->pinned_dma[s] = dev_dma;
 			w->pinned_ap[s] = (u8)GSP_VERBATIM_AP_FB;
 			win_dirty = true;
 		}
@@ -1012,22 +1108,21 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
  *
  * Caller MUST hold L2 (vas->mirror_lock) and NOT L2b (verbatim_gddr6_lock).
  */
-static inline u32 verbatim_sanitize_kind_v3(u32 kind);
-static inline u64 verbatim_gb10b_pte_low12(u64 guest_pte, bool is_huge);
-
 static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 {
 	struct nv_vgpu_device *vgpu;
 	struct gsp_verbatim_win *w;
-	struct page *put_batch[64];
+	struct page *put_batch[32];
+	dma_addr_t put_dma[32];
 	u64 ggen, min_off, pte_low;
 	u8 *blk;
 	u32 blk_cnt, bkt, s, n_put = 0;
-	bool slice_ok, vas_dirty = false;
+	bool is_bw, slice_ok, vas_dirty = false;
 
 	if (!vas || !vas->vgpu || vas->vgpu->is_gb10b || !vas->hw_vas.active)
 		return;
 	vgpu = vas->vgpu;
+	is_bw = vgsp_arch_is_blackwell(vgpu->arch);
 	if (!gsp_phys_gddr6_enabled())
 		return;
 
@@ -1090,25 +1185,29 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 						((u64)kind << 56));
 				}
 				if (w->pinned[s]) {
-					put_batch[n_put++] = w->pinned[s];
+					put_batch[n_put] = w->pinned[s];
+					put_dma[n_put] = w->pinned_dma[s];
+					n_put++;
 					w->pinned[s] = NULL;
+					w->pinned_dma[s] = 0;
 					if (n_put == ARRAY_SIZE(put_batch)) {
 						if (w->pt.va)
 							memcpy(w->pt.va,
 							       w->host_pte,
 							       sizeof(w->host_pte));
 						dma_wmb();
-						gsp_phys_hw_tlb_invalidate(
-							vas->hw_vas.h_vas);
-						while (n_put)
-							put_page(put_batch[--n_put]);
+						gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+						verbatim_put_batch_flush(put_batch,
+									 put_dma,
+									 &n_put);
 					}
 				}
 				w->pinned_dma[s] = 0;
 				w->pinned_ap[s] = (u8)GSP_VERBATIM_AP_GDDR6;
 				win_dirty = true;
 			} else if (ap == GSP_VERBATIM_AP_GDDR6) {
-				u64 hpa = 0;
+				u64 hpa = 0, dev_addr = 0;
+				dma_addr_t dev_dma = 0;
 				struct page *pg = NULL;
 
 				g_pa = w->pinned_pa[s];
@@ -1120,21 +1219,21 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 								 &hpa, &pg) ||
 				    !pg)
 					continue;
-				e = w->guest_pte[s];
-				if (vgsp_arch_is_blackwell(vgpu->arch)) {
-					w->host_pte[s] = cpu_to_le64(
-						verbatim_gb10b_pte_low12(e, false) |
-						(hpa & 0x000ffffffffff000ULL));
-				} else {
-					kind = (u32)((le64_to_cpu(w->host_pte[s]) >> 56) &
-						     0xffu);
-					w->host_pte[s] = cpu_to_le64(
-						pte_low |
-						(e & 0x60ULL) |
-						((hpa >> 12) << 8) |
-						((u64)kind << 56));
+				if (verbatim_discrete_dma_map(pg, hpa,
+							      &dev_addr,
+							      &dev_dma)) {
+					put_page(pg);
+					continue;
 				}
+				e = w->guest_pte[s];
+				kind = (u32)((le64_to_cpu(w->host_pte[s]) >> 56) &
+					     0xffu);
+				w->host_pte[s] = verbatim_encode_fb_sys_pte(is_bw, e,
+									    dev_addr,
+									    pte_low,
+									    kind);
 				w->pinned[s] = pg;
+				w->pinned_dma[s] = dev_dma;
 				w->pinned_ap[s] = (u8)GSP_VERBATIM_AP_FB;
 				win_dirty = true;
 			}
@@ -1150,8 +1249,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	if (vas_dirty || n_put) {
 		dma_wmb();
 		gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
-		while (n_put)
-			put_page(put_batch[--n_put]);
+		verbatim_put_batch_flush(put_batch, put_dma, &n_put);
 	}
 	WRITE_ONCE(vas->synced_gddr6_gen, ggen);
 }
@@ -4201,6 +4299,7 @@ static void verbatim_unpin_flush(struct nv_vgpu_device *vgpu,
 						       vec->items[i].dma,
 						       vec->items[i].pg);
 		} else if (vec->items[i].pg) {
+			verbatim_discrete_dma_unmap(vec->items[i].dma);
 			put_page(vec->items[i].pg);
 		}
 	}
@@ -4436,13 +4535,15 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 						verbatim_page_own_del(vas->vgpu,
 								      w->pinned_pa[s],
 								      w->pinned_ap[s]);
-					if (vas->vgpu && vas->vgpu->is_gb10b)
+					if (vas->vgpu && vas->vgpu->is_gb10b) {
 						verbatim_gb10b_unmap_and_unpin(vas->vgpu,
 									       w->pinned_pa[s],
 									       w->pinned_dma[s],
 									       w->pinned[s]);
-					else
+					} else {
+						verbatim_discrete_dma_unmap(w->pinned_dma[s]);
 						put_page(w->pinned[s]);
+					}
 					w->pinned[s] = NULL;
 					w->pinned_dma[s] = 0;
 					w->pinned_pa[s] = 0;
@@ -5345,7 +5446,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					for (s = 0; s < 512u; s++) {
 						u64 e = sc->eff_pte[s];
 						u32 gap, kind;
-						u64 g_pa, hpa = 0;
+						u64 g_pa, hpa = 0, dev_addr = 0;
 						dma_addr_t dev_dma = 0;
 						struct page *pg = NULL;
 						bool slot_live = w->pinned[s] ||
@@ -5631,6 +5732,10 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 									&hpa,
 									&pg);
 						}
+						prc = verbatim_discrete_finish_pin(is_gb10b, prc,
+										   &pg, hpa,
+										   &dev_addr,
+										   &dev_dma);
 						if (prc || !pg) {
 							pin_errs++;
 							win_pin_err = true;
@@ -5707,7 +5812,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							/* Blackwell GB202 discrete PCIe VER3 SYSMEM leaf PTE */
 							w->host_pte[s] = cpu_to_le64(
 								verbatim_gb10b_pte_low12(e, false) |
-								(hpa & 0x000ffffffffff000ULL));
+								(dev_addr &
+								 0x000ffffffffff000ULL));
 						} else {
 							kind = verbatim_sanitize_kind(
 								(u32)((e >> 56) & 0xffu));
@@ -5716,7 +5822,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							w->host_pte[s] = cpu_to_le64(
 								pte_low |
 								(e & 0x60ULL) |
-								((hpa >> 12) << 8) |
+								((dev_addr >> 12) << 8) |
 								((u64)kind << 56));
 						}
 						w->guest_pte[s] = e;

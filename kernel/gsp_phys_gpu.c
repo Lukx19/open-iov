@@ -1586,7 +1586,7 @@ struct gsp_phys_gpu {
 	resource_size_t bar0_len;
 	resource_size_t bar1_len;
 	resource_size_t bar3_len;
-	void *flush_va;		/* GA10x/AD10x NV_PFB_NISO_FLUSH_SYSMEM_ADDR page */
+	void *flush_va;		/* Discrete GPU sysmembar flush target page */
 	dma_addr_t flush_dma;
 	const struct firmware *fw;
 	u32 fw_crc32;
@@ -3322,20 +3322,49 @@ err:
 }
 
 /*
- * NV_PFB_NISO_FLUSH_SYSMEM_ADDR (bits 39:8) and _HI (bits 63:40): the GPU
- * reads this sysmem page on every sysmembar flush. After the native driver
- * unloads, the register can still point at a freed page, causing DMAR read
- * faults on translated IOMMU domains during early FWSEC/GSP boot. Allocate
- * a dedicated coherent page at claim, program it before FWSEC/GSP boot, and
- * zero the register before freeing the page at release (GA10x & AD10x).
+ * Discrete GPU sysmembar flush target page: the GPU issues a PCIe read to this
+ * address on every sysmembar flush. After a previous driver unloads (or on cold
+ * boot), the register can hold 0 or a freed IOVA, causing continuous DMAR read
+ * faults on translated IOMMU domains (e.g. Linux 7.5 Intel VT-d DMA-FQ).
+ * Allocate a dedicated coherent page at claim, program the arch register before
+ * FWSEC/GSP boot, and zero it before freeing the page at release:
+ *   - Turing (TU10x): 40-bit NV_PFB_NISO_FLUSH_SYSMEM_ADDR (0x100c10, >> 8)
+ *   - Ampere/Ada (GA10x/AD10x): 47-bit 0x100c10 (>> 8) + _HI 0x100c40 (>> 40)
+ *   - Blackwell (GB202): 52-bit NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO/HI
+ *     (0x8a1d58/0x8a1d5c, raw 256-byte-aligned address)
  */
 #define GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR		0x00100c10u
 #define GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR_HI	0x00100c40u
+#define GSP_PHYS_FBHUB0_FLUSH_SYSMEM_ADDR_LO	0x008a1d58u
+#define GSP_PHYS_FBHUB0_FLUSH_SYSMEM_ADDR_HI	0x008a1d5cu
+
+static u64 gsp_phys_sysmem_flush_read(void)
+{
+	if (phys.arch == VGSP_ARCH_GB202)
+		return (u64)(readl(phys.bar0 + GSP_PHYS_FBHUB0_FLUSH_SYSMEM_ADDR_LO) &
+			     0xffffff00u) |
+		       ((u64)(readl(phys.bar0 + GSP_PHYS_FBHUB0_FLUSH_SYSMEM_ADDR_HI) &
+			      0x000fffffu) << 32);
+	if (vgsp_arch_is_ga10x_or_ada(phys.arch))
+		return ((u64)readl(phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR) << 8) |
+		       ((u64)(readl(phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR_HI) &
+			      0x00ffffffu) << 40);
+	return (u64)readl(phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR) << 8;
+}
 
 static void gsp_phys_sysmem_flush_program(dma_addr_t dma)
 {
-	writel((u32)((u64)dma >> 40),
-	       phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR_HI);
+	if (phys.arch == VGSP_ARCH_GB202) {
+		writel(upper_32_bits((u64)dma) & 0x000fffffu,
+		       phys.bar0 + GSP_PHYS_FBHUB0_FLUSH_SYSMEM_ADDR_HI);
+		writel(lower_32_bits((u64)dma) & 0xffffff00u,
+		       phys.bar0 + GSP_PHYS_FBHUB0_FLUSH_SYSMEM_ADDR_LO);
+		(void)readl(phys.bar0 + GSP_PHYS_FBHUB0_FLUSH_SYSMEM_ADDR_LO);
+		return;
+	}
+	if (vgsp_arch_is_ga10x_or_ada(phys.arch))
+		writel((u32)((u64)dma >> 40),
+		       phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR_HI);
 	writel((u32)((u64)dma >> 8),
 	       phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR);
 	(void)readl(phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR);
@@ -3343,23 +3372,47 @@ static void gsp_phys_sysmem_flush_program(dma_addr_t dma)
 
 static int gsp_phys_sysmem_flush_init(struct pci_dev *pdev)
 {
+	unsigned int max_bits;
 	u64 old;
 
+	if (phys.arch == VGSP_ARCH_GB202)
+		max_bits = 52;
+	else if (vgsp_arch_is_ga10x_or_ada(phys.arch))
+		max_bits = 47;
+	else
+		max_bits = 40;
+
 	phys.flush_va = dma_alloc_coherent(&pdev->dev, PAGE_SIZE,
-					   &phys.flush_dma, GFP_KERNEL);
+					   &phys.flush_dma,
+					   GFP_KERNEL | GFP_DMA32);
+	if (phys.flush_va &&
+	    (!IS_ALIGNED((u64)phys.flush_dma, 256) ||
+	     ((u64)phys.flush_dma >> max_bits))) {
+		dma_free_coherent(&pdev->dev, PAGE_SIZE,
+				  phys.flush_va, phys.flush_dma);
+		phys.flush_va = NULL;
+		phys.flush_dma = 0;
+		if (!dma_set_coherent_mask(&pdev->dev,
+					   DMA_BIT_MASK(max_bits))) {
+			phys.flush_va = dma_alloc_coherent(&pdev->dev,
+							   PAGE_SIZE,
+							   &phys.flush_dma,
+							   GFP_KERNEL);
+			if (dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(64)))
+				pr_warn("vgsp: failed to restore 64-bit coherent DMA mask\n");
+		}
+	}
 	if (!phys.flush_va)
 		return -ENOMEM;
 	if (!IS_ALIGNED((u64)phys.flush_dma, 256) ||
-	    ((u64)phys.flush_dma >> 47)) {
+	    ((u64)phys.flush_dma >> max_bits)) {
 		dma_free_coherent(&pdev->dev, PAGE_SIZE,
 				  phys.flush_va, phys.flush_dma);
 		phys.flush_va = NULL;
 		phys.flush_dma = 0;
 		return -ERANGE;
 	}
-	old = ((u64)readl(phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR) << 8) |
-	      ((u64)(readl(phys.bar0 + GSP_PHYS_NISO_FLUSH_SYSMEM_ADDR_HI) &
-		     0x00ffffffu) << 40);
+	old = gsp_phys_sysmem_flush_read();
 	pr_info("vgsp: %s sysmem flush page 0x%llx (was 0x%llx)\n",
 		vgsp_arch_name(phys.arch), (u64)phys.flush_dma, old);
 	gsp_phys_sysmem_flush_program(phys.flush_dma);
@@ -3590,6 +3643,8 @@ static int gsp_phys_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			vgsp_arch_name(phys.arch), v->name,
 			v->arch_id ? v->arch_id : 0x17u, v->impl,
 			v->n_gpc, v->tpc_per_gpc, v->sm_per_tpc);
+	}
+	if (!phys.is_gb10b) {
 		ret = gsp_phys_sysmem_flush_init(pdev);
 		if (ret)
 			goto err_unmap;

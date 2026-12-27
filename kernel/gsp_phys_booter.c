@@ -67532,6 +67532,13 @@ bool gsp_phys_hw_verbatim_ready(void)
 		       !boot_stage.rm_unload_submitted &&
 		       boot_stage.pdev != NULL;
 
+	/*
+	 * Host hardware VAS/lane/GDDR6 structures allocate coherent DMA
+	 * buffers via dma_alloc_coherent(), and gsp_phys_verbatim.c maps
+	 * discrete SYSMEM/FB-shadow pages through dma_map_page() whenever
+	 * the physical GPU sits in a translated IOMMU domain (e.g. Linux 7.5
+	 * Intel VT-d default DMA-FQ without iommu=pt).
+	 */
 	return gsp_phys_gpu_claimed() && boot_stage.rm_init_done &&
 	       !boot_stage.rm_unload_submitted &&
 	       gsp_phys_rmcall_engine_is_gr() &&
@@ -67542,8 +67549,7 @@ bool gsp_phys_hw_verbatim_ready(void)
 	       boot_stage.rmcall_golden_fb_aux &&
 	       boot_stage.rmcall_ctx_prepared &&
 	       boot_stage.rmcall_patch_size &&
-	       boot_stage.pdev != NULL &&
-	       gsp_phys_dma_domain_identity() == 1;
+	       boot_stage.pdev;
 }
 
 bool gsp_phys_hw_is_gb10b(void)
