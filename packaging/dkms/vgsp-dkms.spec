@@ -12,7 +12,7 @@
 %{!?_modprobedir:%global _modprobedir %{_prefix}/lib/modprobe.d}
 
 Name:           vgsp-dkms
-Version:        1.0.9
+Version:        1.0.10
 Release:        1%{?dist}
 Summary:        Open-IOV vGSP VFIO mediated virtual GPU kernel module (DKMS)
 
@@ -138,6 +138,13 @@ dkms remove -m %{dkms_name} -v %{version} -q --all --rpm_safe_upgrade || :
 %{_modprobedir}/vgsp-dkms.conf
 
 %changelog
+* Sun Dec 27 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.10-1
+- Add unmodified Linux 7.5 compatibility: Driver Core support_driver_override opt-in (zero TAINT_DRIVER_OVERRIDE), KVM page-track struct file * API (preserving trap-free intr_view), huge-vmap 4-KiB hybrid BAR0 PTE fix, BTF strip in elf-audit, and Rust mitigation flags
+- Fix translated-IOMMU discrete SYSMEM/NISO DMA mapping and sysmem flush across Turing, Ampere, Ada, and Blackwell (DMAR_FAULTS=0)
+- Fix Windows 11 on RTX 5090 (GB202, 10de:2b85, GitHub Issue #24) for both stock 572.83 and 621.47 drivers (D3D11/D3D12/OpenGL/Vulkan/CUDA PASS, 0 TDRs, 0 GPU faults)
+- Fix GB202 16-GiB ReBAR vgsp_host_video=1 BAR1/BAR2 latching and dedicated async DMA CE selection (simultaneous Host + Guest 164.6 TFLOP/s PASS)
+- Live-verified across Linux 7.5 + Linux 6.8 (TU104 17/17 PASS each) and RTX 3090, RTX 4090, RTX 5090 with 0 GPU faults
+
 * Wed Dec 23 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.9-1
 - Expand GDDR6 migration bounce buffer (1 MiB) and 32 MiB FB sliding window, cutting display scanout TLB invalidates ~99%
 - Offload host-video scanout sync to dedicated WQ_HIGHPRI workqueue, replace HZ=250 jiffy VSync timers with ktime_get_ns(), and lower host display polling latency

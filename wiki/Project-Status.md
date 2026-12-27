@@ -1,9 +1,10 @@
 # Project Status
 
-**Current release: [Open-IOV vGSP 1.0.9](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.9), 23 December 2026.**
-Status reviewed 23 December 2026. Use this release for KVM guests across
+**Current release: [Open-IOV vGSP 1.0.10](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.10), 27 December 2026.**
+Status reviewed 27 December 2026. Use this release for KVM guests across
 **Turing (TU104)**, **Ampere (GA102/GA104)**, **Ada Lovelace (AD102/AD10x)**,
-**Blackwell PCIe (GB202)**, and **Blackwell SoC (DGX Spark GB10)** - see the
+**Blackwell PCIe (GB202)**, and **Blackwell SoC (DGX Spark GB10)** on Linux
+`6.6` through unmodified Linux `7.5` - see the
 [tested combinations](Hardware-Software-Matrix.md) - or enable
 [host video output](Host-Video-Output.md) (built in by default via
 `VGSP_HOST_VIDEO=1`; runtime opt-in via `vgsp_host_video=1`, with legacy
@@ -13,10 +14,30 @@ Status reviewed 23 December 2026. Use this release for KVM guests across
 
 | Goal | Start here | What to expect |
 | --- | --- | --- |
-| Give a guest a GPU | [Install and First Run](Install-and-First-Run.md) | Linux host module from source or the `vgsp-dkms_1.0.9_all.deb` package (`VGSP_HOST_VIDEO=1` built in, `vgsp_host_video=0` runtime default). The VM uses its normal Linux or Windows NVIDIA driver. |
+| Give a guest a GPU | [Install and First Run](Install-and-First-Run.md) | Linux host module from source or the `vgsp-dkms_1.0.10_all.deb` package (`VGSP_HOST_VIDEO=1` built in, `vgsp_host_video=0` runtime default). The VM uses its normal Linux or Windows NVIDIA driver. |
 | Run a small guest per job | [GPU Deployment Models](GPU-Deployment-Models.md) | One mdev and one memory budget per VM. The machine model must expose PCIe and VFIO. |
-| Run the host and guests together | [Host Video Output](Host-Video-Output.md) | Built in by default in `1.0.9`; opt in at load time with `vgsp_host_video=1`. The driver on the host binds to a software PCIe function (`8000:00:00.0`). |
+| Run the host and guests together | [Host Video Output](Host-Video-Output.md) | Built in by default in `1.0.10`; opt in at load time with `vgsp_host_video=1`. The driver on the host binds to a software PCIe function (`8000:00:00.0`). |
 | Try a different board or firmware | [Porting vGSP](Porting-vGSP.md) | Compare with a working combination first. Discovery of a PCI ID alone does not establish support. |
+
+## What changed in 1.0.10
+
+* **Unmodified Linux 7.5 host kernel compatibility (zero kernel patches, zero regressions on Linux 6.8):**
+  * Opted `gsp_phys_driver` (`open-iov-gsp-phys`) into Linux 7.5 Driver Core `support_driver_override = true` (`VGSP_HAVE_DRIVER_SUPPORT_OVERRIDE`), allowing clean `driver_override` binding without `allow_driver_override`, zero `Denied matching` errors, and zero `TAINT_DRIVER_OVERRIDE`.
+  * Adapted KVM external write-tracking (`kernel/intr_view.c`) to the Linux 7.5 `struct file *` API (`VGSP_HAVE_KVM_PAGE_TRACK_FILE`), preserving trap-free guest interrupt reads (`5/5` hits on both Linux 7.5 and Linux 6.8).
+  * Fixed Linux 7.5 `vmap_pages_range_batched()` 2-MiB huge-PMD promotion in `vgsp_host_video.c` by seeding `[0x600000, 0x800000)` with placeholder pages so `hybrid_bar0` always retains 4-KiB PTEs (`PG_LEVEL_4K`), and added dual-window 16-MiB/32-MiB BAR2 leaf PTE scanning across Turing, Ampere, Ada, and Blackwell.
+  * Stripped `.BTF` in `elf-audit` and passed Rust `MITIGATION_RETHUNK`/`RETPOLINE`/`FRAME_POINTER` flags for `VGSP_RUST=1` (`0` objtool warnings).
+  * Fixed translated-IOMMU discrete SYSMEM/NISO DMA mapping (`dma_map_page` + `gsp_phys_sysmem_flush_init()` across Turing, Ampere, Ada, and Blackwell), eliminating VT-d DMAR faults (`DMAR_FAULTS=0`).
+* **Windows 11 on RTX 5090 (`GB202`, `10de:2b85`, NO PCI ID spoof, GitHub Issue #24):**
+  * Added `VGSP_CAP_WINDOWS` + GB202 board PCI IDs, full physical BAR0 PTOP/device-info/fuse copy (`0x22400..0x22fff`, `0x820000..0x823fff`), 57-bit Blackwell `COPY_SERVER_PDES` WDDM VAS handling, R620+ control translation and `0xcbcb` HAGS stripping, VER3 SYSMEM leaf PTE `PCF UNCACHED` (`BIT(3)` when `VOL=1`) fixing stale 96-MiB L2 semaphore reads, VER3 GDDR7 promotion masking, WDDM KMD/VidMm paging VAS/CE exclusion + Blackwell user CE promotion, and Blackwell WDDM NVKV `eng_masks[3,4,9]` omission.
+  * Live-verified on **Windows 11 25H2 (build 26200)** with BOTH stock **`621.47`** (CUDA 13.5) and stock WHQL **`572.83`** (CUDA 12.8): Error 0, `nvidia-smi` online, `d3d11_test` `10/10` PASS, `win_d3d12_gl_cuda` `3/3` PASS (D3D12 + OpenGL 4.6 + CUDA), Vulkan `5/5` PASS, `0` TDRs, `faults: seen=0`.
+* **GB202 16-GiB ReBAR `vgsp_host_video=1` Host + Guest coexistence:**
+  * Accepted sparse (`0x8`/`0x18`) and 512-MiB leaf `PD1` entries in `bar1_validate_pd3()`, prioritized dedicated async DMA `COPY4`/`COPY5` on Blackwell, and fixed VER3 BAR2 PTE latching. Live-verified on RTX 5090 (`16 GiB` ReBAR): simultaneous Host (`79.8 TFLOP/s`, `1,601.9 GB/s`) + Linux guest `gb202-8g` (`84.8 TFLOP/s`, `1,672.8 GB/s`) = `164.6 TFLOP/s` aggregate, `faults: seen=0`.
+* **Multi-kernel & 4-GPU live regression on `1.0.10` (`0` GPU faults):**
+  * **TU104 Linux 7.5 (`7.4.0-linux75`):** `17/17` live checks PASS (`DMAR_FAULTS=0`, `tainted=12288`, `intr-view` `5/5`), 1-VM `5,182.5`/`5,508.9 GFLOP/s` (`293.8`/`296.1 GB/s`), 2-VM `6,610.5 GFLOP/s` (Jain `0.990`), `leaked_words=0`, `vgsp_host_video=1` `8/8` + Host CUDA/VK/EGL-GL + simultaneous Linux + Win10 5-API PASS, clean rebind.
+  * **TU104 Linux 6.8 (`6.8.0-155-generic`):** `17/17` live checks PASS + native `make test-fast` `72/72` PASS (`DMAR_FAULTS=0`, `intr-view` `5/5`), 1-VM `5,193.8`/`5,011.1 GFLOP/s` (`299.9`/`297.4 GB/s`), 2-VM `6,570.0 GFLOP/s` (Jain `0.988`), `vgsp_host_video=1` `8/8` + simultaneous Linux + Win10 5-API PASS, clean rebind.
+  * **RTX 3090 (`GA102`):** 1-VM `27.1 TFLOP/s` (`798.8 GB/s`), 2-VM `46.0 TFLOP/s` (Jain `0.980`), `leaked_words=0`, `tools/gpu-tests` `11/11` PASS, clean rebind (`27.5 TFLOP/s`, `812.4 GB/s`), `faults: seen=0`.
+  * **RTX 4090 (`AD102`):** 1-VM `75.5 TFLOP/s` (`932.3 GB/s`), 2-VM `155.1 TFLOP/s` (Jain `0.999`), `leaked_words=0`, `tools/gpu-tests` `11/11` PASS, clean rebind (`71.9 TFLOP/s`, `986.1 GB/s`), `faults: seen=0`.
+  * **RTX 5090 (`GB202`):** Win11 25H2 `621.47` + `572.83` PASS, Linux MT 1-VM `83.6 TFLOP/s` (`1,929.5 GB/s`), 2-VM `161.0 TFLOP/s` (`3,861.0 GB/s`, Jain `0.999`), `leaked_words=0`, 16-GiB ReBAR `vgsp_host_video=1` Host+Guest `164.6 TFLOP/s`, `tools/gpu-tests` `11/11` PASS, clean rebind (`86.4 TFLOP/s`, `2,398.6 GB/s`), `faults: seen=0`.
 
 ## What changed in 1.0.9
 

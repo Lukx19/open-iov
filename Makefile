@@ -80,7 +80,7 @@ test-gpu:
 test-nightly:
 	$(MAKE) -C tests/acceptance nightly
 
-VERSION ?= 1.0.9
+VERSION ?= 1.0.10
 dkms-deb:
 	./packaging/dkms/build-deb.sh "$(VERSION)" dist
 
