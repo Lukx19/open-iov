@@ -616,55 +616,88 @@ void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu)
 	}
 
 	if (!READ_ONCE(hdev->bar2_pte_found)) {
-		u64 scan_start = (bar3_sz >= 0x1000000ULL) ?
-				 (bar3_sz - 0x20000ULL) : 0ULL;
-		u64 off;
+		struct {
+			u64 start;
+			u64 end;
+			u64 pt_min;
+		} wins[2];
+		u32 n_wins = 0, w;
 		u32 best_score = 0;
 		u64 best_off = 0;
 		bool best_self = false;
 		u32 nz_pages = 0;
 
 		/*
-		 * Locate BAR2's self-mapped leaf PTE array at the top of BAR2
-		 * (e.g. BAR3+0xfef000 in 16 MiB BAR2 on Turing/Ampere/Ada, or
-		 * BAR3+0x1fef000 in 32 MiB BAR2 on Blackwell GB202). Restrict
-		 * to the top 128 KiB when BAR3 >= 16 MiB so transient client or
-		 * BAR1 page tables in low BAR2 never falsely latch.
+		 * Locate BAR2's self-mapped leaf PTE array at the top of BAR2:
+		 *   - Turing/Ampere/Ada CPU-RM maps the lower 16 MiB of 32 MiB
+		 *     BAR3, placing the leaf PTE table in [0xfe0000..0x1000000)
+		 *     (typically BAR3+0xfef000).
+		 *   - Blackwell GB202 maps the full 32 MiB BAR3, placing it in
+		 *     [bar3_sz - 0x20000..bar3_sz) (typically BAR3+0x1fef000).
+		 * Restrict scanning to those top-128-KiB windows so transient
+		 * client or BAR1 page tables in low BAR2 never falsely latch.
 		 * VER2 4-KiB VIDMEM PTEs store PA at ((e >> 8) & 0x1ffffff) << 12;
 		 * Blackwell VER3 4-KiB VIDMEM PTEs store PA directly in bits [51:12]
 		 * (e & 0x000000fffffff000ULL). Prefer candidates whose self-map
 		 * entry pt[off >> 12] is itself a valid VIDMEM PTE so page 1 of a
 		 * multi-page leaf array can never outscore page 0.
 		 */
-		for (off = scan_start; off + pt_bytes <= bar3_sz; off += 0x1000ULL) {
-			const __le64 *pt = (const __le64 *)(bar3 + off);
-			u32 valid_vid = 0, bad = 0, j;
-			bool self_ok = false;
-
-			for (j = 0; j < 512; j++) {
-				u64 e = le64_to_cpu(pt[j]);
-
-				if (!vgsp_host_bar2_pte_legal(is_bw, e, fb_sz,
-							      &valid_vid))
-					bad++;
+		if (bar3_sz < 0x1000000ULL) {
+			wins[n_wins].start = 0ULL;
+			wins[n_wins].end = bar3_sz;
+			wins[n_wins].pt_min = min_t(u64, pt_bytes, bar3_sz);
+			n_wins++;
+		} else {
+			if (bar3_sz > 0x1000000ULL) {
+				wins[n_wins].start = bar3_sz - 0x20000ULL;
+				wins[n_wins].end = bar3_sz;
+				wins[n_wins].pt_min = pt_bytes;
+				n_wins++;
 			}
-			if (valid_vid > 0 || bad > 0)
-				nz_pages++;
-			if (valid_vid >= 4 && bad == 0) {
-				u32 self_idx = (u32)(off >> 12);
+			wins[n_wins].start = 0xfe0000ULL;
+			wins[n_wins].end = 0x1000000ULL;
+			wins[n_wins].pt_min = 0x8000ULL;
+			n_wins++;
+		}
 
-				if (self_idx < n_pages) {
-					u64 se = le64_to_cpu(pt[self_idx]);
+		for (w = 0; w < n_wins; w++) {
+			u64 off;
 
-					self_ok = vgsp_host_bar2_pte_vidmem_pa(is_bw, se,
-									       fb_sz, NULL);
+			for (off = wins[w].start;
+			     off + wins[w].pt_min <= wins[w].end;
+			     off += 0x1000ULL) {
+				const __le64 *pt = (const __le64 *)(bar3 + off);
+				u32 valid_vid = 0, bad = 0, j;
+				bool self_ok = false;
+
+				for (j = 0; j < 512; j++) {
+					u64 e = le64_to_cpu(pt[j]);
+
+					if (!vgsp_host_bar2_pte_legal(is_bw, e,
+								      fb_sz,
+								      &valid_vid))
+						bad++;
 				}
-				if ((self_ok && !best_self) ||
-				    (self_ok == best_self &&
-				     valid_vid > best_score)) {
-					best_self = self_ok;
-					best_score = valid_vid;
-					best_off = off;
+				if (valid_vid > 0 || bad > 0)
+					nz_pages++;
+				if (valid_vid >= 4 && bad == 0) {
+					u32 self_idx = (u32)(off >> 12);
+
+					if (self_idx < n_pages &&
+					    off + ((u64)self_idx + 1ULL) * 8ULL <=
+					    wins[w].end) {
+						u64 se = le64_to_cpu(pt[self_idx]);
+
+						self_ok = vgsp_host_bar2_pte_vidmem_pa(is_bw, se,
+										       fb_sz, NULL);
+					}
+					if ((self_ok && !best_self) ||
+					    (self_ok == best_self &&
+					     valid_vid > best_score)) {
+						best_self = self_ok;
+						best_score = valid_vid;
+						best_off = off;
+					}
 				}
 			}
 		}
@@ -680,6 +713,7 @@ void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu)
 		} else {
 			if (nz_pages > 0 && hdev->bar2_diag_logs < 6) {
 				u32 shown = 0;
+				u64 off;
 
 				hdev->bar2_diag_logs++;
 				pr_info("BAR2 PTE scan: not found yet (nz_pages=%u best_score=%u %s)\n",
@@ -704,6 +738,8 @@ void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu)
 	}
 
 	pte_off = hdev->bar2_pte_off;
+	if (pte_off < 0x1000000ULL && n_pages > 4096U)
+		n_pages = 4096U;
 	if (!hdev->bar2_last_valid || !hdev->bar2_last_fb_pa ||
 	    !hdev->bar2_shadow) {
 		for (idx = 0; idx < n_pages; idx++) {
@@ -3238,19 +3274,34 @@ static int vgsp_host_build_hybrid_bar0(struct vgsp_host_video_dev *hdev)
 	 * while [0x610000, 0x700000) (240 4-KiB pages) are patched directly to
 	 * real physical GPU BAR0 (UC- MMIO) so even inlined full-BAR0 accesses
 	 * in stock nvidia.ko hit real NV_PDISP/NV_UDISP hardware zero-trap.
+	 *
+	 * On Linux 7.5+, vmap() batches physically contiguous PMD-aligned runs
+	 * (such as huge-vmalloc vzalloc() allocations) into 2 MiB PMDs. Fill
+	 * the display window [p_start, p_end) with a repeated placeholder page
+	 * before vmap() so no 2 MiB PMD can span [0x600000, 0x800000) and
+	 * lookup_address() is guaranteed to see PG_LEVEL_4K PTEs to patch.
 	 */
 	if (vgsp_host_disp_pt_active() && !vgpu->is_gb10b &&
 	    hdev->phys_bar0_len >= VGSP_HOST_PDISP_END) {
 		unsigned long nr_pages = hdev->vbar0_size >> PAGE_SHIFT;
+		unsigned long p_start = VGSP_HOST_PDISP_BASE >> PAGE_SHIFT;
+		unsigned long p_end = VGSP_HOST_PDISP_END >> PAGE_SHIFT;
 		struct page **pages = kvcalloc(nr_pages, sizeof(*pages), GFP_KERNEL);
 
 		if (pages) {
 			unsigned long i;
+			struct page *ph;
 			void *v;
 
 			for (i = 0; i < nr_pages; i++)
 				pages[i] = vmalloc_to_page((u8 *)bctx->bar0_shadow +
 							   (i << PAGE_SHIFT));
+			ph = pages[0];
+			if (p_start > 0 && p_start < nr_pages &&
+			    ph == pages[p_start - 1] + 1 && nr_pages > 1)
+				ph = pages[1];
+			for (i = p_start; i < p_end && i < nr_pages; i++)
+				pages[i] = ph;
 			v = vmap(pages, nr_pages, VM_MAP, PAGE_KERNEL);
 			kvfree(pages);
 			if (v) {
@@ -4486,6 +4537,10 @@ bool vgsp_host_disp_forward_alloc(struct gsp_emu_context *ctx,
 	hdev = ctx->vgpu->host_priv;
 	if (!hdev || !hdev->active || !vgsp_host_disp_pt_active())
 		return false;
+#ifdef CONFIG_X86
+	if (!hdev->hybrid_bar0_pdisp_patched)
+		return false;
+#endif
 
 	if (params_size > 4096U)
 		goto fallback;
@@ -4691,6 +4746,10 @@ bool vgsp_host_disp_forward_ctrl(struct gsp_emu_context *ctx,
 	hdev = ctx->vgpu->host_priv;
 	if (!hdev || !hdev->active || !vgsp_host_disp_pt_active())
 		return false;
+#ifdef CONFIG_X86
+	if (!hdev->hybrid_bar0_pdisp_patched)
+		return false;
+#endif
 
 	if (params_size > 65536U)
 		goto fallback;
