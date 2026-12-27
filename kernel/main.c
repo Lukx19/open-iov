@@ -2100,9 +2100,17 @@ static int __init nv_vgpu_init(void)
 
 	pr_info("vgsp: init started\n");
 
+	ret = gsp_phys_verbatim_mod_init();
+	if (ret) {
+		pr_err("vgsp: Failed to allocate the page-ownership table: %d\n",
+		       ret);
+		return ret;
+	}
+
 	ret = vgsp_mdev_compat_init();
 	if (ret) {
 		pr_err("vgsp: Failed to initialize mdev compat layer: %d\n", ret);
+		gsp_phys_verbatim_mod_exit();
 		return ret;
 	}
 
@@ -2111,6 +2119,7 @@ static int __init nv_vgpu_init(void)
 		ret = PTR_ERR(nv_vgpu_driver.class);
 		pr_err("vgsp: Failed to create nvidia-vgpu class: %d\n", ret);
 		vgsp_mdev_compat_exit();
+		gsp_phys_verbatim_mod_exit();
 		return ret;
 	}
 	pr_info("vgsp: class created\n");
@@ -2227,6 +2236,7 @@ err_nova:
 err_class:
 	class_destroy(nv_vgpu_driver.class);
 	vgsp_mdev_compat_exit();
+	gsp_phys_verbatim_mod_exit();
 	return ret;
 }
 
@@ -2331,6 +2341,7 @@ static void __exit nv_vgpu_exit(void)
 
 	vgsp_nova_core_exit();
 	vgsp_mdev_compat_exit();
+	gsp_phys_verbatim_mod_exit();
 
 	pr_info("vgsp: NVIDIA vGPU VFIO driver unloaded\n");
 }

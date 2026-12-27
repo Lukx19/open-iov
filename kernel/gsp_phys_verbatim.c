@@ -308,7 +308,10 @@ MODULE_PARM_DESC(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_USERD_DIAG_TRIES	20u	/* ~500 ms bounded miss diag */
 #define GSP_VERBATIM_FRONTIER_GRACE_MS	200u	/* mode=2 ring-frontier grace */
 #define GSP_VERBATIM_FRONTIER_MAX	256u	/* max entries/frontier probe */
-#define GSP_VERBATIM_GPA_HASH_BITS	16	/* 65536 buckets (O(1) at 128 GiB) */
+/* Page-ownership buckets: 2^20 at module load, fewer if that fails. */
+#define GSP_VERBATIM_GPA_HASH_BITS_MAX	20u
+#define GSP_VERBATIM_GPA_HASH_BITS_MIN	16u
+#define GSP_VERBATIM_GPA_PURGE_BATCH	4096u	/* buckets per lock hold */
 
 #define GSP_VERBATIM_HOST_VA_LIMIT	0x800000000000ULL /* 128 TiB */
 #define GSP_VERBATIM_RSVD_VA_LO		0x100000000ULL    /* 4 GiB */
@@ -853,7 +856,13 @@ static struct gsp_verbatim_exempt_ent verbatim_exempt[GSP_VERBATIM_MAX_LANES];
 static struct gsp_verbatim_exempt_ent verbatim_cand_exempt[GSP_VERBATIM_MAX_CANDS];
 
 static DEFINE_SPINLOCK(verbatim_gpa_lock);		/* L6 */
-static DEFINE_HASHTABLE(verbatim_page_ht, GSP_VERBATIM_GPA_HASH_BITS);
+/*
+ * One node per owned 4 KiB page: a 6 GiB guest owns over a million, and
+ * 65,536 fixed buckets made every add, delete and lookup in the VAS mirror
+ * walk follow chains of about 20 nodes. Allocated at module load.
+ */
+static struct hlist_head *verbatim_page_ht;
+static u32 verbatim_page_ht_bits;
 
 /*
  * Per-vGPU, per-64 KiB guest VIDMEM residency state.
@@ -2781,6 +2790,32 @@ static int verbatim_pt_cache_read_locked(struct gsp_verbatim_vas *vas,
 					 u64 pa, void *buf, size_t len);
 
 /*
+ * True when the block table covers [@pa, @pa + @len) and no block of it is in
+ * GDDR6; with @pt_pin, when every block is GDDR6_BLK_PT_PIN. Then the pool
+ * state and floor checks that follow in each caller give the same answer, so
+ * the mirror walk can skip them for each table it compares.
+ */
+static bool verbatim_fb_blocks_settled(struct nv_vgpu_device *vgpu, u64 pa,
+				       size_t len, bool pt_pin)
+{
+	u8 *blk = READ_ONCE(vgpu->gddr6_blk);
+	u32 blk_cnt = READ_ONCE(vgpu->gddr6_blk_count);
+	u64 b0 = pa >> GSP_GDDR6_BLK_SHIFT;
+	u64 b1 = (pa + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT;
+	u64 b;
+
+	if (!blk || !blk_cnt || !len || b1 >= blk_cnt)
+		return false;
+	for (b = b0; b <= b1; b++) {
+		u8 st = READ_ONCE(blk[b]);
+
+		if (pt_pin ? st != GDDR6_BLK_PT_PIN : st == GDDR6_BLK_GDDR6)
+			return false;
+	}
+	return true;
+}
+
+/*
  * True when the FB-shadow range [@pa, @pa + @len) lies in blocks the GDDR6
  * pool can never take: outside the pool range, the 64 GiB tracking limit or
  * the block table, or in blocks pinned as page-table blocks (GDDR6_BLK_PT_PIN,
@@ -2795,6 +2830,8 @@ static bool verbatim_fb_pt_pinned(struct nv_vgpu_device *vgpu, u64 pa,
 
 	if (!vgpu)
 		return false;
+	if (verbatim_fb_blocks_settled(vgpu, pa, len, true))
+		return true;
 	if (!gsp_phys_gddr6_enabled())
 		return true;
 	min_off = gsp_phys_gddr6_min_off(vgpu);
@@ -2855,7 +2892,8 @@ static int verbatim_guest_read_locked(struct nv_vgpu_device *vgpu,
 	    !verbatim_pt_cache_read_locked(locked_vas, pa, buf, len))
 		return 0;
 
-	if (ap == GSP_VERBATIM_AP_FB) {
+	if (ap == GSP_VERBATIM_AP_FB && vgpu &&
+	    !verbatim_fb_blocks_settled(vgpu, pa, len, pin_pt)) {
 		u64 min_off = gsp_phys_gddr6_min_off(vgpu);
 
 		if (gsp_phys_gddr6_enabled() && pa + len > min_off) {
@@ -2901,7 +2939,7 @@ static inline u32 verbatim_page_hash_key(struct nv_vgpu_device *vgpu,
 {
 	u64 k = (u64)(uintptr_t)vgpu ^ (page_base >> 12) ^ ((u64)ap << 40);
 
-	return hash_64(k, GSP_VERBATIM_GPA_HASH_BITS);
+	return hash_64(k, verbatim_page_ht_bits);
 }
 
 static inline u64 verbatim_page_own_mask(const struct nv_vgpu_device *vgpu)
@@ -2916,7 +2954,7 @@ static void verbatim_page_own_add(struct nv_vgpu_device *vgpu,
 	u32 bkt;
 	unsigned long flags;
 
-	if (!vgpu || !ap)
+	if (!vgpu || !ap || !verbatim_page_ht)
 		return;
 	page_base &= verbatim_page_own_mask(vgpu);
 	bkt = verbatim_page_hash_key(vgpu, page_base, ap);
@@ -2961,7 +2999,7 @@ static void verbatim_page_own_del(struct nv_vgpu_device *vgpu,
 	u32 bkt;
 	unsigned long flags;
 
-	if (!vgpu || !ap)
+	if (!vgpu || !ap || !verbatim_page_ht)
 		return;
 	page_base &= verbatim_page_own_mask(vgpu);
 	bkt = verbatim_page_hash_key(vgpu, page_base, ap);
@@ -2988,18 +3026,54 @@ static void verbatim_page_own_purge_vgpu(struct nv_vgpu_device *vgpu)
 	unsigned long flags;
 	u32 bkt, purged = 0;
 
-	spin_lock_irqsave(&verbatim_gpa_lock, flags);
-	hash_for_each_safe(verbatim_page_ht, bkt, tmp, cur, node) {
-		if (!vgpu || cur->vgpu == vgpu) {
-			hlist_del(&cur->node);
-			kfree(cur);
-			purged++;
+	if (!verbatim_page_ht)
+		return;
+	/* In batches: other guests look pages up with interrupts off. */
+	for (bkt = 0; bkt < (1u << verbatim_page_ht_bits); bkt++) {
+		if (!(bkt % GSP_VERBATIM_GPA_PURGE_BATCH))
+			spin_lock_irqsave(&verbatim_gpa_lock, flags);
+		hlist_for_each_entry_safe(cur, tmp, &verbatim_page_ht[bkt],
+					  node) {
+			if (!vgpu || cur->vgpu == vgpu) {
+				hlist_del(&cur->node);
+				kfree(cur);
+				purged++;
+			}
 		}
+		if (!((bkt + 1u) % GSP_VERBATIM_GPA_PURGE_BATCH))
+			spin_unlock_irqrestore(&verbatim_gpa_lock, flags);
 	}
-	spin_unlock_irqrestore(&verbatim_gpa_lock, flags);
 	if (purged)
 		pr_warn("vgsp-verbatim: purged %u stray page-ownership entries on cleanup\n",
 			purged);
+}
+
+int gsp_phys_verbatim_mod_init(void)
+{
+	u32 bits;
+
+	for (bits = GSP_VERBATIM_GPA_HASH_BITS_MAX;
+	     bits >= GSP_VERBATIM_GPA_HASH_BITS_MIN; bits -= 2u) {
+		struct hlist_head *ht = kvcalloc(1u << bits, sizeof(*ht),
+						 GFP_KERNEL);
+
+		if (ht) {
+			verbatim_page_ht_bits = bits;
+			verbatim_page_ht = ht;
+			return 0;
+		}
+	}
+	return -ENOMEM;
+}
+
+/* Module unload, after every vGPU and the physical GPU are released. */
+void gsp_phys_verbatim_mod_exit(void)
+{
+	struct hlist_head *ht = verbatim_page_ht;
+
+	verbatim_page_own_purge_vgpu(NULL);
+	WRITE_ONCE(verbatim_page_ht, NULL);
+	kvfree(ht);
 }
 
 static void verbatim_cand_exempt_set(u32 idx, struct nv_vgpu_device *vgpu,
@@ -3220,6 +3294,7 @@ bool gsp_phys_verbatim_page_owned(struct nv_vgpu_device *vgpu, u64 pa, u32 ap)
 	bool hit = false;
 
 	if (!atomic_read(&verbatim_active_lanes) || !vgpu ||
+	    !verbatim_page_ht ||
 	    (ap != GSP_VERBATIM_AP_SYS && ap != GSP_VERBATIM_AP_FB))
 		return false;
 
@@ -3252,7 +3327,7 @@ static bool verbatim_page_own_range_any_ap(struct nv_vgpu_device *vgpu,
 	u64 p;
 	bool hit = false;
 
-	if (!vgpu || end <= iova)
+	if (!vgpu || end <= iova || !verbatim_page_ht)
 		return false;
 
 	spin_lock_irqsave(&verbatim_gpa_lock, flags);
@@ -3693,7 +3768,8 @@ static int verbatim_pt_fb_cmp_locked(struct gsp_verbatim_vas *vas,
 	fb_sz = nv_vgpu_fb_emul_size(vgpu);
 	if (!base || pa + len > fb_sz)
 		return -ENOENT;
-	if (gsp_phys_gddr6_enabled()) {
+	if (!verbatim_fb_blocks_settled(vgpu, pa, len, false) &&
+	    gsp_phys_gddr6_enabled()) {
 		u64 min_off = gsp_phys_gddr6_min_off(vgpu);
 
 		if (pa + len > min_off) {
@@ -5674,6 +5750,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	u32 root_entries, root_ap, i3;
 	u32 pinned_now = 0, pin_errs = 0, dirty_wins = 0, vanished = 0;
 	u32 win_errs = 0;	/* windows left out: cap or allocation */
+	/* Board-constant: read once, not for each PDE. */
+	const u32 rsvd_ext_pde_hi = GSP_VERBATIM_RSVD_EXT_PDE_HI;
 
 	/* Frozen: a channel that was not freed may use what is mapped. */
 	if (vas->hw_stuck)
@@ -5941,7 +6019,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					if ((pde_index >= GSP_VERBATIM_RSVD_PDE_LO &&
 					     pde_index <= GSP_VERBATIM_RSVD_PDE_HI) ||
 					    (pde_index >= GSP_VERBATIM_RSVD_EXT_PDE_LO &&
-					     pde_index <= GSP_VERBATIM_RSVD_EXT_PDE_HI)) {
+					     pde_index <= rsvd_ext_pde_hi)) {
 						pd0_can_snap = false;
 						if (vas->vgpu && vas->vgpu->is_wddm_guest &&
 						    (big || small))
@@ -15608,10 +15686,10 @@ void gsp_phys_verbatim_vgpu_cleanup(struct nv_vgpu_device *vgpu)
 	mutex_lock(&verbatim_gddr6_lock);
 	verbatim_gddr6_vgpu_release_l2b(vgpu);
 	mutex_unlock(&verbatim_gddr6_lock);
+	/* Under verbatim_lock: no new mirror or lane can add ownership. */
+	verbatim_page_own_purge_vgpu(vgpu);
 	mutex_unlock(&verbatim_lock);
 	up_write(&verbatim_vgpu_rwsem);
-
-	verbatim_page_own_purge_vgpu(vgpu);
 }
 
 void gsp_phys_verbatim_quiesce_all(void)
@@ -15675,7 +15753,6 @@ void gsp_phys_verbatim_quiesce_all(void)
 	for (j = 0; j < n_seen; j++)
 		verbatim_gddr6_vgpu_release_l2b(seen[j]);
 	mutex_unlock(&verbatim_gddr6_lock);
-	mutex_unlock(&verbatim_lock);
-
 	verbatim_page_own_purge_vgpu(NULL);
+	mutex_unlock(&verbatim_lock);
 }

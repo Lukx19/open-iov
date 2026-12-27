@@ -85,7 +85,7 @@ Key Blackwell VER3 observations proven on live GB10 silicon (`0e1b9619`,
   guest window maps contiguous 2 MiB THP guest RAM with matching attributes,
   `vgsp.ko` coalesces all 512 × 4 KiB pages into a single `dma_map_sgtable()`
   mapping and one Blackwell `PD0.big` 2 MiB leaf PTE, scaling VAS mirroring up
-  to **128 GiB** (65,536 windows, 65,536-bucket O(1) ownership hash, pinned
+  to **128 GiB** (65,536 windows, page-ownership hash of 2^20 buckets allocated at module load (8 MiB; 2^18 or 2^16 if that allocation fails), pinned
   guest PT cache `pt_cache_ht`).
 * **Blackwell Sparse PTEs:** Encoded as `PCF = 1` (`0x8ULL`).
 * **Blackwell `CA6F` (`0xca6f`) Ring-Wrap Tracking:** `BlackwellBControlGPFifo`

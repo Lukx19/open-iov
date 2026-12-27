@@ -106,6 +106,10 @@ void gsp_phys_verbatim_doorbell_note(struct nv_vgpu_device *vgpu, u32 token);
 /* Retry failed promotions and report faulted lanes (RTX A4000). */
 void gsp_phys_verbatim_service_pending(void);
 
+/* Module load and unload: the page-ownership table. */
+int gsp_phys_verbatim_mod_init(void);
+void gsp_phys_verbatim_mod_exit(void);
+
 /* Teardown hooks (mdev close/remove before BAR cleanup, and physical release). */
 void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
 				 u64 length);
