@@ -205,6 +205,7 @@ struct vgsp_ga10x_variant {
 	const char *vbios_fw;	/* optional /lib/firmware override */
 	u32 caps;		/* VGSP_CAP_* */
 	u32 ce_fault_buf_size;	/* copy engine fault/method buffer, 0 = default */
+	u16 gpc_min_mhz;	/* GPC clock floor with the boot boost, 0 = none */
 };
 
 /*
@@ -330,6 +331,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 				VGSP_CAP_GUEST_COMPR | VGSP_CAP_LOW_FB_GDDR6,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
+			/* The stock driver's GPC clock under sustained load. */
+			.gpc_min_mhz = 1920,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{

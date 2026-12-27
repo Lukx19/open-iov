@@ -338,6 +338,9 @@ static void check_identity(void) {
         expect_u64(what, vgsp_ga10x_boot42(v), c->boot42);
         snprintf(what, sizeof(what), "0x%04x: SMs", c->dev);
         expect_u64(what, (u64)v->n_gpc * v->tpc_per_gpc * v->sm_per_tpc, c->sms);
+        // Only the RTX A4000 has a measured GPC clock floor.
+        snprintf(what, sizeof(what), "0x%04x: GPC floor", c->dev);
+        expect_u64(what, v->gpc_min_mhz, c->dev == 0x24b0 ? 1920 : 0);
     }
     // An unlisted ID gets the first entry's die data and no capabilities.
     expect_u64("unlisted ID falls back to the RTX 3090 die", vgsp_ga10x_variant(0x24b1)->pci_device,
