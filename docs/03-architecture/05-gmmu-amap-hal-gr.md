@@ -65,16 +65,33 @@ on silicon; not vendor-guaranteed stable across future architectures):
   above that stays in the shadow and is never promoted or pinned. A move
   back to the shadow copies at most 256 MiB at a time. A block in which a
   VAS mirror reads a guest page table is pinned (`PT_PIN`) so the walk can
-  trust the shadow. Each block counts the mirrors that read a table in it,
-  and a teardown drops the mirror's counts. A block that no mirror reads any
-  more and that nothing else pinned (USERD, ring, PRAMIN, the WDDM KMD
-  system VAS, a frozen mirror) becomes `BAR1_PIN` at the current BAR1 epoch,
-  so the next BAR1 invalidate zaps any guest CPU mapping of it and releases
-  it, and data the guest later keeps there can move to GDDR6 (`N page-table blocks no mirror reads any more can move
-  to GDDR6 again`). Before, such blocks stayed in the shadow for the
-  guest's lifetime, and surfaces placed on memory that once held page
-  tables (after a program such as `vk_bigalloc`) ran from host memory:
-  `vk_raster` depth fell from 319 to 158 Gpix/s on the A4000. Setting
+  trust the shadow. Each block counts the mirrors that read a table in it.
+  A mirror drops its counts at teardown, and also after each walk that
+  went through its whole table tree with `verbatim_lock` held, for blocks
+  where that walk found none of its tables any more: the guest freed or
+  moved them. A PD0 snapshot or a fast compare, which checks a table in
+  the shadow without reading it, counts as found, and is taken only while
+  the table's block is counted for the mirror; otherwise the walk reads
+  the table, which pins and counts it again. The sweep runs on the
+  version 2 page-table format only (measured on GA104). The
+  USERD block of a channel is pinned the same way and counted per channel
+  from its allocation until the RM frees the channel or its client (at
+  most 512 channels per vGPU; a handle that already has a count, or one
+  past the limit, keeps its block pinned for good). A
+  block that no mirror reads, no live channel keeps its USERD in, and
+  nothing else pinned (a USERD the allocation did not count, a moved
+  USERD, the ring, PRAMIN, the WDDM KMD system VAS, a frozen mirror)
+  becomes `BAR1_PIN` at the current BAR1 epoch. The next BAR1 invalidate
+  zaps any guest CPU mapping of it and releases it, and data the guest
+  later keeps there can move to GDDR6 (`N page-table blocks no mirror
+  reads any more can move to GDDR6 again`, `block N of a freed channel's
+  USERD can move to GDDR6 again`). Before, such blocks stayed in the
+  shadow for the guest's lifetime. Surfaces placed on memory that once held
+  page tables (after a program such as `vk_bigalloc`) ran from host
+  memory: `vk_raster` depth fell from 319 to 158 Gpix/s on the A4000. So
+  did 4 KiB pages of render targets placed next to the USERDs of channels
+  that had exited (a CUDA program at guest boot): `vk_raster` blend fell to
+  53 Gpix/s and 4x MSAA varied by 4x between runs. Setting
   `bDisableCompbitBacking = 1` in `MEMSYS_GET_STATIC_CONFIG` routes 3D OpenGL/
   Vulkan surfaces directly into uncompressed physical GDDR6 (`ed723114`).
 * **Guest compression (`gsp_phys_compr_guest`, default 1; verified on the

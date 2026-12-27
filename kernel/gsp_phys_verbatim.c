@@ -567,8 +567,10 @@ struct gsp_verbatim_vas {
 	u32 fb_held_cap;
 	/*
 	 * Blocks in which the mirror read a page table (verbatim_pt_ref_add()),
-	 * counted in vgpu->gddr6_pt_ref of generation pt_ref_gen. pt_ref_last
-	 * is the last block added, plus one (0: none).
+	 * counted in vgpu->gddr6_pt_ref of generation pt_ref_gen. Each entry
+	 * holds the last sync_gen whose walk found a table there
+	 * (verbatim_pt_ref_sweep()). pt_ref_last is the last block marked in
+	 * this walk, plus one (0: none).
 	 */
 	struct xarray pt_blks;
 	u32 pt_ref_gen;
@@ -971,6 +973,25 @@ static void verbatim_gddr6_note_unsafe(struct nv_vgpu_device *vgpu,
 
 #define VGSP_PT_REF_OTHER	0x80u
 #define VGSP_PT_REF_MAX		0x7fu
+#define VGSP_USERD_REF_MAX	0xffu
+/* USERD records per vGPU; beyond them a USERD block is pinned for good. */
+#define VGSP_USERD_PINS_MAX	512u
+
+/*
+ * A guest channel whose USERD block is counted in vgpu->gddr6_pt_ref
+ * (generation @gen) until the RM frees the channel or its client
+ * (gsp_phys_verbatim_on_free()). Under verbatim_lock.
+ */
+struct verbatim_userd_pin {
+	struct list_head node;
+	struct nv_vgpu_device *vgpu;
+	u32 h_client;
+	u32 h_object;
+	u32 blk;
+	u32 gen;
+};
+
+static LIST_HEAD(verbatim_userd_pins);
 
 /*
  * Raise the BAR1 epoch of a block to at least @ep. BAR1 faults stamp it
@@ -1002,7 +1023,9 @@ static u8 *verbatim_pt_ref_l2b(struct nv_vgpu_device *vgpu)
 		return vgpu->gddr6_pt_ref;
 	if (!vgpu->gddr6_blk || !vgpu->gddr6_blk_count)
 		return NULL;
-	ref = kvcalloc(vgpu->gddr6_blk_count, sizeof(*ref), GFP_KERNEL);
+	/* Mirror counts, then USERD counts. */
+	ref = kvcalloc(2 * (size_t)vgpu->gddr6_blk_count, sizeof(*ref),
+		       GFP_KERNEL);
 	if (!ref) {
 		WRITE_ONCE(vgpu->gddr6_pt_ref_off, true);
 		pr_warn("vgsp-gddr6: vgpu=%p: no page-table block counts; page-table blocks stay pinned\n",
@@ -1047,6 +1070,46 @@ static void verbatim_pt_ref_other(struct nv_vgpu_device *vgpu, u64 pa,
 }
 
 /*
+ * Block @b holds a table of the walk of @vas: record its generation. False
+ * when the block is not counted for the mirror. Caller holds mirror_lock.
+ */
+static bool verbatim_pt_ref_mark(struct gsp_verbatim_vas *vas, unsigned long b)
+{
+	void *ent = xa_load(&vas->pt_blks, b);
+
+	if (!ent)
+		return false;
+	/* Replacing a present entry allocates nothing and cannot fail. */
+	if (xa_to_value(ent) != vas->sync_gen)
+		xa_store(&vas->pt_blks, b, xa_mk_value(vas->sync_gen),
+			 GFP_KERNEL);
+	return true;
+}
+
+/*
+ * The walk of @vas found a table at @pa in the guest FB, read or not: keep
+ * its block counted. False when the block is not counted for the mirror
+ * while blocks can be lowered: a shortcut that does not read the table
+ * through the pinning path (a PD0 snapshot, a fast compare) must not trust
+ * the shadow then, as the block may be on its way to GDDR6.
+ */
+static bool verbatim_pt_ref_seen(struct gsp_verbatim_vas *vas, u64 pa)
+{
+	struct nv_vgpu_device *vgpu = vas->vgpu;
+	u64 b = pa >> GSP_GDDR6_BLK_SHIFT;
+
+	if (!vgpu || vgpu->is_gb10b || READ_ONCE(vgpu->gddr6_pt_ref_off) ||
+	    !READ_ONCE(vgpu->gddr6_pt_ref) ||
+	    b >= READ_ONCE(vgpu->gddr6_blk_count) ||
+	    vas->pt_ref_last == b + 1ULL)
+		return true;
+	if (!verbatim_pt_ref_mark(vas, (unsigned long)b))
+		return false;
+	vas->pt_ref_last = (u32)(b + 1ULL);
+	return true;
+}
+
+/*
  * The mirror of @vas reads a page table in [@pa, @pa + @len): count each
  * block once for the mirror, before the read pins it, so that no teardown
  * can lower it while the mirror lives. Returns false when a block could not
@@ -1076,7 +1139,8 @@ static bool verbatim_pt_ref_add(struct gsp_verbatim_vas *vas, u64 pa,
 	}
 	b1 = (pa + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT;
 	for (b = pa >> GSP_GDDR6_BLK_SHIFT; b <= b1; b++) {
-		if (vas->pt_ref_last == b + 1ULL || xa_load(&vas->pt_blks, b))
+		if (vas->pt_ref_last == b + 1ULL ||
+		    verbatim_pt_ref_mark(vas, b))
 			goto seen;
 		mutex_lock(&verbatim_gddr6_lock);
 		ref = verbatim_pt_ref_l2b(vgpu);
@@ -1089,7 +1153,8 @@ static bool verbatim_pt_ref_add(struct gsp_verbatim_vas *vas, u64 pa,
 		if (xa_empty(&vas->pt_blks))
 			vas->pt_ref_gen = vgpu->gddr6_pt_ref_gen;
 		if (vas->pt_ref_gen != vgpu->gddr6_pt_ref_gen ||
-		    xa_insert(&vas->pt_blks, b, xa_mk_value(1), GFP_KERNEL))
+		    xa_insert(&vas->pt_blks, b, xa_mk_value(vas->sync_gen),
+			      GFP_KERNEL))
 			ref[b] |= VGSP_PT_REF_OTHER;	/* cannot count it */
 		else if ((ref[b] & VGSP_PT_REF_MAX) < VGSP_PT_REF_MAX)
 			ref[b]++;
@@ -1101,14 +1166,114 @@ seen:
 }
 
 /*
- * The mirror of @vas is torn down: its page tables are no longer read. A
- * GDDR6_BLK_PT_PIN block that no other mirror reads and nothing else pinned
- * becomes GDDR6_BLK_BAR1_PIN at the current BAR1 epoch: a guest CPU mapping
- * made while it was pinned may still exist, and the next BAR1 invalidate
- * zaps such mappings and releases the block, so data the guest now keeps
- * there can move to GDDR6. With @keep (a frozen mirror) the counts stay and
- * so do the pins. A block that reached VGSP_PT_REF_MAX stays pinned. Caller
+ * Lower block @b, which no mirror, no channel and nothing else holds, from
+ * GDDR6_BLK_PT_PIN to GDDR6_BLK_BAR1_PIN at the current BAR1 epoch; returns
+ * 1 then. Caller holds verbatim_lock and verbatim_gddr6_lock, @ref is of the
+ * current generation and @b is below gddr6_blk_count.
+ */
+static u32 verbatim_pt_ref_lower_l2b(struct nv_vgpu_device *vgpu, u8 *ref,
+				     u32 b)
+{
+	u64 ep;
+
+	if (ref[b] || ref[vgpu->gddr6_blk_count + b] ||
+	    vgpu->gddr6_blk[b] != GDDR6_BLK_PT_PIN)
+		return 0;
+	/*
+	 * State first, then the epoch: a BAR1 invalidate that this read
+	 * misses comes later, and a fault after its zap sees BAR1_PIN and
+	 * stamps the new epoch itself. Its unpin waits for
+	 * verbatim_gddr6_lock.
+	 */
+	WRITE_ONCE(vgpu->gddr6_blk[b], GDDR6_BLK_BAR1_PIN);
+	/* Pairs with the bar1_invals increment. */
+	smp_mb();
+	ep = (u64)atomic64_read(&vgpu->bar1_invals);
+	verbatim_bar1_epoch_raise(&vgpu->gddr6_bar1_epoch[b], ep);
+	return 1;
+}
+
+/*
+ * One mirror no longer reads a table in block @b: uncount it, and lower the
+ * block if nothing else holds it (verbatim_pt_ref_lower_l2b()); returns 1
+ * then. A block that reached VGSP_PT_REF_MAX stays pinned. Caller holds
+ * verbatim_lock and verbatim_gddr6_lock, and @ref is of the current
+ * generation.
+ */
+static u32 verbatim_pt_ref_put_l2b(struct nv_vgpu_device *vgpu, u8 *ref,
+				   unsigned long b)
+{
+	if (b >= vgpu->gddr6_blk_count ||
+	    (ref[b] & VGSP_PT_REF_MAX) == VGSP_PT_REF_MAX)
+		return 0;
+	if (ref[b] & VGSP_PT_REF_MAX)
+		ref[b]--;
+	return verbatim_pt_ref_lower_l2b(vgpu, ref, (u32)b);
+}
+
+/* Publish @lowered blocks. Caller holds verbatim_gddr6_lock. */
+static void verbatim_pt_ref_lowered_l2b(struct nv_vgpu_device *vgpu,
+					u32 lowered)
+{
+	if (!lowered)
+		return;
+	/* Publish the new state before dropping lock. */
+	smp_wmb();
+	atomic64_inc(&vgpu->gddr6_state_gen);
+}
+
+static void verbatim_pt_ref_note(struct nv_vgpu_device *vgpu, u32 lowered)
+{
+	if (lowered)
+		pr_info_ratelimited("vgsp-gddr6: vgpu=%p: %u page-table blocks no mirror reads any more can move to GDDR6 again\n",
+				    vgpu, lowered);
+}
+
+/*
+ * A walk of @vas went through its whole table tree (the root, every
+ * directory and every leaf table its PDEs name, read or not): a block no
+ * table of this generation is in no longer holds one for this mirror, as the
+ * guest freed or moved the table, and may now hold data. Uncount it. Caller
  * holds verbatim_lock and vas->mirror_lock.
+ */
+static void verbatim_pt_ref_sweep(struct gsp_verbatim_vas *vas)
+{
+	struct nv_vgpu_device *vgpu = vas->vgpu;
+	bool counted, locked = false;
+	u32 lowered = 0;
+	unsigned long b;
+	void *ent;
+	u8 *ref = NULL;
+
+	xa_for_each(&vas->pt_blks, b, ent) {
+		if (xa_to_value(ent) == vas->sync_gen)
+			continue;
+		if (!locked) {
+			mutex_lock(&verbatim_gddr6_lock);
+			locked = true;
+			ref = vgpu->gddr6_pt_ref;
+		}
+		counted = ref && vgpu->gddr6_blk && vgpu->gddr6_bar1_epoch &&
+			  vas->pt_ref_gen == vgpu->gddr6_pt_ref_gen;
+		xa_erase(&vas->pt_blks, b);
+		if (counted)
+			lowered += verbatim_pt_ref_put_l2b(vgpu, ref, b);
+	}
+	if (!locked)
+		return;
+	verbatim_pt_ref_lowered_l2b(vgpu, lowered);
+	mutex_unlock(&verbatim_gddr6_lock);
+	verbatim_pt_ref_note(vgpu, lowered);
+}
+
+/*
+ * The mirror of @vas is torn down: its page tables are no longer read. Each
+ * of its blocks is uncounted (verbatim_pt_ref_put_l2b()): a guest CPU
+ * mapping made while a lowered block was pinned may still exist, and the
+ * next BAR1 invalidate zaps such mappings and releases the block, so data
+ * the guest now keeps there can move to GDDR6. With @keep (a frozen mirror)
+ * the counts stay and so do the pins. Caller holds verbatim_lock and
+ * vas->mirror_lock.
  */
 static void verbatim_pt_ref_drop(struct gsp_verbatim_vas *vas, bool keep)
 {
@@ -1116,7 +1281,6 @@ static void verbatim_pt_ref_drop(struct gsp_verbatim_vas *vas, bool keep)
 	u32 lowered = 0;
 	unsigned long b;
 	void *ent;
-	u64 ep;
 	u8 *ref;
 
 	if (xa_empty(&vas->pt_blks))
@@ -1125,44 +1289,163 @@ static void verbatim_pt_ref_drop(struct gsp_verbatim_vas *vas, bool keep)
 	ref = vgpu->gddr6_pt_ref;
 	if (!keep && ref && vgpu->gddr6_blk && vgpu->gddr6_bar1_epoch &&
 	    vas->pt_ref_gen == vgpu->gddr6_pt_ref_gen) {
-		xa_for_each(&vas->pt_blks, b, ent) {
-			if (b >= vgpu->gddr6_blk_count ||
-			    (ref[b] & VGSP_PT_REF_MAX) == VGSP_PT_REF_MAX)
-				continue;
-			if (ref[b] & VGSP_PT_REF_MAX)
-				ref[b]--;
-			if (!ref[b] &&
-			    vgpu->gddr6_blk[b] == GDDR6_BLK_PT_PIN) {
-				/*
-				 * State first, then the epoch: a BAR1
-				 * invalidate that this read misses comes
-				 * later, and a fault after its zap sees
-				 * BAR1_PIN and stamps the new epoch itself.
-				 * Its unpin waits for verbatim_gddr6_lock.
-				 */
-				WRITE_ONCE(vgpu->gddr6_blk[b],
-					   GDDR6_BLK_BAR1_PIN);
-				/* Pairs with the bar1_invals increment. */
-				smp_mb();
-				ep = (u64)atomic64_read(&vgpu->bar1_invals);
-				verbatim_bar1_epoch_raise(&vgpu->gddr6_bar1_epoch[b],
-							  ep);
-				lowered++;
-			}
-		}
-		if (lowered) {
-			/* Publish the new state before dropping lock. */
-			smp_wmb();
-			atomic64_inc(&vgpu->gddr6_state_gen);
-		}
+		xa_for_each(&vas->pt_blks, b, ent)
+			lowered += verbatim_pt_ref_put_l2b(vgpu, ref, b);
+		verbatim_pt_ref_lowered_l2b(vgpu, lowered);
 	}
 	mutex_unlock(&verbatim_gddr6_lock);
-	if (lowered)
-		pr_info_ratelimited("vgsp-gddr6: vgpu=%p: %u page-table blocks no mirror reads any more can move to GDDR6 again\n",
-				    vgpu, lowered);
+	verbatim_pt_ref_note(vgpu, lowered);
 out:
 	xa_destroy(&vas->pt_blks);
 	vas->pt_ref_last = 0;
+}
+
+/* The USERD record of a channel, or NULL. Caller holds verbatim_lock. */
+static struct verbatim_userd_pin *
+verbatim_userd_pin_find(struct nv_vgpu_device *vgpu, u32 h_client,
+			u32 h_object)
+{
+	struct verbatim_userd_pin *up;
+
+	list_for_each_entry(up, &verbatim_userd_pins, node)
+		if (up->vgpu == vgpu && up->h_client == h_client &&
+		    up->h_object == h_object)
+			return up;
+	return NULL;
+}
+
+/*
+ * The channel of @up is gone: uncount its USERD block, lower the block if
+ * nothing else holds it, and free @up. Caller holds verbatim_lock.
+ */
+static void verbatim_userd_pin_put(struct verbatim_userd_pin *up)
+{
+	struct nv_vgpu_device *vgpu = up->vgpu;
+	u32 lowered = 0, b = up->blk;
+	u8 *ref;
+
+	mutex_lock(&verbatim_gddr6_lock);
+	ref = vgpu->gddr6_pt_ref;
+	if (ref && vgpu->gddr6_blk && vgpu->gddr6_bar1_epoch &&
+	    up->gen == vgpu->gddr6_pt_ref_gen && b < vgpu->gddr6_blk_count) {
+		u8 *uref = &ref[vgpu->gddr6_blk_count + b];
+
+		if (*uref && *uref != VGSP_USERD_REF_MAX)
+			(*uref)--;
+		lowered = verbatim_pt_ref_lower_l2b(vgpu, ref, b);
+		verbatim_pt_ref_lowered_l2b(vgpu, lowered);
+	}
+	mutex_unlock(&verbatim_gddr6_lock);
+	if (lowered)
+		pr_info_ratelimited("vgsp-gddr6: vgpu=%p: block %u of a freed channel's USERD can move to GDDR6 again\n",
+				    vgpu, b);
+	list_del(&up->node);
+	kfree(up);
+}
+
+/*
+ * Count the USERD block of channel (@h_client, @h_object) at @pa until the
+ * RM frees the channel (verbatim_userd_pins_free_locked()). A block that
+ * cannot be counted (no memory, VGSP_USERD_PINS_MAX records, a handle that
+ * already has one) stays pinned for good. Caller holds verbatim_lock and
+ * has just pinned the block.
+ */
+static void verbatim_userd_pin_add(struct nv_vgpu_device *vgpu, u64 pa,
+				   u32 h_client, u32 h_object)
+{
+	u64 b = pa >> GSP_GDDR6_BLK_SHIFT;
+	struct verbatim_userd_pin *up;
+	bool counted = false, dup = false;
+	u32 n = 0;
+	u8 *ref;
+
+	if (vgpu->is_gb10b)
+		return;
+	list_for_each_entry(up, &verbatim_userd_pins, node) {
+		if (up->vgpu != vgpu)
+			continue;
+		n++;
+		/*
+		 * The handle came back without a free: the RM refuses the
+		 * allocation and the first channel lives on with its record.
+		 */
+		dup |= up->h_client == h_client && up->h_object == h_object;
+	}
+	if (!h_object || dup || n >= VGSP_USERD_PINS_MAX ||
+	    (pa + GSP_VERBATIM_USERD_SIZE - 1ULL) >> GSP_GDDR6_BLK_SHIFT != b) {
+		verbatim_pt_ref_other(vgpu, pa, GSP_VERBATIM_USERD_SIZE);
+		return;
+	}
+	up = kzalloc(sizeof(*up), GFP_KERNEL);
+	mutex_lock(&verbatim_gddr6_lock);
+	ref = verbatim_pt_ref_l2b(vgpu);
+	if (ref && b < vgpu->gddr6_blk_count) {
+		u8 *uref = &ref[vgpu->gddr6_blk_count + b];
+
+		if (!up)
+			ref[b] |= VGSP_PT_REF_OTHER;
+		else if (*uref < VGSP_USERD_REF_MAX)
+			counted = ++(*uref) != 0;
+	}
+	if (counted) {
+		up->vgpu = vgpu;
+		up->h_client = h_client;
+		up->h_object = h_object;
+		up->blk = (u32)b;
+		up->gen = vgpu->gddr6_pt_ref_gen;
+		list_add(&up->node, &verbatim_userd_pins);
+	}
+	mutex_unlock(&verbatim_gddr6_lock);
+	if (!counted)
+		kfree(up);
+}
+
+/*
+ * True when the USERD block at @pa is counted for channel (@h_client,
+ * @h_object). Caller holds verbatim_lock.
+ */
+static bool verbatim_userd_pin_counted(struct nv_vgpu_device *vgpu, u64 pa,
+				       u32 h_client, u32 h_object)
+{
+	struct verbatim_userd_pin *up;
+
+	up = verbatim_userd_pin_find(vgpu, h_client, h_object);
+	return up && up->blk == pa >> GSP_GDDR6_BLK_SHIFT &&
+	       up->gen == READ_ONCE(vgpu->gddr6_pt_ref_gen);
+}
+
+/*
+ * The RM freed object @h_obj of client @h_root, or the whole client when
+ * they are equal: uncount the USERD of each freed channel. Caller holds
+ * verbatim_lock.
+ */
+static void verbatim_userd_pins_free_locked(struct nv_vgpu_device *vgpu,
+					    u32 h_root, u32 h_obj)
+{
+	bool client_free = h_root && h_obj == h_root;
+	struct verbatim_userd_pin *up, *tmp;
+
+	list_for_each_entry_safe(up, tmp, &verbatim_userd_pins, node) {
+		if (up->vgpu != vgpu)
+			continue;
+		if (client_free ? up->h_client == h_root :
+		    up->h_object == h_obj &&
+		    (!h_root || up->h_client == h_root))
+			verbatim_userd_pin_put(up);
+	}
+}
+
+/* Forget the USERD records of @vgpu. Caller holds verbatim_lock. */
+static void verbatim_userd_pins_purge_locked(struct nv_vgpu_device *vgpu)
+{
+	struct verbatim_userd_pin *up, *tmp;
+
+	list_for_each_entry_safe(up, tmp, &verbatim_userd_pins, node) {
+		if (up->vgpu != vgpu)
+			continue;
+		list_del(&up->node);
+		kfree(up);
+	}
 }
 
 /*
@@ -3089,7 +3372,7 @@ out:
  * block, also for those of channels that have not started yet.
  */
 void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
-				 u32 userd_as)
+				 u32 userd_as, u32 h_client, u32 h_object)
 {
 	if (!vgpu || !userd_pa || userd_as != GSP_VERBATIM_AP_FB ||
 	    !(vgsp_exact_channels(vgpu) || vgsp_perf_defaults(vgpu)) ||
@@ -3103,7 +3386,7 @@ void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
 	verbatim_fb_ensure_sysmem_locked(vgpu, userd_pa,
 					 GSP_VERBATIM_USERD_SIZE,
 					 GDDR6_BLK_PT_PIN, 0, NULL, false);
-	verbatim_pt_ref_other(vgpu, userd_pa, GSP_VERBATIM_USERD_SIZE);
+	verbatim_userd_pin_add(vgpu, userd_pa, h_client, h_object);
 	mutex_unlock(&verbatim_lock);
 }
 
@@ -4247,6 +4530,21 @@ static int verbatim_pt_cache_cmp_locked(struct gsp_verbatim_vas *vas,
 	return diff ? 1 : 0;
 }
 
+/*
+ * True when the walk of @vas may trust the shadow copy of the FB table at
+ * [@pa, @pa + @len) without a read through the pinning path: its block is
+ * counted for the mirror (verbatim_pt_ref_seen()) and pinned now, also
+ * after a change of the GDDR6 floor or switch. GB10B pins every table.
+ */
+static bool verbatim_pt_shortcut_ok(struct gsp_verbatim_vas *vas, u64 pa,
+				    size_t len)
+{
+	bool seen = verbatim_pt_ref_seen(vas, pa);
+
+	return seen && (vas->vgpu->is_gb10b ||
+			verbatim_fb_pt_pinned(vas->vgpu, pa, len));
+}
+
 static int verbatim_pt_fb_cmp_locked(struct gsp_verbatim_vas *vas,
 				     u64 pa, const void *expected,
 				     size_t len)
@@ -4257,6 +4555,9 @@ static int verbatim_pt_fb_cmp_locked(struct gsp_verbatim_vas *vas,
 
 	if (!vas || !vas->vgpu || !len)
 		return -EINVAL;
+	/* A block the mirror does not count may be lowered: read it. */
+	if (!verbatim_pt_shortcut_ok(vas, pa, len))
+		return -EAGAIN;
 	vgpu = vas->vgpu;
 	base = vgpu->bars[1].vaddr;
 	fb_sz = nv_vgpu_fb_emul_size(vgpu);
@@ -5824,6 +6125,53 @@ static int verbatim_sync_read_leaf(struct gsp_verbatim_vas *vas, u64 tpa,
 }
 
 /*
+ * Keep counted the blocks of the leaf tables a PDE pair names in the guest
+ * FB, read by this walk or not (verbatim_pt_ref_sweep()). False when one
+ * may not be trusted without a read (verbatim_pt_shortcut_ok()).
+ */
+static bool verbatim_pt_ref_seen_pde(struct gsp_verbatim_vas *vas, u64 big,
+				     u64 small, bool is_v3)
+{
+	bool held = true;
+
+	if (!(small & 1ULL) &&
+	    verbatim_pde_ap(small) == (int)GSP_VERBATIM_AP_FB)
+		held &= verbatim_pt_shortcut_ok(vas,
+						verbatim_entry_addr_ex(small,
+								       true,
+								       is_v3),
+						sizeof_field(struct gsp_verbatim_sync_scratch,
+							     pt4k));
+	if (!(big & 1ULL) && verbatim_pde_ap(big) == (int)GSP_VERBATIM_AP_FB)
+		held &= verbatim_pt_shortcut_ok(vas,
+						verbatim_dual_pde_big_addr_ex(big,
+									      true,
+									      is_v3),
+						sizeof_field(struct gsp_verbatim_sync_scratch,
+							     pt64k));
+	return held;
+}
+
+/*
+ * As verbatim_pt_ref_seen_pde() for a PD0 whose snapshot would let the walk
+ * skip it: false when the PD0 or a leaf table it names is not counted, and
+ * then the walk reads it.
+ */
+static bool verbatim_pt_ref_seen_pd0(struct gsp_verbatim_vas *vas, u64 pd0_pa,
+				     int ap0, const u64 *pd0, bool is_v3)
+{
+	bool held = true;
+	u32 i0;
+
+	if (ap0 == (int)GSP_VERBATIM_AP_FB)
+		held &= verbatim_pt_shortcut_ok(vas, pd0_pa, 512u * sizeof(u64));
+	for (i0 = 0; i0 < 256u; i0++)
+		held &= verbatim_pt_ref_seen_pde(vas, pd0[i0 * 2u],
+						 pd0[i0 * 2u + 1u], is_v3);
+	return held;
+}
+
+/*
  * Merge the 4 KiB small leaf table named by @small into the sync scratch
  * eff_pte[].  Returns -EIO when the table could not be read, otherwise 1 when
  * any entry was valid or sparse and 0 when none was.
@@ -6297,6 +6645,12 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 {
 	const bool is_gb10b = vas->vgpu && vas->vgpu->is_gb10b;
 	const bool is_v3 = vas->vgpu && vgsp_arch_is_blackwell(vas->vgpu->arch);
+	/*
+	 * Page-table blocks the guest stopped using are swept only with
+	 * verbatim_lock (allow_promote), as every lowering, and only on the
+	 * version 2 page-table format, measured on GA104.
+	 */
+	const bool pt_sweep = allow_promote && !is_gb10b && !is_v3;
 	struct gsp_verbatim_sync_scratch *sc = vas->scratch;
 	struct gsp_verbatim_unpin_vec unpins = { };
 	u32 n_new_ops = 0;
@@ -6388,6 +6742,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	vas->sync_gen++;
 	if (!vas->sync_gen)
 		vas->sync_gen = 1u;
+	/* Each walk marks the table blocks it finds again. */
+	vas->pt_ref_last = 0;
 
 	root_entries = min_t(u32, vas->guest_pdb_entries,
 			     READ_ONCE(gsp_phys_verb_full_mirror) ?
@@ -6539,11 +6895,15 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					pd0_all_huge = true;
 					ps = verbatim_pd0_snap_find_locked(
 						vas, pd0_key);
+					/* Unread tables only while counted. */
 					if (!verbatim_pd0_snap_cmp_locked(vas,
 									  ps,
 									  pd0_pa,
 									  ap0,
-									  pte_smart_settled)) {
+									  pte_smart_settled) &&
+					    verbatim_pt_ref_seen_pd0(vas, pd0_pa,
+								     ap0, ps->snap,
+								     is_v3)) {
 						ps->sync_gen = vas->sync_gen;
 						win_seen += ps->win_count;
 						continue;
@@ -6600,6 +6960,10 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					}
 					if (!big && !small)
 						continue;
+					if (!is_gb10b)
+						verbatim_pt_ref_seen_pde(vas, big,
+									 small,
+									 is_v3);
 
 					{
 						bool small_empty = !(small & 1ULL) &&
@@ -7624,6 +7988,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	 */
 	if (!ret && !is_gb10b)
 		verbatim_fb_reconcile_one_vas_locked(vas);
+	if (pt_sweep && !ret && !read_incomplete)
+		verbatim_pt_ref_sweep(vas);
 
 	vas->sync_count++;
 	if (read_incomplete) {
@@ -9411,6 +9777,7 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 			       u32 h_obj_old)
 {
 	struct gsp_verbatim_vas *vas, *vtmp;
+	u32 h_free = h_obj_old;	/* the raw handle, as the RM gave it */
 	bool client_free;
 	u32 i;
 
@@ -9537,6 +9904,8 @@ void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 	}
 
 out_unlock:
+	/* After the lanes: none reads a freed channel's USERD any more. */
+	verbatim_userd_pins_free_locked(vgpu, h_root, h_free);
 	mutex_unlock(&verbatim_lock);
 }
 
@@ -12408,9 +12777,14 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 					 vgsp_perf_defaults(vgpu)) ?
 					GSP_VERBATIM_USERD_SIZE : PAGE_SIZE,
 					GDDR6_BLK_PT_PIN, 0, NULL, false);
-				verbatim_pt_ref_other(vgpu,
-						      lane->guest_userd_pa,
-						      GSP_VERBATIM_USERD_SIZE);
+				/* Counted at the alloc until the free. */
+				if (!verbatim_userd_pin_counted(vgpu,
+								lane->guest_userd_pa,
+								lane->h_client,
+								lane->h_channel))
+					verbatim_pt_ref_other(vgpu,
+							      lane->guest_userd_pa,
+							      GSP_VERBATIM_USERD_SIZE);
 			}
 			/*
 			 * The RM cleared the USERD in system memory, and the
@@ -16256,12 +16630,17 @@ void gsp_phys_verbatim_vgpu_cleanup(struct nv_vgpu_device *vgpu)
 	if (!vgpu)
 		return;
 	if (!atomic_read(&verbatim_state_refs) &&
-	    !READ_ONCE(vgpu->gddr6_blk) && !READ_ONCE(vgpu->gddr6_slice_valid))
+	    !READ_ONCE(vgpu->gddr6_blk) && !READ_ONCE(vgpu->gddr6_slice_valid)) {
+		mutex_lock(&verbatim_lock);
+		verbatim_userd_pins_purge_locked(vgpu);
+		mutex_unlock(&verbatim_lock);
 		return;
+	}
 
 	down_write(&verbatim_vgpu_rwsem);
 	mutex_lock(&verbatim_lock);
 	verbatim_vgpu_drop_locked(vgpu);
+	verbatim_userd_pins_purge_locked(vgpu);
 	/* Release ONLY this tenant's GDDR6 slice (with CE zero-scrub) & tables. */
 	mutex_lock(&verbatim_gddr6_lock);
 	verbatim_gddr6_vgpu_release_l2b(vgpu);

@@ -66,7 +66,7 @@ void gsp_phys_verbatim_vas_alias(struct nv_vgpu_device *vgpu,
 /* Returns true when the channel has a lane or is tracked as a candidate. */
 bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc);
 void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
-				 u32 userd_as);
+				 u32 userd_as, u32 h_client, u32 h_object);
 bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 				      u32 h_client, u32 h_parent,
 				      u32 h_object, u32 class_id,

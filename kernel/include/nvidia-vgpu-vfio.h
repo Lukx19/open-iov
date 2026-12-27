@@ -263,11 +263,12 @@ struct nv_vgpu_device {
 	u32 gddr6_blk_count;
 	/*
 	 * Per block: how many VAS mirrors read a page table in it, and
-	 * VGSP_PT_REF_OTHER for a pin taken for another reason. A
-	 * GDDR6_BLK_PT_PIN block that no mirror and nothing else needs goes
-	 * back to GDDR6_BLK_SYSMEM. Allocated on first use; gddr6_pt_ref_gen
-	 * changes when it is freed, gddr6_pt_ref_off when it could not be
-	 * allocated (then no block is lowered).
+	 * VGSP_PT_REF_OTHER for a pin taken for another reason; then, from
+	 * gddr6_pt_ref[gddr6_blk_count], how many live channels keep their
+	 * USERD in it. A GDDR6_BLK_PT_PIN block that no mirror, no channel
+	 * and nothing else needs goes back to GDDR6. Allocated on first use;
+	 * gddr6_pt_ref_gen changes when it is freed, gddr6_pt_ref_off when it
+	 * could not be allocated (then no block is lowered).
 	 */
 	u8 *gddr6_pt_ref;
 	u32 gddr6_pt_ref_gen;
