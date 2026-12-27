@@ -79,7 +79,24 @@ on silicon; not vendor-guaranteed stable across future architectures):
   USERD) no longer sends a whole range back to the shadow. A range that is
   partly in the shadow is zeroed in place only past the checks a move makes;
   when a frozen VAS maps a block of it or a batch is still running, the fill
-  takes the old path, which may move blocks back to the shadow. A block in which a VAS mirror reads a guest page table is
+  takes the old path, which may move blocks back to the shadow. The
+  semaphore service reads push text, ring entries and semaphore values
+  that a guest VA names where each block lives: from the shadow when no
+  block of the range is in GDDR6 and none moved during the copy, else in
+  place through the migration copy engine, without moving a block. When a
+  move holds the block table, or the copy engine fails, the read fails and
+  nothing else answers for that memory: the push (in the decode and in the
+  utility sweep, with the entries after it) is read again on a later pass,
+  a semaphore wait holds its entry, an acquire that orders a readback
+  or a software copy-engine publication counts as not yet satisfied, and a
+  release the service authors and compares first (a deferred launch
+  release, the GR fallback release) moves the word back to the shadow, as
+  its write would, and reads it there; a word that cannot leave GDDR6 is
+  not written. Pool semaphores are read the same way.
+  Holds while a move runs do not count toward the wait gate's give-up
+  budget; holds after a copy engine failure do. Reads that only test a
+  guess (ring candidates) use the shadow and refuse a block in GDDR6.
+  A block in which a VAS mirror reads a guest page table is
   pinned (`PT_PIN`) so the walk can trust the shadow. Each block counts the
   mirrors that read a table in it.
   A mirror drops its counts at teardown, and also after a walk that went
