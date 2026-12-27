@@ -549,6 +549,13 @@ struct gsp_verbatim_vas {
 	u32 fb_inval_backoff_ms;		/* 10 ms, doubling to 1 s */
 	unsigned long fb_inval_fail_since;	/* jiffies: first failure */
 	unsigned long fb_inval_last_fail;	/* jiffies: latest failure */
+	/*
+	 * Pages whose PTEs a failed reconcile invalidate left in the TLB:
+	 * kept pinned until an invalidate covers them (verbatim_fb_hold()).
+	 */
+	struct page **fb_held;
+	u32 fb_held_n;
+	u32 fb_held_cap;
 	u64 inval_count;
 	u32 dbg_log;
 	u32 fm_log;
@@ -1110,6 +1117,10 @@ static bool verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
 	}
 }
 
+static void verbatim_fb_inval_covered_locked(struct gsp_verbatim_vas *vas);
+static void verbatim_fb_inval_note_locked(struct gsp_verbatim_vas *vas,
+					  bool inval_ok);
+
 /*
  * Flip any mirrored host GDDR6 PTEs in [b0..b1] back to SYSMEM inside one
  * already-locked VAS (caller holds L2 vas->mirror_lock).
@@ -1176,8 +1187,22 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 	}
 
 	if (vas_dirty) {
+		int ret;
+
 		dma_wmb();
-		gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+		ret = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
+		/*
+		 * A failure leaves translations to the old GDDR6 pages, which
+		 * a later reconcile would not see: mark the invalidate
+		 * pending, so that it is repeated.
+		 */
+		if (ret) {
+			pr_warn_ratelimited("vgsp-verbatim: demotion TLB invalidate failed hVas=0x%x ret=%d (retried on the next pass)\n",
+					    vas->hw_vas.h_vas, ret);
+			verbatim_fb_inval_note_locked(vas, false);
+		} else {
+			verbatim_fb_inval_covered_locked(vas);
+		}
 	}
 }
 
@@ -1236,15 +1261,91 @@ static bool verbatim_put_batch_grow(struct verbatim_put_batch *pb)
 }
 
 /*
+ * Keep the pages of @pb, whose PTEs were replaced but whose invalidate
+ * failed: a stale translation may still reach them. They are BAR1 shadow
+ * pages, but the shadow goes with the vGPU, while a VAS whose channel was
+ * not freed outlives it. The next invalidate of the VAS that succeeds
+ * releases them; a frozen VAS keeps them for good. Without memory for the
+ * list the pages stay pinned for good. Caller holds vas->mirror_lock.
+ */
+static void verbatim_fb_hold(struct gsp_verbatim_vas *vas,
+			     struct verbatim_put_batch *pb)
+{
+	struct page **np;
+	u32 need = vas->fb_held_n + pb->n;
+	u32 ncap;
+
+	if (!pb->n)
+		return;
+	if (need > vas->fb_held_cap || need < vas->fb_held_n) {
+		ncap = max_t(u32, need, VERBATIM_PUT_BATCH_STACK);
+		if (vas->fb_held_cap > ncap / 2u &&
+		    vas->fb_held_cap <= U32_MAX / 2u)
+			ncap = vas->fb_held_cap * 2u;
+		np = need < vas->fb_held_n ? NULL :
+		     kvmalloc_array(ncap, sizeof(*np),
+				    GFP_KERNEL | __GFP_NOWARN);
+		if (!np) {
+			pr_err_ratelimited("vgsp-verbatim: hVas=0x%x: no memory to list %u pages of a failed invalidate; they stay pinned\n",
+					   vas->hw_vas.h_vas, pb->n);
+			pb->n = 0;
+			return;
+		}
+		if (vas->fb_held_n)
+			memcpy(np, vas->fb_held,
+			       vas->fb_held_n * sizeof(*np));
+		kvfree(vas->fb_held);
+		vas->fb_held = np;
+		vas->fb_held_cap = ncap;
+	}
+	memcpy(vas->fb_held + vas->fb_held_n, pb->pg,
+	       pb->n * sizeof(*vas->fb_held));
+	vas->fb_held_n = need;
+	pb->n = 0;
+}
+
+/*
+ * An invalidate of the whole VAS succeeded after the PTE writes that left
+ * the held pages behind: release them. Caller holds vas->mirror_lock.
+ */
+static void verbatim_fb_held_release(struct gsp_verbatim_vas *vas)
+{
+	if (!vas->fb_held_n)
+		return;
+	pr_info_ratelimited("vgsp-verbatim: hVas=0x%x: released %u pages kept after a failed invalidate\n",
+			    vas->hw_vas.h_vas, vas->fb_held_n);
+	while (vas->fb_held_n)
+		put_page(vas->fb_held[--vas->fb_held_n]);
+	kvfree(vas->fb_held);
+	vas->fb_held = NULL;
+	vas->fb_held_cap = 0;
+}
+
+/*
+ * The VAS may still be in use by a channel that was not freed, or its fate
+ * is unknown: keep the held pages pinned for good and drop only the list.
+ */
+static void verbatim_fb_held_abandon(struct gsp_verbatim_vas *vas)
+{
+	if (vas->fb_held_n)
+		pr_err("vgsp-verbatim: hVas=0x%x: %u pages of a failed invalidate stay pinned\n",
+		       vas->hw_vas.h_vas, vas->fb_held_n);
+	kvfree(vas->fb_held);
+	vas->fb_held = NULL;
+	vas->fb_held_n = 0;
+	vas->fb_held_cap = 0;
+}
+
+/*
  * Invalidate the TLB of @vas, then release every page in @pb. The caller has
  * written the PTEs of those pages to the page tables.
  *
- * The pages are BAR1 shadow pages, which the vGPU's shadow mapping keeps
- * allocated for the life of the vGPU, so releasing them after a failed
- * invalidate cannot free memory the GPU may still reach. A stale translation
- * would send writes to the shadow page instead of GDDR6, though, so a failure
- * sets vas->fb_inval_pending and the next pass repeats the invalidate.
- * Returns false when the invalidate failed.
+ * After a failed invalidate a stale translation would send writes to the
+ * old page instead of GDDR6, and the page could be freed with the vGPU
+ * while a frozen VAS outlives it. A failure therefore keeps the pages
+ * (verbatim_fb_hold()) and sets vas->fb_inval_pending, so the next pass
+ * repeats the invalidate. A success also releases the pages earlier
+ * failures kept. Returns false when the invalidate failed.
  */
 #if VGSP_DEBUG
 /*
@@ -1283,12 +1384,16 @@ static bool verbatim_put_batch_flush(struct gsp_verbatim_vas *vas,
 	ret = gsp_phys_hw_tlb_invalidate(vas->hw_vas.h_vas);
 	if (!ret)
 		ret = verbatim_fb_inval_inject();
-	if (ret)
-		pr_warn_ratelimited("vgsp-verbatim: FB reconcile TLB invalidate failed hVas=0x%x ret=%d (%u pages released, retried on the next pass)\n",
+	if (ret) {
+		pr_warn_ratelimited("vgsp-verbatim: FB reconcile TLB invalidate failed hVas=0x%x ret=%d (%u pages kept, retried on the next pass)\n",
 				    vas->hw_vas.h_vas, ret, pb->n);
+		verbatim_fb_hold(vas, pb);
+		return false;
+	}
+	verbatim_fb_held_release(vas);
 	while (pb->n)
 		put_page(pb->pg[--pb->n]);
-	return !ret;
+	return true;
 }
 
 /*
@@ -1299,6 +1404,7 @@ static bool verbatim_put_batch_flush(struct gsp_verbatim_vas *vas,
  */
 static void verbatim_fb_inval_covered_locked(struct gsp_verbatim_vas *vas)
 {
+	verbatim_fb_held_release(vas);
 	if (!READ_ONCE(vas->fb_inval_pending))
 		return;
 	WRITE_ONCE(vas->fb_inval_pending, false);
@@ -4923,6 +5029,7 @@ static void verbatim_vas_release(struct kref *kref)
 		container_of(kref, struct gsp_verbatim_vas, ref);
 
 	verbatim_scratch_free(vas);
+	verbatim_fb_held_abandon(vas);
 	kvfree(vas);
 	atomic_dec(&verbatim_state_refs);
 }
@@ -5046,6 +5153,7 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 		    vas->hw_vas.vas_slot < GSP_VERBATIM_MAX_VAS)
 			set_bit(vas->hw_vas.vas_slot, verbatim_vas_slots_kept);
 		gsp_phys_hw_vas_abandon(&vas->hw_vas);
+		verbatim_fb_held_abandon(vas);
 		/* The windows stay for the GPU; their CPU-only copies go. */
 		hash_for_each(vas->win_ht, bkt, w, node) {
 			kfree(w->fast_pt4k);
@@ -5056,6 +5164,8 @@ static void verbatim_vas_mirror_teardown_locked(struct gsp_verbatim_vas *vas)
 		bitmap_zero(vas->ce_va_slots, GSP_VERBATIM_CE_VA_SLOTS);
 		vas->hw_stuck = false;
 	}
+	/* Every lane of the VAS is gone: no engine reaches the held pages. */
+	verbatim_fb_held_release(vas);
 	if (vas->hw_vas.active) {
 		u32 vslot = vas->hw_vas.vas_slot;
 

@@ -51,7 +51,11 @@ on silicon; not vendor-guaranteed stable across future architectures):
   (`writing WDDM release ... while a guest page table is unread`), since a
   refused or held fence makes the guest reset the GPU. If memory to queue an
   unpin cannot be allocated, the page stays pinned for good rather than
-  being released before the TLB invalidate.
+  being released before the TLB invalidate. When the invalidate after a
+  promotion to GDDR6 fails, the replaced shadow pages stay pinned until a
+  later invalidate of the VAS succeeds (`released N pages kept after a
+  failed invalidate`); a VAS whose channel was not freed keeps them for
+  good, since it can outlive the vGPU and its shadow.
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
   pages above `gsp_phys_gddr6_min_off` (`32 MiB`) are promoted into real
   physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with L2-cacheable
