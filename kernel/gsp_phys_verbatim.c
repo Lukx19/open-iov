@@ -3583,27 +3583,83 @@ out:
 #endif
 
 /*
+ * Fault injection (VGSP_DEBUG builds): the next N USERD pins fail as a
+ * failed copy back from GDDR6 would.
+ */
+static unsigned int gsp_phys_userd_pin_fail;
+vgsp_dbg_param_named(userd_pin_fail, gsp_phys_userd_pin_fail, uint, 0644);
+vgsp_dbg_param_desc(userd_pin_fail, "fail the next N USERD pins");
+
+static int verbatim_userd_pin_inject(void)
+{
+	unsigned int left = READ_ONCE(gsp_phys_userd_pin_fail);
+
+	if (!left)
+		return 0;
+	WRITE_ONCE(gsp_phys_userd_pin_fail, left - 1);
+	pr_info("vgsp-gddr6: injected USERD pin failure (%u left)\n", left - 1);
+	return -EIO;
+}
+
+/* Does a USERD at @pa (video memory) need a move out of GDDR6? */
+static bool verbatim_userd_gddr6(struct nv_vgpu_device *vgpu, u64 pa,
+				 size_t len)
+{
+	return gsp_phys_gddr6_enabled() ||
+	       verbatim_fb_range_resident(vgpu, pa, len);
+}
+
+/*
+ * Move a USERD in video memory to system memory and pin it there. An error
+ * when a block of it stays in GDDR6, also one that a raised floor or a
+ * disabled pool keeps out of the move's reach: its GET and PUT live there
+ * and the shadow is stale. Caller holds verbatim_lock.
+ */
+static int verbatim_userd_to_sysmem_locked(struct nv_vgpu_device *vgpu,
+					   u64 pa, size_t len)
+{
+	int ret;
+
+	ret = verbatim_fb_ensure_sysmem_locked(vgpu, pa, len,
+					       GDDR6_BLK_PT_PIN, 0, NULL,
+					       false);
+	if (!ret && verbatim_fb_range_resident(vgpu, pa, len))
+		ret = -EIO;
+	return ret;
+}
+
+/*
  * A USERD lives in system memory. Move its whole block there before the RM
  * clears it: a later move would bring back old data for every USERD in the
- * block, also for those of channels that have not started yet.
+ * block, also for those of channels that have not started yet. Returns an
+ * error when a block of it could not leave GDDR6 (it stays there,
+ * authoritative): the channel must then not be created.
  */
-void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
-				 u32 userd_as, u32 h_client, u32 h_object)
+int gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
+				u32 userd_as, u32 h_client, u32 h_object)
 {
+	int ret;
+
 	if (!vgpu || !userd_pa || userd_as != GSP_VERBATIM_AP_FB ||
 	    !(vgsp_exact_channels(vgpu) || vgsp_perf_defaults(vgpu)) ||
-	    !gsp_phys_gddr6_enabled())
-		return;
+	    !verbatim_userd_gddr6(vgpu, userd_pa, GSP_VERBATIM_USERD_SIZE))
+		return 0;
 	if (gsp_phys_verbatim_fb_needs_sysmem(vgpu, userd_pa,
 					      GSP_VERBATIM_USERD_SIZE, false))
 		verbatim_fb_wait_unused(vgpu, userd_pa,
 					GSP_VERBATIM_USERD_SIZE);
 	mutex_lock(&verbatim_lock);
-	verbatim_fb_ensure_sysmem_locked(vgpu, userd_pa,
-					 GSP_VERBATIM_USERD_SIZE,
-					 GDDR6_BLK_PT_PIN, 0, NULL, false);
-	verbatim_userd_pin_add(vgpu, userd_pa, h_client, h_object);
+	ret = verbatim_userd_pin_inject();
+	if (!ret)
+		ret = verbatim_userd_to_sysmem_locked(vgpu, userd_pa,
+						      GSP_VERBATIM_USERD_SIZE);
+	if (!ret)
+		verbatim_userd_pin_add(vgpu, userd_pa, h_client, h_object);
 	mutex_unlock(&verbatim_lock);
+	if (ret)
+		pr_warn_ratelimited("vgsp-verbatim: USERD 0x%llx of channel 0x%x (client 0x%x) could not leave GDDR6 (%d); its allocation fails\n",
+				    userd_pa, h_object, h_client, ret);
+	return ret;
 }
 
 /*
@@ -13114,6 +13170,12 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 			lane->entries_submitted < entries &&
 			wp < lane->guest_get) &&
 		      verbatim_validate_ring_put(lane, wp, NULL)))) {
+			u64 old_pa = lane->guest_userd_pa;
+			u32 old_as = lane->guest_userd_as;
+			size_t ulen = (vgsp_exact_channels(vgpu) ||
+				       vgsp_perf_defaults(vgpu)) ?
+				      GSP_VERBATIM_USERD_SIZE : PAGE_SIZE;
+
 			upgraded = lane->ring_frontier_active;
 			lane->guest_userd_pa = lane->guest_userd_wire_pa;
 			lane->guest_userd_as = lane->guest_userd_wire_as;
@@ -13124,13 +13186,29 @@ static bool verbatim_latch_userd_locked(struct gsp_verbatim_lane *lane)
 								    lane->guest_userd_pa,
 								    GSP_VERBATIM_USERD_SIZE, false);
 			if (lane->guest_userd_as == GSP_VERBATIM_AP_FB &&
-			    gsp_phys_gddr6_enabled()) {
-				verbatim_fb_ensure_sysmem_locked(
-					vgpu, lane->guest_userd_pa,
-					(vgsp_exact_channels(vgpu) ||
-					 vgsp_perf_defaults(vgpu)) ?
-					GSP_VERBATIM_USERD_SIZE : PAGE_SIZE,
-					GDDR6_BLK_PT_PIN, 0, NULL, false);
+			    verbatim_userd_gddr6(vgpu, lane->guest_userd_pa,
+						 ulen)) {
+				int pin = verbatim_userd_to_sysmem_locked(vgpu,
+						lane->guest_userd_pa, ulen);
+
+				/*
+				 * Its GET and PUT stay in GDDR6: do not latch
+				 * the stale copy; try again after the backoff.
+				 */
+				if (pin) {
+					pr_warn_ratelimited("vgsp-verbatim: wire USERD slot=%u hc=0x%x hChan=0x%x pa=0x%llx stays in GDDR6 (%d); not latched\n",
+							    lane->slot,
+							    lane->h_client,
+							    lane->h_channel,
+							    lane->guest_userd_pa,
+							    pin);
+					lane->guest_userd_pa = old_pa;
+					lane->guest_userd_as = old_as;
+					lane->userd_scan_at = jiffies;
+					lane->userd_scan_pokes = pokes_now;
+					lane->userd_scan_tries++;
+					return false;
+				}
 				/* Counted at the alloc until the free. */
 				if (!verbatim_userd_pin_counted(vgpu,
 								lane->guest_userd_pa,
@@ -14233,28 +14311,33 @@ static void verbatim_lane_apply_move_locked(struct gsp_verbatim_lane *lane)
 	u32 old_get = lane->guest_get, old_put = lane->guest_get;
 	u32 wp = 0, wg = 0, left = 0;
 	bool shadow = !!lane->ring_shadow;
+	size_t ulen;
+	int pin = 0;
 
 	memset(&lane->move, 0, sizeof(lane->move));
-	/* An FB USERD in GDDR6 is read from system memory once it is back. */
-	if (mv.userd_as == GSP_VERBATIM_AP_FB && gsp_phys_gddr6_enabled()) {
-		verbatim_fb_ensure_sysmem_locked(vgpu, mv.userd_pa,
-						 (vgsp_exact_channels(vgpu) ||
-						  vgsp_perf_defaults(vgpu)) ?
-						 GSP_VERBATIM_USERD_SIZE :
-						 PAGE_SIZE,
-						 GDDR6_BLK_PT_PIN, 0, NULL,
-						 false);
-		verbatim_pt_ref_other(vgpu, mv.userd_pa,
-				      GSP_VERBATIM_USERD_SIZE);
+	/*
+	 * An FB USERD in GDDR6 is read from system memory once it is back. One
+	 * that could not leave GDDR6 cannot be read: the move is refused.
+	 */
+	ulen = (vgsp_exact_channels(vgpu) || vgsp_perf_defaults(vgpu)) ?
+	       GSP_VERBATIM_USERD_SIZE : PAGE_SIZE;
+	if (mv.userd_as == GSP_VERBATIM_AP_FB &&
+	    verbatim_userd_gddr6(vgpu, mv.userd_pa, ulen)) {
+		pin = verbatim_userd_to_sysmem_locked(vgpu, mv.userd_pa, ulen);
+		if (!pin)
+			verbatim_pt_ref_other(vgpu, mv.userd_pa,
+					      GSP_VERBATIM_USERD_SIZE);
 	}
-	if (verbatim_lane_userd_read32(lane, mv.userd_pa, mv.userd_as,
+	if (pin ||
+	    verbatim_lane_userd_read32(lane, mv.userd_pa, mv.userd_as,
 				       GSP_VERBATIM_USERD_GPGET_OFF, &wg) ||
 	    verbatim_lane_userd_read32(lane, mv.userd_pa, mv.userd_as,
 				       GSP_VERBATIM_USERD_GPPUT_OFF, &wp) ||
 	    wg >= mv.gpfifo_entries || wp >= mv.gpfifo_entries) {
-		pr_warn("vgsp-verbatim: channel move refused slot=%u hc=0x%x hChan=0x%x api=0x%x userd=0x%llx as=%u get=%u put=%u entries=%u; the lane stays on the old ring\n",
+		pr_warn("vgsp-verbatim: channel move refused slot=%u hc=0x%x hChan=0x%x api=0x%x userd=0x%llx as=%u pin=%d get=%u put=%u entries=%u; the lane stays on the old ring\n",
 			lane->slot, lane->h_client, lane->h_channel, mv.h_api,
-			mv.userd_pa, mv.userd_as, wg, wp, mv.gpfifo_entries);
+			mv.userd_pa, mv.userd_as, pin, wg, wp,
+			mv.gpfifo_entries);
 		return;
 	}
 	if (lane->guest_userd_latched)

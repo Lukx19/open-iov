@@ -115,7 +115,13 @@ on silicon; not vendor-guaranteed stable across future architectures):
   The USERD block of a channel is pinned the same way and counted per channel
   from its allocation until the RM frees the channel or its client (at
   most 512 channels per vGPU; a handle that already has a count, or one
-  past the limit, keeps its block pinned for good). A
+  past the limit, keeps its block pinned for good). A USERD whose block
+  cannot leave GDDR6 (its copy back fails, or a raised floor or a
+  disabled pool keeps a resident block out of reach) fails the channel's
+  allocation in the guest (`NV_ERR_INSUFFICIENT_RESOURCES`); a channel
+  move to such a USERD is refused (the lane stays on its old ring), and
+  the lane does not latch it (it tries again after the scan backoff): the
+  host would otherwise read the channel's pointers from a stale copy. A
   block that no mirror reads, no live channel keeps its USERD in, and
   nothing else pinned (a USERD the allocation did not count, a moved
   USERD, the ring, PRAMIN, the WDDM KMD system VAS, a frozen mirror)
