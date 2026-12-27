@@ -465,6 +465,13 @@ struct gsp_verbatim_win {
 	bool live;		/* currently has valid mirrored mapping(s) */
 	bool promote_pending;	/* deferred SYSMEM -> GDDR6 promote on next L1 sync */
 	/*
+	 * Moved back to the shadow under its mapping this many times (up to
+	 * VERBATIM_REPROMOTE_SHIFT_MAX); promote again from promote_ns on,
+	 * 0: at once (verbatim_win_promote_again()).
+	 */
+	u8 redemotes;
+	u64 promote_ns;
+	/*
 	 * 2 = 2M huge leaf, 3 = 64K leaf table, 4 = 4K leaf table, 5 = all
 	 * sparse, 6 = both a 64K and a 4K leaf table (dual PDE)
 	 */
@@ -557,6 +564,11 @@ struct gsp_verbatim_vas {
 	bool promote_pending;
 	bool promote_busy;	/* scratch: its lanes may use the blocks (L1) */
 	u64 promote_retry_ns;	/* GA10x: no promotion attempt before this */
+	/*
+	 * Each pending window waits until its promote_ns: none is due before
+	 * this (0: one may be due now).
+	 */
+	u64 promote_due_ns;
 	u32 sync_gen;
 	u64 sync_count;
 	u64 last_sync_ns;
@@ -1752,6 +1764,40 @@ static void verbatim_fb_inval_covered_locked(struct gsp_verbatim_vas *vas);
 static void verbatim_fb_inval_note_locked(struct gsp_verbatim_vas *vas,
 					  bool inval_ok);
 
+/* First wait before a window moved back to the shadow is promoted again. */
+#define VERBATIM_REPROMOTE_NS		(100ULL * NSEC_PER_MSEC)
+/* Each further move doubles the wait, up to 3.2 s. */
+#define VERBATIM_REPROMOTE_SHIFT_MAX	5u
+
+/*
+ * Pages of @w went from GDDR6 back to the shadow under its mapping: the
+ * CPU or the software copy path needed a block, which may also hold other
+ * pages (the scrub of a freed page next to a live render target). Promote
+ * them again on a later walk with verbatim_lock instead of leaving them in
+ * system memory until the guest changes the mapping. Each further move of
+ * the same window doubles the wait, so a block that the software path keeps
+ * using does not go back and forth. Caller holds @vas->mirror_lock.
+ */
+static void verbatim_win_promote_again(struct gsp_verbatim_vas *vas,
+				       struct gsp_verbatim_win *w)
+{
+	u64 at = ktime_get_ns() + (VERBATIM_REPROMOTE_NS << w->redemotes);
+
+	if (vas->vgpu->is_gb10b ||
+	    (vas->vgpu->is_wddm_guest && vas->h_vaspace == 0xff000870u))
+		return;
+	if (w->redemotes < VERBATIM_REPROMOTE_SHIFT_MAX)
+		w->redemotes++;
+	if (!w->promote_pending || w->promote_ns)
+		w->promote_ns = max(w->promote_ns, at);
+	if (!vas->promote_pending)
+		vas->promote_due_ns = w->promote_ns;
+	else if (vas->promote_due_ns)
+		vas->promote_due_ns = min(vas->promote_due_ns, w->promote_ns);
+	w->promote_pending = true;
+	WRITE_ONCE(vas->promote_pending, true);
+}
+
 /*
  * Flip any mirrored host GDDR6 PTEs in [b0..b1] back to SYSMEM inside one
  * already-locked VAS (caller holds L2 vas->mirror_lock).
@@ -1818,6 +1864,7 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 				       sizeof(w->host_pte));
 			w->fast_shape = 0u;
 			vas_dirty = true;
+			verbatim_win_promote_again(vas, w);
 		}
 	}
 
@@ -2138,7 +2185,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 	verbatim_put_batch_init(&pb);
 
 	hash_for_each(vas->win_ht, bkt, w, node) {
-		bool win_dirty = false;
+		bool win_dirty = false, moved_back = false;
 
 		if (!w->installed)
 			continue;
@@ -2228,6 +2275,7 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 				w->pinned_ap[s] = (u8)GSP_VERBATIM_AP_FB;
 				verbatim_diag_move(vas, false);
 				win_dirty = true;
+				moved_back = true;
 			}
 		}
 		if (win_dirty) {
@@ -2236,6 +2284,8 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 				       sizeof(w->host_pte));
 			vas_dirty = true;
 		}
+		if (moved_back)
+			verbatim_win_promote_again(vas, w);
 	}
 
 	if (vas_dirty || pb.n)
@@ -2844,11 +2894,14 @@ static bool verbatim_fb_quiesce_users_locked(struct gsp_verbatim_vas *vas,
  * Batch-promote contiguous SYSMEM blocks overlapping an array of 512 effective
  * guest PTEs into this vGPU's isolated physical host GDDR6 slice. Caller holds
  * verbatim_lock + vas->mirror_lock. Returns true if the blocks are in use and
- * the caller has to try again later.
+ * the caller has to try again later. @again: pages a move took back to the
+ * shadow (verbatim_win_promote_again()); without exact channels they also
+ * wait for every lane whose VAS maps the blocks, and are left for a later
+ * attempt when the GPU or such a lane is still busy.
  */
 static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 					      const u64 *eff_pte,
-					      bool allow_promote)
+					      bool allow_promote, bool again)
 {
 	struct nv_vgpu_device *vgpu = vas->vgpu;
 	u64 min_off, max_off, fb_size;
@@ -2953,6 +3006,20 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 			if (ktime_get_ns() < vas->promote_retry_ns)
 				return true;
 			if (!verbatim_fb_quiesce_users_locked(vas, eff_pte)) {
+				vas->promote_retry_ns = ktime_get_ns() +
+					GSP_VERBATIM_PROMOTE_RETRY_NS;
+				return true;
+			}
+			only_checked = true;
+		} else if (again) {
+			/*
+			 * The whole-GPU wait passes over lanes parked 10 ms;
+			 * one that maps the blocks must finish as well.
+			 */
+			if (ktime_get_ns() < vas->promote_retry_ns)
+				return true;
+			if (!verbatim_fb_quiesce_gpu_locked(vgpu) ||
+			    !verbatim_fb_quiesce_users_locked(vas, eff_pte)) {
 				vas->promote_retry_ns = ktime_get_ns() +
 					GSP_VERBATIM_PROMOTE_RETRY_NS;
 				return true;
@@ -6813,21 +6880,38 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	 */
 	if (vgsp_is_host_client(vas->vgpu))
 		vgsp_host_sync_bar2_to_fb(vas->vgpu);
-	if (!is_gb10b && allow_promote && vas->promote_pending) {
+	if (!is_gb10b && allow_promote && vas->promote_pending &&
+	    sync_start_ns >= vas->promote_due_ns) {
 		struct gsp_verbatim_win *pw;
+		u64 due = U64_MAX;
+		bool again;
 		u32 pbkt;
 
 		vas->promote_pending = false;
 		hash_for_each(vas->win_ht, pbkt, pw, node) {
 			if (!pw->promote_pending)
 				continue;
+			/* Moved back to the shadow lately: wait. */
+			if (sync_start_ns < pw->promote_ns) {
+				due = min(due, pw->promote_ns);
+				vas->promote_pending = true;
+				continue;
+			}
+			again = pw->promote_ns != 0;
+			pw->promote_ns = 0;
 			pw->promote_pending =
 				verbatim_fb_prepromote_win_locked(vas,
 								  pw->guest_pte,
-								  true);
-			if (pw->promote_pending)
+								  true, again);
+			if (pw->promote_pending) {
+				/* Busy: retried at once, still as a move back. */
+				if (again)
+					pw->promote_ns = sync_start_ns;
+				due = 0;
 				vas->promote_pending = true;
+			}
 		}
+		vas->promote_due_ns = due == U64_MAX ? 0 : due;
 	}
 	if (!is_gb10b)
 		verbatim_fb_reconcile_one_vas_locked(vas);
@@ -7447,7 +7531,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					promote_later = !is_gb10b &&
 						(verbatim_fb_prepromote_win_locked(vas,
 										   sc->eff_pte,
-										   allow_promote) ||
+										   allow_promote,
+										   false) ||
 						 !allow_promote);
 
 					if (is_gb10b && w->gb10b_batch_pinned &&
@@ -7849,6 +7934,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 						    !(vas->vgpu->is_wddm_guest &&
 						      vas->h_vaspace == 0xff000870u)) {
 							w->promote_pending = true;
+							w->promote_ns = 0;
+							vas->promote_due_ns = 0;
 							WRITE_ONCE(vas->promote_pending,
 								   true);
 						}
@@ -13613,7 +13700,8 @@ static bool verbatim_can_skip_mirror_locked(struct nv_vgpu_device *vgpu,
 	    vas->nwins == 0 || !vas->last_sync_ns ||
 	    READ_ONCE(vas->unmap_deferred) ||
 	    (READ_ONCE(vas->promote_pending) &&
-	     perf_start_ns >= vas->promote_retry_ns))
+	     perf_start_ns >= vas->promote_retry_ns &&
+	     perf_start_ns >= vas->promote_due_ns))
 		return false;
 
 	if (vgpu->gsp_comm_ctx) {

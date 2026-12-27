@@ -22849,11 +22849,10 @@ static int svc_copy_1d(struct nv_vgpu_device *vgpu, u64 dst, u64 src, size_t tot
 
 				if (!base || pa + chunk > svc_fb_shadow_size(vgpu))
 					SVC_COPY_TRUNC_RET(-EINVAL);
-				if (gsp_phys_verbatim_fb_require_sysmem(vgpu, pa,
-									chunk,
-									false))
+				/* No block may move until the copy is done. */
+				if (gsp_phys_verbatim_fb_access(vgpu, pa, bounce,
+								chunk, false))
 					SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
-				memcpy(bounce, base + pa, chunk);
 			} else if (svc_read(vgpu, pa, bounce, chunk)) {
 				SVC_COPY_TRUNC_RET(-EIO);
 			}
@@ -22863,10 +22862,9 @@ static int svc_copy_1d(struct nv_vgpu_device *vgpu, u64 dst, u64 src, size_t tot
 
 			if (!base || src + o + chunk > size)
 				SVC_COPY_TRUNC_RET(-EINVAL);
-			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, src + o,
-								chunk, false))
+			if (gsp_phys_verbatim_fb_access(vgpu, src + o, bounce,
+							chunk, false))
 				SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
-			memcpy(bounce, base + src + o, chunk);
 		} else {
 			if (svc_read(vgpu, src + o, bounce, chunk))
 				SVC_COPY_TRUNC_RET(-EIO);
@@ -22988,11 +22986,9 @@ src_page_done:
 
 				if (!base || pa + chunk > svc_fb_shadow_size(vgpu))
 					SVC_COPY_TRUNC_RET(-EINVAL);
-				if (gsp_phys_verbatim_fb_require_sysmem(vgpu, pa,
-									chunk,
-									false))
+				if (gsp_phys_verbatim_fb_access(vgpu, pa, bounce,
+								chunk, true))
 					SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
-				memcpy(base + pa, bounce, chunk);
 			} else if (svc_write(vgpu, pa, bounce, chunk)) {
 				SVC_COPY_TRUNC_RET(-EIO);
 			}
@@ -23020,10 +23016,9 @@ src_page_done:
 
 			if (!base || dst + o + chunk > size)
 				SVC_COPY_TRUNC_RET(-EINVAL);
-			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, dst + o,
-								chunk, false))
+			if (gsp_phys_verbatim_fb_access(vgpu, dst + o, bounce,
+							chunk, true))
 				SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
-			memcpy(base + dst + o, bounce, chunk);
 			svc_note_pte_dirty(vgpu);
 			if (audit && (!o || o + chunk == total))
 				svc_copy_audit_chunk(vgpu, dst_orig, o, bounce,

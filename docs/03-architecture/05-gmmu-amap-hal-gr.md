@@ -63,9 +63,15 @@ on silicon; not vendor-guaranteed stable across future architectures):
   (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). The table is sized from the
   guest's video memory, up to 64 GiB (`GSP_GDDR6_BLK_MAX` blocks); memory
   above that stays in the shadow and is never promoted or pinned. A move
-  back to the shadow copies at most 256 MiB at a time. A block in which a
-  VAS mirror reads a guest page table is pinned (`PT_PIN`) so the walk can
-  trust the shadow. Each block counts the mirrors that read a table in it.
+  back to the shadow copies at most 256 MiB at a time. Pages that a move
+  took back to the shadow under a live mapping (the CPU or the software copy
+  path needed the block, maybe for another page in it, such as the scrub of
+  a freed page) are promoted again by a later walk with `verbatim_lock`:
+  after 100 ms, and each further move of the same window doubles the wait,
+  up to 3.2 s, so a block that the software path keeps using does not move
+  back and forth. A block in which a VAS mirror reads a guest page table is
+  pinned (`PT_PIN`) so the walk can trust the shadow. Each block counts the
+  mirrors that read a table in it.
   A mirror drops its counts at teardown, and also after a walk that went
   through its whole table tree with `verbatim_lock` held, for blocks where
   that walk found none of its tables any more: the guest freed or moved
