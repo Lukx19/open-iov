@@ -143,8 +143,8 @@ grep -q 'GSPRM_STAT_REPLY_RESERVE_CRIT' "$REPO/kernel/gsp_rm_emulation.c" && \
     t_ok "Status ring reserves reply headroom against POST_EVENT floods" || \
     t_not_ok "Status ring reserves reply headroom against POST_EVENT floods" "missing"
 
-grep -q 'VGSP_ARCH_GA102' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
-    grep -q 'VGSP_ARCH_GB202' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
+grep -q 'VGSP_ARCH_GA102' "$REPO/kernel/include/vgsp_board.h" && \
+    grep -q 'VGSP_ARCH_GB202' "$REPO/kernel/include/vgsp_board.h" && \
     grep -q 'nvidia-vgpu-ga102-4g' "$REPO/kernel/main.c" && \
     grep -q 'nvidia-vgpu-gb202-4g' "$REPO/kernel/main.c" && \
     t_ok "GA102 (RTX 3090) and GB202 (RTX 5090) architectures and mdev profiles registered" || \
@@ -159,7 +159,7 @@ grep -q 'gsp_phys_fwsec_ga102_run' "$REPO/kernel/gsp_phys_fwsec.c" && \
 
 # GA104 (RTX A4000, 10de:24b0) rides the GA10x family path with its own
 # guest-visible identity (BOOT_0 impl 4, 6x4x2 SM topology, name, budget).
-H="$REPO/kernel/include/nvidia-vgpu-vfio.h"
+H="$REPO/kernel/include/vgsp_board.h"
 grep -q 'VGSP_PCI_DEVICE_GA104_RTXA4000[[:space:]]*0x24b0u' "$H" && \
     grep -q 'case VGSP_PCI_DEVICE_GA104_RTXA4000:' "$H" && \
     grep -q '\.impl = 0x4,' "$H" && \
@@ -207,9 +207,9 @@ grep -q 'GSP_PHYS_GA10X_USABLE_FB_SIZE_IN_MB[[:space:]]*0x001183a4' "$B" && \
     t_not_ok "GA10x WPR end honours USABLE_FB_SIZE, PDISP VGA workspace and VBIOS MMU_LOCK" "missing"
 
 grep -q 'gsp_phys_gb202_boot_run' "$REPO/kernel/gsp_phys_booter.c" && \
-    grep -q 'VGSP_ARCH_AD102' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
-    grep -q 'VGSP_PCI_DEVICE_AD102_RTX4090' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
-    grep -q '0x2684' "$REPO/kernel/include/nvidia-vgpu-vfio.h" && \
+    grep -q 'VGSP_ARCH_AD102' "$REPO/kernel/include/vgsp_board.h" && \
+    grep -q 'VGSP_PCI_DEVICE_AD102_RTX4090' "$REPO/kernel/include/vgsp_board.h" && \
+    grep -q '0x2684' "$REPO/kernel/include/vgsp_board.h" && \
     grep -q '0xc997u' "$REPO/kernel/gsp_phys_booter.c" && \
     grep -q '0xc9c0u' "$REPO/kernel/gsp_phys_booter.c" && \
     grep -q 'nvidia-vgpu-ad102-20g' "$REPO/kernel/main.c" && \
@@ -340,6 +340,29 @@ grep -q '_VGSP_HDR_DIR := \$(if \$(srctree),\$(srctree),\$(KDIR))' "$REPO/kernel
     grep -q 'vgsp-dkms.conf' "$REPO/packaging/dkms/vgsp-dkms.spec" && \
     t_ok "Multi-kernel DKMS uses Kbuild srctree header probes and stages modprobe.d blacklist in both .deb and .rpm" || \
     t_not_ok "Multi-kernel DKMS uses Kbuild srctree header probes and stages modprobe.d blacklist in both .deb and .rpm" "missing"
+
+# The KVM interrupt view builds only with VGSP_KVM_INTR_VIEW=1 (default on
+# x86); without it the header stubs keep the interrupt page trapped.
+K="$REPO/kernel/Makefile"
+# shellcheck disable=SC2016 # the patterns are Makefile text, not expansions
+[ "$(grep -c 'intr_view\.o' "$K")" = 1 ] && \
+    grep -A1 '^ifeq ($(VGSP_KVM_INTR_VIEW),1)' "$K" | grep -q 'intr_view\.o' && \
+    grep -q '^VGSP_KVM_INTR_VIEW ?= $(if $(filter x86 x86_64 i386 i686,' "$K" && \
+    grep -q 'static inline bool nv_vgpu_intr_view_active' "$REPO/kernel/include/bar_emulation.h" && \
+    grep -q 'static inline int nv_vgpu_intr_view_mmap' "$REPO/kernel/include/bar_emulation.h" && \
+    t_ok "KVM interrupt view is built only with VGSP_KVM_INTR_VIEW=1 and has header stubs" || \
+    t_not_ok "KVM interrupt view is built only with VGSP_KVM_INTR_VIEW=1 and has header stubs" "missing"
+
+# Consumer vs workstation capability parity (no A4000-only artificial gating) and AD106/AD107 registration.
+grep -q 'VGSP_PCI_DEVICE_AD106_RTX4060TI' "$REPO/kernel/include/vgsp_board.h" && \
+    grep -q 'VGSP_PCI_DEVICE_AD106_RTX4070M' "$REPO/kernel/include/vgsp_board.h" && \
+    grep -q 'VGSP_PCI_DEVICE_AD107_RTX4060' "$REPO/kernel/include/vgsp_board.h" && \
+    grep -q 'VGSP_PCI_DEVICE_AD106_RTX4060TI' "$REPO/kernel/gsp_phys_gpu.c" && \
+    grep -q 'VGSP_PCI_DEVICE_AD107_RTX4060' "$REPO/kernel/gsp_phys_gpu.c" && \
+    grep -q 'VGSP_CAP_GUEST_COMPR' "$REPO/kernel/include/vgsp_board.h" && \
+    grep -q 'consumer RTX 3090 == workstation RTX A4000 caps' "$REPO/tests/unit/board_caps_test.c" && \
+    t_ok "Consumer/workstation capability parity and AD106/AD107 board registration present" || \
+    t_not_ok "Consumer/workstation capability parity and AD106/AD107 board registration present" "missing"
 
 rm -rf "$REPO/scripts/__pycache__" "$REPO/tools/guest-diag/__pycache__" 2>/dev/null || true
 t_finish

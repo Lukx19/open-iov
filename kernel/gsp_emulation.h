@@ -15,6 +15,8 @@
 #include <linux/list.h>
 #include <linux/kthread.h>
 #include <linux/eventfd.h>
+#include <linux/wait.h>
+#include <linux/atomic.h>
 
 #include "nvidia-vgpu-vfio.h"
 #include "gsp_rpc_client.h"
@@ -185,6 +187,8 @@ struct gsp_emu_context {
 	struct nv_vgpu_device *vgpu;
 	struct task_struct *thread;
 	struct completion thread_stopped;
+	wait_queue_head_t kick_wq;	/* idle waits; see gsp_emu_kick() */
+	atomic_t kicked;
 	void __iomem *bar0_vaddr;
 	void __iomem *doorbell_reg;
 	void __iomem *shared_mem;
@@ -240,6 +244,12 @@ struct gsp_emu_context {
 	atomic_t wake_pending;
 	u64 gb10b_last_rm_ns;
 	size_t bar0_size;
+
+	/* VGSP_CAP_ZBC_TABLE: the first host-table ZBC reply was logged. */
+	bool zbc_table_logged;
+	/* VGSP_CAP_COMPR_INFO: the guest's MEMSYS and FB info were logged. */
+	bool compr_memsys_logged;
+	bool compr_fb_logged;
 };
 
 /* Shadow accessors shared with gsp_rm_emulation.c */
@@ -267,6 +277,7 @@ static inline u32 gsp_emu_shadow_read32(struct gsp_emu_context *ctx, u32 offset)
 int gsp_emu_init(struct nv_vgpu_device *vgpu);
 void gsp_emu_cleanup(struct nv_vgpu_device *vgpu);
 void gsp_emu_wake(struct gsp_emu_context *ctx);
+void gsp_emu_kick(struct nv_vgpu_device *vgpu, u64 offset);
 
 /*
  * Clear emulated GSP boot state (WPR2/RISCV/stages/RM queues) on

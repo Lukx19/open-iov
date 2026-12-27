@@ -68,13 +68,21 @@ void gsp_phys_verbatim_vas_mark_wddm_paging(struct nv_vgpu_device *vgpu,
 /* Returns true when the channel has a lane or is tracked as a candidate. */
 bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc);
 void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
-				 u32 userd_as);
+				 u32 userd_as, u32 h_client, u32 h_object);
 bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 				      u32 h_client, u32 h_parent,
 				      u32 h_object, u32 class_id,
 				      const void *params, u32 params_size);
 void gsp_phys_verbatim_on_free(struct nv_vgpu_device *vgpu, u32 h_root,
 			       u32 h_obj_old);
+/* A deferred NV2080_CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO (REMOVE_API drops it). */
+int gsp_phys_verbatim_note_chan_move(struct nv_vgpu_device *vgpu,
+				     u32 h_api_client, u32 h_api,
+				     u32 h_client, u32 h_channel,
+				     u64 gpfifo_va, u32 gpfifo_entries,
+				     u64 userd_pa, u32 userd_as);
+void gsp_phys_verbatim_drop_chan_move(struct nv_vgpu_device *vgpu,
+				      u32 h_api_client, u32 h_api);
 
 /* Synchronous guest MMU_INVALIDATE hook (called before clearing TRIGGER). */
 void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
@@ -90,12 +98,19 @@ void gsp_phys_verbatim_note_pte_flushed(void);
  * mapping may be stale, so the fence must not be released yet.
  */
 int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu);
+bool gsp_phys_verbatim_pte_skip_on(const struct nv_vgpu_device *vgpu);
 
 /* Pump tick (called on gsp-sema-svc thread) & optional doorbell counter. */
 bool gsp_phys_verbatim_tick(struct nv_vgpu_device *vgpu, u32 h_client,
 			    u32 h_channel);
 bool gsp_phys_verbatim_tick_all(struct nv_vgpu_device *vgpu);
 void gsp_phys_verbatim_doorbell_note(struct nv_vgpu_device *vgpu, u32 token);
+/* Retry failed promotions and report faulted lanes (RTX A4000). */
+void gsp_phys_verbatim_service_pending(void);
+
+/* Module load and unload: the page-ownership table. */
+int gsp_phys_verbatim_mod_init(void);
+void gsp_phys_verbatim_mod_exit(void);
 
 /* Teardown hooks (mdev close/remove before BAR cleanup, and physical release). */
 void gsp_phys_verbatim_dma_unmap(struct nv_vgpu_device *vgpu, u64 iova,
@@ -136,10 +151,16 @@ int gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
 					      bool pin_bar1, u64 bar1_epoch);
 int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 				void *buf, size_t len, bool write);
+int gsp_phys_verbatim_fb_read_shadow(struct nv_vgpu_device *vgpu, u64 fb_off,
+				     void *buf, size_t len);
 int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,
 			      size_t len, const u8 *pat, size_t pat_len);
-bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
+bool gsp_phys_verbatim_fb_sysmem_pinned(struct nv_vgpu_device *vgpu,
 					u64 fb_off, size_t len);
+int gsp_phys_verbatim_fb_pin_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    size_t len);
+bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
+					u64 fb_off, size_t len, bool *shadow);
 bool gsp_phys_verbatim_fb_has_bar1_pins(const struct nv_vgpu_device *vgpu);
 void gsp_phys_verbatim_fb_unpin_bar1_before(struct nv_vgpu_device *vgpu,
 					    u64 epoch);

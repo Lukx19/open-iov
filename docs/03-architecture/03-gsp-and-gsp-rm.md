@@ -122,6 +122,139 @@ Observations worth knowing (all verified on live hardware):
   the driver runs a reply-matching state machine, and a slow reply is
   indistinguishable from a hang.
 
+### 3.1 How `vgsp.ko` matches the replies to its own RM requests
+
+Each host request waits on the status queue for a reply with the same RPC
+`function`. Records of other functions (async events such as `0x1006` or
+`0x1020`) are handled and consumed on the way, so they never block a reply.
+
+* **Function only (all boards by default).** The 570.144 client sends
+  `sequence` 0 and takes the first reply of the right function
+  (`kernel_gsp.c:1735`). A reply that arrives after its request timed out can
+  therefore be taken by the next request of the same function. Paths that
+  can see this check the reply against their request: FREE compares the
+  echoed handle, and other paths have their own checks.
+* **GB10B (580 GSP-RM).** Every frame carries `rpc.sequence =` the transport
+  seqNum, because 580+ GSP-RM checks that `CONTINUATION_RECORD` frames run
+  N, N+1, .... Replies are still matched by function.
+* **RTX A4000 (`VGSP_CAP_RPC_SEQ_MATCH`), decided at run time.** R620's
+  client stamps every RPC and requires the reply to echo the sequence
+  (`_kgspRpcDrainOneEvent`); nothing in the 570 sources shows whether the
+  570.144 GSP-RM echoes it. When the rm-call ladder has a client and a
+  device (stage 1 or stage 5), one `TIMER_GET_TIME` control is sent with a
+  sequence to the device object, which does not export it, so GSP-RM
+  answers with an error status and changes nothing. No other request that
+  `vgsp.ko` sends or forwards has those handles and that command. The
+  probe takes only its own reply: one with its sequence, or one that echoes
+  its hClient, hObject and command.
+  * If that reply echoes the sequence, the session becomes `strict`, even
+    when the control itself failed. Every request
+    takes its own non-zero sequences, one per frame (N, N+1, ...). A reply
+    is taken only by the request whose range holds its sequence. A reply of
+    the right function with another sequence is a late reply of an earlier
+    request: it is dropped, logged (rate-limited) and counted, so no later
+    wait can take it, and the wait goes on for its own reply. A reply
+    without a sequence of a function that has echoed is dropped the same
+    way. A reply without a sequence of a function that has never echoed
+    cannot be attributed, not even to the request that waits: it may be
+    the late reply of an earlier one. It is dropped and that request
+    fails; the session leaves `strict` for `no-echo` (logged) and later
+    requests are matched by function, as on every other board. From then
+    on a reply that still carries a sequence answers a request sent while
+    the session was strict and is dropped. A continuation frame of a
+    strict reply must carry N + i, or the reply fails as incomplete.
+  * If not, the session becomes `no-echo`. Requests carry 0 again and
+    replies are matched by function, as before. A late reply to the probe
+    is dropped for the rest of the session: one that echoes the probe's
+    handles and command, whatever its sequence, or, if the probe got no
+    reply, a `GSP_RM_CONTROL` reply with the probe's sequence, whatever its
+    payload.
+
+  The debugfs `gsp-phys-state` line `rpc_corr:` shows the state, the probe
+  sequences and the count of dropped stale replies.
+
+### 3.2 Channel errors on host lanes (`VGSP_CAP_CHAN_CONTAIN`, RTX A4000)
+
+A guest's work runs on host channels ("host lanes") that `vgsp.ko` owns
+in GSP-RM. When such a channel hits a channel error (a bad method, an MMU
+fault, a context-switch timeout), GSP-RM resets the channel itself, as on
+bare metal: with a GSP client, "RC error handling (Channel
+Teardown sequence) is executed in GSP-RM" (570.144 `kernel_gsp.c`,
+`_kgspRpcRCTriggered`). The CPU side gets an `OS_ERROR_LOG` (`0x1006`,
+the Xid line) and may get an `RC_TRIGGERED` (`0x1004`).
+
+On the RTX A4000 `vgsp.ko` contains the one host lane that such an error
+names:
+
+* Only an `OS_ERROR_LOG` record that passed its checksum and has a
+  channel-fatal Xid (13, 31, 32, 43, 44, 45, 69, 109, copy and video
+  engine errors) names a lane, by runlist and channel. The record layout
+  differs between 570 and R580; the record must fit exactly one of them
+  (runlist and channel in range, printable errString where that layout
+  puts it).
+* A copy engine Xid (`CEn_ERROR`) names a lane with a copy object on that
+  runlist and channel: a copy lane, or a GR lane with a copy child (seen:
+  `except=0x27 runlist=0 chid=72` on a GR lane with a `0xc7b5` child,
+  while a copy lane on runlist 1 also had channel 72). Only when there is
+  none and the record says runlist 0 does it name the lane of copy engine
+  n with that channel on another runlist. Errors with channel
+  `0xffffffff` (the FECS "Logging error" stream) name nothing.
+* The record must name exactly one lane, or nothing is contained.
+* Other channels that GSP-RM removes with the faulting one get their own
+  record (Xid 45, `PREEMPTIVE_REMOVAL`, with the first Xid in
+  `preemptiveRemovalPreviousXid`) and are contained by it. A lane without
+  a record of its own keeps running.
+* `RC_TRIGGERED` is only logged. It names an engine, which RM maps to a
+  channel through its chid managers, and a channel or TSG scope.
+
+A contained lane takes no more submits: `gsp_phys_hw_ring_submit()`
+returns `-EIO`, and its GP_PUT and doorbell are written under the same
+lock that marks a lane contained. The verbatim lane is faulted. For a
+Linux guest `vgsp.ko` then tries, for a bounded time, to write the Xid
+into the channel's error notifier and post its event. A Windows guest
+has no notifier here: its fence stops and its own TDR recovers. The lane
+keeps its host slot, and its batches in flight keep their VAS pinned,
+until the guest frees the channel, because `vgsp.ko` cannot see when the
+engine is done with them. Until then a forced unmap of that VAS waits, so
+other lanes of the same guest VA space that need one wait too. When the
+guest frees a channel that owns a host TSG, the lanes that joined that
+TSG are torn down with it, as before. Status records already queued are consumed
+before the preempt of a lane's teardown, so an error already queued for
+it is seen and the preempt goes with `bWait=0`, followed by the usual
+FREEs. An error that arrives after that decision still marks the lane
+but does not change the preempt already sent. The lane stays registered until the FREEs are done. A new lane
+does not join the TSG of a contained lane; one that joined just before
+gets its own Xid 45 record if GSP-RM removes it.
+
+The kernel log gets rate-limited `vgsp-contain:` lines: one per contained
+host lane, one per failed guest lane, a best-effort scan of that lane's
+batch buffer for packets on subchannels 5-7 (pinned pushbuffer pages
+only), and one per `RC_TRIGGERED` record. The debugfs line `contain:`
+counts contained lanes, errors that named no one lane, and `RC_TRIGGERED`
+records. Other boards only log the error, as before.
+
+### 3.3 Software subchannels of Windows guests (`VGSP_CAP_WDDM_SW_STRIP`, RTX A4000)
+
+A Windows guest's KMD binds its software class `NV50_DEFERRED_API_CLASS`
+(`0x5080`) on subchannels 5 and 6 and writes software methods (from `0x100`
+up) there. It does this not only in a channel's init preamble: on the 3D queue
+of a Vulkan process it also writes subchannel 6 method `0x200` around the
+first wrap of the 32768-entry guest ring. The host lane binds no software
+object, so such a method raises `NV_PPBDMA_INTR_0_DEVICE` (`except=0x20`,
+Xid 32) and GSP-RM resets the channel; the guest sees DEVICE_LOST.
+
+`verbatim_strip_wddm_sw_methods()` splits GPFIFO entries around such packets
+without changing guest memory. With this capability it cuts, in every batch
+of every lane of a Windows guest, `SET_OBJECT` and every method from `0x100`
+up on subchannels 5 and 6. Host methods below `0x100` (WFI, FB_FLUSH,
+MEM_OP_A-D, semaphores) are executed by the PBDMA on any subchannel and stay,
+and subchannel 7 is left alone: cutting its host methods (seen: `0x24`,
+`0x28`-`0x34`, `0x78`) drops flushes and waits and makes the 3D class fault
+(Xid 69). The side effects of the cut software methods are not emulated, as
+for the packets cut before. Without the capability, as on the other boards,
+it cuts only `SET_OBJECT` on subchannels 5 and 6 and subchannel 5 method
+`0x200`, and stops scanning a user channel after its first four batches.
+
 ## 4. RMCore, RM API and the resource server
 
 Three concepts from the RM show up constantly in traces and in the guest's

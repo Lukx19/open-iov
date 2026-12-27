@@ -14,6 +14,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 
@@ -31,6 +32,8 @@ struct gt_vk_config {
     uint32_t device_extension_count;
     // Feature structures chained into VkDeviceCreateInfo.pNext (may be NULL).
     const void *features_next;
+    // Also create one queue of a transfer-only family (copy engine) when the device has one.
+    int transfer_queue;
 };
 
 struct gt_vk {
@@ -43,6 +46,11 @@ struct gt_vk {
     uint32_t queue_count;
     VkQueue queues[GT_VK_MAX_QUEUES];
     VkCommandPool pool;
+    // With gt_vk_config.transfer_queue: the transfer-only family, its queue and a command pool
+    // for it; xfer_queue is VK_NULL_HANDLE when there is no such family.
+    uint32_t xfer_family;
+    VkQueue xfer_queue;
+    VkCommandPool xfer_pool;
 };
 
 struct gt_vk_buffer {
@@ -59,6 +67,27 @@ static inline int gt_vk_ok(VkResult r, const char *what) {
     }
     fprintf(stderr, "error: %s failed: VkResult %d\n", what, (int)r);
     return -1;
+}
+
+// Waits until the GPU no longer runs work of this device, for cleanup after a wait that failed or
+// timed out. vkDeviceWaitIdle has no timeout, but on a hung device the driver's watchdog reports
+// VK_ERROR_DEVICE_LOST, after which objects may be destroyed; a test runner's timeout covers the
+// rest. On any other error the work may still be pending, and freeing what it uses (fence,
+// command buffer, buffers, images) could let the GPU write into reused memory: the process then
+// exits with GT_EXIT_FAIL at once and leaves it all to the driver's process teardown.
+static inline void gt_vk_idle_or_exit(VkDevice device) {
+    VkResult r = vkDeviceWaitIdle(device);
+
+    if (r == VK_SUCCESS) {
+        return;
+    }
+    (void)gt_vk_ok(r, "vkDeviceWaitIdle");
+    if (r == VK_ERROR_DEVICE_LOST) {
+        return;
+    }
+    fprintf(stderr, "error: GPU work may be pending; exiting without freeing its resources\n");
+    fflush(NULL);
+    _Exit(GT_EXIT_FAIL);
 }
 
 static inline int gt_vk_pick_physical(struct gt_vk *vk) {
@@ -85,6 +114,25 @@ static inline int gt_vk_pick_physical(struct gt_vk *vk) {
     vkGetPhysicalDeviceProperties(vk->physical, &vk->properties);
     vkGetPhysicalDeviceMemoryProperties(vk->physical, &vk->memory);
     return 0;
+}
+
+// The queue families of physical, in a malloc'ed array of *count entries (NULL when there are
+// none or on no memory); the caller frees it.
+static inline VkQueueFamilyProperties *gt_vk_families(VkPhysicalDevice physical, uint32_t *count) {
+    VkQueueFamilyProperties *f;
+
+    *count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, count, NULL);
+    if (*count == 0) {
+        return NULL;
+    }
+    f = calloc(*count, sizeof(*f));
+    if (f == NULL) {
+        *count = 0;
+        return NULL;
+    }
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, count, f);
+    return f;
 }
 
 static inline int gt_vk_pick_family(struct gt_vk *vk, uint32_t want_queues) {
@@ -140,6 +188,9 @@ static inline void gt_vk_fini(struct gt_vk *vk) {
         if (vk->pool != VK_NULL_HANDLE) {
             vkDestroyCommandPool(vk->device, vk->pool, NULL);
         }
+        if (vk->xfer_pool != VK_NULL_HANDLE) {
+            vkDestroyCommandPool(vk->device, vk->xfer_pool, NULL);
+        }
         vkDestroyDevice(vk->device, NULL);
     }
     if (vk->instance != VK_NULL_HANDLE) {
@@ -167,10 +218,12 @@ static inline int gt_vk_init(struct gt_vk *vk, const struct gt_vk_config *cfg) {
     };
     VkResult r = vkCreateInstance(&ici, NULL, &vk->instance);
     if (r == VK_ERROR_INCOMPATIBLE_DRIVER || r == VK_ERROR_INITIALIZATION_FAILED) {
+        vk->instance = VK_NULL_HANDLE;
         gt_skip("no Vulkan driver");
         return GT_EXIT_SKIP;
     }
     if (gt_vk_ok(r, "vkCreateInstance") != 0) {
+        vk->instance = VK_NULL_HANDLE;
         return -1;
     }
     rc = gt_vk_pick_physical(vk);
@@ -191,21 +244,45 @@ static inline int gt_vk_init(struct gt_vk *vk, const struct gt_vk_config *cfg) {
     for (uint32_t i = 0; i < GT_VK_MAX_QUEUES; i++) {
         priorities[i] = 1.0f;
     }
-    VkDeviceQueueCreateInfo qci = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = vk->queue_family,
-        .queueCount = vk->queue_count,
-        .pQueuePriorities = priorities,
+    VkDeviceQueueCreateInfo qci[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = vk->queue_family,
+            .queueCount = vk->queue_count,
+            .pQueuePriorities = priorities,
+        },
     };
+    uint32_t nqci = 1;
+    vk->xfer_family = UINT32_MAX;
+    if (cfg->transfer_queue) {
+        uint32_t count = 0;
+        VkQueueFamilyProperties *families = gt_vk_families(vk->physical, &count);
+        const VkQueueFlags gc = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+
+        for (uint32_t i = 0; families != NULL && i < count && vk->xfer_family == UINT32_MAX; i++) {
+            if ((families[i].queueFlags & VK_QUEUE_TRANSFER_BIT) != 0 &&
+                (families[i].queueFlags & gc) == 0 && families[i].queueCount > 0) {
+                vk->xfer_family = i;
+            }
+        }
+        free(families);
+        if (vk->xfer_family != UINT32_MAX) {
+            qci[1] = qci[0];
+            qci[1].queueFamilyIndex = vk->xfer_family;
+            qci[1].queueCount = 1;
+            nqci = 2;
+        }
+    }
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = cfg->features_next,
-        .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &qci,
+        .queueCreateInfoCount = nqci,
+        .pQueueCreateInfos = qci,
         .enabledExtensionCount = cfg->device_extension_count,
         .ppEnabledExtensionNames = cfg->device_extensions,
     };
     if (gt_vk_ok(vkCreateDevice(vk->physical, &dci, NULL, &vk->device), "vkCreateDevice") != 0) {
+        vk->device = VK_NULL_HANDLE;
         gt_vk_fini(vk);
         return -1;
     }
@@ -219,8 +296,19 @@ static inline int gt_vk_init(struct gt_vk *vk, const struct gt_vk_config *cfg) {
     };
     if (gt_vk_ok(vkCreateCommandPool(vk->device, &pci, NULL, &vk->pool), "vkCreateCommandPool") !=
         0) {
+        vk->pool = VK_NULL_HANDLE;
         gt_vk_fini(vk);
         return -1;
+    }
+    if (vk->xfer_family != UINT32_MAX) {
+        pci.queueFamilyIndex = vk->xfer_family;
+        vkGetDeviceQueue(vk->device, vk->xfer_family, 0, &vk->xfer_queue);
+        if (gt_vk_ok(vkCreateCommandPool(vk->device, &pci, NULL, &vk->xfer_pool),
+                     "vkCreateCommandPool") != 0) {
+            vk->xfer_pool = VK_NULL_HANDLE;
+            gt_vk_fini(vk);
+            return -1;
+        }
     }
     return 0;
 }
@@ -253,6 +341,7 @@ static inline void gt_vk_buffer_destroy(const struct gt_vk *vk, struct gt_vk_buf
 }
 
 // Creates a buffer bound to its own allocation; host-visible memory is mapped.
+// On failure b holds no handle, so gt_vk_buffer_destroy(b) is safe.
 static inline int gt_vk_buffer_create(const struct gt_vk *vk, VkDeviceSize size,
                                       VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
                                       struct gt_vk_buffer *b) {
@@ -266,7 +355,10 @@ static inline int gt_vk_buffer_create(const struct gt_vk *vk, VkDeviceSize size,
         .usage = usage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
+    // The output handle of a failed vkCreate* or vkAllocate* call is undefined.
     if (gt_vk_ok(vkCreateBuffer(vk->device, &bci, NULL, &b->buffer), "vkCreateBuffer") != 0) {
+        b->buffer = VK_NULL_HANDLE;
+        gt_vk_buffer_destroy(vk, b);
         return -1;
     }
     vkGetBufferMemoryRequirements(vk->device, b->buffer, &req);
@@ -282,6 +374,7 @@ static inline int gt_vk_buffer_create(const struct gt_vk *vk, VkDeviceSize size,
         .memoryTypeIndex = type,
     };
     if (gt_vk_ok(vkAllocateMemory(vk->device, &mai, NULL, &b->memory), "vkAllocateMemory") != 0) {
+        b->memory = VK_NULL_HANDLE;
         gt_vk_buffer_destroy(vk, b);
         return -1;
     }
@@ -325,7 +418,11 @@ static inline int gt_vk_cmd_begin(const struct gt_vk *vk, VkCommandBuffer *cb) {
     return 0;
 }
 
-// Ends cb, submits it on queue index q, waits for it and frees it.
+// Ends cb, submits it on queue index q, waits for it and frees it. When the wait fails (timeout,
+// device lost), or the submit reports a device loss, it waits for the whole device before it frees
+// anything, so on return the GPU no
+// longer uses cb or the caller's buffers, also after an error; when that cannot be established,
+// the process exits (gt_vk_idle_or_exit).
 static inline int gt_vk_cmd_submit_wait(const struct gt_vk *vk, uint32_t q, VkCommandBuffer cb) {
     VkFence fence = VK_NULL_HANDLE;
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -340,13 +437,22 @@ static inline int gt_vk_cmd_submit_wait(const struct gt_vk *vk, uint32_t q, VkCo
         goto out;
     }
     if (gt_vk_ok(vkCreateFence(vk->device, &fci, NULL, &fence), "vkCreateFence") != 0) {
+        fence = VK_NULL_HANDLE;
         goto out;
     }
-    if (gt_vk_ok(vkQueueSubmit(vk->queues[q], 1, &si, fence), "vkQueueSubmit") != 0) {
+    VkResult r = vkQueueSubmit(vk->queues[q], 1, &si, fence);
+    if (gt_vk_ok(r, "vkQueueSubmit") != 0) {
+        // After a device loss the submission still counts as made (Vulkan spec, "Lost
+        // Device"), so its work may hold cb.
+        if (r == VK_ERROR_DEVICE_LOST) {
+            gt_vk_idle_or_exit(vk->device);
+        }
         goto out;
     }
-    VkResult r = vkWaitForFences(vk->device, 1, &fence, VK_TRUE, GT_VK_WAIT_NS);
+    r = vkWaitForFences(vk->device, 1, &fence, VK_TRUE, GT_VK_WAIT_NS);
     if (gt_vk_ok(r, "vkWaitForFences") != 0) {
+        // The work may still be running.
+        gt_vk_idle_or_exit(vk->device);
         goto out;
     }
     rc = 0;
@@ -367,7 +473,11 @@ static inline int gt_vk_shader(const struct gt_vk *vk, const uint32_t *code, siz
         .pCode = code,
     };
 
-    return gt_vk_ok(vkCreateShaderModule(vk->device, &smci, NULL, out), "vkCreateShaderModule");
+    if (gt_vk_ok(vkCreateShaderModule(vk->device, &smci, NULL, out), "vkCreateShaderModule") != 0) {
+        *out = VK_NULL_HANDLE;
+        return -1;
+    }
+    return 0;
 }
 
 #endif // _GPU_TEST_VK_H_

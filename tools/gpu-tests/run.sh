@@ -17,12 +17,12 @@
 # program's CHECK lines are echoed as TAP comments; its exit status decides
 # the TAP line: 0 ok, 77 SKIP, anything else not ok. Benchmark numbers are
 # only collected with --bench (each program gets -B; lines are prefixed with
-# the program name). Exit status: 0 when no test failed, 1 otherwise,
-# 2 on a usage or build error.
+# the program name), and only from programs that exited 0. Exit status: 0
+# when no test failed, 1 otherwise, 2 on a usage or build error.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TESTS="vk_chain vk_sync vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_cuda vk_churn gl_tri gl_rate vram_scan nv_video"
+TESTS="vk_bigalloc vk_chain vk_sync vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_cuda vk_churn gl_tri gl_rate vram_scan nv_video"
 TEST_TIMEOUT="${GPU_TEST_TIMEOUT:-60}"
 
 bench=""
@@ -192,7 +192,7 @@ for t in $TESTS; do
     rc=0
     timeout -k 5 "$TEST_TIMEOUT" "$exe" "${args[@]}" >"$log" 2>"$logs/$t.err" || rc=$?
     sed -n 's/^\(CHECK\|SKIP\) /# \1 /p' "$log"
-    if [ -n "$tbench" ] && [ -s "$tbench" ]; then
+    if [ "$rc" = 0 ] && [ -n "$tbench" ] && [ -s "$tbench" ]; then
         sed "s/^/$t /" "$tbench" >>"$bench"
     fi
     case "$rc" in

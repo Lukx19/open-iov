@@ -84,6 +84,21 @@ MODULE_PARM_DESC(vdisp_pci_subdev,
 static int nv_vgpu_mdev_create(struct mdev_device *mdev);
 static void nv_vgpu_mdev_remove(struct mdev_device *mdev);
 static void nv_vgpu_device_init_work(struct work_struct *work);
+
+/*
+ * Queue the device init once: from create, or from an open that came first.
+ * Under the device lock, so a caller that finds it queued can flush it.
+ */
+static void nv_vgpu_queue_init(struct nv_vgpu_device *vgpu)
+{
+	mutex_lock(&vgpu->lock);
+	if (!vgpu->init_queued) {
+		vgpu->init_queued = true;
+		schedule_work(&vgpu->init_work);
+	}
+	mutex_unlock(&vgpu->lock);
+}
+
 static void nv_vgpu_device_cleanup_work(struct work_struct *work);
 
 /* VFIO device operations */
@@ -116,18 +131,7 @@ static DEFINE_MUTEX(g_vgpu_type_lock);
  */
 static u64 nv_vgpu_total_vram_budget_mb(struct pci_dev *pdev)
 {
-	if (!pdev)
-		return 6144ULL;
-	if (vgsp_is_ga10x_pci_dev(pdev->device))
-		return vgsp_ga10x_variant(pdev->device)->vram_budget_mb;
-	switch (pdev->device) {
-	case 0x2e12:
-		return 114688ULL;	/* GB10 121 GiB unified LPDDR5X */
-	case 0x2b85:
-		return 30720ULL;	/* GB202 RTX 5090 32 GiB GDDR7 (~2 GiB GSP/WPR2) */
-	default:
-		return 6144ULL;		/* 8 GiB Turing discrete GDDR6 (~2 GiB GSP/WPR2) */
-	}
+	return vgsp_board_vram_budget_mb(pdev ? pdev->device : 0);
 }
 
 /*
@@ -512,10 +516,33 @@ static struct pci_dev *nv_vgpu_find_parent_gpu(void)
 			VGSP_PCI_DEVICE_AD102_L40S,
 			VGSP_PCI_DEVICE_AD103_RTX4080S,
 			VGSP_PCI_DEVICE_AD103_RTX4080,
+			VGSP_PCI_DEVICE_AD103_RTX4070TIS,
 			VGSP_PCI_DEVICE_AD104_RTX4070TI,
+			VGSP_PCI_DEVICE_AD104_RTX4070S,
 			VGSP_PCI_DEVICE_AD104_RTX4070,
+			VGSP_PCI_DEVICE_AD104_RTX4000SFF,
+			VGSP_PCI_DEVICE_AD104_RTX4500ADA,
+			VGSP_PCI_DEVICE_AD104_RTX4000ADA,
+			VGSP_PCI_DEVICE_AD104_L4,
+			VGSP_PCI_DEVICE_AD106_RTX4060TI,
+			VGSP_PCI_DEVICE_AD106_RTX4060TI16,
+			VGSP_PCI_DEVICE_AD106_RTX4060,
+			VGSP_PCI_DEVICE_AD106_RTX4070M,
+			VGSP_PCI_DEVICE_AD106_RTX3000M,
+			VGSP_PCI_DEVICE_AD106_RTX4070M2,
+			VGSP_PCI_DEVICE_AD107_RTX4060,
+			VGSP_PCI_DEVICE_AD107_RTX4060M,
+			VGSP_PCI_DEVICE_AD107_RTX4050M,
+			VGSP_PCI_DEVICE_AD107_RTX2000ADA,
+			VGSP_PCI_DEVICE_AD107_RTX4060M2,
+			VGSP_PCI_DEVICE_AD107_RTX4050M2,
 			0x2e12u,
-			0x2b85u,
+			VGSP_PCI_DEVICE_GB202_RTX5090,
+			VGSP_PCI_DEVICE_GB202_RTX5090D,
+			VGSP_PCI_DEVICE_GB202_PRO6000W,
+			VGSP_PCI_DEVICE_GB202_PRO6000MQ,
+			VGSP_PCI_DEVICE_GB202_PRO5000,
+			VGSP_PCI_DEVICE_GB202_PRO6000S,
 		};
 		unsigned int i;
 
@@ -917,7 +944,7 @@ vgpu->pdev = pci_dev_get(pdev);
 	}
 	vgpu->vfio_dev_registered = true;
 
-	schedule_work(&vgpu->init_work);
+	nv_vgpu_queue_init(vgpu);
 
 	return 0;
 
@@ -1019,12 +1046,27 @@ static void nv_vgpu_vfio_dev_release(struct vfio_device *vdev)
 static int nv_vgpu_vfio_dev_open(struct vfio_device *vdev)
 {
 	struct nv_vgpu_device *vgpu = container_of(vdev, struct nv_vgpu_device, vfio_dev);
+	enum nv_vgpu_state state;
 
 	/*
 	 * Ensure asynchronous BAR/emulation init completes before QEMU queries
-	 * or mmaps BAR0/BAR1/BAR3 immediately after mdev creation.
+	 * or mmaps BAR0/BAR1/BAR3 immediately after mdev creation. An open
+	 * between the registration and the queueing in create queues it here.
 	 */
+	nv_vgpu_queue_init(vgpu);
 	flush_work(&vgpu->init_work);
+	mutex_lock(&vgpu->lock);
+	state = vgpu->state;
+	mutex_unlock(&vgpu->lock);
+	/*
+	 * Only a device whose init completed: a failed init freed what it had
+	 * set up, and one cancelled by a removal never ran.
+	 */
+	if (state != NV_VGPU_STATE_READY) {
+		nv_vgpu_err(vgpu, "VFIO open refused: device not initialized (state %d)",
+			    state);
+		return -EIO;
+	}
 	pr_info("vgsp: VFIO device open\n");
 	vgpu->stall_vec_gsp = U32_MAX;
 	atomic_set(&vgpu->vfio_closing, 0);
@@ -2081,9 +2123,17 @@ static int __init nv_vgpu_init(void)
 
 	pr_info("vgsp: init started\n");
 
+	ret = gsp_phys_verbatim_mod_init();
+	if (ret) {
+		pr_err("vgsp: Failed to allocate the page-ownership table: %d\n",
+		       ret);
+		return ret;
+	}
+
 	ret = vgsp_mdev_compat_init();
 	if (ret) {
 		pr_err("vgsp: Failed to initialize mdev compat layer: %d\n", ret);
+		gsp_phys_verbatim_mod_exit();
 		return ret;
 	}
 
@@ -2092,6 +2142,7 @@ static int __init nv_vgpu_init(void)
 		ret = PTR_ERR(nv_vgpu_driver.class);
 		pr_err("vgsp: Failed to create nvidia-vgpu class: %d\n", ret);
 		vgsp_mdev_compat_exit();
+		gsp_phys_verbatim_mod_exit();
 		return ret;
 	}
 	pr_info("vgsp: class created\n");
@@ -2208,6 +2259,7 @@ err_nova:
 err_class:
 	class_destroy(nv_vgpu_driver.class);
 	vgsp_mdev_compat_exit();
+	gsp_phys_verbatim_mod_exit();
 	return ret;
 }
 
@@ -2312,6 +2364,7 @@ static void __exit nv_vgpu_exit(void)
 
 	vgsp_nova_core_exit();
 	vgsp_mdev_compat_exit();
+	gsp_phys_verbatim_mod_exit();
 
 	pr_info("vgsp: NVIDIA vGPU VFIO driver unloaded\n");
 }
@@ -4292,10 +4345,15 @@ static int nv_vgpu_fill_vidmem_set(const char *val, const struct kernel_param *k
 
 	mutex_lock(&nv_vgpu_driver.lock);
 	list_for_each_entry(vgpu, &nv_vgpu_driver.devices, list) {
-		u8 *base = vgpu->bars[1].vaddr;
-		size_t size = vgpu->bars[1].size;
-		size_t o;
+		size_t size, o;
+		u8 *base;
 
+		/* Initialized, as for poke_vidmem: the BARs are set up. */
+		if (atomic_read(&vgpu->vfio_dev_open_count) <= 0)
+			continue;
+		/* Pairs with nv_vgpu_bar_init(): the shadow and its size. */
+		base = smp_load_acquire(&vgpu->bars[1].vaddr);
+		size = vgpu->bars[1].size;
 		if (!base || !size)
 			continue;
 		for (o = 0; o + 4 <= size; o += 4)

@@ -31,9 +31,10 @@ enum gsp_phys_l2_inval {
 
 /*
  * 0 when done or not needed (no claimed TU104/GA102); -ETIMEDOUT when the L2
- * did not finish within 10 ms. With @may_back_off, -EAGAIN without polling
- * within 100 ms of such a caller's timeout of the same domain (only those
- * timeouts start the backoff); without it the L2 is always polled. May
+ * did not finish within 10 ms, or when a request that timed out earlier is
+ * still busy (nothing is written then). With @may_back_off, -EAGAIN without
+ * polling within 100 ms of such a caller's timeout of the same domain (only
+ * those timeouts start the backoff); without it the L2 is always polled. May
  * sleep.
  */
 int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off);
@@ -170,6 +171,13 @@ bool gsp_phys_rmcall_ctxshare_force_value(void);
  * hardware copy (see below).
  */
 bool gsp_phys_work_forward_enabled(void);
+
+/*
+ * True when the GSP image last loaded was named by the gsp_phys_fw module
+ * parameter and is neither the per-GPU default nor its fallback, so its RM
+ * control layouts are not known to vgsp.
+ */
+bool gsp_phys_fw_overridden(void);
 
 /*
  * True when the gsp_phys_gr_forward module parameter is set (default 0: guest

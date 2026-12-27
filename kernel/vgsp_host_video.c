@@ -1502,7 +1502,7 @@ void vgsp_host_sync_disp_inst_mem(struct nv_vgpu_device *vgpu)
 
 	ret = gsp_phys_gddr6_copy_to_fb(vgpu->gddr6_slice_off,
 					vgpu->gddr6_slice_bytes, fb_pa,
-					hdev->disp_inst_tx, sz);
+					hdev->disp_inst_tx, sz, vgsp_gddr6_ck(vgpu));
 	WRITE_ONCE(hdev->disp_inst_last_sync_ns, ktime_get_ns());
 	mutex_unlock(&hdev->disp_inst_lock);
 
@@ -2103,7 +2103,7 @@ static void vgsp_host_sync_scanout_to_gddr6(struct nv_vgpu_device *vgpu,
 							vgpu->gddr6_slice_off,
 							vgpu->gddr6_slice_bytes,
 							run_off, fb + run_off,
-							run_len)) {
+							run_len, vgsp_gddr6_ck(vgpu))) {
 						atomic64_inc(&hdev->scanout_sync_ops);
 						atomic64_add(run_len,
 							     &hdev->scanout_sync_bytes);
@@ -2132,7 +2132,7 @@ static void vgsp_host_sync_scanout_to_gddr6(struct nv_vgpu_device *vgpu,
 							vgpu->gddr6_slice_off,
 							vgpu->gddr6_slice_bytes,
 							run_off, fb + run_off,
-							run_len)) {
+							run_len, vgsp_gddr6_ck(vgpu))) {
 						atomic64_inc(&hdev->scanout_sync_ops);
 						atomic64_add(run_len,
 							     &hdev->scanout_sync_bytes);
@@ -2145,7 +2145,7 @@ static void vgsp_host_sync_scanout_to_gddr6(struct nv_vgpu_device *vgpu,
 						vgpu->gddr6_slice_off,
 						vgpu->gddr6_slice_bytes,
 						run_off, fb + run_off,
-						run_len)) {
+						run_len, vgsp_gddr6_ck(vgpu))) {
 					atomic64_inc(&hdev->scanout_sync_ops);
 					atomic64_add(run_len,
 						     &hdev->scanout_sync_bytes);
@@ -2158,7 +2158,7 @@ static void vgsp_host_sync_scanout_to_gddr6(struct nv_vgpu_device *vgpu,
 			if (!gsp_phys_gddr6_copy_to_fb(
 					vgpu->gddr6_slice_off,
 					vgpu->gddr6_slice_bytes,
-					run_off, fb + run_off, run_len)) {
+					run_off, fb + run_off, run_len, vgsp_gddr6_ck(vgpu))) {
 				atomic64_inc(&hdev->scanout_sync_ops);
 				atomic64_add(run_len,
 					     &hdev->scanout_sync_bytes);
@@ -2267,7 +2267,7 @@ static bool vgsp_host_poll_vidmem_notif(struct vgsp_host_video_dev *hdev,
 	if (!gsp_phys_gddr6_copy_from_fb(vgpu->gddr6_slice_off,
 					 vgpu->gddr6_slice_bytes,
 					 ch->notif_base_pa,
-					 hdev->disp_notif_cur, PAGE_SIZE)) {
+					 hdev->disp_notif_cur, PAGE_SIZE, vgsp_gddr6_ck(vgpu))) {
 		read_ok = true;
 		for (j = 0; j < PAGE_SIZE; j += 16U) {
 			u8 *cs = hdev->disp_notif_cur + j;
@@ -5698,7 +5698,7 @@ static ssize_t vgsp_host_scanout_write(struct file *file,
 		}
 		ret = gsp_phys_gddr6_copy_to_fb(vgpu->gddr6_slice_off,
 						vgpu->gddr6_slice_bytes,
-						fb_pa + pos + done, kbuf, n);
+						fb_pa + pos + done, kbuf, n, vgsp_gddr6_ck(vgpu));
 		if (ret)
 			break;
 		done += n;
@@ -5746,7 +5746,7 @@ static ssize_t vgsp_host_scanout_read(struct file *file,
 
 		ret = gsp_phys_gddr6_copy_from_fb(vgpu->gddr6_slice_off,
 						  vgpu->gddr6_slice_bytes,
-						  fb_pa + pos + done, kbuf, n);
+						  fb_pa + pos + done, kbuf, n, vgsp_gddr6_ck(vgpu));
 		if (ret)
 			break;
 		if (copy_to_user(ubuf + done, kbuf, n)) {

@@ -159,12 +159,13 @@ MODULE_PARM_DESC(gsp_phys_gddr6_vram,
 
 #define GSP_PHYS_GDDR6_MIN_OFF		0x2000000ULL
 #define GSP_PHYS_GDDR6_MIN_OFF_TUNED	0x200000ULL
+#define GSP_PHYS_GDDR6_MIN_OFF_LOW	0x10000ULL
 
 static unsigned long long gsp_phys_gddr6_min_off_param;
 module_param_named(gsp_phys_gddr6_min_off, gsp_phys_gddr6_min_off_param,
 		   ullong, 0644);
 MODULE_PARM_DESC(gsp_phys_gddr6_min_off,
-		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM)");
+		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS, 64 KiB with VGSP_CAP_LOW_FB_GDDR6 as well, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM; at least 64 KiB with VGSP_CAP_LOW_FB_GDDR6, else 2 MiB)");
 
 /*
  * phys_gr_dump_push: development-only raw-push capture. Hexdump the captured
@@ -805,6 +806,7 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_MSG_ELEMENT_RPC_RESULT_OFF	64
 #define GSP_PHYS_MSG_FUNC_GSP_INIT_DONE	0x1001
 #define GSP_PHYS_MSG_FUNC_RUN_CPU_SEQUENCER	0x1002
+#define GSP_PHYS_MSG_FUNC_RC_TRIGGERED		0x1004
 #define GSP_PHYS_MSG_FUNC_OS_ERROR_LOG		0x1006
 #define GSP_PHYS_MSG_FUNC_GSP_POST_NOCAT_RECORD	0x1020
 #define GSP_PHYS_MSG_FUNC_FECS_ERROR		0x1021
@@ -937,6 +939,7 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_RMCALL_CTRL_PERF_BOOST_CLEAR_3X 0x20800aa1u
 #define GSP_PHYS_RMCALL_CTRL_PERF_SET_POWERSTATE 0x2080205bu
 #define GSP_PHYS_RMCALL_CTRL_PERF_GET_CURRENT_PSTATE 0x20802068u
+#define GSP_PHYS_RMCALL_CTRL_TIMER_GET_TIME	0x20800403u
 #define GSP_PHYS_RMCALL_CTRL_PERF_SET_AUX_POWER_STATE 0x20802092u
 #define GSP_PHYS_RMCALL_CTRL_PERF_LIMITS_SET_STATUS_V2 0x2080e0afu
 #define GSP_PHYS_RMCALL_FUNC_CONTINUATION_RECORD	71u
@@ -2051,6 +2054,11 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_RMCALL_HANDLE_CE_TSG			0xcaf000c8u
 #define GSP_PHYS_RMCALL_HANDLE_CE_CHANNEL		0xcaf000ccu
 /*
+ * VGSP_CAP_ZBC_TABLE: the GF100_ZBC_CLEAR (0x9096) object that reads the
+ * physical ZBC clear tables at stage 3; freed again right after the reads.
+ */
+#define GSP_PHYS_RMCALL_HANDLE_ZBC			0xcaf000d0u
+/*
  * Mode 35, graphics-execution plan §F first experiment: the TURING_A
  * (0xc597, GR_OBJECT_TYPE_3D) class object constructed on the V7
  * user-lane channel AFTER its promote - the missing half the mode-35
@@ -2512,6 +2520,14 @@ vgsp_dbg_param_desc(sema_gl_mme_reload_win,
 #define GSP_PHYS_RMCALL_LAUNCH_DMA			\
 	(0x1u | (0x1u << 2) | (0x1u << 3) |		\
 	 (0x1u << 7) | (0x1u << 8))
+/*
+ * LAUNCH_DMA DISABLE_PLC (bit 26, AMPERE_DMA_COPY_A on): the write is not
+ * compressed after L2. With kind 0x09 (generic compressible, PLC disabled)
+ * it leaves the compbits of the written lines uncompressed, as the RM
+ * scrubber does (memmgrGetPteKindForScrubber_TU102).
+ */
+#define GSP_PHYS_CE_LAUNCH_DISABLE_PLC		BIT(26)
+#define GSP_PHYS_KIND_SCRUB			0x09u
 
 /*
  * PCIe config-space mirror window, as carried in GspSystemInfo. The field is
@@ -2942,6 +2958,46 @@ struct gsp_phys_radix3 {
 
 static atomic_t nova_gr_nonstall_pending = ATOMIC_INIT(0);
 
+/*
+ * RM reply correlation (VGSP_CAP_RPC_SEQ_MATCH, RTX A4000 only). A session
+ * starts UNPROVEN: requests carry rpc.sequence 0 and replies are matched by
+ * RPC function, as on every other board. gsp_phys_rpc_corr_probe_locked()
+ * sends one harmless control with a sequence (PROBING) and moves to STRICT
+ * when its reply echoes it, or to NO_ECHO, which is UNPROVEN plus dropping a
+ * late reply to the probe itself. See gsp_phys_rpc_corr_accept().
+ */
+enum gsp_phys_rpc_corr_state {
+	GSP_PHYS_RPC_CORR_UNPROVEN = 0,
+	GSP_PHYS_RPC_CORR_PROBING,
+	GSP_PHYS_RPC_CORR_STRICT,
+	GSP_PHYS_RPC_CORR_NO_ECHO,
+};
+
+/* RPC functions whose echo is tracked one by one; higher ones never echo. */
+#define GSP_PHYS_RPC_CORR_FN_MAX	256u
+
+struct gsp_phys_rpc_corr {
+	u8 state;			/* enum gsp_phys_rpc_corr_state */
+	bool probe_seen;		/* the probe got a reply */
+	bool demoted;			/* NO_ECHO entered from STRICT */
+	u64 next;			/* next rpc.sequence to stamp; 0 means 1 */
+	u32 probe_seq;			/* rpc.sequence of the probe */
+	u32 probe_reply_seq;		/* rpc.sequence of the probe's reply */
+	/* What a GSP_RM_CONTROL reply echoes of the probe request. */
+	u32 probe_client;
+	u32 probe_object;
+	u32 probe_cmd;
+	u64 stale;			/* stale replies dropped by a wait */
+	u64 unechoed;			/* STRICT replies without a sequence */
+	u32 last_stale_fn;
+	u32 last_stale_seq;
+	u32 last_stale_want;
+	/* Functions with a reply that echoed its request's sequence. */
+	DECLARE_BITMAP(echoed, GSP_PHYS_RPC_CORR_FN_MAX);
+	/* A stage-3 diagnostic lost its reply (see gsp_phys_diag_control()). */
+	bool diag_stopped;
+};
+
 static struct gsp_phys_boot_stage {
 	bool primed;
 	bool kicked;		/* a Booter Load STARTCPU was issued (may have run) */
@@ -2971,6 +3027,7 @@ static struct gsp_phys_boot_stage {
 	bool seq_dump_logged;		/* 0x1002 hex/opcode dump done this boot */
 	bool preinit_submitted;		/* fn 72/73 queued before the booter kick */
 	u32 tx_seq_num;		/* next command-queue element seqNum */
+	struct gsp_phys_rpc_corr rpc_corr;	/* cleared with boot_stage */
 	u32 status_read_ptr;	/* next status-queue slot to consume (persists
 				 * across stage 3e and debugfs probe walks)
 				 */
@@ -2986,6 +3043,11 @@ static struct gsp_phys_boot_stage {
 	int rmcall_last_ret;		/* last run status (0 = success) */
 	u32 rmcall_rpcs;		/* RPCs submitted by the ladder */
 	u32 rmcall_client;		/* NV01_ROOT handle (server-chosen) */
+	/*
+	 * VGSP_CAP_ZBC_TABLE: the stage-3 GF100_ZBC_CLEAR object may exist on
+	 * the host (its alloc was sent, and no FREE of it succeeded since).
+	 */
+	bool rmcall_zbc_held;
 	u32 rmcall_device;
 	u32 rmcall_subdevice;
 	u32 rmcall_vas;			/* explicit FERMI_VASPACE_A handle */
@@ -3455,6 +3517,32 @@ static_assert(GSP_PHYS_RMCALL_GR_DATA_BOUNCE_VA0 >=
 	dma_addr_t gb10b_logs_dma[5];
 	size_t gb10b_logs_sz[5];
 } boot_stage;
+
+/*
+ * RM sessions: gsp_phys_rm_gen counts the sessions that reached init-done,
+ * gsp_phys_rm_gone_gen is the last one whose unload was confirmed (GSP-RM
+ * suspended). Memory kept because an RM session may still reach it is
+ * reused only once that session is confirmed gone.
+ */
+static u32 gsp_phys_rm_gen;
+static u32 gsp_phys_rm_gone_gen;
+static void gsp_phys_hw_vas_dead_clear(void);
+
+static bool gsp_phys_rm_session_gone(u32 gen)
+{
+	return gen && gen <= READ_ONCE(gsp_phys_rm_gone_gen);
+}
+
+/* Called on init-done, before boot_stage.rm_init_done is set. */
+static void gsp_phys_rm_session_begin(void)
+{
+	if (boot_stage.rm_init_done)
+		return;
+	/* A dead VAS slot names a handle of a session that is gone. */
+	if (gsp_phys_rm_session_gone(gsp_phys_rm_gen))
+		gsp_phys_hw_vas_dead_clear();
+	WRITE_ONCE(gsp_phys_rm_gen, gsp_phys_rm_gen + 1);
+}
 
 /*
  * Ampere GA10x (RTX 3090 GA102 MAIN=0x196000 > Turing's 0x140000 PATCH offset)
@@ -4094,6 +4182,8 @@ static void gsp_phys_scratch14_log(void __iomem *bar0, const char *where)
 		s.booter_binary_version, where);
 }
 
+static void gsp_phys_hw_notif_pool_reset(void);
+
 /*
  * Clear every piece of host-RM-client ladder state (stage progress, handles,
  * token, registration flags and chunk descriptors). It does NOT free DMA
@@ -4244,6 +4334,7 @@ static void gsp_phys_rmcall_reset(void)
 	for (i = 0; i < GSP_PHYS_RMCALL_AD102_CTX_HI_PT_MAX; i++)
 		memset(&boot_stage.rmcall_ctx_pt_hi[i], 0,
 		       sizeof(boot_stage.rmcall_ctx_pt_hi[i]));
+	gsp_phys_hw_notif_pool_reset();
 }
 
 int gsp_phys_boot_prime(struct gsp_phys_boot *boot, struct pci_dev *pdev,
@@ -5222,6 +5313,13 @@ struct gsp_phys_rx_record {
 	u32 rpc_sequence;
 	u32 checksum;
 	bool checksum_ok;
+	/*
+	 * Set by gsp_phys_rmcall_rpc() on a reply: the rpc.sequence range of
+	 * the request it answers, for a caller that waits again for the same
+	 * request (gsp_phys_status_wait()). 0 when requests are not stamped.
+	 */
+	u32 req_sequence;
+	u32 req_span;
 };
 
 static void gsp_phys_rx_record_free(struct gsp_phys_rx_record *rec)
@@ -5241,6 +5339,199 @@ static void gsp_phys_rx_record_free(struct gsp_phys_rx_record *rec)
  * debugfs state line.
  */
 static DEFINE_MUTEX(gsp_phys_status_walk_lock);
+
+static bool gsp_phys_has_cap(u32 cap);
+
+static const char *gsp_phys_rpc_corr_state_name(u8 state)
+{
+	switch (state) {
+	case GSP_PHYS_RPC_CORR_UNPROVEN:
+		return "unproven";
+	case GSP_PHYS_RPC_CORR_PROBING:
+		return "probing";
+	case GSP_PHYS_RPC_CORR_STRICT:
+		return "strict";
+	case GSP_PHYS_RPC_CORR_NO_ECHO:
+		return "no-echo";
+	default:
+		return "?";
+	}
+}
+
+static bool gsp_phys_rpc_corr_strict(void)
+{
+	return boot_stage.rpc_corr.state == GSP_PHYS_RPC_CORR_STRICT;
+}
+
+/* PROBING and STRICT stamp requests; every other state sends 0. */
+static bool gsp_phys_rpc_corr_stamping(void)
+{
+	u8 state = boot_stage.rpc_corr.state;
+
+	return state == GSP_PHYS_RPC_CORR_PROBING ||
+	       state == GSP_PHYS_RPC_CORR_STRICT;
+}
+
+/*
+ * Reserve @frames consecutive rpc.sequence values for one request, frame 0
+ * and its CONTINUATION_RECORD frames (N, N+1, ...), and store N in @first,
+ * or 0 when requests are not stamped. The values are taken by the next
+ * @frames gsp_phys_queue_tx_submit() calls, so the caller holds
+ * gsp_phys_rm_lock from here to its last frame. A session never reuses a
+ * value: once 1..U32_MAX are used up, every further request is refused with
+ * -EOVERFLOW instead of wrapping to a sequence an old reply may still carry.
+ */
+static int gsp_phys_rpc_seq_reserve(u32 frames, u32 *first)
+{
+	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+
+	*first = 0;
+	if (boot_stage.is_gb10b || !gsp_phys_rpc_corr_stamping() || !frames)
+		return 0;
+	lockdep_assert_held(&gsp_phys_status_walk_lock);
+	if (!c->next)
+		c->next = 1;
+	if (c->next + frames - 1 > U32_MAX) {
+		pr_err_once("vgsp-boot: rpc-corr: rpc.sequence space of this GSP-RM session used up; RM requests are refused\n");
+		return -EOVERFLOW;
+	}
+	*first = (u32)c->next;
+	return 0;
+}
+
+/*
+ * rpc.sequence of the next command-queue record. GB10B keeps the transport
+ * seqNum (580+ GSP-RM checks the continuity of CONTINUATION_RECORD frames);
+ * a stamping RTX A4000 session takes the next value of its own counter;
+ * every other board and state sends 0.
+ */
+static u32 gsp_phys_rpc_seq_stamp(void)
+{
+	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+
+	if (boot_stage.is_gb10b)
+		return boot_stage.tx_seq_num;
+	if (!gsp_phys_rpc_corr_stamping())
+		return 0;
+	lockdep_assert_held(&gsp_phys_status_walk_lock);
+	if (!c->next)
+		c->next = 1;
+	/* Only an unreserved record can get here; it is sent unstamped. */
+	if (c->next > U32_MAX)
+		return 0;
+	return (u32)c->next++;
+}
+
+/*
+ * Whether @rec is a GSP_RM_CONTROL reply to the probe: the reply echoes the
+ * request's hClient, hObject and cmd at payload offsets 0, 4 and 8 (the
+ * layout gsp_phys_rmcall_control() reads its status and output from).
+ */
+static bool
+gsp_phys_rpc_corr_is_probe_reply(const struct gsp_phys_rx_record *rec)
+{
+	const struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+	const u8 *p;
+
+	if (rec->function != GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL ||
+	    !rec->buf || rec->payload_len < 12 || !c->probe_cmd)
+		return false;
+	p = rec->buf + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
+	return get_unaligned_le32(p) == c->probe_client &&
+	       get_unaligned_le32(p + 4) == c->probe_object &&
+	       get_unaligned_le32(p + 8) == c->probe_cmd;
+}
+
+/*
+ * Whether a status-queue wait takes @rec, a record with the function it
+ * waits for, as the reply to the request stamped with rpc.sequence
+ * [@first, @first + @span): 1 takes it, 0 drops it as stale and the wait
+ * goes on, -EPROTO drops it and fails the wait. @span 0 is a wait that is
+ * not for a stamped request: the function alone decides, as before.
+ * Otherwise by state:
+ *
+ *  - UNPROVEN: the function decides.
+ *  - PROBING: only the probe's reply: one that carries the probe's sequence,
+ *    or one that echoes the probe's hClient, hObject and cmd, whatever its
+ *    sequence. Any other reply of the function is stale.
+ *  - NO_ECHO: the function decides, but a late reply to the probe is
+ *    dropped, for the whole session: one that echoes the probe's handles
+ *    and command, which no other request uses, whatever its sequence, or,
+ *    after a probe that got no reply, a GSP_RM_CONTROL reply that carries
+ *    the probe's sequence, whatever its payload. After STRICT, a reply
+ *    with a sequence is dropped too: it answers a request stamped while
+ *    the session was strict.
+ *  - STRICT: a sequence in the range is this request's reply. A reply
+ *    without a sequence of a function that has never echoed (or is not
+ *    tracked) cannot be attributed, not even to this request: it may be
+ *    the late reply of an earlier one. It is dropped and the wait fails;
+ *    this GSP-RM does not echo for every function, so the session leaves
+ *    STRICT for NO_ECHO (logged) and later requests are matched by
+ *    function, as on every other board. Anything else, a sequence out of
+ *    the range or a reply without a sequence of a function that echoes, is
+ *    the late reply of an earlier request: it is dropped and counted, so it
+ *    can never be taken by this or any later wait, and the wait goes on for
+ *    its own reply.
+ *
+ * Called with gsp_phys_status_walk_lock held.
+ */
+static int gsp_phys_rpc_corr_accept(const struct gsp_phys_rx_record *rec,
+				    u32 first, u32 span)
+{
+	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+	u32 fn = rec->function;
+	u32 got = rec->rpc_sequence;
+	bool tracked = fn < GSP_PHYS_RPC_CORR_FN_MAX;
+	int drop = 0;
+
+	if (!span)
+		return 1;
+
+	switch (c->state) {
+	case GSP_PHYS_RPC_CORR_PROBING:
+		if ((got && got == first) ||
+		    gsp_phys_rpc_corr_is_probe_reply(rec)) {
+			c->probe_seen = true;
+			c->probe_reply_seq = got;
+			return 1;
+		}
+		break;
+	case GSP_PHYS_RPC_CORR_STRICT:
+		if (got - first < span) {
+			if (tracked)
+				set_bit(fn, c->echoed);
+			return 1;
+		}
+		if (got || (tracked && test_bit(fn, c->echoed)))
+			break;
+		c->unechoed++;
+		c->state = GSP_PHYS_RPC_CORR_NO_ECHO;
+		c->demoted = true;
+		pr_warn("vgsp-boot: rpc-corr: fn%u reply carries no rpc.sequence (request %u) and cannot be attributed; it is dropped and the request fails. RM replies are matched by function from now on, requests carry rpc.sequence 0\n",
+			fn, first);
+		drop = -EPROTO;
+		break;
+	case GSP_PHYS_RPC_CORR_NO_ECHO:
+		if (c->demoted && got)
+			break;
+		if (gsp_phys_rpc_corr_is_probe_reply(rec) ||
+		    (fn == GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL &&
+		     !c->probe_seen && c->probe_seq && got == c->probe_seq))
+			break;
+		return 1;
+	default:
+		return 1;
+	}
+
+	c->stale++;
+	c->last_stale_fn = fn;
+	c->last_stale_seq = got;
+	c->last_stale_want = first;
+	pr_warn_ratelimited("vgsp-boot: rpc-corr: dropped stale fn%u reply rpc.seq=%u (waiting for %u..%u) rpc_result=0x%x seqNum=%u slot=%u; %llu stale replies dropped\n",
+			    fn, got, first, first + span - 1, rec->rpc_result,
+			    rec->seq_num, rec->first_slot, c->stale);
+	return drop;
+}
 
 #define GSP_PHYS_FAULT_NOTE_MAX	4
 #define GSP_PHYS_FAULT_ENGINE_MAX	64
@@ -5268,9 +5559,14 @@ static u64 gsp_phys_fault_seen;
 static u64 gsp_phys_fault_stale;
 static u64 gsp_phys_fault_drained;
 static u64 gsp_phys_fault_wait_unmatched;
+/* VGSP_CAP_CHAN_CONTAIN counters, shown in the debugfs state. */
+static u64 gsp_phys_contain_lanes;	/* host lanes contained */
+static u64 gsp_phys_contain_unmatched;	/* errors that named no one lane */
+static u64 gsp_phys_rc_triggered_seen;	/* RC_TRIGGERED records */
 
 static void gsp_phys_fault_observe(const struct gsp_phys_rx_record *rec,
 				   struct gsp_phys_fault_info *out);
+static void gsp_phys_rc_triggered_note(const struct gsp_phys_rx_record *rec);
 
 /*
  * Unmatched 0x1006 records drained from the status queue are logged at most
@@ -5767,6 +6063,8 @@ static int gsp_phys_status_queue_next(struct gsp_phys_status_queue *sq,
 	rec->rpc_sequence = le32_to_cpu(READ_ONCE(e->rpc_sequence));
 	rec->checksum = gsp_phys_msgq_checksum(buf, aligned_len);
 	rec->checksum_ok = rec->checksum == 0;
+	rec->req_sequence = 0;
+	rec->req_span = 0;
 
 	new_read = sq->read_ptr + elem_count;
 	if (new_read >= sq->msg_count)
@@ -5779,19 +6077,23 @@ static int gsp_phys_status_queue_next(struct gsp_phys_status_queue *sq,
 
 /*
  * Bounded wait for a status-queue record whose rpc.function equals
- * `function`, optionally also matching rpc.sequence. Every other record is
- * logged and consumed (its readPtr advances) so it cannot block the matching
- * reply. GSP-RM's own client receive matches the function only
- * (kernel_gsp.c:1735 `pMsgHdr->function == expectedFunc`), so the debugfs
- * probe uses match_sequence=false; the parameter covers variants that carry
- * a meaningful rpc.sequence. Returns 0 with rec filled on a match,
- * -ETIMEDOUT on the bound, or a negative transport error. The caller owns
- * rec->buf. The walk holds the status-walk mutex for its whole duration, so
- * it can never race the drains over the shared read pointer.
+ * `function`. Every other record is logged and consumed (its readPtr
+ * advances) so it cannot block the matching reply. A wait for the reply to
+ * a request passes the rpc.sequence range the request was stamped with
+ * (`sequence`, `seq_span` values, from gsp_phys_rpc_seq_reserve()), and
+ * gsp_phys_rpc_corr_accept() decides whether a record of that function is
+ * this request's reply or a stale one, which is consumed and dropped.
+ * `seq_span` 0, and every board but a proven RTX A4000 session, matches the
+ * function only, as the 570 client does (kernel_gsp.c:1735
+ * `pMsgHdr->function == expectedFunc`; R620's _kgspRpcDrainOneEvent also
+ * compares the sequence). Returns 0 with rec filled on a match, -ETIMEDOUT
+ * on the bound, or a negative transport error. The caller owns rec->buf. The
+ * walk holds the status-walk mutex for its whole duration, so it can never
+ * race the drains over the shared read pointer.
  */
 static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
-				       u32 function, bool match_sequence,
-				       u32 sequence, u32 timeout_ms,
+				       u32 function, u32 sequence, u32 seq_span,
+				       u32 timeout_ms,
 				       struct gsp_phys_rx_record *rec)
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
@@ -5860,15 +6162,25 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 		 * and noted in the bounded last-4 fault ring and counted;
 		 * everything else stays debug-only (no unbounded logs).
 		 */
-		if (one.function == function &&
-		    (!match_sequence || one.rpc_sequence == sequence)) {
-			if (one.function == GSP_PHYS_MSG_FUNC_OS_ERROR_LOG) {
-				struct gsp_phys_fault_info fi;
+		if (one.function == function) {
+			int take = gsp_phys_rpc_corr_accept(&one, sequence,
+							    seq_span);
 
-				gsp_phys_fault_observe(&one, &fi);
+			if (take > 0) {
+				if (one.function ==
+				    GSP_PHYS_MSG_FUNC_OS_ERROR_LOG) {
+					struct gsp_phys_fault_info fi;
+
+					gsp_phys_fault_observe(&one, &fi);
+				}
+				*rec = one;
+				return 0;
 			}
-			*rec = one;
-			return 0;
+			/* A stale reply: dropped, counted and logged. */
+			gsp_phys_rx_record_free(&one);
+			if (take < 0)
+				return take;
+			continue;
 		}
 		if (one.function == GSP_PHYS_MSG_FUNC_GSP_POST_NOCAT_RECORD) {
 			gsp_phys_nocat_note(&one);
@@ -5882,6 +6194,9 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 			gsp_phys_fault_log("wait_unmatched", &fi);
 		} else if (one.function == GSP_PHYS_MSG_FUNC_FECS_ERROR) {
 			gsp_phys_fecs_error_note(&one);
+		} else if (one.function == GSP_PHYS_MSG_FUNC_RC_TRIGGERED &&
+			   gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN)) {
+			gsp_phys_rc_triggered_note(&one);
 		} else {
 			pr_debug("vgsp-boot: status wait: dropping unmatched record slot %u (seqNum=%u rpc.len=%u checksum=0x%08x): function=0x%x rpc_result=%u\n",
 				 one.first_slot, one.seq_num, one.rpc_length,
@@ -5892,16 +6207,55 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 }
 
 static int gsp_phys_status_wait(struct gsp_phys_status_queue *sq,
-				u32 function, bool match_sequence, u32 sequence,
+				u32 function, u32 sequence, u32 seq_span,
 				u32 timeout_ms, struct gsp_phys_rx_record *rec)
 {
 	int ret;
 
 	mutex_lock(&gsp_phys_status_walk_lock);
-	ret = gsp_phys_status_wait_locked(sq, function, match_sequence,
-					  sequence, timeout_ms, rec);
+	ret = gsp_phys_status_wait_locked(sq, function, sequence, seq_span,
+					  timeout_ms, rec);
 	mutex_unlock(&gsp_phys_status_walk_lock);
 	return ret;
+}
+
+/*
+ * One host RM transaction on a VGSP_CAP_RPC_SEQ_MATCH board holds the
+ * status-walk mutex from before its first TX frame until its last receive
+ * step, so no drain (the debugfs one takes only this mutex) can consume its
+ * reply in between, and the reply correlation state only changes under it.
+ * Lock order: gsp_phys_rm_lock (held by every transaction's caller), then
+ * gsp_phys_status_walk_lock. Nothing in a transaction takes either again
+ * (the waits use gsp_phys_status_wait_txn()); the waits sleep, which a
+ * mutex allows. Other boards, and the nova-core transport, take the mutex
+ * per wait, as before.
+ */
+static bool gsp_phys_rpc_txn_begin(void)
+{
+	if (!gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH) ||
+	    boot_stage.nova_core_transport)
+		return false;
+	mutex_lock(&gsp_phys_status_walk_lock);
+	return true;
+}
+
+static void gsp_phys_rpc_txn_end(bool held)
+{
+	if (held)
+		mutex_unlock(&gsp_phys_status_walk_lock);
+}
+
+static int gsp_phys_status_wait_txn(bool held,
+				    struct gsp_phys_status_queue *sq,
+				    u32 function, u32 sequence, u32 seq_span,
+				    u32 timeout_ms,
+				    struct gsp_phys_rx_record *rec)
+{
+	if (held)
+		return gsp_phys_status_wait_locked(sq, function, sequence,
+						   seq_span, timeout_ms, rec);
+	return gsp_phys_status_wait(sq, function, sequence, seq_span,
+				    timeout_ms, rec);
 }
 
 /*
@@ -5990,6 +6344,63 @@ static __printf(2, 3) void gsp_phys_status_emit(struct seq_file *m,
 	pr_info("vgsp-status: %s\n", line);
 	if (m)
 		seq_printf(m, "vgsp-status: %s\n", line);
+}
+
+/*
+ * VGSP_CAP_CHAN_CONTAIN: the channel of a 0x1006 record, for containment.
+ * The decoder guesses the layout (570: runlistId +4, chid +8, errString
+ * +12; R580: runlistId +8, chid +12, errString +16) from two bytes, which
+ * can pick the wrong one. Here both are tried: a layout fits if its
+ * runlist and chid are in range and four printable bytes start its
+ * errString. Only a record that fits exactly one layout names a channel.
+ * Read in the wrong layout, a record fails: the 570 view of an R580
+ * record finds the chid, whose upper bytes are zero, where its errString
+ * should be, and the R580 view of a 570 record reads four text bytes as
+ * its chid.
+ */
+static bool gsp_phys_oserr_layout_fits(const u8 *p, u32 len, u32 rl_off,
+				       u32 *rl, u32 *chid)
+{
+	u32 i, text = rl_off + 8u;
+
+	if (len < text + 4u)
+		return false;
+	*rl = get_unaligned_le32(p + rl_off);
+	*chid = get_unaligned_le32(p + rl_off + 4u);
+	if (*rl > 0x7fu || *chid > 0xfffu)
+		return false;
+	for (i = text; i < text + 4u; i++) {
+		if (p[i] < 0x20u || p[i] > 0x7eu)
+			return false;
+	}
+	return true;
+}
+
+static bool gsp_phys_oserr_channel(const struct gsp_phys_rx_record *rec,
+				   u32 *runlist, u32 *chid, char *err,
+				   u32 err_len)
+{
+	const u8 *p = rec->buf + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
+	u32 len = rec->payload_len;
+	u32 rl570, ch570, rl580, ch580;
+	bool v570, v580;
+
+	if (rec->buf_len < GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF)
+		return false;
+	if (len > rec->buf_len - GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF)
+		len = rec->buf_len - GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
+	v570 = gsp_phys_oserr_layout_fits(p, len, GSP_PHYS_OSERR_OFF_RUNLISTID,
+					  &rl570, &ch570);
+	v580 = gsp_phys_oserr_layout_fits(p, len, 8u, &rl580, &ch580);
+	if (v570 == v580)
+		return false;
+	*runlist = v570 ? rl570 : rl580;
+	*chid = v570 ? ch570 : ch580;
+	/* The errString of the layout that fits, for the log line. */
+	gsp_phys_nocat_copy_str(err, err_len, p, len,
+				v570 ? GSP_PHYS_OSERR_OFF_ERRSTRING : 16u,
+				GSP_PHYS_OSERR_LEN_ERRSTRING);
+	return true;
 }
 
 /*
@@ -7464,47 +7875,262 @@ static struct {
 	struct gsp_phys_hw_lane *hw;
 } gsp_phys_hw_lane_reg[GSP_PHYS_HW_LANE_REG_MAX];
 
+/*
+ * Changes of the registry also take this lock, so that a status walk that
+ * contains a lane (gsp_phys_hw_lane_contain(), under
+ * gsp_phys_status_walk_lock or in the nova-core event callback, not under
+ * gsp_phys_rm_lock) never writes to a lane that was unregistered and is
+ * being cleared. gsp_phys_hw_ring_submit() takes it around GP_PUT and the
+ * doorbell on VGSP_CAP_CHAN_CONTAIN boards.
+ */
+static DEFINE_SPINLOCK(gsp_phys_hw_lane_reg_lock);
+
 static void gsp_phys_hw_lane_register(struct gsp_phys_hw_lane *hw)
 {
+	unsigned long flags;
 	u32 i;
 
 	if (!hw || !hw->token)
 		return;
+	spin_lock_irqsave(&gsp_phys_hw_lane_reg_lock, flags);
 	for (i = 0; i < GSP_PHYS_HW_LANE_REG_MAX; i++) {
 		if (gsp_phys_hw_lane_reg[i].hw == hw ||
 		    !gsp_phys_hw_lane_reg[i].hw) {
 			gsp_phys_hw_lane_reg[i].chid = hw->token & 0xfffu;
 			gsp_phys_hw_lane_reg[i].hw = hw;
-			return;
+			break;
 		}
 	}
+	spin_unlock_irqrestore(&gsp_phys_hw_lane_reg_lock, flags);
 }
 
 static void gsp_phys_hw_lane_unregister(struct gsp_phys_hw_lane *hw)
 {
+	unsigned long flags;
 	u32 i;
 
+	spin_lock_irqsave(&gsp_phys_hw_lane_reg_lock, flags);
 	for (i = 0; i < GSP_PHYS_HW_LANE_REG_MAX; i++) {
 		if (gsp_phys_hw_lane_reg[i].hw == hw) {
 			gsp_phys_hw_lane_reg[i].chid = 0;
 			gsp_phys_hw_lane_reg[i].hw = NULL;
 		}
 	}
+	spin_unlock_irqrestore(&gsp_phys_hw_lane_reg_lock, flags);
 }
 
-static struct gsp_phys_hw_lane *gsp_phys_hw_lane_by_chid(u32 chid)
+/* What the PB-METHOD-DUMP prints of a lane, copied under the registry lock. */
+struct gsp_phys_hw_lane_snap {
+	bool valid;
+	bool is_ce;
+	u32 obj;
+	u32 engine_type;
+	u32 h_channel;
+};
+
+static void gsp_phys_hw_lane_snap_fill(const struct gsp_phys_hw_lane *hw,
+				       struct gsp_phys_hw_lane_snap *snap)
 {
+	snap->valid = true;
+	snap->is_ce = hw->is_ce;
+	snap->obj = hw->is_ce ? hw->h_obj_ce : hw->h_obj_3d;
+	snap->engine_type = hw->engine_type;
+	snap->h_channel = hw->h_channel;
+}
+
+/*
+ * A status walk is not under gsp_phys_rm_lock, so a lane it finds may be
+ * unregistered and cleared right after: copy the fields under the lock.
+ */
+static void gsp_phys_hw_lane_by_chid(u32 chid,
+				     struct gsp_phys_hw_lane_snap *snap)
+{
+	unsigned long flags;
 	u32 i;
 
+	memset(snap, 0, sizeof(*snap));
+	spin_lock_irqsave(&gsp_phys_hw_lane_reg_lock, flags);
 	for (i = 0; i < GSP_PHYS_HW_LANE_REG_MAX; i++) {
 		if (gsp_phys_hw_lane_reg[i].hw &&
-		    gsp_phys_hw_lane_reg[i].chid == (chid & 0xfffu))
-			return gsp_phys_hw_lane_reg[i].hw;
+		    gsp_phys_hw_lane_reg[i].chid == (chid & 0xfffu)) {
+			gsp_phys_hw_lane_snap_fill(gsp_phys_hw_lane_reg[i].hw,
+						   snap);
+			break;
+		}
 	}
-	return NULL;
+	spin_unlock_irqrestore(&gsp_phys_hw_lane_reg_lock, flags);
 }
 
-static void gsp_phys_ce_method_fault_dump(u32 chid, struct gsp_phys_hw_lane *hw,
+/*
+ * VGSP_CAP_CHAN_CONTAIN. GSP-RM runs the teardown of a channel that hits a
+ * channel error itself; the CPU side only logs the Xid and tells clients
+ * (570.144 kernel_gsp.c, _kgspRpcRCTriggered: "RC error handling (Channel
+ * Teardown sequence) is executed in GSP-RM"). A host lane on such a channel
+ * runs nothing more, so it is contained: gsp_phys_hw_ring_submit() refuses
+ * it, the verbatim layer fails the guest channel
+ * (gsp_phys_hw_lane_contained()), and its teardown preempts the TSG without
+ * waiting.
+ *
+ * Only the OS_ERROR_LOG Xid record contains, and only the one lane it names,
+ * by runlist and chid. A channel that RM removes because of another
+ * channel's error gets its own record, PREEMPTIVE_REMOVAL (45), with the
+ * first Xid in preemptiveRemovalPreviousXid (rpc_os_error_log_v17_00). A
+ * channel without a record of its own is not contained and runs on as
+ * before. RC_TRIGGERED is only logged: it names an engine, which maps to a
+ * channel only through RM's chid managers, and a channel or TSG scope.
+ *
+ * A copy Xid (CEn_ERROR) names a lane with a copy object: a copy lane, or a
+ * GR lane with a copy child (seen: except=0x27 runlist=0 chid=72 on a GR
+ * lane with a 0xc7b5 child, while a COPY2 lane on runlist 1 also had chid
+ * 72). Only when no lane has that runlist and chid does a copy Xid with
+ * runlist 0 name the lane of copy engine n with that chid on another
+ * runlist. A record that names no lane, or more than one, contains
+ * nothing.
+ */
+
+#define GSP_PHYS_CONTAIN_NOT_CE		~0u
+#define GSP_PHYS_NV2080_ENGINE_COPY0	0x9u	/* NV2080_ENGINE_TYPE_COPY0 */
+#define GSP_PHYS_NV2080_ENGINE_COPY9	0x12u
+
+static bool gsp_phys_contain_copy_lane(const struct gsp_phys_hw_lane *hw)
+{
+	return hw->is_ce && hw->engine_type >= GSP_PHYS_NV2080_ENGINE_COPY0 &&
+	       hw->engine_type <= GSP_PHYS_NV2080_ENGINE_COPY9;
+}
+
+/*
+ * ROBUST_CHANNEL_* (nverror.h) errors after which RM resets the channel.
+ * *ce_idx is the copy engine of a CEn_ERROR, else GSP_PHYS_CONTAIN_NOT_CE.
+ */
+static bool gsp_phys_contain_fatal(u32 except, u32 *ce_idx)
+{
+	static const u8 ce_xid[] = { 39, 40, 41, 70, 71, 72, 75, 76, 77, 85 };
+	u32 i;
+
+	*ce_idx = GSP_PHYS_CONTAIN_NOT_CE;
+	for (i = 0; i < ARRAY_SIZE(ce_xid); i++) {
+		if (except == ce_xid[i]) {	/* CE0..CE9_ERROR */
+			*ce_idx = i;
+			return true;
+		}
+	}
+	switch (except) {
+	case 13:	/* GR_EXCEPTION */
+	case 31:	/* FIFO_ERROR_MMU_ERR_FLT */
+	case 32:	/* PBDMA_ERROR */
+	case 43:	/* RESETCHANNEL_VERIF_ERROR */
+	case 44:	/* GR_FAULT_DURING_CTXSW */
+	case 45:	/* PREEMPTIVE_REMOVAL */
+	case 47:	/* NVENC0_ERROR */
+	case 65:	/* NVENC1_ERROR */
+	case 68:	/* NVDEC0_ERROR */
+	case 69:	/* GR_CLASS_ERROR */
+	case 73:	/* NVENC2_ERROR */
+	case 83:	/* NVDEC1_ERROR */
+	case 84:	/* NVDEC2_ERROR */
+	case 109:	/* "CTX SWITCH TIMEOUT" */
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Any context: the registry lock is a spinlock. */
+static void gsp_phys_hw_lane_contain(u32 except, u32 runlist, u32 chid,
+				     const char *err)
+{
+	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 16);
+	struct gsp_phys_hw_lane *found = NULL;
+	struct gsp_phys_hw_lane_snap snap = { };
+	u32 i, matches = 0, slot = 0, token = 0, h_tsg = 0;
+	unsigned long flags;
+	bool already = false;
+	u32 ce_idx;
+
+	if (!gsp_phys_contain_fatal(except, &ce_idx))
+		return;
+	if (chid > 0xfffu || runlist > 0x7fu)
+		return;	/* not on a channel ("Logging error" storms) */
+
+	spin_lock_irqsave(&gsp_phys_hw_lane_reg_lock, flags);
+	/* First the lane on that runlist and chid. */
+	for (i = 0; i < GSP_PHYS_HW_LANE_REG_MAX; i++) {
+		struct gsp_phys_hw_lane *hw = gsp_phys_hw_lane_reg[i].hw;
+
+		if (!hw || (hw->token & 0xfffu) != chid ||
+		    ((hw->token >> 16) & 0x7fu) != runlist)
+			continue;
+		/*
+		 * A copy Xid needs a copy object: a copy engine lane (not a
+		 * video lane, which is is_ce too) or a GR lane's copy child.
+		 */
+		if (ce_idx != GSP_PHYS_CONTAIN_NOT_CE &&
+		    (hw->is_ce ? !gsp_phys_contain_copy_lane(hw) :
+				 !hw->h_obj_ce))
+			continue;
+		found = hw;
+		matches++;
+	}
+	/*
+	 * A copy Xid with runlist 0 and no lane there: the lane of copy
+	 * engine n with that chid on another runlist.
+	 */
+	if (!matches && ce_idx != GSP_PHYS_CONTAIN_NOT_CE && !runlist) {
+		for (i = 0; i < GSP_PHYS_HW_LANE_REG_MAX; i++) {
+			struct gsp_phys_hw_lane *hw = gsp_phys_hw_lane_reg[i].hw;
+
+			if (!hw || (hw->token & 0xfffu) != chid ||
+			    !hw->is_ce ||
+			    hw->engine_type != GSP_PHYS_NV2080_ENGINE_COPY0 +
+					       ce_idx)
+				continue;	/* COPY0 + n is never a video lane */
+			found = hw;
+			matches++;
+		}
+	}
+	if (matches == 1u) {
+		already = READ_ONCE(found->contained);
+		if (!already) {
+			WRITE_ONCE(found->contain_except, except);
+			/* Pairs with gsp_phys_hw_lane_contained(). */
+			smp_store_release(&found->contained, true);
+			gsp_phys_contain_lanes++;
+		}
+		gsp_phys_hw_lane_snap_fill(found, &snap);
+		slot = found->lane_slot;
+		token = found->token;
+		h_tsg = found->h_tsg;
+	} else {
+		gsp_phys_contain_unmatched++;
+	}
+	spin_unlock_irqrestore(&gsp_phys_hw_lane_reg_lock, flags);
+
+	if (already || !__ratelimit(&rs))
+		return;
+	if (matches != 1u)
+		pr_warn("vgsp-contain: GSP-RM channel error rl=%u ch=%u except=%u \"%s\" names %s host lane; nothing contained\n",
+			runlist, chid, except, err,
+			matches ? "more than one" : "no");
+	else
+		pr_warn("vgsp-contain: GSP-RM channel error rl=%u ch=%u except=%u \"%s\": host lane %u (rl=%u ch=%u hTsg=0x%x hChan=0x%x) contained; nothing more is submitted on it\n",
+			runlist, chid, except, err, slot,
+			(token >> 16) & 0x7fu, token & 0xfffu, h_tsg,
+			snap.h_channel);
+}
+
+/* VGSP_CAP_CHAN_CONTAIN: true once the lane is contained; *except its Xid. */
+bool gsp_phys_hw_lane_contained(const struct gsp_phys_hw_lane *hw, u32 *except)
+{
+	/* Pairs with the smp_store_release() in gsp_phys_hw_lane_contain(). */
+	if (!hw || !smp_load_acquire(&hw->contained))
+		return false;
+	if (except)
+		*except = READ_ONCE(hw->contain_except);
+	return true;
+}
+
+static void gsp_phys_ce_method_fault_dump(u32 chid,
+					  const struct gsp_phys_hw_lane_snap *hw,
 					  const char *tag)
 {
 	static u32 dump_n;
@@ -7543,8 +8169,8 @@ static void gsp_phys_ce_method_fault_dump(u32 chid, struct gsp_phys_hw_lane *hw,
 
 		if (!own && !(intr0 & 0x200000u))
 			continue;
-		if (own && hw) {
-			obj = hw->is_ce ? hw->h_obj_ce : hw->h_obj_3d;
+		if (own && hw->valid) {
+			obj = hw->obj;
 			kind = hw->is_ce ? "ce" : "gr";
 		}
 		pr_info("vgsp-gr: PB-METHOD-DUMP %s P%u chid=%u chan=%08x intr0=%08x st=%08x gp=%u/%u fetch=0x%llx hdr=%08x(op=%u type=%s cnt=%u sub=%u mthd=0x%x) cnt=%08x data0..3=%08x,%08x,%08x,%08x shadow=%08x(%s cnt=%u sub=%u m=0x%x) m0..3=%08x,%08x,%08x,%08x lane=%s eng=%u hChan=0x%x obj_%s=0x%x\n",
@@ -7560,8 +8186,8 @@ static void gsp_phys_ce_method_fault_dump(u32 chid, struct gsp_phys_hw_lane *hw,
 			(shadow >> 16) & 0xfffu, (shadow >> 13) & 7u,
 			(shadow & 0x1fffu) << 2,
 			m0, m1, m2, m3, kind,
-			(own && hw) ? hw->engine_type : 0u,
-			(own && hw) ? hw->h_channel : 0u, kind, obj);
+			(own && hw->valid) ? hw->engine_type : 0u,
+			(own && hw->valid) ? hw->h_channel : 0u, kind, obj);
 		dump_n++;
 		if (dump_n >= GSP_PHYS_CE_METHOD_DUMP_MAX)
 			break;
@@ -7816,11 +8442,73 @@ static void gsp_phys_fault_observe(const struct gsp_phys_rx_record *rec,
 		gsp_phys_fault_regs_log(out->except_type);
 	}
 	if (out->except_type == 0x20u) {
-		gsp_phys_ce_method_fault_dump(out->chid,
-					      gsp_phys_hw_lane_by_chid(out->chid),
-					      "async");
+		struct gsp_phys_hw_lane_snap snap;
+
+		gsp_phys_hw_lane_by_chid(out->chid, &snap);
+		gsp_phys_ce_method_fault_dump(out->chid, &snap, "async");
 		gsp_phys_pbdma_fault_dump(out->chid);
 	}
+	/*
+	 * After the dumps, which read the channel as the error left it. Only
+	 * a record that passed its checksum and names its channel in exactly
+	 * one layout may contain a lane.
+	 */
+	if (gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN) &&
+	    gsp_phys_has_cap(VGSP_CAP_RUNLIST_TOKEN) && rec->checksum_ok) {
+		char err[GSP_PHYS_OSERR_LEN_ERRSTRING];
+		u32 rl, chid;
+
+		if (gsp_phys_oserr_channel(rec, &rl, &chid, err, sizeof(err)))
+			gsp_phys_hw_lane_contain(out->except_type, rl, chid,
+						 err);
+	}
+}
+
+/*
+ * rpc_rc_triggered_v17_02 (function 0x1004, 570.144 g_rpc-structures.h):
+ * nv2080EngineType, chid, gfid, exceptLevel, exceptType, scope, then the
+ * fault attribution and the RC journal. GSP-RM sends it when it has reset
+ * a channel. Payload-relative offsets.
+ */
+#define GSP_PHYS_RCT_OFF_ENGINE		0
+#define GSP_PHYS_RCT_OFF_CHID		4
+#define GSP_PHYS_RCT_OFF_GFID		8
+#define GSP_PHYS_RCT_OFF_LEVEL		12
+#define GSP_PHYS_RCT_OFF_EXCEPT		16
+#define GSP_PHYS_RCT_OFF_SCOPE		20
+#define GSP_PHYS_RCT_LEN_MIN		24u
+
+/*
+ * VGSP_CAP_CHAN_CONTAIN only (the callers check it): log an RC_TRIGGERED
+ * record, to learn whether GSP-RM sends them for host lanes. It contains
+ * nothing (see gsp_phys_hw_lane_contain()). Other boards keep dropping the
+ * record unlogged. Any context.
+ */
+static void gsp_phys_rc_triggered_note(const struct gsp_phys_rx_record *rec)
+{
+	const u8 *p = rec->buf + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
+	u32 len = rec->payload_len;
+	u32 engine, chid, gfid, level, except, scope;
+
+	gsp_phys_rc_triggered_seen++;
+	if (rec->buf_len < GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF)
+		return;
+	if (len > rec->buf_len - GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF)
+		len = rec->buf_len - GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF;
+	if (len < GSP_PHYS_RCT_LEN_MIN) {
+		pr_warn_ratelimited("vgsp-contain: RC_TRIGGERED seq=%u with %u payload bytes; not decoded\n",
+				    rec->seq_num, len);
+		return;
+	}
+	engine = get_unaligned_le32(p + GSP_PHYS_RCT_OFF_ENGINE);
+	chid = get_unaligned_le32(p + GSP_PHYS_RCT_OFF_CHID);
+	gfid = get_unaligned_le32(p + GSP_PHYS_RCT_OFF_GFID);
+	level = get_unaligned_le32(p + GSP_PHYS_RCT_OFF_LEVEL);
+	except = get_unaligned_le32(p + GSP_PHYS_RCT_OFF_EXCEPT);
+	scope = get_unaligned_le32(p + GSP_PHYS_RCT_OFF_SCOPE);
+	pr_warn_ratelimited("vgsp-contain: RC_TRIGGERED seq=%u engine=%u ch=%u gfid=%u except=%u level=%u scope=%u%s\n",
+			    rec->seq_num, engine, chid, gfid, except, level,
+			    scope, rec->checksum_ok ? "" : " (bad checksum)");
 }
 
 /* Note every consumed 0x1020 for the C3 corroboration ring. */
@@ -8048,6 +8736,11 @@ static int gsp_phys_status_drain_locked(struct seq_file *m)
 			gsp_phys_nocat_note(&rec);
 			gsp_phys_status_nocat_record(m, &rec);
 			break;
+		case GSP_PHYS_MSG_FUNC_RC_TRIGGERED:
+			if (gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN))
+				gsp_phys_rc_triggered_note(&rec);
+			gsp_phys_status_generic(m, &rec);
+			break;
 		default:
 			gsp_phys_status_generic(m, &rec);
 			break;
@@ -8121,6 +8814,9 @@ int gsp_phys_status_drain_fault(struct gsp_phys_fault_info *out, u32 *epoch)
 
 				gsp_phys_fault_observe(&rec, &extra);
 			}
+		} else if (rec.function == GSP_PHYS_MSG_FUNC_RC_TRIGGERED &&
+			   gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN)) {
+			gsp_phys_rc_triggered_note(&rec);
 		}
 		gsp_phys_rx_record_free(&rec);
 		drained++;
@@ -8253,6 +8949,7 @@ void gsp_phys_boot_rmwait(struct gsp_phys_boot *boot, void __iomem *bar0,
 				if (rec.function ==
 				    GSP_PHYS_MSG_FUNC_GSP_INIT_DONE) {
 					if (rec.rpc_result == 0) {
+						gsp_phys_rm_session_begin();
 						boot_stage.rm_init_done = true;
 						pr_info("vgsp-boot: stage 3e complete: GSP-RM init event 0x%x (rpc_result=0, seqNum=%u) after %u ms (writePtr slot=%u)\n",
 							rec.function,
@@ -8466,10 +9163,10 @@ int gsp_phys_queue_tx_submit(void __iomem *bar0, u32 function,
 	e->rpc_result_private = cpu_to_le32(GSP_PHYS_RPC_RESULT_PENDING);
 	/*
 	 * 580+ GSP-RM validates rpc_sequence continuity across multi-frame
-	 * CONTINUATION_RECORD RPCs (frame 0 = N, frame 1 = N+1, ...).
+	 * CONTINUATION_RECORD RPCs (frame 0 = N, frame 1 = N+1, ...); a
+	 * stamping RTX A4000 session follows the same rule.
 	 */
-	e->rpc_sequence = cpu_to_le32(boot_stage.is_gb10b ?
-				      boot_stage.tx_seq_num : 0);
+	e->rpc_sequence = cpu_to_le32(gsp_phys_rpc_seq_stamp());
 	e->rpc_union = cpu_to_le32(0);
 	if (payload_len)
 		memcpy(elem + GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF, payload,
@@ -9340,8 +10037,8 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 	struct gsp_phys_rpc_unloading_guest_driver params;
 	struct gsp_phys_scratch14 s14;
 	unsigned long start, deadline;
-	u32 mailbox;
-	bool all_done;
+	u32 mailbox, unload_seq;
+	bool all_done, held;
 	int ret;
 
 	if (!bar0)
@@ -9395,6 +10092,9 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 					    "Blackwell host rm-call client pre-unload");
 		boot_stage.rmcall_client = 0;
 	}
+	if (boot_stage.rmcall_zbc_held)
+		pr_info("vgsp-zbc: ZBC object 0x%x was never freed; the unload releases it with its RM client\n",
+			GSP_PHYS_RMCALL_HANDLE_ZBC);
 
 	/* Normal unload: bInPMTransition=0, bGc6Entering=0, newLevel=0. */
 	memset(&params, 0, sizeof(params));
@@ -9403,9 +10103,17 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 
 	pr_info("vgsp-boot: sending UNLOADING_GUEST_DRIVER (function %u): bInPMTransition=0 bGc6Entering=0 newLevel=0\n",
 		GSP_PHYS_RPC_FUNC_UNLOADING_GUEST_DRIVER);
+	/*
+	 * The unload is sent even when the sequence space is used up. Only
+	 * Blackwell waits for its reply, and Blackwell holds no transaction.
+	 */
+	held = gsp_phys_rpc_txn_begin();
+	if (gsp_phys_rpc_seq_reserve(1, &unload_seq))
+		unload_seq = 0;
 	ret = gsp_phys_queue_tx_submit(bar0,
 				       GSP_PHYS_RPC_FUNC_UNLOADING_GUEST_DRIVER,
 				       &params, sizeof(params));
+	gsp_phys_rpc_txn_end(held);
 	if (ret) {
 		pr_err("vgsp-boot: UNLOADING_GUEST_DRIVER submit failed: %d; GSP-RM stays up, WPR2 teardown keeps its existing fail-safe\n",
 		       ret);
@@ -9428,7 +10136,7 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 		memset(&rec, 0, sizeof(rec));
 		wret = gsp_phys_status_wait(&sq,
 					    GSP_PHYS_RPC_FUNC_UNLOADING_GUEST_DRIVER,
-					    false, 0, 5000, &rec);
+					    unload_seq, 1, 5000, &rec);
 		if (!wret) {
 			pr_info("vgsp-boot: %s UNLOADING_GUEST_DRIVER reply: rpc_result=%u seqNum=%u\n",
 				vgsp_arch_name(boot_stage.arch),
@@ -9466,6 +10174,9 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 		mailbox = readl(bar0 + GSP_PHYS_GSP_BASE +
 				GSP_PHYS_FALCON_MAILBOX0);
 	}
+	/* GSP-RM shut down: nothing of this session runs any more. */
+	WRITE_ONCE(gsp_phys_rm_gone_gen, gsp_phys_rm_gen);
+	pr_info("vgsp-boot: RM session %u confirmed gone\n", gsp_phys_rm_gen);
 
 	if (boot_stage.is_gb10b || vgsp_arch_is_ga10x_or_ada(boot_stage.arch)) {
 		pr_info("vgsp-boot: %s UNLOADING_GUEST_DRIVER done: GSP-RM suspended (MAILBOX0=0x%08x) after %u ms\n",
@@ -9808,15 +10519,17 @@ static void gsp_phys_rm_probe_internal_clear(void)
  * One GET_GSP_STATIC_INFO attempt: submit a GSP_PHYS_SCI_MIN_SIZE-byte
  * zeroed request (the declared reply budget, as the reference sender does),
  * wait up to ~10 s for the matching reply and decode it. Matching is by
- * rpc.function only, as the reference client does (kernel_gsp.c:1735); the
- * reply's rpc.sequence and transport seqNum are logged.
+ * rpc.function only, as the reference client does (kernel_gsp.c:1735),
+ * unless a proven RTX A4000 session also matches rpc.sequence; the reply's
+ * rpc.sequence and transport seqNum are logged.
  */
 static int gsp_phys_rm_probe_fn65(void __iomem *bar0, bool after_fn1)
 {
 	void *req;
 	struct gsp_phys_status_queue sq;
 	struct gsp_phys_rx_record rec;
-	u32 tx_seq;
+	u32 tx_seq, rpc_seq;
+	bool held;
 	int ret;
 
 	u32 req_sz = boot_stage.is_gb10b ? 1792u : GSP_PHYS_SCI_MIN_SIZE;
@@ -9835,26 +10548,32 @@ static int gsp_phys_rm_probe_fn65(void __iomem *bar0, bool after_fn1)
 		}
 		goto have_reply;
 	}
+	held = gsp_phys_rpc_txn_begin();
 	tx_seq = boot_stage.tx_seq_num;
-	ret = gsp_phys_queue_tx_submit(bar0,
-				       GSP_PHYS_RPC_FUNC_GET_GSP_STATIC_INFO,
-				       req, req_sz);
+	ret = gsp_phys_rpc_seq_reserve(1, &rpc_seq);
+	if (!ret)
+		ret = gsp_phys_queue_tx_submit(bar0,
+					       GSP_PHYS_RPC_FUNC_GET_GSP_STATIC_INFO,
+					       req, req_sz);
 	kvfree(req);
 	if (ret) {
+		gsp_phys_rpc_txn_end(held);
 		pr_err("vgsp-boot: rm-probe: GET_GSP_STATIC_INFO (65) submit failed: %d\n",
 		       ret);
 		return ret;
 	}
-	pr_info("vgsp-boot: rm-probe: GET_GSP_STATIC_INFO (65) request submitted (payload %u B, rpc.sequence=0, txSeqNum=%u%s); waiting up to %u ms for the reply\n",
-		req_sz, tx_seq,
+	pr_info("vgsp-boot: rm-probe: GET_GSP_STATIC_INFO (65) request submitted (payload %u B, rpc.sequence=%u, txSeqNum=%u%s); waiting up to %u ms for the reply\n",
+		req_sz, rpc_seq, tx_seq,
 		after_fn1 ? ", after SET_GUEST_SYSTEM_INFO" : "",
 		GSP_PHYS_RM_PROBE_TIMEOUT_MS);
 
 	gsp_phys_status_queue_init(&sq);
 	memset(&rec, 0, sizeof(rec));
-	ret = gsp_phys_status_wait(&sq, GSP_PHYS_RPC_FUNC_GET_GSP_STATIC_INFO,
-				   false, 0, GSP_PHYS_RM_PROBE_TIMEOUT_MS,
-				   &rec);
+	ret = gsp_phys_status_wait_txn(held, &sq,
+				       GSP_PHYS_RPC_FUNC_GET_GSP_STATIC_INFO,
+				       rpc_seq, 1, GSP_PHYS_RM_PROBE_TIMEOUT_MS,
+				       &rec);
+	gsp_phys_rpc_txn_end(held);
 	if (ret) {
 		pr_err("vgsp-boot: rm-probe: GET_GSP_STATIC_INFO (65) no reply within %u ms (%d)\n",
 		       GSP_PHYS_RM_PROBE_TIMEOUT_MS, ret);
@@ -9896,6 +10615,8 @@ static int gsp_phys_rm_probe_fn1(void __iomem *bar0)
 	struct gsp_phys_rpc_set_guest_system_info *req;
 	struct gsp_phys_status_queue sq;
 	struct gsp_phys_rx_record rec;
+	u32 rpc_seq;
+	bool held;
 	int ret;
 
 	/* nova-core already sent SET_SYSTEM_INFO during GSP boot. */
@@ -9934,11 +10655,15 @@ static int gsp_phys_rm_probe_fn1(void __iomem *bar0)
 			sizeof(req->guest_title));
 	}
 
-	ret = gsp_phys_queue_tx_submit(bar0,
-				       GSP_PHYS_RPC_FUNC_SET_GUEST_SYSTEM_INFO,
-				       req, sizeof(*req));
+	held = gsp_phys_rpc_txn_begin();
+	ret = gsp_phys_rpc_seq_reserve(1, &rpc_seq);
+	if (!ret)
+		ret = gsp_phys_queue_tx_submit(bar0,
+					       GSP_PHYS_RPC_FUNC_SET_GUEST_SYSTEM_INFO,
+					       req, sizeof(*req));
 	kvfree(req);
 	if (ret) {
+		gsp_phys_rpc_txn_end(held);
 		pr_err("vgsp-boot: rm-probe: SET_GUEST_SYSTEM_INFO (1) submit failed: %d\n",
 		       ret);
 		return ret;
@@ -9948,9 +10673,11 @@ static int gsp_phys_rm_probe_fn1(void __iomem *bar0)
 
 	gsp_phys_status_queue_init(&sq);
 	memset(&rec, 0, sizeof(rec));
-	ret = gsp_phys_status_wait(&sq, GSP_PHYS_RPC_FUNC_SET_GUEST_SYSTEM_INFO,
-				   false, 0, GSP_PHYS_RM_PROBE_FN1_TIMEOUT_MS,
-				   &rec);
+	ret = gsp_phys_status_wait_txn(held, &sq,
+				       GSP_PHYS_RPC_FUNC_SET_GUEST_SYSTEM_INFO,
+				       rpc_seq, 1, GSP_PHYS_RM_PROBE_FN1_TIMEOUT_MS,
+				       &rec);
+	gsp_phys_rpc_txn_end(held);
 	if (ret) {
 		pr_err("vgsp-boot: rm-probe: SET_GUEST_SYSTEM_INFO (1) no reply within %u ms (%d)\n",
 		       GSP_PHYS_RM_PROBE_FN1_TIMEOUT_MS, ret);
@@ -10035,7 +10762,8 @@ int gsp_phys_backend_rpc(u32 function, const void *req, u32 req_len,
 	struct gsp_phys_rx_record rec;
 	void __iomem *bar0;
 	void *payload = NULL;
-	u32 generation;
+	u32 generation, rpc_seq;
+	bool held;
 	int ret;
 
 	if (reply)
@@ -10093,8 +10821,12 @@ int gsp_phys_backend_rpc(u32 function, const void *req, u32 req_len,
 
 	gsp_phys_status_drain_quiet_locked();
 
-	ret = gsp_phys_queue_tx_submit(bar0, function, req, req_len);
+	held = gsp_phys_rpc_txn_begin();
+	ret = gsp_phys_rpc_seq_reserve(1, &rpc_seq);
+	if (!ret)
+		ret = gsp_phys_queue_tx_submit(bar0, function, req, req_len);
 	if (ret) {
+		gsp_phys_rpc_txn_end(held);
 		mutex_unlock(&gsp_phys_rm_lock);
 		pr_err("vgsp-boot: backend rpc fn%u submit refused: %d\n",
 		       function, ret);
@@ -10103,7 +10835,9 @@ int gsp_phys_backend_rpc(u32 function, const void *req, u32 req_len,
 
 	gsp_phys_status_queue_init(&sq);
 	memset(&rec, 0, sizeof(rec));
-	ret = gsp_phys_status_wait(&sq, function, false, 0, timeout_ms, &rec);
+	ret = gsp_phys_status_wait_txn(held, &sq, function, rpc_seq, 1,
+				       timeout_ms, &rec);
+	gsp_phys_rpc_txn_end(held);
 	if (ret) {
 		mutex_unlock(&gsp_phys_rm_lock);
 		pr_err("vgsp-boot: backend rpc fn%u no reply within %u ms (%d)\n",
@@ -10112,9 +10846,17 @@ int gsp_phys_backend_rpc(u32 function, const void *req, u32 req_len,
 	}
 
 have_backend_reply:
-	pr_info("vgsp-boot: backend rpc fn%u reply: payload=%u B seqNum=%u rpc.seq=%u rpc_result=0x%x private=0x%x checksum=0x%08x\n",
-		function, rec.payload_len, rec.seq_num, rec.rpc_sequence,
-		rec.rpc_result, rec.rpc_result_private, rec.checksum);
+	/* Per call: like the rm-call ctrl line, dynamic debug once GR ran. */
+	if (rec.rpc_result || !boot_stage.rmcall_gr_exec_ok)
+		pr_info("vgsp-boot: backend rpc fn%u reply: payload=%u B seqNum=%u rpc.seq=%u rpc_result=0x%x private=0x%x checksum=0x%08x\n",
+			function, rec.payload_len, rec.seq_num,
+			rec.rpc_sequence, rec.rpc_result,
+			rec.rpc_result_private, rec.checksum);
+	else
+		pr_debug("vgsp-boot: backend rpc fn%u reply: payload=%u B seqNum=%u rpc.seq=%u rpc_result=0x%x private=0x%x checksum=0x%08x\n",
+			 function, rec.payload_len, rec.seq_num,
+			 rec.rpc_sequence, rec.rpc_result,
+			 rec.rpc_result_private, rec.checksum);
 
 	if (rec.rpc_result != 0) {
 		pr_err("vgsp-boot: backend rpc fn%u server rpc_result=0x%x (not success)\n",
@@ -10206,6 +10948,33 @@ struct gsp_phys_kgr_snap {
 static struct gsp_phys_kgr_snap gsp_phys_kgr_snaps[GSP_PHYS_KGR_SNAP_ENTRIES];
 
 /*
+ * VGSP_CAP_ZBC_TABLE: the physical ZBC clear tables, read at stage 3 when
+ * gsp_phys_zbc_table=1. Index t - 1 holds table type t (color 1, depth 2,
+ * stencil 3); entry i holds index first + i. Written and read under
+ * gsp_phys_rm_lock and keyed by the backend generation like the KGR
+ * snapshots.
+ */
+static bool gsp_phys_zbc_table;
+module_param_named(gsp_phys_zbc_table, gsp_phys_zbc_table, bool, 0444);
+MODULE_PARM_DESC(gsp_phys_zbc_table,
+		 "VGSP_CAP_ZBC_TABLE: answer guest ZBC table queries from the physical tables read at load (default 0: fixed reply)");
+
+struct gsp_phys_zbc_table {
+	bool valid;
+	u32 first;
+	u32 last;
+	u8 entry[GSP_PHYS_ZBC_MAX_ENTRIES][GSP_PHYS_ZBC_ENTRY_SIZE];
+};
+
+struct gsp_phys_zbc_snap {
+	bool valid;
+	u32 generation;
+	struct gsp_phys_zbc_table table[GSP_PHYS_ZBC_TABLE_TYPES];
+};
+
+static struct gsp_phys_zbc_snap gsp_phys_zbc;
+
+/*
  * Drop the cached static-config snapshot. Called when the backend session
  * leaves READY (or a new claim starts): the cache generation key is bumped
  * past the current backend generation so a concurrent getter cannot serve the
@@ -10221,6 +10990,7 @@ void gsp_phys_backend_static_invalidate(void)
 	gsp_phys_backend_static.generation = gsp_phys_backend_generation() + 1;
 	for (i = 0; i < ARRAY_SIZE(gsp_phys_kgr_snaps); i++)
 		gsp_phys_kgr_snaps[i].valid = false;
+	gsp_phys_zbc.valid = false;
 	mutex_unlock(&gsp_phys_rm_lock);
 }
 
@@ -10232,6 +11002,7 @@ void gsp_phys_backend_static_invalidate(void)
  */
 static int gsp_phys_gb10b_golden_init(void);
 static int gsp_phys_rmcall_stage1(void __iomem *bar0);
+static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0);
 static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 				   const void *params, u32 params_len,
 				   u32 reply_min, void *out, u32 out_len,
@@ -10998,21 +11769,25 @@ gsp_phys_rmcall_dump_failed_reply(const struct gsp_phys_rx_record *rec)
 
 /*
  * One ladder RPC: submit, then wait up to GSP_PHYS_RMCALL_TIMEOUT_MS for the
- * reply with the same function id. rec is always owned by the caller (freed
+ * reply with the same function id (and, in a proven RTX A4000 session, a
+ * sequence of this request). rec is always owned by the caller (freed
  * with gsp_phys_rx_record_free(); zeroed when nothing arrived). Aborts on the
  * first nonzero rpc_result or a short reply. dump_on_fail=false keeps the
  * bounded payload dump for the channel-alloc variant walk; out_rpc_result (if
- * given) receives the raw server result for compact summaries.
+ * given) receives the raw server result for compact summaries. @held: the
+ * caller's gsp_phys_rpc_txn_begin() result; gsp_phys_rmcall_rpc() is the
+ * whole transaction.
  */
-static int gsp_phys_rmcall_rpc(void __iomem *bar0, u32 function,
-			       const void *req, u32 req_len, u32 reply_min,
-			       struct gsp_phys_rx_record *rec, bool dump_on_fail,
-			       u32 *out_rpc_result)
+static int gsp_phys_rmcall_rpc_txn(void __iomem *bar0, bool held,
+				   u32 function, const void *req, u32 req_len,
+				   u32 reply_min,
+				   struct gsp_phys_rx_record *rec,
+				   bool dump_on_fail, u32 *out_rpc_result)
 {
 	struct gsp_phys_status_queue sq;
 	u32 tx_seq = boot_stage.tx_seq_num;
 	u32 first_len = min_t(u32, req_len, (u32)GSP_PHYS_MSG_PAYLOAD_MAX);
-	u32 off;
+	u32 frames, rpc_seq, off;
 	int ret;
 
 	memset(rec, 0, sizeof(*rec));
@@ -11026,7 +11801,12 @@ static int gsp_phys_rmcall_rpc(void __iomem *bar0, u32 function,
 		boot_stage.rmcall_rpcs++;
 		goto have_rmcall_reply;
 	}
-	ret = gsp_phys_queue_tx_submit(bar0, function, req, first_len);
+	/* Frame 0 and its CONTINUATION_RECORD frames take N, N+1, ... */
+	frames = 1 + DIV_ROUND_UP(req_len - first_len,
+				  (u32)GSP_PHYS_MSG_PAYLOAD_MAX);
+	ret = gsp_phys_rpc_seq_reserve(frames, &rpc_seq);
+	if (!ret)
+		ret = gsp_phys_queue_tx_submit(bar0, function, req, first_len);
 	if (ret) {
 		pr_err("vgsp-boot: rm-call: fn%u submit refused: %d\n",
 		       function, ret);
@@ -11048,39 +11828,58 @@ static int gsp_phys_rmcall_rpc(void __iomem *bar0, u32 function,
 	}
 	boot_stage.rmcall_rpcs++;
 
+	/* The head of the reply carries N, as in R620 (rpc.c:2423). */
 	gsp_phys_status_queue_init(&sq);
-	ret = gsp_phys_status_wait(&sq, function, false, 0,
-				   GSP_PHYS_RMCALL_TIMEOUT_MS, rec);
+	ret = gsp_phys_status_wait_txn(held, &sq, function, rpc_seq, 1,
+				       GSP_PHYS_RMCALL_TIMEOUT_MS, rec);
 	if (ret) {
 		pr_err("vgsp-boot: rm-call: fn%u no reply within %u ms (%d)\n",
 		       function, GSP_PHYS_RMCALL_TIMEOUT_MS, ret);
 		return ret;
 	}
+	rec->req_sequence = rpc_seq;
+	rec->req_span = 1;
 
 	/*
 	 * Bidirectional large RPCs (> 64 KiB) echo continuation frames back
 	 * on the status queue even on non-zero rpc_result once GSP-RM
 	 * allocated a continuation buffer; drain them to keep slots aligned.
+	 * A strict session takes frame i only with rpc.sequence N + i, as
+	 * R620 does (rpc.c:2471), and a reply that misses a frame fails;
+	 * other sessions drain what comes, as before.
 	 */
 	if (req_len > (u32)GSP_PHYS_MSG_PAYLOAD_MAX &&
 	    rec->payload_len >= (u32)GSP_PHYS_MSG_PAYLOAD_MAX) {
 		u32 rx_rem = req_len - rec->payload_len;
+		bool strict = gsp_phys_rpc_corr_strict();
+		u32 frame;
 
-		while (rx_rem > 0) {
+		for (frame = 1; rx_rem > 0; frame++) {
+			const u32 cfn = GSP_PHYS_RMCALL_FUNC_CONTINUATION_RECORD;
 			struct gsp_phys_rx_record crec;
+			int cret = -EPROTO;
 
 			memset(&crec, 0, sizeof(crec));
-			if (gsp_phys_status_wait(&sq,
-						 GSP_PHYS_RMCALL_FUNC_CONTINUATION_RECORD,
-						 false, 0,
-						 GSP_PHYS_RMCALL_TIMEOUT_MS,
-						 &crec)) {
-				pr_warn("vgsp-boot: rm-call: fn%u continuation RX drain ended early (rem=%u)\n",
-					function, rx_rem);
+			/* The reply has no more frames than the request. */
+			if (!strict || frame < frames)
+				cret = gsp_phys_status_wait_txn(held, &sq, cfn,
+								rpc_seq + frame,
+								1,
+								GSP_PHYS_RMCALL_TIMEOUT_MS,
+								&crec);
+			if (!cret && !crec.payload_len)
+				cret = -ENODATA;
+			if (cret && strict) {
 				gsp_phys_rx_record_free(&crec);
-				break;
+				pr_err("vgsp-boot: rm-call: fn%u reply incomplete: continuation frame %u (rpc.seq %u) not received (%d), %u B missing\n",
+				       function, frame, rpc_seq + frame, cret,
+				       rx_rem);
+				return -EIO;
 			}
-			if (!crec.payload_len) {
+			if (cret) {
+				if (cret != -ENODATA)
+					pr_warn("vgsp-boot: rm-call: fn%u continuation RX drain ended early (rem=%u)\n",
+						function, rx_rem);
 				gsp_phys_rx_record_free(&crec);
 				break;
 			}
@@ -11116,17 +11915,37 @@ have_rmcall_reply:
 	return 0;
 }
 
+static int gsp_phys_rmcall_rpc(void __iomem *bar0, u32 function,
+			       const void *req, u32 req_len, u32 reply_min,
+			       struct gsp_phys_rx_record *rec, bool dump_on_fail,
+			       u32 *out_rpc_result)
+{
+	bool held = false;
+	int ret;
+
+	if (!boot_stage.nova_core_transport)
+		held = gsp_phys_rpc_txn_begin();
+	ret = gsp_phys_rmcall_rpc_txn(bar0, held, function, req, req_len,
+				      reply_min, rec, dump_on_fail,
+				      out_rpc_result);
+	gsp_phys_rpc_txn_end(held);
+	return ret;
+}
+
 /*
  * One GSP_RM_ALLOC (103). The reply echoes the fixed struct and params, so the
  * server status at payload+16 and (for NV01_ROOT) the chosen client handle at
- * params[0] (payload+32) are read back from it.
+ * params[0] (payload+32) are read back from it. @held: the caller's
+ * gsp_phys_rpc_txn_begin() result. @answered (optional) is set when a reply
+ * was taken, whatever its result.
  */
-static int gsp_phys_rmcall_alloc(void __iomem *bar0, u32 h_client,
-				 u32 h_parent, u32 h_object, u32 h_class,
-				 const void *params, u32 params_len,
-				 bool object_is_out, u32 *out_object,
-				 const char *what, bool dump_on_fail,
-				 u32 *out_rpc_result, u32 *out_status)
+static int gsp_phys_rmcall_alloc_txn(void __iomem *bar0, bool held,
+				     u32 h_client, u32 h_parent, u32 h_object,
+				     u32 h_class, const void *params,
+				     u32 params_len, bool object_is_out,
+				     u32 *out_object, const char *what,
+				     bool dump_on_fail, u32 *out_rpc_result,
+				     u32 *out_status, bool *answered)
 {
 	struct gsp_phys_rmcall_rm_alloc_req *req;
 	struct gsp_phys_rx_record rec;
@@ -11134,6 +11953,8 @@ static int gsp_phys_rmcall_alloc(void __iomem *bar0, u32 h_client,
 	u32 status;
 	int ret;
 
+	if (answered)
+		*answered = false;
 	req = kvzalloc(req_len, GFP_KERNEL);
 	if (!req)
 		return -ENOMEM;
@@ -11146,10 +11967,13 @@ static int gsp_phys_rmcall_alloc(void __iomem *bar0, u32 h_client,
 	if (params_len)
 		memcpy(req->params, params, params_len);
 
-	ret = gsp_phys_rmcall_rpc(bar0, GSP_PHYS_RMCALL_FUNC_GSP_RM_ALLOC,
-				  req, req_len, 20, &rec, dump_on_fail,
-				  out_rpc_result);
+	ret = gsp_phys_rmcall_rpc_txn(bar0, held,
+				      GSP_PHYS_RMCALL_FUNC_GSP_RM_ALLOC, req,
+				      req_len, 20, &rec, dump_on_fail,
+				      out_rpc_result);
 	kvfree(req);
+	if (answered)
+		*answered = !!rec.buf;
 	if (ret) {
 		pr_err("vgsp-boot: rm-call: %s (hClass=0x%x) RPC failed: %d\n",
 		       what, h_class, ret);
@@ -11187,6 +12011,27 @@ static int gsp_phys_rmcall_alloc(void __iomem *bar0, u32 h_client,
 		return -EIO;
 	}
 	return 0;
+}
+
+static int gsp_phys_rmcall_alloc(void __iomem *bar0, u32 h_client,
+				 u32 h_parent, u32 h_object, u32 h_class,
+				 const void *params, u32 params_len,
+				 bool object_is_out, u32 *out_object,
+				 const char *what, bool dump_on_fail,
+				 u32 *out_rpc_result, u32 *out_status)
+{
+	bool held = false;
+	int ret;
+
+	if (!boot_stage.nova_core_transport)
+		held = gsp_phys_rpc_txn_begin();
+	ret = gsp_phys_rmcall_alloc_txn(bar0, held, h_client, h_parent,
+					h_object, h_class, params, params_len,
+					object_is_out, out_object, what,
+					dump_on_fail, out_rpc_result, out_status,
+					NULL);
+	gsp_phys_rpc_txn_end(held);
+	return ret;
 }
 
 /* Register one stage-2 DMA chunk with ALLOC_MEMORY (4). */
@@ -11736,13 +12581,15 @@ static int gsp_phys_rmcall_alloc_fb_mem(void __iomem *bar0, u32 handle,
  * receives the server control status even when it is nonzero; the echoed
  * params are copied into out before that status is checked, so a caller can
  * still recover server-written output (the work-submit token) from a failed
- * reply.
+ * reply. @held: the caller's gsp_phys_rpc_txn_begin() result. @answered
+ * (optional) is set when a reply was taken, whatever its result.
  */
-static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
-				   const void *params, u32 params_len,
-				   u32 reply_min, void *out, u32 out_len,
-				   u32 *out_rpc_result, u32 *out_status,
-				   const char *what)
+static int gsp_phys_rmcall_control_txn(void __iomem *bar0, bool held,
+				       u32 h_object, u32 cmd,
+				       const void *params, u32 params_len,
+				       u32 reply_min, void *out, u32 out_len,
+				       u32 *out_rpc_result, u32 *out_status,
+				       const char *what, bool *answered)
 {
 	u32 hdr_sz = boot_stage.is_gb10b ? 40u : sizeof(struct gsp_phys_rmcall_rm_control_req);
 	u8 *req_buf;
@@ -11757,6 +12604,8 @@ static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 		eff_reply_min += 16u;
 	if (out_status)
 		*out_status = 0;
+	if (answered)
+		*answered = false;
 	req_buf = kvzalloc(req_len, GFP_KERNEL);
 	if (!req_buf)
 		return -ENOMEM;
@@ -11769,10 +12618,13 @@ static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 	if (params_len)
 		memcpy(req_buf + hdr_sz, params, params_len);
 
-	ret = gsp_phys_rmcall_rpc(bar0, GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
-				  req_buf, req_len, eff_reply_min, &rec, true,
-				  out_rpc_result);
+	ret = gsp_phys_rmcall_rpc_txn(bar0, held,
+				      GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
+				      req_buf, req_len, eff_reply_min, &rec,
+				      true, out_rpc_result);
 	kvfree(req_buf);
+	if (answered)
+		*answered = !!rec.buf;
 	if (ret) {
 		pr_err("vgsp-boot: rm-call: %s ctrl 0x%x (hObject=0x%x) RPC failed: %d\n",
 		       what, cmd, h_object, ret);
@@ -11797,15 +12649,42 @@ static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
 	}
 	gsp_phys_rx_record_free(&rec);
 
-	if (!boot_stage.rmcall_gr_exec_ok || cmd != 0x0080180cu)
+	/*
+	 * A running guest issues thousands of these a minute. Once GR has
+	 * run, a successful one is logged only through dynamic debug, so the
+	 * host log cannot fill the disk; bring-up and failures stay visible.
+	 */
+	if (status || !boot_stage.rmcall_gr_exec_ok)
 		pr_info("vgsp-boot: rm-call: %s ctrl 0x%x (hObject=0x%x, params %u B) status=0x%x\n",
 			what, cmd, h_object, params_len, status);
+	else
+		pr_debug("vgsp-boot: rm-call: %s ctrl 0x%x (hObject=0x%x, params %u B) status=0x%x\n",
+			 what, cmd, h_object, params_len, status);
 	if (status != 0) {
 		pr_err("vgsp-boot: rm-call: %s server status=0x%x (%s)\n",
 		       what, status, gsp_phys_rmcall_status_str(status));
 		return -EIO;
 	}
 	return 0;
+}
+
+static int gsp_phys_rmcall_control(void __iomem *bar0, u32 h_object, u32 cmd,
+				   const void *params, u32 params_len,
+				   u32 reply_min, void *out, u32 out_len,
+				   u32 *out_rpc_result, u32 *out_status,
+				   const char *what)
+{
+	bool held = false;
+	int ret;
+
+	if (!boot_stage.nova_core_transport)
+		held = gsp_phys_rpc_txn_begin();
+	ret = gsp_phys_rmcall_control_txn(bar0, held, h_object, cmd, params,
+					  params_len, reply_min, out, out_len,
+					  out_rpc_result, out_status, what,
+					  NULL);
+	gsp_phys_rpc_txn_end(held);
+	return ret;
 }
 
 static u16 gsp_phys_read_lnksta(void)
@@ -12274,6 +13153,7 @@ static int gsp_phys_rmcall_stage1(void __iomem *bar0)
 	pr_info("vgsp-boot: rm-call: stage 1 complete: hClient=0x%x hDevice=0x%x hSubdevice=0x%x\n",
 		boot_stage.rmcall_client, boot_stage.rmcall_device,
 		boot_stage.rmcall_subdevice);
+	gsp_phys_rpc_corr_probe_locked(bar0);
 	return 0;
 }
 
@@ -12365,6 +13245,104 @@ static bool gsp_phys_has_cap(u32 cap)
 	u16 dev_id = boot_stage.pdev ? boot_stage.pdev->device : 0;
 
 	return !!(vgsp_arch_caps(boot_stage.arch, dev_id) & cap);
+}
+
+/*
+ * Prove once per GSP-RM session whether GSP-RM echoes rpc.sequence, on a
+ * board with VGSP_CAP_RPC_SEQ_MATCH, as soon as the rm-call ladder has a
+ * client and a device (stage 1 or stage 5). 570.144's own client sends
+ * rpc.sequence 0 and matches replies by function only (kernel_gsp.c:1735);
+ * R620's client stamps every RPC and requires the echo
+ * (_kgspRpcDrainOneEvent). Whether the 570.144 GSP-RM that the RTX A4000
+ * runs echoes it is not known, so it is tested here with TIMER_GET_TIME
+ * (8 B of parameters) sent to the device object, NV01_DEVICE_0, which does
+ * not export it: GSP-RM answers with an error status and reads or changes
+ * nothing. No other request vgsp.ko sends or forwards has that pair of
+ * handles and command (the ladder never sends TIMER_GET_TIME, and every
+ * forwarded 0x2080 control goes to the subdevice), so the NO_ECHO filter
+ * for a late probe reply cannot drop the reply of one.
+ *
+ * The probe is one transaction and takes only its own reply (see the
+ * PROBING case of gsp_phys_rpc_corr_accept()). A reply that carries the
+ * probe's sequence proves the echo, whatever the control's result, and
+ * moves the session to STRICT: from then on every request is stamped and
+ * only its own reply is taken. Anything else (no reply, a reply with
+ * another sequence) moves it to NO_ECHO: requests carry 0 again and
+ * replies stay matched by function, as before. Called with
+ * gsp_phys_rm_lock held; every state change happens under the status-walk
+ * mutex.
+ */
+static void gsp_phys_rpc_corr_probe_locked(void __iomem *bar0)
+{
+	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+	u8 buf[sizeof(struct gsp_phys_rmcall_rm_control_req) + 8];
+	struct gsp_phys_rmcall_rm_control_req *req = (void *)buf;
+	struct gsp_phys_status_queue sq;
+	struct gsp_phys_rx_record rec;
+	u32 status = 0;
+	bool held;
+	int ret;
+
+	if (c->state != GSP_PHYS_RPC_CORR_UNPROVEN || !bar0 ||
+	    boot_stage.is_gb10b || boot_stage.nova_core_transport ||
+	    !gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH) ||
+	    !boot_stage.rmcall_client || !boot_stage.rmcall_device)
+		return;
+
+	memset(buf, 0, sizeof(buf));
+	req->h_client = cpu_to_le32(boot_stage.rmcall_client);
+	req->h_object = cpu_to_le32(boot_stage.rmcall_device);
+	req->cmd = cpu_to_le32(GSP_PHYS_RMCALL_CTRL_TIMER_GET_TIME);
+	req->params_size = cpu_to_le32(8);
+	memset(&rec, 0, sizeof(rec));
+
+	held = gsp_phys_rpc_txn_begin();
+	c->state = GSP_PHYS_RPC_CORR_PROBING;
+	c->probe_seen = false;
+	c->probe_reply_seq = 0;
+	c->probe_client = boot_stage.rmcall_client;
+	c->probe_object = boot_stage.rmcall_device;
+	c->probe_cmd = GSP_PHYS_RMCALL_CTRL_TIMER_GET_TIME;
+	ret = gsp_phys_rpc_seq_reserve(1, &c->probe_seq);
+	if (!ret)
+		ret = gsp_phys_queue_tx_submit(bar0,
+					       GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
+					       buf, sizeof(buf));
+	if (ret) {
+		/* Nothing was sent: no reply can be the probe's. */
+		c->probe_cmd = 0;
+	} else {
+		boot_stage.rmcall_rpcs++;
+		gsp_phys_status_queue_init(&sq);
+		ret = gsp_phys_status_wait_txn(held, &sq,
+					       GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL,
+					       c->probe_seq, 1,
+					       GSP_PHYS_RMCALL_TIMEOUT_MS, &rec);
+	}
+	if (!ret && rec.payload_len >= 16)
+		status = get_unaligned_le32(rec.buf +
+					    GSP_PHYS_MSG_ELEMENT_PAYLOAD_OFF +
+					    12);
+
+	if (c->probe_seen && c->probe_seq &&
+	    c->probe_reply_seq == c->probe_seq) {
+		c->state = GSP_PHYS_RPC_CORR_STRICT;
+		set_bit(GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL, c->echoed);
+		pr_info("vgsp-boot: rpc-corr: GSP-RM echoes rpc.sequence (probe fn%u rpc.seq=%u, reply rpc.seq=%u rpc_result=0x%x status=0x%x); RM replies are matched to their request from now on\n",
+			GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL, c->probe_seq,
+			c->probe_reply_seq, rec.rpc_result, status);
+	} else if (c->probe_seen) {
+		c->state = GSP_PHYS_RPC_CORR_NO_ECHO;
+		pr_info("vgsp-boot: rpc-corr: GSP-RM does not echo rpc.sequence (probe fn%u rpc.seq=%u, reply rpc.seq=%u rpc_result=0x%x status=0x%x); RM replies stay matched by function, requests carry rpc.sequence 0\n",
+			GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL, c->probe_seq,
+			c->probe_reply_seq, rec.rpc_result, status);
+	} else {
+		c->state = GSP_PHYS_RPC_CORR_NO_ECHO;
+		pr_info("vgsp-boot: rpc-corr: echo of rpc.sequence not proven (probe fn%u rpc.seq=%u got no reply: %d); RM replies stay matched by function, requests carry rpc.sequence 0, a late probe reply is dropped\n",
+			GSP_PHYS_RMCALL_FUNC_GSP_RM_CONTROL, c->probe_seq, ret);
+	}
+	gsp_phys_rpc_txn_end(held);
+	gsp_phys_rx_record_free(&rec);
 }
 
 /*
@@ -18113,12 +19091,88 @@ static int gsp_phys_rmcall_user_lane_userd(void __iomem *bar0)
 }
 
 /*
+ * The optional stage-3 diagnostics on a VGSP_CAP_RPC_SEQ_MATCH board (RTX
+ * A4000): the KGR snapshot getters and the VGSP_CAP_COMPR_INFO and
+ * VGSP_CAP_ZBC_TABLE queries. They run only while every reply is provably
+ * matched to its request: the session is STRICT (the boot echo probe proved
+ * that GSP-RM echoes rpc.sequence) and replies come through vgsp.ko's own
+ * status queue. A late reply then carries its request's sequence and every
+ * later wait drops it as stale, so a lost reply needs no drain. In a
+ * NO_ECHO session, where replies are matched by function only, and on the
+ * nova-core transport, which takes the first reply of a function, the
+ * compression and ZBC queries are not sent and the KGR getters are sent as
+ * on every other board.
+ *
+ * Each diagnostic is one transaction. Once one is sent and takes no reply
+ * (a timeout or a receive error), or the session leaves STRICT, no further
+ * diagnostic is sent in this GSP-RM session; the boot goes on without it.
+ * Called with gsp_phys_rm_lock held.
+ */
+static bool gsp_phys_diag_correlated(void)
+{
+	return !boot_stage.nova_core_transport && gsp_phys_rpc_corr_strict();
+}
+
+static bool gsp_phys_diag_stopped(void)
+{
+	return boot_stage.rpc_corr.diag_stopped || !gsp_phys_diag_correlated();
+}
+
+/*
+ * End the transaction of a diagnostic. @tx_before: boot_stage.tx_seq_num
+ * before the request, so a request whose first frame went out is told from
+ * one that was never sent (-ENOMEM, -EOVERFLOW, a refused submit).
+ * @answered: a reply was taken, whatever its result. Returns true when the
+ * request was sent and its reply is lost.
+ */
+static bool gsp_phys_diag_end(bool held, u32 tx_before, bool answered,
+			      const char *what)
+{
+	bool lost = !answered && boot_stage.tx_seq_num != tx_before;
+
+	if (lost) {
+		boot_stage.rpc_corr.diag_stopped = true;
+		pr_info("vgsp-boot: rm-call: %s got no reply; a late one carries its rpc.sequence and is dropped as stale; no further diagnostic query is sent\n",
+			what);
+	}
+	gsp_phys_rpc_txn_end(held);
+	return lost;
+}
+
+/*
+ * One diagnostic control on the ladder client: @buf (@len bytes) is sent
+ * and receives the echoed parameters; the reply must carry all of them.
+ * Returns what gsp_phys_rmcall_control_txn() returns, or -ECANCELED
+ * without sending once the diagnostics are stopped.
+ */
+static int gsp_phys_diag_control(void __iomem *bar0, u32 h_object, u32 cmd,
+				 void *buf, u32 len, u32 *rpc, u32 *st,
+				 const char *what)
+{
+	const u32 hdr = sizeof(struct gsp_phys_rmcall_rm_control_req);
+	u32 tx_before = boot_stage.tx_seq_num;
+	bool held, answered = false;
+	int ret;
+
+	if (gsp_phys_diag_stopped())
+		return -ECANCELED;
+	held = gsp_phys_rpc_txn_begin();
+	ret = gsp_phys_rmcall_control_txn(bar0, held, h_object, cmd, buf, len,
+					  hdr + len, buf, len, rpc, st, what,
+					  &answered);
+	gsp_phys_diag_end(held, tx_before, answered, what);
+	return ret;
+}
+
+/*
  * Mode 35 / F3: the real client's KGR static ctx-buffer query set. The
  * capture sends these getters on the subdevice (#388-#402) BEFORE the TSG,
  * the share and any channel, and the server's per-context ctx-buffer tables
  * (CONTEXT_BUFFERS_INFO in particular) may be prepared by the query. All are
  * zero-in best-effort getters at the capture's payload sizes; a failure
- * warns and the lane continues.
+ * warns and the lane continues. On a VGSP_CAP_RPC_SEQ_MATCH board whose
+ * replies are matched by sequence each is a stage-3 diagnostic (see
+ * gsp_phys_diag_correlated()): after a lost reply the rest is not sent.
  *
  * Every successful reply is retained via gsp_phys_kgr_snap_store(): the
  * guest-side emulation serves these exact bytes for the same commands, so
@@ -18144,6 +19198,8 @@ static void gsp_phys_rmcall_user_lane_kgr_queries(void __iomem *bar0)
 		{ 0x20800a3fu, 256u,  "KGR_FECS_TRACE_DEFINES" },
 		{ 0x20800a48u, 8u,    "KGR_PDB_PROPERTIES" },
 	};
+	bool seq_board = gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH);
+	bool diag = seq_board && gsp_phys_diag_correlated();
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(q); i++) {
@@ -18156,17 +19212,596 @@ static void gsp_phys_rmcall_user_lane_kgr_queries(void __iomem *bar0)
 				q[i].name);
 			continue;
 		}
-		ret = gsp_phys_rmcall_control(bar0,
-				boot_stage.rmcall_subdevice, q[i].cmd,
-				buf, q[i].size, 24u + q[i].size,
-				buf, q[i].size, &rpc_result, &status,
-				q[i].name);
+		if (diag)
+			ret = gsp_phys_diag_control(bar0,
+						    boot_stage.rmcall_subdevice,
+						    q[i].cmd, buf, q[i].size,
+						    &rpc_result, &status,
+						    q[i].name);
+		else
+			ret = gsp_phys_rmcall_control(bar0,
+						      boot_stage.rmcall_subdevice,
+						      q[i].cmd, buf, q[i].size,
+						      24u + q[i].size, buf,
+						      q[i].size, &rpc_result,
+						      &status, q[i].name);
 		pr_info("vgsp-boot: rm-call: mode 35 KGR query %s: size=%u status=0x%x rpc_result=0x%x ret=%d\n",
 			q[i].name, q[i].size, status, rpc_result, ret);
 		if (ret == 0 && rpc_result == 0 && status == 0)
 			gsp_phys_kgr_snap_store(q[i].cmd, buf, q[i].size);
 		kvfree(buf);
+		if (diag && gsp_phys_diag_stopped()) {
+			pr_info("vgsp-boot: rm-call: mode 35 KGR queries stop at %s: a diagnostic reply got lost or RM replies are no longer matched by sequence\n",
+				q[i].name);
+			break;
+		}
+		/*
+		 * Without sequence matching a reply that missed its wait can
+		 * still arrive and would be taken, by function, as the reply
+		 * to the next getter and stored under that command.
+		 */
+		if (seq_board && !diag && ret) {
+			pr_info("vgsp-boot: rm-call: mode 35 KGR queries stop at %s: its reply may still arrive and replies are not matched by sequence\n",
+				q[i].name);
+			break;
+		}
 	}
+}
+
+/*
+ * VGSP_CAP_COMPR_INFO: the compbit backing store that the physical RM
+ * reports. The GDDR6 pool is placed without asking the RM, so
+ * gsp_phys_gddr6_pool_ensure_locked() checks it against this range. Written
+ * by the boot thread under gsp_phys_rm_lock.
+ */
+struct gsp_phys_cbc_info {
+	bool valid;
+	u32 aperture;		/* NV_ADDRESS_SPACE: 2 = FBMEM */
+	u32 policy;		/* comptagline policy: 3 = raw */
+	u64 addr;
+	u64 size;
+};
+
+static struct gsp_phys_cbc_info gsp_phys_cbc;
+
+/*
+ * The physical RM runs compression in raw mode with compbit backing, as
+ * MEMSYS_GET_STATIC_CONFIG and FB_GET_COMPBIT_STORE_INFO report: the
+ * hardware finds the compbits of a page from its physical address, so a
+ * page needs no comptag allocation. Set by the boot thread at the end of
+ * the compression queries, cleared before them.
+ */
+static bool gsp_phys_compr_raw;
+
+bool gsp_phys_compr_host_raw(void)
+{
+	return READ_ONCE(gsp_phys_compr_raw);
+}
+
+/* NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO comptagline policy. */
+static const char *gsp_phys_cbc_policy_str(u32 policy)
+{
+	static const char *const names[] = { "legacy", "1to1", "1to4", "raw" };
+
+	return policy < ARRAY_SIZE(names) ? names[policy] : "unknown";
+}
+
+/* The valid KGR snapshot of @cmd in this backend session, or NULL. */
+static const struct gsp_phys_kgr_snap *gsp_phys_kgr_snap_find(u32 cmd)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(gsp_phys_kgr_snaps); i++) {
+		const struct gsp_phys_kgr_snap *s = &gsp_phys_kgr_snaps[i];
+
+		if (s->cmd == cmd && s->valid &&
+		    s->generation == gsp_phys_backend_generation())
+			return s;
+	}
+	return NULL;
+}
+
+/*
+ * Value of GR_INFO @index for GR engine 0 in a KGR_GET_INFO snapshot (eight
+ * engines of {u32 index, u32 data} lists), U32_MAX when it is not there.
+ */
+static u32 gsp_phys_kgr_info_value(const struct gsp_phys_kgr_snap *s,
+				   u32 index)
+{
+	u32 n = s->size / 64u;
+	u32 i;
+
+	if (index < n && get_unaligned_le32(s->data + index * 8u) == index)
+		return get_unaligned_le32(s->data + index * 8u + 4u);
+	for (i = 0; i < n; i++)
+		if (get_unaligned_le32(s->data + i * 8u) == index)
+			return get_unaligned_le32(s->data + i * 8u + 4u);
+	return U32_MAX;
+}
+
+/* GR engine 0 values of the KGR snapshots that size the ROP and Z paths. */
+static void gsp_phys_compr_info_log_gr(void)
+{
+	const struct gsp_phys_kgr_snap *gr = gsp_phys_kgr_snap_find(0x20800a2au);
+	const struct gsp_phys_kgr_snap *rop = gsp_phys_kgr_snap_find(0x20800a2eu);
+	const struct gsp_phys_kgr_snap *zc = gsp_phys_kgr_snap_find(0x20800a2cu);
+
+	if (gr)
+		pr_info("vgsp-compr: host GR info: SM version 0x%x, %u GPCs x %u TPCs, %u SMs, %u FBPs, %u FBPAs, %u LTCs (%u per FBP), %u LTC slices (%u per LTC), %u ROPs per GPC, %u ZCULL banks\n",
+			gsp_phys_kgr_info_value(gr, 0x0cu),
+			gsp_phys_kgr_info_value(gr, 0x14u),
+			gsp_phys_kgr_info_value(gr, 0x17u),
+			gsp_phys_kgr_info_value(gr, 0x1du),
+			gsp_phys_kgr_info_value(gr, 0x15u),
+			gsp_phys_kgr_info_value(gr, 0x1bu),
+			gsp_phys_kgr_info_value(gr, 0x25u),
+			gsp_phys_kgr_info_value(gr, 0x28u),
+			gsp_phys_kgr_info_value(gr, 0x26u),
+			gsp_phys_kgr_info_value(gr, 0x32u),
+			gsp_phys_kgr_info_value(gr, 0x29u),
+			gsp_phys_kgr_info_value(gr, 0x16u));
+	else
+		pr_info("vgsp-compr: host GR info: no KGR_GET_INFO snapshot\n");
+	if (rop && rop->size >= 12u)
+		pr_info("vgsp-compr: host ROP info: %u ROP units, operations factor %u, %u operations\n",
+			get_unaligned_le32(rop->data + 0),
+			get_unaligned_le32(rop->data + 4),
+			get_unaligned_le32(rop->data + 8));
+	if (zc && zc->size >= 40u)
+		pr_info("vgsp-compr: host ZCULL info: align %ux%u px, %u pixel squares by aliquots, %u aliquots, region byte multiplier %u, header %u/%u B, %u subregions (align %ux%u px)\n",
+			get_unaligned_le32(zc->data + 0),
+			get_unaligned_le32(zc->data + 4),
+			get_unaligned_le32(zc->data + 8),
+			get_unaligned_le32(zc->data + 12),
+			get_unaligned_le32(zc->data + 16),
+			get_unaligned_le32(zc->data + 20),
+			get_unaligned_le32(zc->data + 24),
+			get_unaligned_le32(zc->data + 28),
+			get_unaligned_le32(zc->data + 32),
+			get_unaligned_le32(zc->data + 36));
+}
+
+/*
+ * NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO on the device. The R620 layout
+ * is 88 bytes and ends in cbcRegionSize. R570.144 has no cbcRegionSize: its
+ * struct ends in cbcCoveragePerSlice at 72 and is padded to 80 bytes (the
+ * size a stock 570.144 guest sends). Older RMs end at 72. The server checks
+ * the size exactly (status 0x1f otherwise), so a refused request is sent
+ * again with the next smaller layout. A request without a server status (a
+ * lost reply included) is not retried.
+ */
+static void gsp_phys_compr_info_log_cbc(void __iomem *bar0)
+{
+	static const u32 sizes[] = { 88u, 80u, 72u };
+	u8 buf[88];
+	u32 rpc = 0, st = 0;
+	unsigned int i;
+	int ret = -EINVAL;
+	u64 rsize = 0;
+	u32 policy, coverage = 0;
+
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		memset(buf, 0, sizeof(buf));
+		st = 0;
+		ret = gsp_phys_diag_control(bar0, boot_stage.rmcall_device,
+					    0x00801306u, buf, sizes[i], &rpc, &st,
+					    "FB_GET_COMPBIT_STORE_INFO");
+		if (!ret || !st)
+			break;
+	}
+	if (ret) {
+		pr_info("vgsp-compr: host compbit store: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
+			ret, rpc, st);
+		return;
+	}
+	policy = get_unaligned_le32(buf + 56);
+	if (sizes[i] >= 80u)
+		coverage = get_unaligned_le32(buf + 72);
+	if (sizes[i] >= 88u)
+		rsize = get_unaligned_le64(buf + 80);
+	gsp_phys_cbc.addr = get_unaligned_le64(buf + 8);
+	gsp_phys_cbc.size = get_unaligned_le64(buf + 0);
+	gsp_phys_cbc.aperture = get_unaligned_le32(buf + 16);
+	gsp_phys_cbc.policy = policy;
+	gsp_phys_cbc.valid = true;
+	pr_info("vgsp-compr: host compbit store: policy %s (%u), aperture %u, [0x%llx..0x%llx), backing store base 0x%llx, CBC base 0x%x, max line %u, %u comptags per line, line 0x%x B (0x%x per slice), fetch align 0x%x, coverage per slice 0x%x, CBC region 0x%llx B (%u B reply)\n",
+		gsp_phys_cbc_policy_str(policy), policy,
+		gsp_phys_cbc.aperture, gsp_phys_cbc.addr,
+		gsp_phys_cbc.addr + gsp_phys_cbc.size,
+		get_unaligned_le64(buf + 40), get_unaligned_le32(buf + 52),
+		get_unaligned_le32(buf + 20), get_unaligned_le32(buf + 24),
+		get_unaligned_le32(buf + 28), get_unaligned_le32(buf + 32),
+		get_unaligned_le32(buf + 36), coverage, rsize, sizes[i]);
+}
+
+/* FB_GET_INFO_V2 indices of the memory topology (ctrl2080fb.h). */
+static const u32 gsp_phys_compr_fb_idx[] = {
+	0x01u,	/* COMPRESSION_SIZE, bytes */
+	0x04u,	/* PARTITION_COUNT */
+	0x0bu,	/* BUS_WIDTH */
+	0x19u,	/* FBP_COUNT */
+	0x1au,	/* FBP_MASK */
+	0x1bu,	/* L2CACHE_SIZE, bytes */
+	0x22u,	/* LTC_COUNT */
+	0x23u,	/* LTS_COUNT */
+	0x2bu,	/* LTC_MASK */
+};
+
+/*
+ * NV2080_CTRL_FB_GET_INFO_V2_PARAMS of the host firmware: fbInfoListSize,
+ * then NV2080_CTRL_FB_INFO_MAX_LIST_SIZE {index, data} pairs, a fixed-size
+ * struct. R570.144 defines 57 (0x39) entries, 460 bytes (ctrl2080fb.h).
+ * The 128-entry, 1028-byte request sent before is not that struct; the
+ * status 0x1f (NV_ERR_INVALID_ARGUMENT) recorded for it is consistent with
+ * that. The A4000 default image and its fallback are both R570.144, so
+ * this is the one size; another image named by gsp_phys_fw is not queried,
+ * and a later host firmware adds its own count here.
+ */
+#define GSP_PHYS_FB_INFO_V2_R570_ENTRIES	57u
+#define GSP_PHYS_FB_INFO_V2_SIZE \
+	(4u + GSP_PHYS_FB_INFO_V2_R570_ENTRIES * 8u)
+
+static void gsp_phys_compr_info_log_fb(void __iomem *bar0)
+{
+	const u32 n = ARRAY_SIZE(gsp_phys_compr_fb_idx);
+	u32 v[ARRAY_SIZE(gsp_phys_compr_fb_idx)];
+	u32 rpc = 0, st = 0;
+	u8 *buf;
+	u32 i;
+	int ret;
+
+	BUILD_BUG_ON(ARRAY_SIZE(gsp_phys_compr_fb_idx) >
+		     GSP_PHYS_FB_INFO_V2_R570_ENTRIES);
+	if (gsp_phys_fw_overridden()) {
+		pr_info("vgsp-compr: host FB info: skipped, gsp_phys_fw names an image whose FB_GET_INFO_V2 layout is not known\n");
+		return;
+	}
+	buf = kvzalloc(GSP_PHYS_FB_INFO_V2_SIZE, GFP_KERNEL);
+	if (!buf)
+		return;
+	put_unaligned_le32(n, buf);
+	for (i = 0; i < n; i++)
+		put_unaligned_le32(gsp_phys_compr_fb_idx[i], buf + 4u + i * 8u);
+	/* The reply must carry the whole struct (gsp_phys_diag_control()). */
+	ret = gsp_phys_diag_control(bar0, boot_stage.rmcall_subdevice,
+				    0x20801303u, buf, GSP_PHYS_FB_INFO_V2_SIZE,
+				    &rpc, &st, "FB_GET_INFO_V2");
+	/* The RM answers each entry in place, its index and count unchanged. */
+	if (!ret && get_unaligned_le32(buf) != n)
+		ret = -EPROTO;
+	for (i = 0; !ret && i < n; i++)
+		if (get_unaligned_le32(buf + 4u + i * 8u) !=
+		    gsp_phys_compr_fb_idx[i])
+			ret = -EPROTO;
+	for (i = 0; i < n; i++)
+		v[i] = get_unaligned_le32(buf + 8u + i * 8u);
+	kvfree(buf);
+	if (ret) {
+		pr_info("vgsp-compr: host FB info: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
+			ret, rpc, st);
+		return;
+	}
+	pr_info("vgsp-compr: host FB info: compression size 0x%x B, %u partitions, %u-bit bus, %u FBPs (mask 0x%x), L2 0x%x B, %u LTCs (mask 0x%x), %u LTS\n",
+		v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[8], v[7]);
+}
+
+/*
+ * VGSP_CAP_COMPR_INFO: log what the physical RM reports about compression,
+ * the L2 and the ROPs, once per load, so a hardware session shows what a
+ * guest would need to use compressed memory. Read-only getters, under
+ * gsp_phys_rm_lock, each one diagnostic transaction (see
+ * gsp_phys_diag_correlated()): only while replies are matched by sequence.
+ * A failed query only logs, and after a lost reply no further query is
+ * sent.
+ */
+static void gsp_phys_rmcall_compr_info_log(void __iomem *bar0)
+{
+	u8 cfg[40];
+	u32 rpc = 0, st = 0;
+	bool raw = false;
+	int ret;
+
+	WRITE_ONCE(gsp_phys_compr_raw, false);
+	memset(&gsp_phys_cbc, 0, sizeof(gsp_phys_cbc));
+	if (!gsp_phys_diag_correlated())
+		return;
+	if (gsp_phys_diag_stopped()) {
+		pr_info("vgsp-compr: host compression info not queried: an earlier diagnostic query got no reply\n");
+		return;
+	}
+	memset(cfg, 0, sizeof(cfg));
+	ret = gsp_phys_diag_control(bar0, boot_stage.rmcall_subdevice,
+				    0x20800a1cu, cfg, sizeof(cfg), &rpc, &st,
+				    "MEMSYS_GET_STATIC_CONFIG");
+	if (ret) {
+		pr_info("vgsp-compr: host MEMSYS static config: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
+			ret, rpc, st);
+	} else {
+		pr_info("vgsp-compr: host MEMSYS static config: 1to1 %u, 1to4 %u, raw %u, disableCbc %u, disablePlc %u, eccFbpa %u, l2PreFill %u, L2 0x%llx B, fbpa %u, compression page 0x%x (shift %u), RAM type 0x%x, %u LTCs x %u LTS\n",
+			cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6],
+			get_unaligned_le64(cfg + 8), cfg[16],
+			get_unaligned_le32(cfg + 20),
+			get_unaligned_le32(cfg + 24),
+			get_unaligned_le32(cfg + 28),
+			get_unaligned_le32(cfg + 32),
+			get_unaligned_le32(cfg + 36));
+		/* bUseRawModeComptaglineAllocation, !bDisableCompbitBacking */
+		raw = cfg[2] && !cfg[3];
+	}
+	if (!gsp_phys_diag_stopped())
+		gsp_phys_compr_info_log_cbc(bar0);
+	if (!gsp_phys_diag_stopped())
+		gsp_phys_compr_info_log_fb(bar0);
+	gsp_phys_compr_info_log_gr();
+	raw = raw && gsp_phys_cbc.valid && gsp_phys_cbc.policy == 3u &&
+	      gsp_phys_cbc.aperture == 2u && gsp_phys_cbc.size &&
+	      !vgsp_arch_is_blackwell(boot_stage.arch);
+	pr_info("vgsp-compr: host compression %s\n",
+		raw ? "in raw mode with compbit backing: guests may keep compressible kinds" :
+		      "not in raw mode, or not known: guest kinds stay uncompressed");
+	WRITE_ONCE(gsp_phys_compr_raw, raw);
+}
+
+static const char *const gsp_phys_zbc_type_str[GSP_PHYS_ZBC_TABLE_TYPES] = {
+	"color", "depth", "stencil",
+};
+
+/* Log one captured ZBC entry; e points at the 56-byte reply. */
+static void gsp_phys_zbc_log_entry(u32 type, u32 index, const u8 *e)
+{
+	if (!e[GSP_PHYS_ZBC_ENTRY_VALID_OFF]) {
+		pr_info("vgsp-zbc: host %s table [%u]: not in use\n",
+			gsp_phys_zbc_type_str[type - 1], index);
+		return;
+	}
+	if (type == GSP_PHYS_ZBC_TYPE_COLOR)
+		pr_info("vgsp-zbc: host color table [%u]: FB 0x%08x 0x%08x 0x%08x 0x%08x, format %u\n",
+			index, get_unaligned_le32(e + 0),
+			get_unaligned_le32(e + 4), get_unaligned_le32(e + 8),
+			get_unaligned_le32(e + 12),
+			get_unaligned_le32(e + GSP_PHYS_ZBC_ENTRY_FORMAT_OFF));
+	else
+		pr_info("vgsp-zbc: host %s table [%u]: value 0x%08x, format %u\n",
+			gsp_phys_zbc_type_str[type - 1], index,
+			get_unaligned_le32(e + (type == GSP_PHYS_ZBC_TYPE_DEPTH ?
+						32 : 36)),
+			get_unaligned_le32(e + GSP_PHYS_ZBC_ENTRY_FORMAT_OFF));
+}
+
+/*
+ * Read one ZBC table through the stage-3 GF100_ZBC_CLEAR object: its index
+ * range (0x90960106), then every entry in it (0x90960107). Returns 0 when
+ * the table was stored.
+ */
+static int gsp_phys_zbc_read_table(void __iomem *bar0, u32 type)
+{
+	struct gsp_phys_zbc_table *t = &gsp_phys_zbc.table[type - 1];
+	const char *name = gsp_phys_zbc_type_str[type - 1];
+	u8 size[GSP_PHYS_ZBC_SIZE_PARAMS];
+	u32 rpc = 0, st = 0, first, last, i;
+	int ret;
+
+	memset(size, 0, sizeof(size));
+	put_unaligned_le32(type, size + 8);
+	ret = gsp_phys_diag_control(bar0, GSP_PHYS_RMCALL_HANDLE_ZBC,
+				    0x90960106u, size, sizeof(size), &rpc, &st,
+				    "ZBC GET_TABLE_SIZE");
+	if (ret) {
+		pr_info("vgsp-zbc: host %s table size: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
+			name, ret, rpc, st);
+		return ret;
+	}
+	first = get_unaligned_le32(size + 0);
+	last = get_unaligned_le32(size + 4);
+	if (last < first || last - first >= GSP_PHYS_ZBC_MAX_ENTRIES) {
+		pr_info("vgsp-zbc: host %s table: index range [%u..%u] not usable (at most %u entries kept)\n",
+			name, first, last, GSP_PHYS_ZBC_MAX_ENTRIES);
+		return -ERANGE;
+	}
+
+	for (i = 0; i <= last - first; i++) {
+		u8 *e = t->entry[i];
+
+		memset(e, 0, GSP_PHYS_ZBC_ENTRY_SIZE);
+		put_unaligned_le32(first + i, e + GSP_PHYS_ZBC_ENTRY_INDEX_OFF);
+		put_unaligned_le32(type, e + GSP_PHYS_ZBC_ENTRY_TYPE_OFF);
+		ret = gsp_phys_diag_control(bar0, GSP_PHYS_RMCALL_HANDLE_ZBC,
+					    0x90960107u, e,
+					    GSP_PHYS_ZBC_ENTRY_SIZE, &rpc, &st,
+					    "ZBC GET_TABLE_ENTRY");
+		if (ret) {
+			pr_info("vgsp-zbc: host %s table [%u]: query failed (ret %d, rpc 0x%x, status 0x%x)\n",
+				name, first + i, ret, rpc, st);
+			return ret;
+		}
+		gsp_phys_zbc_log_entry(type, first + i, e);
+	}
+	t->first = first;
+	t->last = last;
+	t->valid = true;
+	pr_info("vgsp-zbc: host %s table: indexes [%u..%u] stored\n",
+		name, first, last);
+	return 0;
+}
+
+/* What the GF100_ZBC_CLEAR alloc left on the host. */
+enum gsp_phys_zbc_obj {
+	GSP_PHYS_ZBC_OBJ_NONE,		/* not sent, or refused by the server */
+	GSP_PHYS_ZBC_OBJ_LIVE,		/* its reply confirms the object */
+	GSP_PHYS_ZBC_OBJ_UNKNOWN,	/* sent; no reply, or one that tells nothing */
+};
+
+/*
+ * The GF100_ZBC_CLEAR alloc as one diagnostic transaction. Returns what it
+ * left on the host; @ret receives gsp_phys_rmcall_alloc_txn()'s result. A
+ * lost reply leaves it unknown: the alloc may have succeeded, and its late
+ * reply is dropped by its sequence.
+ */
+static enum gsp_phys_zbc_obj gsp_phys_zbc_alloc(void __iomem *bar0, u32 *rpc,
+						u32 *st, int *ret)
+{
+	u32 tx_before = boot_stage.tx_seq_num;
+	bool held, answered = false, lost;
+
+	held = gsp_phys_rpc_txn_begin();
+	*ret = gsp_phys_rmcall_alloc_txn(bar0, held, boot_stage.rmcall_client,
+					 boot_stage.rmcall_subdevice,
+					 GSP_PHYS_RMCALL_HANDLE_ZBC, 0x9096u,
+					 NULL, 0, false, NULL,
+					 "GF100_ZBC_CLEAR", false, rpc, st,
+					 &answered);
+	lost = gsp_phys_diag_end(held, tx_before, answered,
+				 "GF100_ZBC_CLEAR alloc");
+	if (!*ret)
+		return GSP_PHYS_ZBC_OBJ_LIVE;
+	if (lost)
+		return GSP_PHYS_ZBC_OBJ_UNKNOWN;
+	/* A reply without an rpc_result or status (too short) tells nothing. */
+	if (answered && !*rpc && !*st)
+		return GSP_PHYS_ZBC_OBJ_UNKNOWN;
+	return GSP_PHYS_ZBC_OBJ_NONE;
+}
+
+/*
+ * VGSP_CAP_ZBC_TABLE with gsp_phys_zbc_table=1: read the physical color,
+ * depth and stencil ZBC tables once per load through a short-lived
+ * GF100_ZBC_CLEAR object on the stage-3 subdevice. Getters only; nothing
+ * is added to the tables. Under gsp_phys_rm_lock, each RPC but the FREE
+ * one diagnostic transaction, and only while replies are matched by
+ * sequence (see gsp_phys_diag_correlated()). A failure leaves the guest on
+ * the fixed reply; after a lost reply no further query is sent and nothing
+ * is stored.
+ *
+ * The object is freed whenever its alloc was sent and not refused: also
+ * after a lost or unreadable alloc reply, since the alloc may have
+ * succeeded. The FREE is matched by its own sequence. Only a FREE that
+ * succeeds clears boot_stage.rmcall_zbc_held. Otherwise the object may
+ * stay in the stage-3 RM client, which vgsp.ko never frees on this board:
+ * it is released with every other ladder object when the GSP-RM session
+ * ends (UNLOADING_GUEST_DRIVER and the GSP reset), and the handle is not
+ * allocated again before that.
+ */
+static void gsp_phys_rmcall_zbc_table_read(void __iomem *bar0)
+{
+	u32 rpc = 0, st = 0, type;
+	enum gsp_phys_zbc_obj obj;
+	unsigned int stored = 0;
+	int ret;
+
+	memset(&gsp_phys_zbc, 0, sizeof(gsp_phys_zbc));
+	if (!gsp_phys_diag_correlated())
+		return;
+	if (gsp_phys_diag_stopped()) {
+		pr_info("vgsp-zbc: host ZBC tables not read: an earlier diagnostic query got no reply; guests keep the fixed reply\n");
+		return;
+	}
+	if (boot_stage.rmcall_zbc_held) {
+		pr_info("vgsp-zbc: host ZBC tables not read: ZBC object 0x%x of this GSP-RM session was never freed; guests keep the fixed reply\n",
+			GSP_PHYS_RMCALL_HANDLE_ZBC);
+		return;
+	}
+	obj = gsp_phys_zbc_alloc(bar0, &rpc, &st, &ret);
+	if (obj == GSP_PHYS_ZBC_OBJ_NONE) {
+		pr_info("vgsp-zbc: host ZBC object alloc failed (ret %d, rpc 0x%x, status 0x%x); guests keep the fixed reply\n",
+			ret, rpc, st);
+		return;
+	}
+	boot_stage.rmcall_zbc_held = true;
+	if (obj == GSP_PHYS_ZBC_OBJ_UNKNOWN)
+		pr_info("vgsp-zbc: host ZBC object alloc got no usable reply (ret %d, rpc 0x%x, status 0x%x); freeing the object in case it exists; guests keep the fixed reply\n",
+			ret, rpc, st);
+	for (type = GSP_PHYS_ZBC_TYPE_COLOR;
+	     obj == GSP_PHYS_ZBC_OBJ_LIVE && type <= GSP_PHYS_ZBC_TYPE_STENCIL;
+	     type++) {
+		ret = gsp_phys_zbc_read_table(bar0, type);
+		if (!ret) {
+			stored++;
+		} else if (gsp_phys_diag_stopped()) {
+			stored = 0;
+			break;
+		}
+	}
+	ret = gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_subdevice,
+					  GSP_PHYS_RMCALL_HANDLE_ZBC,
+					  "GF100_ZBC_CLEAR");
+	if (!ret)
+		boot_stage.rmcall_zbc_held = false;
+	else
+		pr_info("vgsp-zbc: host ZBC object 0x%x free failed (%d); it may stay in the stage-3 RM client until the GSP-RM session ends, which releases it\n",
+			GSP_PHYS_RMCALL_HANDLE_ZBC, ret);
+	if (obj != GSP_PHYS_ZBC_OBJ_LIVE)
+		return;
+	if (!stored) {
+		pr_info("vgsp-zbc: no host ZBC table read; guests keep the fixed reply\n");
+		return;
+	}
+	gsp_phys_zbc.generation = gsp_phys_backend_generation();
+	gsp_phys_zbc.valid = true;
+	pr_info("vgsp-zbc: %u of 3 host ZBC tables stored for generation %u; guest ZBC table queries are answered from them\n",
+		stored, gsp_phys_zbc.generation);
+}
+
+/*
+ * Look up the stored table for type under gsp_phys_rm_lock. Returns it, or
+ * NULL when nothing is stored for the current backend generation.
+ */
+static const struct gsp_phys_zbc_table *gsp_phys_zbc_table_locked(u32 type)
+{
+	if (type < GSP_PHYS_ZBC_TYPE_COLOR || type > GSP_PHYS_ZBC_TYPE_STENCIL)
+		return NULL;
+	if (!gsp_phys_zbc.valid ||
+	    gsp_phys_zbc.generation != gsp_phys_backend_generation() ||
+	    !gsp_phys_zbc.table[type - 1].valid)
+		return NULL;
+	return &gsp_phys_zbc.table[type - 1];
+}
+
+int gsp_phys_zbc_table_size(u32 type, u32 *first, u32 *last)
+{
+	const struct gsp_phys_zbc_table *t;
+	int ret = -ENODATA;
+
+	if (!first || !last)
+		return -EINVAL;
+	if (!gsp_phys_zbc_table)
+		return -ENODATA;
+	if (gsp_phys_backend_state() != GSP_PHYS_BACKEND_READY)
+		return -EAGAIN;
+
+	mutex_lock(&gsp_phys_rm_lock);
+	t = gsp_phys_zbc_table_locked(type);
+	if (t) {
+		*first = t->first;
+		*last = t->last;
+		ret = 0;
+	}
+	mutex_unlock(&gsp_phys_rm_lock);
+	return ret;
+}
+
+int gsp_phys_zbc_table_entry(u32 type, u32 index, u8 *dst)
+{
+	const struct gsp_phys_zbc_table *t;
+	int ret = -ENODATA;
+
+	if (!dst)
+		return -EINVAL;
+	if (!gsp_phys_zbc_table)
+		return -ENODATA;
+	if (gsp_phys_backend_state() != GSP_PHYS_BACKEND_READY)
+		return -EAGAIN;
+
+	mutex_lock(&gsp_phys_rm_lock);
+	t = gsp_phys_zbc_table_locked(type);
+	if (t && (index < t->first || index > t->last)) {
+		ret = -ENOENT;
+	} else if (t) {
+		memcpy(dst, t->entry[index - t->first],
+		       GSP_PHYS_ZBC_ENTRY_SIZE);
+		ret = 0;
+	}
+	mutex_unlock(&gsp_phys_rm_lock);
+	return ret;
 }
 
 /*
@@ -18940,8 +20575,19 @@ static int gsp_phys_rmcall_stage3(void __iomem *bar0)
 	 */
 	if (gsp_phys_rmcall_engine_is_gr() &&
 	    boot_stage.rmcall_gr_promote ==
-			GSP_PHYS_RMCALL_GR_PROMOTE_GOLDEN_USER_LANE)
+			GSP_PHYS_RMCALL_GR_PROMOTE_GOLDEN_USER_LANE) {
+		if (gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH) &&
+		    !gsp_phys_diag_correlated())
+			pr_info("vgsp-boot: rm-call: stage-3 diagnostics (compression info, ZBC tables) skipped and KGR getters sent in function-match mode: %s\n",
+				boot_stage.nova_core_transport ?
+				"nova-core takes RM replies by function" :
+				"GSP-RM does not echo rpc.sequence, so RM replies are matched by function");
 		gsp_phys_rmcall_user_lane_kgr_queries(bar0);
+		if (gsp_phys_has_cap(VGSP_CAP_COMPR_INFO))
+			gsp_phys_rmcall_compr_info_log(bar0);
+		if (gsp_phys_zbc_table && gsp_phys_has_cap(VGSP_CAP_ZBC_TABLE))
+			gsp_phys_rmcall_zbc_table_read(bar0);
+	}
 
 	/*
 	 * Mode-31 share probe (gsp_phys_rmcall_ctxshare_force=1): allocate the
@@ -19462,9 +21108,10 @@ static u32 *gsp_phys_rmcall_push(u32 *p, u32 method, u32 data)
  * the value the release writes; every legacy call site passes
  * GSP_PHYS_RMCALL_SEM_PAYLOAD so the block is byte-identical to before.
  */
-static u32 gsp_phys_rmcall_build_methods(u32 *pb, u64 sem_va, u64 src_va,
-					 u64 dst_va, u32 bytes,
-					 u32 sem_payload)
+static u32 gsp_phys_rmcall_build_methods_launch(u32 *pb, u64 sem_va,
+						u64 src_va, u64 dst_va,
+						u32 bytes, u32 sem_payload,
+						u32 launch)
 {
 	u32 *p = pb;
 
@@ -19488,9 +21135,17 @@ static u32 gsp_phys_rmcall_build_methods(u32 *pb, u64 sem_va, u64 src_va,
 	p = gsp_phys_rmcall_push(p, GSP_PHYS_RMCALL_CE_PITCH_IN, bytes);
 	p = gsp_phys_rmcall_push(p, GSP_PHYS_RMCALL_CE_LINE_LENGTH_IN, bytes);
 	p = gsp_phys_rmcall_push(p, GSP_PHYS_RMCALL_CE_LINE_COUNT, 1);
-	p = gsp_phys_rmcall_push(p, GSP_PHYS_RMCALL_CE_LAUNCH_DMA,
-				 GSP_PHYS_RMCALL_LAUNCH_DMA);
+	p = gsp_phys_rmcall_push(p, GSP_PHYS_RMCALL_CE_LAUNCH_DMA, launch);
 	return (u32)(p - pb);
+}
+
+static u32 gsp_phys_rmcall_build_methods(u32 *pb, u64 sem_va, u64 src_va,
+					 u64 dst_va, u32 bytes,
+					 u32 sem_payload)
+{
+	return gsp_phys_rmcall_build_methods_launch(pb, sem_va, src_va, dst_va,
+						    bytes, sem_payload,
+						    GSP_PHYS_RMCALL_LAUNCH_DMA);
 }
 
 /*
@@ -57800,6 +59455,7 @@ static int gsp_phys_rmcall_stage5(void __iomem *bar0)
 	pr_info("vgsp-boot: rm-call: stage 5: adopted server internal handles: hClient=0x%x hDevice=0x%x hSubdevice=0x%x (stage 1 satisfied by adoption; write 4 to run stages 2-4 with them)\n",
 		boot_stage.rmcall_client, boot_stage.rmcall_device,
 		boot_stage.rmcall_subdevice);
+	gsp_phys_rpc_corr_probe_locked(bar0);
 	return 0;
 }
 
@@ -60930,6 +62586,42 @@ static const struct file_operations gsp_phys_mme_dump_fops = {
 #endif /* VGSP_DEBUG */
 
 /*
+ * The rpc_corr line of gsp-phys-state, from one snapshot. On a board with
+ * VGSP_CAP_RPC_SEQ_MATCH every change to boot_stage.rpc_corr within a
+ * GSP-RM session happens under gsp_phys_status_walk_lock (in a transaction
+ * or a wait), so the fields are copied together under it; only the reset of
+ * the whole boot_stage between sessions is outside it, as for every other
+ * line of this file. That mutex, unlike gsp_phys_rm_lock, is held for at
+ * most one RPC transaction, so the read cannot hang behind a long ladder
+ * step. Only the printed fields are copied, to keep the stack small.
+ */
+static void gsp_phys_rpc_corr_show(struct seq_file *m)
+{
+	const struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+	u32 probe_seq, probe_reply_seq, stale_fn, stale_seq, stale_want;
+	u64 next, stale, unechoed;
+	u8 state;
+
+	mutex_lock(&gsp_phys_status_walk_lock);
+	state = c->state;
+	probe_seq = c->probe_seq;
+	probe_reply_seq = c->probe_reply_seq;
+	next = c->next ? c->next : 1;
+	stale = c->stale;
+	unechoed = c->unechoed;
+	stale_fn = c->last_stale_fn;
+	stale_seq = c->last_stale_seq;
+	stale_want = c->last_stale_want;
+	mutex_unlock(&gsp_phys_status_walk_lock);
+
+	seq_printf(m,
+		   "rpc_corr: state=%s probe_seq=%u probe_reply_seq=%u next_seq=%llu stale_dropped=%llu unechoed=%llu last_stale=fn%u/seq%u/want%u\n",
+		   gsp_phys_rpc_corr_state_name(state), probe_seq,
+		   probe_reply_seq, next, stale, unechoed, stale_fn, stale_seq,
+		   stale_want);
+}
+
+/*
  * Read-only snapshot for /sys/kernel/debug/vgsp/gsp-phys-state.
  * Touches the device only when the boot/claim is live AND the stage-3d
  * staging is primed; otherwise it returns a one-line status and no hardware
@@ -60980,6 +62672,13 @@ static int gsp_phys_state_show(struct seq_file *m, void *v)
 		   boot_stage.riscv_active, boot_stage.rm_init_done,
 		   boot_stage.rm_unload_submitted, boot_stage.dryrun,
 		   boot_stage.tx_seq_num);
+	/*
+	 * Only boards with the capability on the standalone transport print
+	 * it; nova-core sends no probe (others byte-identical).
+	 */
+	if (gsp_phys_has_cap(VGSP_CAP_RPC_SEQ_MATCH) &&
+	    !boot_stage.nova_core_transport)
+		gsp_phys_rpc_corr_show(m);
 	seq_printf(m,
 		   "rm_probe: attempted=%u last_ret=%d last_function=%u last_payload_len=%u (0 function = no reply; 1 = SET_GUEST_SYSTEM_INFO, 65 = GET_GSP_STATIC_INFO)\n",
 		   boot_stage.rm_probe_attempts, boot_stage.rm_probe_last_ret,
@@ -61197,6 +62896,12 @@ static int gsp_phys_state_show(struct seq_file *m, void *v)
 		seq_printf(m,
 			   "faults: seen=%llu stale=%llu drained=%llu wait_unmatched=%llu epoch=%u\n",
 			   f_seen, f_stale, f_drained, f_wait, f_epoch);
+		if (gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN))
+			seq_printf(m,
+				   "contain: lanes=%llu unmatched=%llu rc_triggered=%llu\n",
+				   READ_ONCE(gsp_phys_contain_lanes),
+				   READ_ONCE(gsp_phys_contain_unmatched),
+				   READ_ONCE(gsp_phys_rc_triggered_seen));
 		seq_printf(m,
 			   "fault_relay: matched=%llu unmatched=%llu delivered=%llu no_event=%llu late_release=%llu relay_param=%u fault_relay_param=%u fault_inject_param=%u\n",
 			   fr_match, fr_unmatch, fr_delivered, fr_no_event,
@@ -67227,12 +68932,64 @@ static int gsp_phys_hw_register_pt_locked(void __iomem *bar0,
 	return gsp_phys_hw_register_pages_locked(bar0, pt, 1u, handle, what);
 }
 
+/* Attempts to find a FREE's own reply behind late replies of earlier ones. */
+#define GSP_PHYS_RMCALL_FREE_REPLY_TRIES	4u
+
+#if VGSP_DEBUG
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N FREE replies are taken as
+ * replies to another object, so the wait for a FREE's own reply and the
+ * unresolved outcome can be exercised.
+ */
+static unsigned int gsp_phys_rmcall_free_echo_bad;
+vgsp_dbg_param_named(rmcall_free_echo_bad, gsp_phys_rmcall_free_echo_bad,
+		     uint, 0644);
+vgsp_dbg_param_desc(rmcall_free_echo_bad,
+		    "take the next N rm-call FREE replies as replies to another object");
+
+static bool gsp_phys_rmcall_free_echo_inject(void)
+{
+	unsigned int left = READ_ONCE(gsp_phys_rmcall_free_echo_bad);
+
+	if (!left)
+		return false;
+	WRITE_ONCE(gsp_phys_rmcall_free_echo_bad, left - 1);
+	pr_info("vgsp-verbatim: injected foreign FREE reply (%u left)\n",
+		left - 1);
+	return true;
+}
+#else
+static inline bool gsp_phys_rmcall_free_echo_inject(void)
+{
+	return false;
+}
+#endif
+
+/*
+ * True if a FREE reply is for another object. Nothing guarantees that the
+ * RM echoes the parameters, so only an echoed hObjectOld that is set and
+ * differs from @h_object counts: zeros, a short reply or this object's
+ * handle are taken as this FREE's reply, as before.
+ */
+static bool gsp_phys_rmcall_free_foreign(const struct gsp_phys_rx_record *rec,
+					 u32 h_object)
+{
+	u32 echoed = gsp_phys_rmcall_reply_u32(rec, 8);
+
+	if (gsp_phys_rmcall_free_echo_inject())
+		return true;
+	return echoed && echoed != h_object;
+}
+
 static int gsp_phys_rmcall_free_locked(void __iomem *bar0, u32 h_parent,
 				       u32 h_object, const char *what)
 {
 	struct gsp_phys_hw_free_req req;
 	struct gsp_phys_rx_record rec;
-	u32 rpc_result = 0, status = 0;
+	struct gsp_phys_status_queue sq;
+	u32 rpc_result = 0, status = 0, tries = 0;
+	u32 req_seq, req_span;
+	bool got, held = false;
 	int ret;
 
 	if (!h_object || !bar0 || !boot_stage.rmcall_client)
@@ -67243,9 +69000,42 @@ static int gsp_phys_rmcall_free_locked(void __iomem *bar0, u32 h_parent,
 	req.h_object_old = cpu_to_le32(h_object);
 	req.status = cpu_to_le32(0);
 
-	ret = gsp_phys_rmcall_rpc(bar0, GSP_PHYS_HW_FUNC_FREE, &req,
-				  sizeof(req), sizeof(req), &rec, false,
-				  &rpc_result);
+	/* The FREE and the waits for its own reply are one transaction. */
+	if (!boot_stage.nova_core_transport)
+		held = gsp_phys_rpc_txn_begin();
+	ret = gsp_phys_rmcall_rpc_txn(bar0, held, GSP_PHYS_HW_FUNC_FREE, &req,
+				      sizeof(req), sizeof(req), &rec, false,
+				      &rpc_result);
+	/*
+	 * Unless a proven RTX A4000 session matches rpc.sequence too, replies
+	 * are matched by function only, so a late reply of an earlier FREE
+	 * that timed out can come first, with any status or length. Such a
+	 * reply is skipped and this FREE's own reply, which follows, is taken;
+	 * without it the FREE is unresolved. The waits below keep this FREE's
+	 * sequence.
+	 */
+	got = !ret || rec.buf;
+	req_seq = rec.req_sequence;
+	req_span = rec.req_span;
+	while (got && gsp_phys_rmcall_free_foreign(&rec, h_object)) {
+		pr_warn("vgsp-verbatim: FREE %s h=0x%x got the reply for h=0x%x\n",
+			what, h_object, gsp_phys_rmcall_reply_u32(&rec, 8));
+		gsp_phys_rx_record_free(&rec);
+		if (++tries > GSP_PHYS_RMCALL_FREE_REPLY_TRIES) {
+			ret = -EIO;
+			break;
+		}
+		gsp_phys_status_queue_init(&sq);
+		ret = gsp_phys_status_wait_txn(held, &sq,
+					       GSP_PHYS_HW_FUNC_FREE, req_seq,
+					       req_span,
+					       GSP_PHYS_RMCALL_TIMEOUT_MS, &rec);
+		got = !ret;
+		/* The checks gsp_phys_rmcall_rpc() made on the first reply. */
+		if (!ret && (rec.rpc_result || rec.payload_len < sizeof(req)))
+			ret = -EIO;
+	}
+	gsp_phys_rpc_txn_end(held);
 	if (!ret)
 		status = gsp_phys_rmcall_reply_u32(&rec, 12);
 	gsp_phys_rx_record_free(&rec);
@@ -67269,6 +69059,12 @@ struct gsp_phys_hw_v3_page {
 };
 
 static struct gsp_phys_hw_vas *hw_vas_slots[GSP_PHYS_HW_VAS_SLOT_MAX];
+/*
+ * Slots whose VAS or root the RM may still hold (a FREE failed or could not
+ * be sent): their handles and page tables are not used again. Under
+ * gsp_phys_rm_lock.
+ */
+static DECLARE_BITMAP(hw_vas_dead, GSP_PHYS_HW_VAS_SLOT_MAX);
 
 static struct gsp_phys_hw_vas *gsp_phys_hw_vas_find_locked(u32 h_vas)
 {
@@ -67517,6 +69313,9 @@ static int gsp_phys_status_drain_quiet_locked(void)
 			gsp_phys_fault_log("async", &fi);
 		} else if (rec.function == GSP_PHYS_MSG_FUNC_FECS_ERROR) {
 			gsp_phys_fecs_error_note(&rec);
+		} else if (rec.function == GSP_PHYS_MSG_FUNC_RC_TRIGGERED &&
+			   gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN)) {
+			gsp_phys_rc_triggered_note(&rec);
 		}
 		gsp_phys_rx_record_free(&rec);
 		drained++;
@@ -67670,13 +69469,108 @@ static void gsp_phys_bw_parse_kgr_ctxbufs(const __le32 *w)
 	gb10b_gctx.sizes_from_kgr = true;
 }
 
+#if VGSP_DEBUG
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N DMA_SET_PAGE_DIRECTORY
+ * calls of a host VAS, and the next N FREEs of a host VAS or its root, are
+ * reported as failed after the RM did them, so the paths that keep a VAS
+ * the RM may still hold can be exercised.
+ */
+static unsigned int gsp_phys_hw_vas_pdb_fail;
+vgsp_dbg_param_named(hw_vas_pdb_fail, gsp_phys_hw_vas_pdb_fail, uint, 0644);
+vgsp_dbg_param_desc(hw_vas_pdb_fail,
+		    "report the next N host VAS page-directory sets as failed");
+
+static unsigned int gsp_phys_hw_vas_free_fail;
+vgsp_dbg_param_named(hw_vas_free_fail, gsp_phys_hw_vas_free_fail, uint, 0644);
+vgsp_dbg_param_desc(hw_vas_free_fail,
+		    "report the next N host VAS or root FREEs as failed");
+
+static int gsp_phys_hw_vas_inject(unsigned int *knob, int ret, u32 h,
+				  const char *what)
+{
+	unsigned int left = READ_ONCE(*knob);
+
+	if (ret || !left)
+		return ret;
+	WRITE_ONCE(*knob, left - 1);
+	pr_info("vgsp-verbatim: injected %s failure h=0x%x (%u left)\n",
+		what, h, left - 1);
+	return -ETIMEDOUT;
+}
+
+static int gsp_phys_hw_vas_pdb_inject(int ret, u32 h)
+{
+	return gsp_phys_hw_vas_inject(&gsp_phys_hw_vas_pdb_fail, ret, h,
+				      "VAS page-directory");
+}
+
+static int gsp_phys_hw_vas_free_inject(int ret, u32 h)
+{
+	return gsp_phys_hw_vas_inject(&gsp_phys_hw_vas_free_fail, ret, h,
+				      "VAS FREE");
+}
+
+static unsigned int gsp_phys_hw_vas_alloc_noreply;
+vgsp_dbg_param_named(hw_vas_alloc_noreply, gsp_phys_hw_vas_alloc_noreply,
+		     uint, 0644);
+vgsp_dbg_param_desc(hw_vas_alloc_noreply,
+		    "report the next N host VAS ALLOCs as unanswered");
+
+static int gsp_phys_hw_vas_alloc_inject(int ret, u32 h)
+{
+	return gsp_phys_hw_vas_inject(&gsp_phys_hw_vas_alloc_noreply, ret, h,
+				      "unanswered VAS ALLOC");
+}
+#else
+static inline int gsp_phys_hw_vas_pdb_inject(int ret, u32 h)
+{
+	return ret;
+}
+
+static inline int gsp_phys_hw_vas_free_inject(int ret, u32 h)
+{
+	return ret;
+}
+
+static inline int gsp_phys_hw_vas_alloc_inject(int ret, u32 h)
+{
+	return ret;
+}
+#endif
+
+static int gsp_phys_hw_vas_free_locked(void __iomem *bar0, u32 h,
+				       const char *what)
+{
+	int ret = gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
+					      h, what);
+
+	return gsp_phys_hw_vas_free_inject(ret, h);
+}
+
+static void gsp_phys_hw_vas_dead_clear(void)
+{
+	if (!bitmap_empty(hw_vas_dead, GSP_PHYS_HW_VAS_SLOT_MAX))
+		pr_info("vgsp-verbatim: %u dead VAS slots of a confirmed gone RM session back in use\n",
+			bitmap_weight(hw_vas_dead, GSP_PHYS_HW_VAS_SLOT_MAX));
+	bitmap_zero(hw_vas_dead, GSP_PHYS_HW_VAS_SLOT_MAX);
+}
+
+/* True when @vas_slot is out of use because the RM may still hold it. */
+bool gsp_phys_hw_vas_slot_dead(u32 vas_slot)
+{
+	return vas_slot < GSP_PHYS_HW_VAS_SLOT_MAX &&
+	       test_bit(vas_slot, hw_vas_dead);
+}
+
 int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 {
 	struct gsp_phys_rmcall_vas_params vas_p;
 	struct gsp_phys_rmcall_pdb_params pdb;
 	void __iomem *bar0;
 	u32 rpc = 0, status = 0;
-	u32 h_vas, h_root;
+	u32 h_vas, h_root, sent;
+	bool keep = false;
 	int ret;
 
 	if (!out || vas_slot >= GSP_PHYS_HW_VAS_SLOT_MAX)
@@ -67686,6 +69580,8 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 
 	if (!gsp_phys_hw_verbatim_ready())
 		return -EAGAIN;
+	if (gsp_phys_hw_vas_slot_dead(vas_slot))
+		return -EBUSY;
 
 	ret = gsp_phys_hw_pt_alloc(&out->root);
 	if (ret)
@@ -67736,11 +69632,19 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 		}
 	}
 
+	/*
+	 * A request that went out and failed may have been carried out with
+	 * its reply lost: the rollback FREEs its object, and keeps the memory
+	 * and the slot when that FREE does not succeed.
+	 */
+	sent = boot_stage.rmcall_rpcs;
 	ret = gsp_phys_hw_register_pt_locked(bar0, &out->root, h_root,
 					     "verbatim VAS root PDB");
-	if (ret)
+	if (ret && boot_stage.rmcall_rpcs == sent)
 		goto err_unlock;
 	out->h_root_mem = h_root;
+	if (ret)
+		goto err_free_root;
 
 	{
 		u8 vas_buf[56];
@@ -67762,6 +69666,7 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 		}
 		memset(vas_buf, 0, sizeof(vas_buf));
 		memcpy(vas_buf, &vas_p, sizeof(vas_p));
+		sent = boot_stage.rmcall_rpcs;
 		ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client,
 					    boot_stage.rmcall_device, h_vas,
 					    GSP_PHYS_RMCALL_CLASS_VASPACE,
@@ -67773,9 +69678,13 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 					    "verbatim FERMI_VASPACE_A", true,
 					    &rpc, &status);
 	}
-	if (ret)
+	ret = gsp_phys_hw_vas_alloc_inject(ret, h_vas);
+	/* Sent without an answer: the VAS may exist. */
+	if (ret && (boot_stage.rmcall_rpcs == sent || rpc || status))
 		goto err_free_root;
 	out->h_vas = h_vas;
+	if (ret)
+		goto err_free_vas;
 
 	memset(&pdb, 0, sizeof(pdb));
 	pdb.phys_address = cpu_to_le64((u64)out->root.dma);
@@ -67791,6 +69700,7 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 				      &pdb, sizeof(pdb), 16, NULL, 0, &rpc,
 				      &status,
 				      "verbatim DMA_SET_PAGE_DIRECTORY");
+	ret = gsp_phys_hw_vas_pdb_inject(ret, h_vas);
 	if (ret)
 		goto err_free_vas;
 
@@ -67803,16 +69713,23 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 	return 0;
 
 err_free_vas:
-	gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
-				    out->h_vas, "verbatim VAS rollback");
-	out->h_vas = 0;
+	/* The RM may have taken the root as the VAS page directory. */
+	if (gsp_phys_hw_vas_free_locked(bar0, out->h_vas,
+					"verbatim VAS rollback"))
+		keep = true;
 err_free_root:
-	gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
-				    out->h_root_mem, "verbatim root rollback");
-	out->h_root_mem = 0;
+	if (gsp_phys_hw_vas_free_locked(bar0, out->h_root_mem,
+					"verbatim root rollback"))
+		keep = true;
+	if (keep)
+		set_bit(vas_slot, hw_vas_dead);
 err_unlock:
 	mutex_unlock(&gsp_phys_rm_lock);
-	gsp_phys_hw_pt_free(&out->root);
+	if (keep)
+		pr_err("vgsp-verbatim: VAS slot %u rollback not freed, its root is kept and the slot is not reused\n",
+		       vas_slot);
+	else
+		gsp_phys_hw_pt_free(&out->root);
 	memset(out, 0, sizeof(*out));
 	return ret;
 }
@@ -67824,42 +69741,59 @@ void gsp_phys_hw_vas_abandon(struct gsp_phys_hw_vas *vas)
 	if (vas->vas_slot < GSP_PHYS_HW_VAS_SLOT_MAX &&
 	    hw_vas_slots[vas->vas_slot] == vas)
 		hw_vas_slots[vas->vas_slot] = NULL;
+	if (vas->active && vas->vas_slot < GSP_PHYS_HW_VAS_SLOT_MAX)
+		set_bit(vas->vas_slot, hw_vas_dead);
 	mutex_unlock(&gsp_phys_rm_lock);
 	memset(vas, 0, sizeof(*vas));
 }
 
-void gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas)
+/*
+ * Returns -EIO when the RM did not free the VAS or its root, or when it
+ * cannot be asked to: its page tables are then kept, as the RM may still
+ * use them, and its slot is not reused.
+ */
+int gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas)
 {
 	void __iomem *bar0;
+	int ret = 0;
 
 	if (!vas)
-		return;
+		return 0;
 	if (!vas->active && !vas->h_vas && !vas->h_root_mem && !vas->root.va)
-		return;
+		return 0;
 
 	mutex_lock(&gsp_phys_rm_lock);
 	if (vas->vas_slot < GSP_PHYS_HW_VAS_SLOT_MAX &&
 	    hw_vas_slots[vas->vas_slot] == vas)
 		hw_vas_slots[vas->vas_slot] = NULL;
 	bar0 = gsp_phys_gpu_bar0();
-	if (bar0 && gsp_phys_boot_rm_ready() && !boot_stage.rm_unload_submitted) {
-		if (vas->h_vas)
-			gsp_phys_rmcall_free_locked(bar0,
-						    boot_stage.rmcall_device,
-						    vas->h_vas,
-						    "verbatim VAS");
-		if (vas->h_root_mem)
-			gsp_phys_rmcall_free_locked(bar0,
-						    boot_stage.rmcall_device,
-						    vas->h_root_mem,
-						    "verbatim VAS root mem");
+	if (bar0 && gsp_phys_boot_rm_ready() &&
+	    !boot_stage.rm_unload_submitted && boot_stage.rmcall_client) {
+		if (vas->h_vas &&
+		    gsp_phys_hw_vas_free_locked(bar0, vas->h_vas,
+						"verbatim VAS"))
+			ret = -EIO;
+		if (vas->h_root_mem &&
+		    gsp_phys_hw_vas_free_locked(bar0, vas->h_root_mem,
+						"verbatim VAS root mem"))
+			ret = -EIO;
 		gsp_phys_status_drain_quiet_locked();
+	} else if (vas->h_vas || vas->h_root_mem) {
+		ret = -EIO; /* nothing can free them now */
 	}
+	if (ret && vas->vas_slot < GSP_PHYS_HW_VAS_SLOT_MAX)
+		set_bit(vas->vas_slot, hw_vas_dead);
 	mutex_unlock(&gsp_phys_rm_lock);
 
-	gsp_phys_hw_v3_free_all(vas);
-	gsp_phys_hw_pt_free(&vas->root);
+	if (ret) {
+		pr_err("vgsp-verbatim: VAS h=0x%x not freed, its page tables are kept\n",
+		       vas->h_vas);
+	} else {
+		gsp_phys_hw_v3_free_all(vas);
+		gsp_phys_hw_pt_free(&vas->root);
+	}
 	memset(vas, 0, sizeof(*vas));
+	return ret;
 }
 
 static struct gsp_phys_rmcall_mem_desc
@@ -68134,6 +70068,42 @@ static struct {
 	u64 pa;
 	u16 used;
 } gsp_phys_hw_notif_blk[24];	/* under the RM call mutex */
+static u32 gsp_phys_hw_notif_gen;	/* bumped for each new RM session */
+
+/*
+ * A new RM session does not know the old session's notifier handles, and
+ * their memory went with the old session or its client: a block index kept
+ * out of use would not keep that memory, it would only lose capacity. All
+ * blocks are allocated afresh, and a lane of the old session does not give
+ * its slot back (see put).
+ */
+static void gsp_phys_hw_notif_pool_reset(void)
+{
+	u32 i, held = 0, retired = 0;
+
+	gsp_phys_hw_notif_gen++;
+	for (i = 0; i < ARRAY_SIZE(gsp_phys_hw_notif_blk); i++) {
+		if (gsp_phys_hw_notif_blk[i].used == U16_MAX)
+			retired++;
+		else
+			held += hweight16(gsp_phys_hw_notif_blk[i].used);
+		gsp_phys_hw_notif_blk[i].used = 0;
+		gsp_phys_hw_notif_blk[i].pa = 0;
+	}
+	if (held || retired)
+		pr_info("vgsp-verbatim: notifier pool reset for a new RM session (%u slots still held, %u retired blocks back in use)\n",
+			held, retired);
+}
+
+static u32 gsp_phys_hw_notif_retired(void)
+{
+	u32 i, n = 0;
+
+	for (i = 0; i < ARRAY_SIZE(gsp_phys_hw_notif_blk); i++)
+		if (gsp_phys_hw_notif_blk[i].used == U16_MAX)
+			n++;
+	return n;
+}
 
 static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
 					struct gsp_phys_hw_lane *hw,
@@ -68146,8 +70116,10 @@ static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
 		ret = gsp_phys_rmcall_alloc_fb_mem(bar0, h_own,
 						   GSP_PHYS_RMCALL_NOTIFIER_SIZE,
 						   &hw->notif_pa, what);
-		if (!ret)
+		if (!ret) {
 			hw->h_fb_notif = h_own;
+			hw->notif_gen = gsp_phys_hw_notif_gen;
+		}
 		return ret;
 	}
 	for (i = 0; i < ARRAY_SIZE(gsp_phys_hw_notif_blk); i++) {
@@ -68158,8 +70130,11 @@ static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
 	}
 	if (i == ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
 		i = free;
-		if (i == ARRAY_SIZE(gsp_phys_hw_notif_blk))
+		if (i == ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
+			pr_warn_ratelimited("vgsp-verbatim: no notifier slot left (%u blocks retired)\n",
+					    gsp_phys_hw_notif_retired());
 			return -ENOSPC;
+		}
 		ret = gsp_phys_rmcall_alloc_fb_mem(bar0,
 						   GSP_PHYS_HW_HANDLE_NOTIF_BASE + i,
 				GSP_PHYS_HW_NOTIF_PER_BLK *
@@ -68171,6 +70146,7 @@ static int gsp_phys_hw_notif_get_locked(void __iomem *bar0, u32 h_own,
 	n = ffz(gsp_phys_hw_notif_blk[i].used);
 	gsp_phys_hw_notif_blk[i].used |= BIT(n);
 	hw->h_fb_notif = GSP_PHYS_HW_HANDLE_NOTIF_BASE + i;
+	hw->notif_gen = gsp_phys_hw_notif_gen;
 	hw->notif_pa = gsp_phys_hw_notif_blk[i].pa +
 		       (u64)n * GSP_PHYS_RMCALL_NOTIFIER_SIZE;
 	return 0;
@@ -68186,6 +70162,9 @@ static void gsp_phys_hw_notif_put_locked(void __iomem *bar0,
 	/* A channel that is still live keeps its notifier. */
 	if (hw->stuck)
 		return;
+	/* A handle of an earlier RM session: its block stays out of use. */
+	if (hw->notif_gen != gsp_phys_hw_notif_gen)
+		return;
 	if (i < ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
 		gsp_phys_hw_notif_blk[i].used &=
 			~BIT((hw->notif_pa - gsp_phys_hw_notif_blk[i].pa) /
@@ -68195,8 +70174,98 @@ static void gsp_phys_hw_notif_put_locked(void __iomem *bar0,
 	}
 	if (gsp_phys_rmcall_free_locked(bar0, boot_stage.rmcall_device,
 					hw->h_fb_notif, "fb_notif") &&
-	    i < ARRAY_SIZE(gsp_phys_hw_notif_blk))
-		gsp_phys_hw_notif_blk[i].used = U16_MAX; /* do not use it again */
+	    i < ARRAY_SIZE(gsp_phys_hw_notif_blk)) {
+		/* Not used again in this RM session. */
+		gsp_phys_hw_notif_blk[i].used = U16_MAX;
+		pr_warn("vgsp-verbatim: notifier block %u not freed, retired (%u of %zu retired)\n",
+			i, gsp_phys_hw_notif_retired(),
+			ARRAY_SIZE(gsp_phys_hw_notif_blk));
+	}
+}
+
+#if VGSP_DEBUG
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N channel FREEs of a verbatim
+ * lane are reported as failed after the RM freed the channel, so the paths
+ * that keep a stuck lane's memory can be exercised.
+ */
+static unsigned int gsp_phys_hw_chan_free_fail;
+vgsp_dbg_param_named(hw_chan_free_fail, gsp_phys_hw_chan_free_fail, uint,
+		     0644);
+vgsp_dbg_param_desc(hw_chan_free_fail,
+		    "report the next N verbatim channel FREEs as failed");
+
+static bool gsp_phys_hw_chan_free_inject(u32 h_channel)
+{
+	unsigned int left = READ_ONCE(gsp_phys_hw_chan_free_fail);
+
+	if (!left)
+		return false;
+	WRITE_ONCE(gsp_phys_hw_chan_free_fail, left - 1);
+	pr_info("vgsp-verbatim: injected channel FREE failure h=0x%x (%u left)\n",
+		h_channel, left - 1);
+	return true;
+}
+
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N verbatim channel ALLOCs
+ * that succeeded are reported as unanswered, so the lane build takes the
+ * path of a channel that may exist.
+ */
+static unsigned int gsp_phys_hw_chan_alloc_noreply;
+vgsp_dbg_param_named(hw_chan_alloc_noreply, gsp_phys_hw_chan_alloc_noreply,
+		     uint, 0644);
+vgsp_dbg_param_desc(hw_chan_alloc_noreply,
+		    "report the next N verbatim channel ALLOCs as unanswered");
+
+static int gsp_phys_hw_chan_alloc_inject(int ret, u32 h_channel)
+{
+	unsigned int left = READ_ONCE(gsp_phys_hw_chan_alloc_noreply);
+
+	if (ret || !left)
+		return ret;
+	WRITE_ONCE(gsp_phys_hw_chan_alloc_noreply, left - 1);
+	pr_info("vgsp-verbatim: injected unanswered channel ALLOC h=0x%x (%u left)\n",
+		h_channel, left - 1);
+	return -ETIMEDOUT;
+}
+#else
+static inline bool gsp_phys_hw_chan_free_inject(u32 h_channel)
+{
+	return false;
+}
+
+static inline int gsp_phys_hw_chan_alloc_inject(int ret, u32 h_channel)
+{
+	return ret;
+}
+#endif
+
+/*
+ * ALLOC a lane's channel as @h. The handle is recorded when the RM created
+ * the channel, and also when the request went out without an answer from
+ * the RM (no reply, or a reply that could not be read): the channel may
+ * then exist and use the notifier, so the rollback must FREE it and keep
+ * the lane's memory when that fails.
+ */
+static int gsp_phys_hw_chan_alloc(void __iomem *bar0,
+				  struct gsp_phys_hw_lane *out, u32 h,
+				  const struct gsp_phys_rmcall_channel_params *ch,
+				  const char *what, u32 *rpc, u32 *status)
+{
+	u32 sent = boot_stage.rmcall_rpcs;
+	int ret;
+
+	*rpc = 0;
+	*status = 0;
+	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client, out->h_tsg,
+				    h, gsp_phys_rmcall_class_channel(), ch,
+				    sizeof(*ch), false, NULL, what, true, rpc,
+				    status);
+	ret = gsp_phys_hw_chan_alloc_inject(ret, h);
+	if (!ret || (boot_stage.rmcall_rpcs != sent && !*rpc && !*status))
+		out->h_channel = h;
+	return ret;
 }
 
 static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
@@ -68204,18 +70273,44 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 {
 	u32 i;
 
-	if (!bar0 || !gsp_phys_boot_rm_ready() || boot_stage.rm_unload_submitted)
+	if (!bar0 || !gsp_phys_boot_rm_ready() ||
+	    boot_stage.rm_unload_submitted || !boot_stage.rmcall_client) {
+		/*
+		 * Nothing can free the channel now, and that it is gone is not
+		 * confirmed: a cleared client handle does not say the client
+		 * FREE worked, and a lost BAR0 does not stop the engines. Keep
+		 * the lane's memory.
+		 */
+		if (hw->h_channel) {
+			hw->stuck = true;
+			pr_warn("vgsp-verbatim: channel h=0x%x not freed (%s), its memory is kept\n",
+				hw->h_channel,
+				!bar0 ? "no BAR0" :
+				boot_stage.rm_unload_submitted ? "RM unloaded" :
+				!boot_stage.rmcall_client ? "no host client" :
+				"RM not ready");
+		}
 		return;
+	}
 
-	/* Preempt TSG first so GPU ceases fetching from any mirrored page. */
+	/*
+	 * Preempt TSG first so GPU ceases fetching from any mirrored page.
+	 * GSP-RM already reset a contained lane's TSG and took it off its
+	 * runlist; do not make the firmware wait for a preempt of it. The
+	 * FREE of the channel below still disables it in GSP-RM.
+	 */
 	if (hw->h_tsg && hw->ready) {
-		u32 pre[2] = { 1u, 0u }; /* bWait=1, bManualTimeout=0 */
+		bool contained = gsp_phys_hw_lane_contained(hw, NULL);
+		/* bWait, bManualTimeout = 0 */
+		u32 pre[2] = { contained ? 0u : 1u, 0u };
 		u32 rpc = 0, status = 0;
 
 		gsp_phys_rmcall_control(bar0, hw->h_tsg,
 					GSP_PHYS_RMCALL_CTRL_TSG_PREEMPT,
 					pre, sizeof(pre), sizeof(pre), NULL, 0,
 					&rpc, &status,
+					contained ?
+					"verbatim TSG PREEMPT bWait=0 (contained lane)" :
 					"verbatim TSG PREEMPT bWait=1");
 	}
 
@@ -68241,8 +70336,9 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 	 * DMA can hit.
 	 */
 	if (hw->h_channel &&
-	    gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
-					"channel"))
+	    (gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
+					 "channel") ||
+	     gsp_phys_hw_chan_free_inject(hw->h_channel)))
 		hw->stuck = true;
 	if ((!hw->shared_tsg || hw->own_ctxshare) && hw->h_ctxshare)
 		gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_ctxshare,
@@ -68293,8 +70389,22 @@ int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
 
 	mutex_lock(&gsp_phys_rm_lock);
 	bar0 = gsp_phys_gpu_bar0();
-	gsp_phys_hw_lane_unregister(hw);
-	gsp_phys_hw_lane_destroy_rm_locked(bar0, hw);
+	/*
+	 * VGSP_CAP_CHAN_CONTAIN: consume the status records already queued,
+	 * so an error on the lane marks it before the preempt chooses whether
+	 * to wait. The lane stays registered until its FREEs are done, so a
+	 * record that comes during them still finds it (and only marks it):
+	 * its chid cannot be reused before the channel FREE returns.
+	 */
+	if (gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN)) {
+		if (hw->ready && bar0 && gsp_phys_boot_rm_ready())
+			gsp_phys_status_drain_quiet_locked();
+		gsp_phys_hw_lane_destroy_rm_locked(bar0, hw);
+		gsp_phys_hw_lane_unregister(hw);
+	} else {
+		gsp_phys_hw_lane_unregister(hw);
+		gsp_phys_hw_lane_destroy_rm_locked(bar0, hw);
+	}
 	mutex_unlock(&gsp_phys_rm_lock);
 
 	stuck = hw->stuck;
@@ -68740,18 +70850,13 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	ch.error_notifier_mem.cache_attrib =
 		cpu_to_le32(vgsp_arch_is_blackwell(boot_stage.arch) ? 1u :
 			    GSP_PHYS_RMCALL_CACHE_UNCACHED);
-	rpc = 0;
-	status = 0;
-	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client, out->h_tsg,
-				    hb + 0x0cu, gsp_phys_rmcall_class_channel(),
-				    &ch, sizeof(ch), false, NULL,
-				    vgsp_arch_is_blackwell(boot_stage.arch) ?
+	ret = gsp_phys_hw_chan_alloc(bar0, out, hb + 0x0cu, &ch,
+				     vgsp_arch_is_blackwell(boot_stage.arch) ?
 					"verbatim BLACKWELL_CHANNEL_GPFIFO_B" :
 					"verbatim CHANNEL_GPFIFO_A",
-				    true, &rpc, &status);
+				     &rpc, &status);
 	if (ret)
 		goto err_rm;
-	out->h_channel = hb + 0x0cu;
 
 	if (!shared_tsg) {
 		u32 ctx_attr = vgsp_arch_is_blackwell(boot_stage.arch) ?
@@ -69237,6 +71342,8 @@ int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 	u32 *p;
 	u32 mask, put, slot, half_off, i, tail_e0, tail_e1, new_put;
 	u32 total = count + (append_tail ? 1u : 0u);
+	unsigned long flags = 0;
+	bool contain;
 	u64 tail_va;
 
 	if (!hw || !hw->ready || !hw->token || (count && !entries) || !total ||
@@ -69244,6 +71351,9 @@ int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 	    !is_power_of_2(hw->gp_fifo_entries) ||
 	    total >= hw->gp_fifo_entries)
 		return -EINVAL;
+	/* GSP-RM reset the channel (VGSP_CAP_CHAN_CONTAIN): it runs nothing. */
+	if (gsp_phys_hw_lane_contained(hw, NULL))
+		return -EIO;
 
 	bar0 = gsp_phys_gpu_bar0();
 	if (!bar0 || !gsp_phys_boot_rm_ready() || boot_stage.rm_unload_submitted)
@@ -69357,6 +71467,20 @@ int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 		}
 	}
 
+	/*
+	 * VGSP_CAP_CHAN_CONTAIN: GP_PUT and the doorbell go out under the lock
+	 * that containment takes, so none follows the mark. Entries written
+	 * above without GP_PUT are never fetched.
+	 */
+	contain = gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN);
+	if (contain) {
+		spin_lock_irqsave(&gsp_phys_hw_lane_reg_lock, flags);
+		if (READ_ONCE(hw->contained)) {
+			spin_unlock_irqrestore(&gsp_phys_hw_lane_reg_lock,
+					       flags);
+			return -EIO;
+		}
+	}
 	dma_wmb();
 	new_put = (put + total) & mask;
 	put_unaligned_le32(new_put, userd + GSP_PHYS_RMCALL_USERD_GPPUT_OFF);
@@ -69364,6 +71488,8 @@ int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 	wmb();
 	writel(gsp_phys_hw_doorbell_val(hw->token),
 	       bar0 + GSP_PHYS_RMCALL_DOORBELL_OFF);
+	if (contain)
+		spin_unlock_irqrestore(&gsp_phys_hw_lane_reg_lock, flags);
 
 	*host_put_io = new_put;
 	return 0;
@@ -69454,7 +71580,9 @@ static void gsp_phys_nova_event_cb(void *priv, __u32 event_id,
 
 	if (event_id != GSP_PHYS_MSG_FUNC_GSP_POST_NOCAT_RECORD &&
 	    event_id != GSP_PHYS_MSG_FUNC_OS_ERROR_LOG &&
-	    event_id != GSP_PHYS_MSG_FUNC_FECS_ERROR)
+	    event_id != GSP_PHYS_MSG_FUNC_FECS_ERROR &&
+	    (event_id != GSP_PHYS_MSG_FUNC_RC_TRIGGERED ||
+	     !gsp_phys_has_cap(VGSP_CAP_CHAN_CONTAIN)))
 		return;
 	if (payload_len > GSP_PHYS_MSG_PAYLOAD_MAX)
 		payload_len = GSP_PHYS_MSG_PAYLOAD_MAX;
@@ -69484,6 +71612,8 @@ static void gsp_phys_nova_event_cb(void *priv, __u32 event_id,
 		gsp_phys_fault_log("nova-async", &fi);
 	} else if (event_id == GSP_PHYS_MSG_FUNC_FECS_ERROR) {
 		gsp_phys_fecs_error_note(&rec);
+	} else if (event_id == GSP_PHYS_MSG_FUNC_RC_TRIGGERED) {
+		gsp_phys_rc_triggered_note(&rec);
 	}
 	kfree(buf);
 }
@@ -69621,9 +71751,13 @@ void gsp_phys_hw_lane_fault_diag(struct gsp_phys_hw_lane *hw,
 				ioread32(bar0 + 0x001fa550u), ioread32(bar0 + 0x001fa554u),
 				ioread32(bar0 + 0x001fa558u), ioread32(bar0 + 0x001fa55cu),
 				ioread32(bar0 + 0x001fa560u));
-		if (hw && hw->is_ce)
-			gsp_phys_ce_method_fault_dump(hw->token & 0xfffu, hw,
+		if (hw && hw->is_ce) {
+			struct gsp_phys_hw_lane_snap snap;
+
+			gsp_phys_hw_lane_snap_fill(hw, &snap);
+			gsp_phys_ce_method_fault_dump(hw->token & 0xfffu, &snap,
 						      "diag");
+		}
 		if (fi)
 			gsp_phys_status_drain_fault(fi, NULL);
 		else
@@ -70126,18 +72260,13 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	ch.error_notifier_mem.cache_attrib =
 		cpu_to_le32(vgsp_arch_is_blackwell(boot_stage.arch) ? 1u :
 			    GSP_PHYS_RMCALL_CACHE_UNCACHED);
-	rpc = 0;
-	status = 0;
-	ret = gsp_phys_rmcall_alloc(bar0, boot_stage.rmcall_client, out->h_tsg,
-				    hb + 0x0cu, gsp_phys_rmcall_class_channel(),
-				    &ch, sizeof(ch), false, NULL,
-				    vgsp_arch_is_blackwell(boot_stage.arch) ?
+	ret = gsp_phys_hw_chan_alloc(bar0, out, hb + 0x0cu, &ch,
+				     vgsp_arch_is_blackwell(boot_stage.arch) ?
 					"verbatim CE BLACKWELL_CHANNEL_GPFIFO_B" :
 					"verbatim CE CHANNEL_GPFIFO_A",
-				    true, &rpc, &status);
+				     &rpc, &status);
 	if (ret)
 		goto err_rm;
-	out->h_channel = hb + 0x0cu;
 
 	/* (6) The guest never supplies a host handle or a raw allocation. */
 	rpc = 0;
@@ -70431,6 +72560,8 @@ struct gsp_phys_gddr6_slice {
 	u64 bytes;		/* slice length (2 MiB aligned) */
 	bool used;
 	bool quarantined;	/* not wiped: kept from every guest */
+	const void *held_by;	/* the guest that held it at pool teardown */
+	u32 rm_gen;		/* RM session that may still reach it */
 };
 
 static DEFINE_MUTEX(gsp_phys_gddr6_lock);
@@ -70443,6 +72574,12 @@ static struct {
 	bool bounce_zeroed;
 	u64 pma_base;		/* physical host GDDR6 PMA arena base */
 	u64 total_bytes;	/* total PMA arena bytes available to all vGPUs */
+	/*
+	 * Base and size of the last pool: slices kept past its teardown are
+	 * offsets from that base, so the next pool keeps it.
+	 */
+	u64 slice_base;
+	u64 slice_span;
 	struct gsp_phys_gddr6_slice slices[GSP_PHYS_GDDR6_MAX_SLICES];
 	struct gsp_phys_hw_vas mig_vas;
 	struct gsp_phys_hw_lane mig_ce;
@@ -70451,6 +72588,14 @@ static struct {
 	struct gsp_phys_hw_pt mig_sys_pt;
 	struct gsp_phys_hw_pt mig_fb_pt[GSP_PHYS_GDDR6_FB_WIN_PDES];
 	u64 mig_fb_win_base;
+	/* PTE kind of each window page (valid with mig_fb_win_base) */
+	u8 mig_fb_kind[GSP_PHYS_GDDR6_FB_WIN_PDES * 512u];
+	/*
+	 * Guest pages may keep compressible kinds (gsp_phys_compr_host_raw()
+	 * and the pool is clear of the compbit store): zeroing scrubs the
+	 * compbits too, and copies go through each page's kind.
+	 */
+	bool compr;
 	u32 mig_host_put;
 	u32 mig_seq;
 	u64 stat_to_fb_ops;
@@ -70464,6 +72609,12 @@ static struct {
 	.mig_fb_win_base = ~0ULL,
 };
 
+/* Guest pages in the pool may keep compressible kinds. */
+bool gsp_phys_gddr6_compr_ready(void)
+{
+	return READ_ONCE(gddr6_pool.ready) && READ_ONCE(gddr6_pool.compr);
+}
+
 bool gsp_phys_gddr6_enabled(void)
 {
 	return READ_ONCE(gsp_phys_gddr6_vram_param) &&
@@ -70471,17 +72622,29 @@ bool gsp_phys_gddr6_enabled(void)
 	       gsp_phys_hw_verbatim_ready();
 }
 
+/* A migration copy did not finish: no block leaves GDDR6 any more. */
+bool gsp_phys_gddr6_mig_broken(void)
+{
+	return READ_ONCE(gddr6_pool.mig_broken);
+}
+
 /*
  * Small programs get their memory from the first 32 MiB, so their buffers and
  * render targets stay behind PCIe while that range is excluded. For Linux
  * guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS,
  * page tables, USERD and BAR1 pages below 32 MiB are pinned to host sysmem one
- * by one; boards without exact channel tracking keep the 32 MiB floor so UVM
- * CE rings/USERDs read by gsp_sema_service never collide with GDDR6 blocks.
+ * by one. With VGSP_CAP_LOW_FB_GDDR6 everything above block 0 can move: an
+ * R570 guest also places render targets in its low 2 MiB once its boot
+ * session frees them. Boards without
+ * exact channel tracking keep the 32 MiB floor so UVM CE rings/USERDs read by
+ * gsp_sema_service never collide with GDDR6 blocks.
  */
 u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 {
 	u64 v = READ_ONCE(gsp_phys_gddr6_min_off_param);
+	bool low = vgsp_exact_channels(vgpu) && vgsp_perf_defaults(vgpu) &&
+		   vgsp_has_cap(vgpu, VGSP_CAP_LOW_FB_GDDR6);
+	u64 floor = low ? GSP_PHYS_GDDR6_MIN_OFF_LOW : 0x200000ULL;
 
 	if (!v)
 		/*
@@ -70489,16 +72652,20 @@ u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 		 * guests, Windows WDDM guests, and host display clients so double-
 		 * buffered Reverse PRIME scanout surfaces (often allocated around
 		 * 16-32 MiB) live wholly in zero-copy physical GDDR6 instead of
-		 * straddling a 32 MiB SYSMEM/GDDR6 split. BAR1/BAR2 and single-page
-		 * NISO surfaces pin their own 2 MiB blocks in SYSMEM automatically.
+		 * straddling a 32 MiB SYSMEM/GDDR6 split. On boards with
+		 * VGSP_CAP_LOW_FB_GDDR6, Linux exact-channel guests promote
+		 * from 64 KiB so R570 render targets in the low 2 MiB also run
+		 * from GDDR6. BAR1/BAR2 and single-page NISO surfaces pin their
+		 * own blocks in SYSMEM automatically.
 		 */
-		v = (vgsp_exact_channels(vgpu) ||
-		     (vgpu && vgpu->is_wddm_guest) ||
-		     vgsp_is_host_client(vgpu)) &&
-		    vgsp_perf_defaults(vgpu) ?
+		v = low ? GSP_PHYS_GDDR6_MIN_OFF_LOW :
+		    ((vgsp_exact_channels(vgpu) ||
+		      (vgpu && vgpu->is_wddm_guest) ||
+		      vgsp_is_host_client(vgpu)) &&
+		     vgsp_perf_defaults(vgpu)) ?
 		    GSP_PHYS_GDDR6_MIN_OFF_TUNED : GSP_PHYS_GDDR6_MIN_OFF;
-	/* Keep at least low 2 MiB aligned to 64 KiB boundary. */
-	return ALIGN(max_t(u64, v, 0x200000ULL), 0x10000ULL);
+	/* Keep at least block 0 (64 KiB) or the low 2 MiB, block aligned. */
+	return ALIGN(max_t(u64, v, floor), 0x10000ULL);
 }
 
 static void gsp_phys_gddr6_state_show(struct seq_file *m)
@@ -70546,6 +72713,27 @@ int gsp_phys_gddr6_fb_pa(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 	return 0;
 }
 
+/*
+ * Free the migration VAS and what it maps. When the RM did not free the VAS
+ * all of it is kept, and the VAS slot is not used again.
+ */
+static void gsp_phys_gddr6_mig_release_locked(void)
+{
+	u32 c, p;
+
+	if (gsp_phys_hw_vas_destroy(&gddr6_pool.mig_vas)) {
+		pr_err("vgsp-gddr6: migration VAS not freed, its page tables and buffers are kept\n");
+		return;
+	}
+	for (p = 0; p < GSP_PHYS_GDDR6_FB_WIN_PDES; p++)
+		gsp_phys_hw_pt_free(&gddr6_pool.mig_fb_pt[p]);
+	gsp_phys_hw_pt_free(&gddr6_pool.mig_sys_pt);
+	gsp_phys_hw_pt_free(&gddr6_pool.mig_pb);
+	for (c = 0; c < GSP_PHYS_GDDR6_BOUNCE_CHUNKS; c++)
+		gsp_phys_hw_pages_free(&gddr6_pool.mig_bounce[c],
+				       GSP_PHYS_GDDR6_BOUNCE_CHUNK_PGS);
+}
+
 static int gsp_phys_gddr6_mig_init_locked(void)
 {
 	struct gsp_phys_hw_lane_cfg cfg;
@@ -70570,18 +72758,18 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 		ret = gsp_phys_hw_pages_alloc(&gddr6_pool.mig_bounce[c],
 					      GSP_PHYS_GDDR6_BOUNCE_CHUNK_PGS);
 		if (ret)
-			goto err_bounce;
+			goto err_vas;
 	}
 	ret = gsp_phys_hw_pt_alloc(&gddr6_pool.mig_pb);
 	if (ret)
-		goto err_bounce;
+		goto err_vas;
 	ret = gsp_phys_hw_pt_alloc(&gddr6_pool.mig_sys_pt);
 	if (ret)
-		goto err_pb;
+		goto err_vas;
 	for (p = 0; p < GSP_PHYS_GDDR6_FB_WIN_PDES; p++) {
 		ret = gsp_phys_hw_pt_alloc(&gddr6_pool.mig_fb_pt[p]);
 		if (ret)
-			goto err_fbpt;
+			goto err_vas;
 	}
 
 	ops = kcalloc(1u + GSP_PHYS_GDDR6_FB_WIN_PDES, sizeof(*ops),
@@ -70632,7 +72820,7 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 	sys_ptes = NULL;
 	fb_ptes = NULL;
 	if (ret)
-		goto err_fbpt;
+		goto err_vas;
 
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.lane_slot = GSP_PHYS_GDDR6_MIG_CE_SLOT;
@@ -70672,7 +72860,7 @@ static int gsp_phys_gddr6_mig_init_locked(void)
 		return ret;
 	}
 	if (ret)
-		goto err_fbpt;
+		goto err_vas;
 
 	gddr6_pool.mig_fb_win_base = ~0ULL;
 	gddr6_pool.mig_host_put = 0u;
@@ -70685,28 +72873,176 @@ err_ptes:
 	kfree(ops);
 	kvfree(sys_ptes);
 	kvfree(fb_ptes);
-err_fbpt:
-	for (p = 0; p < GSP_PHYS_GDDR6_FB_WIN_PDES; p++)
-		gsp_phys_hw_pt_free(&gddr6_pool.mig_fb_pt[p]);
-	gsp_phys_hw_pt_free(&gddr6_pool.mig_sys_pt);
-err_pb:
-	gsp_phys_hw_pt_free(&gddr6_pool.mig_pb);
-err_bounce:
-	for (c = 0; c < GSP_PHYS_GDDR6_BOUNCE_CHUNKS; c++)
-		gsp_phys_hw_pages_free(&gddr6_pool.mig_bounce[c],
-				       GSP_PHYS_GDDR6_BOUNCE_CHUNK_PGS);
-	gsp_phys_hw_vas_destroy(&gddr6_pool.mig_vas);
+err_vas:
+	/* The VAS goes first: its page tables stay while the RM holds it. */
+	gsp_phys_gddr6_mig_release_locked();
 	return ret;
 }
 
 static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
-				      u32 bytes, bool to_fb, bool zero_src);
+				      u32 bytes, bool to_fb, bool zero_src,
+				      const struct vgsp_gddr6_ck *ck,
+				      u64 ck_base);
+
+/* True if [off, off + len) of the pool overlaps a slice in use or kept. */
+static bool gsp_phys_gddr6_slice_at_locked(u64 off, u64 len)
+{
+	int i;
+
+	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
+		const struct gsp_phys_gddr6_slice *sl = &gddr6_pool.slices[i];
+
+		if (sl->used && off < sl->off + sl->bytes &&
+		    sl->off < off + len)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Keep a slice from every guest without a wipe: the RM session running now
+ * may still reach it. Under gsp_phys_gddr6_lock.
+ */
+static void gsp_phys_gddr6_slice_park_locked(struct gsp_phys_gddr6_slice *sl)
+{
+	sl->owner = NULL;
+	sl->quarantined = true;
+	sl->rm_gen = READ_ONCE(gsp_phys_rm_gen);
+}
+
+/*
+ * A guest that held a slice at pool teardown let it go. It stays
+ * quarantined for the session running now, which the guest may have used.
+ */
+static bool gsp_phys_gddr6_slice_unhold_locked(const void *owner)
+{
+	int i;
+
+	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
+		struct gsp_phys_gddr6_slice *sl = &gddr6_pool.slices[i];
+
+		if (!sl->used || sl->held_by != owner)
+			continue;
+		sl->held_by = NULL;
+		gsp_phys_gddr6_slice_park_locked(sl);
+		pr_info("vgsp-gddr6: slice[%d] held since pool teardown released by vgpu=%p, quarantined until RM session %u is gone\n",
+			i, owner, sl->rm_gen);
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Once the RM session that may reach a quarantined slice is confirmed gone,
+ * no channel can write it any more. Wipe each such slice that no guest
+ * holds and give it back; a slice whose wipe fails stays quarantined.
+ */
+static void gsp_phys_gddr6_reclaim_locked(void)
+{
+	u64 freed = 0, kept = 0;
+	int i;
+
+	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
+		struct gsp_phys_gddr6_slice *sl = &gddr6_pool.slices[i];
+		u64 done = 0;
+		bool wipe;
+
+		if (!sl->used || !sl->quarantined || sl->owner)
+			continue;
+		wipe = !sl->held_by && gsp_phys_rm_session_gone(sl->rm_gen) &&
+		       sl->off + sl->bytes <= gddr6_pool.total_bytes;
+		while (wipe && done < sl->bytes) {
+			u32 chunk = (u32)min_t(u64, sl->bytes - done,
+					       16ULL << 20);
+
+			if (gsp_phys_gddr6_xfer_locked(sl->off + done, NULL,
+						       chunk, true, true,
+						       NULL, 0))
+				break;
+			done += chunk;
+		}
+		if (wipe && done == sl->bytes) {
+			freed += sl->bytes;
+			memset(sl, 0, sizeof(*sl));
+		} else {
+			kept += sl->bytes;
+		}
+	}
+	if (freed || kept)
+		pr_info("vgsp-gddr6: quarantined slices of the previous pool: %llu MiB wiped and freed, %llu MiB still quarantined\n",
+			freed >> 20, kept >> 20);
+}
+
+/*
+ * VGSP_CAP_COMPR_INFO: guest writes into the pool must never reach the
+ * compbit store that the physical RM reported, or the compression state of
+ * every client would decode wrongly. The pool is placed without asking the
+ * RM, so before any write the range [*@base, *@base + *@span) is checked
+ * against it: a store below the pool's top moves the base above it (the RM
+ * keeps it at the bottom of FB), any other overlap refuses the pool.
+ * Returns -EBUSY to refuse it, else 0; *@clear says the pool is known to be
+ * clear of a compbit store in video memory.
+ */
+static int gsp_phys_gddr6_cbc_place(u64 *base, u64 *span, u64 limit,
+				    bool *clear)
+{
+	const struct gsp_phys_cbc_info *c = &gsp_phys_cbc;
+	u64 lo = *base, hi = *base + *span, c_end, nb;
+
+	*clear = false;
+	if (!gsp_phys_has_cap(VGSP_CAP_COMPR_INFO))
+		return 0;
+	if (!c->valid) {
+		pr_info("vgsp-compr: GDDR6 pool [0x%llx..0x%llx): compbit store not known\n",
+			lo, hi);
+		return 0;
+	}
+	if (c->aperture != 2u || !c->size) {
+		pr_info("vgsp-compr: GDDR6 pool [0x%llx..0x%llx): compbit store not in video memory (aperture %u, size 0x%llx)\n",
+			lo, hi, c->aperture, c->size);
+		return 0;
+	}
+	if (c->size > U64_MAX - c->addr) {
+		pr_err("vgsp-compr: compbit store [0x%llx +0x%llx) does not fit the address space; no GDDR6 pool\n",
+		       c->addr, c->size);
+		return -EBUSY;
+	}
+	c_end = c->addr + c->size;
+	if (c->addr < hi && lo < c_end) {
+		int i;
+
+		/* Slices kept from an earlier pool are offsets from its base. */
+		for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++)
+			if (gddr6_pool.slices[i].used)
+				break;
+		nb = round_up(c_end, SZ_2M);
+		if (c->addr > lo || nb < c_end || nb >= limit ||
+		    limit - nb < 0x04000000ULL ||
+		    i < (int)GSP_PHYS_GDDR6_MAX_SLICES) {
+			pr_err("vgsp-compr: GDDR6 pool [0x%llx..0x%llx) overlaps the compbit store [0x%llx..0x%llx); no GDDR6 pool\n",
+			       lo, hi, c->addr, c_end);
+			return -EBUSY;
+		}
+		*base = nb;
+		*span = min_t(u64, limit - nb, GSP_PHYS_GDDR6_MAX_BYTES) &
+			~0x1fffffULL;
+		pr_warn("vgsp-compr: GDDR6 pool moved above the compbit store [0x%llx..0x%llx): [0x%llx..0x%llx)\n",
+			c->addr, c_end, *base, *base + *span);
+		lo = *base;
+		hi = *base + *span;
+	}
+	pr_info("vgsp-compr: GDDR6 pool [0x%llx..0x%llx) is clear of the compbit store [0x%llx..0x%llx)\n",
+		lo, hi, c->addr, c_end);
+	*clear = true;
+	return 0;
+}
 
 static int gsp_phys_gddr6_pool_ensure_locked(void)
 {
 	u64 pma_base = GSP_PHYS_GDDR6_PMA_LOW_GUARD;
 	u64 rsvd_start, pma_limit, span;
 	u32 *pat = NULL, *rb = NULL;
+	bool cbc_clear;
 	u32 i;
 	int ret = 0;
 
@@ -70730,6 +73066,27 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 		WRITE_ONCE(gddr6_pool.failed, true);
 		return -ENOSPC;
 	}
+	for (i = 0; i < GSP_PHYS_GDDR6_MAX_SLICES; i++)
+		if (gddr6_pool.slices[i].used)
+			break;
+	if (i < GSP_PHYS_GDDR6_MAX_SLICES) {
+		/* Kept slices: the earlier base and size, or no pool. */
+		if (gddr6_pool.slice_base > pma_limit ||
+		    gddr6_pool.slice_span > pma_limit - gddr6_pool.slice_base) {
+			pr_err("vgsp-gddr6: the earlier pool [0x%llx +0x%llx) that kept slices refer to no longer fits below 0x%llx (falling back to host DRAM)\n",
+			       gddr6_pool.slice_base, gddr6_pool.slice_span,
+			       pma_limit);
+			WRITE_ONCE(gddr6_pool.failed, true);
+			return -EBUSY;
+		}
+		pma_base = gddr6_pool.slice_base;
+		span = gddr6_pool.slice_span;
+	}
+	if (gsp_phys_gddr6_cbc_place(&pma_base, &span, pma_limit,
+				     &cbc_clear)) {
+		WRITE_ONCE(gddr6_pool.failed, true);
+		return -EBUSY;
+	}
 
 	ret = gsp_phys_gddr6_mig_init_locked();
 	if (ret) {
@@ -70741,6 +73098,8 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 
 	gddr6_pool.pma_base = pma_base;
 	gddr6_pool.total_bytes = span;
+	gddr6_pool.slice_base = pma_base;
+	gddr6_pool.slice_span = span;
 	gddr6_pool.ready = true;
 
 	/*
@@ -70752,6 +73111,10 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 	rb = kzalloc(GSP_PHYS_PAGE_SIZE, GFP_KERNEL);
 	if (!pat || !rb) {
 		ret = -ENOMEM;
+	} else if (gsp_phys_gddr6_slice_at_locked(gsp_phys_gddr6_min_off(NULL),
+						  GSP_PHYS_PAGE_SIZE)) {
+		/* Its page is in a slice kept from an earlier pool. */
+		pr_warn("vgsp-gddr6: self-test skipped: its page lies in a kept slice\n");
 	} else {
 		u64 test_off = gsp_phys_gddr6_min_off(NULL);
 
@@ -70759,11 +73122,11 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 			pat[i] = 0x5a3c9600u ^ (i * 0x01010101u);
 		ret = gsp_phys_gddr6_xfer_locked(test_off, pat,
 						 GSP_PHYS_PAGE_SIZE, true,
-						 false);
+						 false, NULL, 0);
 		if (!ret)
 			ret = gsp_phys_gddr6_xfer_locked(test_off, rb,
 							 GSP_PHYS_PAGE_SIZE,
-							 false, false);
+							 false, false, NULL, 0);
 		if (!ret && memcmp(pat, rb, GSP_PHYS_PAGE_SIZE) != 0) {
 			pr_err("vgsp-gddr6: SELF-TEST MISMATCH at host_fb=0x%llx want=%08x,%08x got=%08x,%08x (disabling GDDR6 backing)\n",
 			       pma_base + test_off, pat[0], pat[1], rb[0],
@@ -70773,7 +73136,7 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 		if (!ret)
 			ret = gsp_phys_gddr6_xfer_locked(test_off, NULL,
 							 GSP_PHYS_PAGE_SIZE,
-							 true, true);
+							 true, true, NULL, 0);
 	}
 	kfree(pat);
 	kfree(rb);
@@ -70793,6 +73156,8 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 		gddr6_pool.pma_base, gddr6_pool.pma_base + gddr6_pool.total_bytes,
 		gddr6_pool.total_bytes >> 20, rsvd_start,
 		gddr6_pool.mig_ce.token);
+	WRITE_ONCE(gddr6_pool.compr, cbc_clear && gsp_phys_compr_host_raw());
+	gsp_phys_gddr6_reclaim_locked();
 	return 0;
 }
 
@@ -70886,6 +73251,7 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 	if (!owner)
 		return;
 	mutex_lock(&gsp_phys_gddr6_lock);
+	gsp_phys_gddr6_slice_unhold_locked(owner);
 	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
 		u64 off, bytes, done = 0;
 
@@ -70902,7 +73268,7 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 			u32 chunk = (u32)min_t(u64, bytes - done, 16ULL << 20);
 
 			if (gsp_phys_gddr6_xfer_locked(off + done, NULL, chunk,
-						       true, true))
+						       true, true, NULL, 0))
 				break;
 			done += chunk;
 		}
@@ -70912,8 +73278,7 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 			 * allocated for no guest, so that no later tenant
 			 * gets the old data.
 			 */
-			gddr6_pool.slices[i].owner = NULL;
-			gddr6_pool.slices[i].quarantined = true;
+			gsp_phys_gddr6_slice_park_locked(&gddr6_pool.slices[i]);
 			pr_warn("vgsp-gddr6: scrub of slice[%d] [0x%llx..0x%llx) incomplete (%llu MiB done), slice quarantined for vgpu=%p\n",
 				i, gddr6_pool.pma_base + off,
 				gddr6_pool.pma_base + off + bytes, done >> 20,
@@ -70929,9 +73294,89 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 	mutex_unlock(&gsp_phys_gddr6_lock);
 }
 
-static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
-				      u32 bytes, bool to_fb, bool zero_src)
+/*
+ * Keep @owner's GDDR6 slice from every later guest without wiping it: a
+ * channel that the RM did not free may still reach it, so a wipe could be
+ * overwritten and a later tenant could see the writes.
+ */
+void gsp_phys_gddr6_slice_quarantine(const void *owner)
 {
+	int i;
+
+	if (!owner)
+		return;
+	mutex_lock(&gsp_phys_gddr6_lock);
+	gsp_phys_gddr6_slice_unhold_locked(owner);
+	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
+		if (!gddr6_pool.slices[i].used ||
+		    gddr6_pool.slices[i].owner != owner)
+			continue;
+		gsp_phys_gddr6_slice_park_locked(&gddr6_pool.slices[i]);
+		pr_warn("vgsp-gddr6: slice[%d] [0x%llx..0x%llx) quarantined without a wipe for vgpu=%p: the GPU may still use it\n",
+			i, gddr6_pool.pma_base + gddr6_pool.slices[i].off,
+			gddr6_pool.pma_base + gddr6_pool.slices[i].off +
+			gddr6_pool.slices[i].bytes, owner);
+		break;
+	}
+	mutex_unlock(&gsp_phys_gddr6_lock);
+}
+
+#if VGSP_DEBUG
+/*
+ * Negative control (VGSP_DEBUG builds): copy every page uncompressed, as
+ * before guest compression; tools/gpu-tests vk_compr must then fail.
+ */
+static bool gsp_phys_gddr6_compr_plain;
+vgsp_dbg_param_named(gddr6_compr_plain, gsp_phys_gddr6_compr_plain, bool, 0644);
+vgsp_dbg_param_desc(gddr6_compr_plain,
+		    "negative control: copy guest pages uncompressed (compressed data goes wrong)");
+#define GSP_PHYS_GDDR6_COMPR_PLAIN() READ_ONCE(gsp_phys_gddr6_compr_plain)
+#else
+#define GSP_PHYS_GDDR6_COMPR_PLAIN() false
+#endif
+
+/*
+ * The PTE kind for the pool page at @off: the scrub kind for a zero fill of
+ * a pool that may hold compressed pages, else the compressible kind @ck
+ * records for the guest page (@ck indexed from pool offset @ck_base), else
+ * 0. Reading or writing a page through the kind its data was compressed
+ * with keeps the data and its compbits in step.
+ */
+static u8 gsp_phys_gddr6_xfer_kind(u64 off, bool zero_src,
+				   const struct vgsp_gddr6_ck *ck, u64 ck_base)
+{
+	u64 idx;
+	u8 kind;
+
+	if (zero_src)
+		return gddr6_pool.compr ? GSP_PHYS_KIND_SCRUB : 0u;
+	if (!ck || !gddr6_pool.compr || off < ck_base ||
+	    GSP_PHYS_GDDR6_COMPR_PLAIN())
+		return 0u;
+	idx = (off - ck_base) >> 12;
+	if (idx >= ck->count)
+		return 0u;
+	kind = READ_ONCE(ck->kind[idx]);
+	return (kind >= 0x08u && kind <= 0x0eu) ? kind : 0u;
+}
+
+/* The VER2/VER3 migration-window PTE of the pool page at @fb_off. */
+static u64 gsp_phys_gddr6_win_pte(u64 fb_off, u8 kind, bool bw)
+{
+	u64 pa = gddr6_pool.pma_base + fb_off;
+
+	if (bw)
+		return 0x001ULL | (pa & 0x000000fffffff000ULL);
+	return 0x1ULL | ((pa >> 12) << 8) |
+	       (kind ? (((u64)kind << 56) | BIT_ULL(36)) : 0ULL);
+}
+
+static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
+				      u32 bytes, bool to_fb, bool zero_src,
+				      const struct vgsp_gddr6_ck *ck,
+				      u64 ck_base)
+{
+	bool bw = vgsp_arch_is_blackwell(boot_stage.arch);
 	u32 done = 0;
 
 	if (!gddr6_pool.ready || !gddr6_pool.mig_ready ||
@@ -70948,14 +73393,14 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 		u32 slice = min_t(u32, bytes - done,
 				  min_t(u32, GSP_PHYS_GDDR6_BOUNCE_BYTES,
 					(u32)(GSP_PHYS_GDDR6_FB_WIN_BYTES - off_in_win)));
-		u64 src_va, dst_va, sem_scratch;
+		u64 src_va, dst_va, sem_scratch, pg, pte;
 		struct gsp_phys_gp_entry ent;
-		u32 words, seq, got, c;
+		u32 words, seq, got, c, launch;
+		bool dirty = false;
 		ktime_t deadline;
 		int ret;
 
 		if (win_base != gddr6_pool.mig_fb_win_base) {
-			bool bw = vgsp_arch_is_blackwell(boot_stage.arch);
 			u32 p, s;
 
 			for (p = 0; p < GSP_PHYS_GDDR6_FB_WIN_PDES; p++) {
@@ -70973,17 +73418,34 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 						pt[s] = 0;
 						continue;
 					}
-					{
-						u64 pa = gddr6_pool.pma_base + fb_off;
-						u64 pte = bw ?
-							(0x001ULL |
-							 (pa & 0x000000fffffff000ULL)) :
-							(0x1ULL | ((pa >> 12) << 8));
-
-						pt[s] = cpu_to_le64(pte);
-					}
+					pte = gsp_phys_gddr6_win_pte(fb_off, 0u, bw);
+					pt[s] = cpu_to_le64(pte);
 				}
 			}
+			memset(gddr6_pool.mig_fb_kind, 0,
+			       sizeof(gddr6_pool.mig_fb_kind));
+			dirty = true;
+		}
+		/*
+		 * Each page this copy touches gets its own kind; pages of
+		 * other kinds or other tenants in the window keep theirs.
+		 */
+		for (pg = cur & ~0xfffULL; pg < cur + slice; pg += 0x1000ULL) {
+			u32 idx = (u32)((pg - win_base) >> 12);
+			u8 kind = bw ? 0u :
+				  gsp_phys_gddr6_xfer_kind(pg, zero_src, ck,
+							   ck_base);
+			__le64 *pt;
+
+			if (kind == gddr6_pool.mig_fb_kind[idx])
+				continue;
+			pt = (__le64 *)gddr6_pool.mig_fb_pt[idx >> 9].va;
+			pte = gsp_phys_gddr6_win_pte(pg, kind, bw);
+			pt[idx & 511u] = cpu_to_le64(pte);
+			gddr6_pool.mig_fb_kind[idx] = kind;
+			dirty = true;
+		}
+		if (dirty) {
 			dma_wmb();
 			ret = gsp_phys_hw_tlb_invalidate(
 				gddr6_pool.mig_vas.h_vas);
@@ -71030,9 +73492,18 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 		if (!seq)
 			seq = ++gddr6_pool.mig_seq;
 		sem_scratch = gddr6_pool.mig_ce.va_sem + 0x100ULL;
-		words = gsp_phys_rmcall_build_methods(
+		/*
+		 * Writes into a pool that may hold compressed pages leave
+		 * their compbits uncompressed; pages of an uncompressed kind
+		 * do not see the flag.
+		 */
+		launch = GSP_PHYS_RMCALL_LAUNCH_DMA;
+		if (to_fb && gddr6_pool.compr && !bw)
+			launch |= GSP_PHYS_CE_LAUNCH_DISABLE_PLC;
+		words = gsp_phys_rmcall_build_methods_launch(
 				(u32 *)gddr6_pool.mig_pb.va,
-				sem_scratch, src_va, dst_va, slice, seq);
+				sem_scratch, src_va, dst_va, slice, seq,
+				launch);
 		dma_wmb();
 
 		ent.e0 = (u32)(GSP_PHYS_GDDR6_VA_PB & ~3ULL);
@@ -71106,7 +73577,8 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 }
 
 int gsp_phys_gddr6_copy_to_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
-			      const void *src_sys, u32 bytes)
+			      const void *src_sys, u32 bytes,
+			      const struct vgsp_gddr6_ck *ck)
 {
 	int ret;
 
@@ -71115,13 +73587,15 @@ int gsp_phys_gddr6_copy_to_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 		return -ERANGE;
 	mutex_lock(&gsp_phys_gddr6_lock);
 	ret = gsp_phys_gddr6_xfer_locked(slice_off + guest_fb_off,
-					 (void *)src_sys, bytes, true, false);
+					 (void *)src_sys, bytes, true, false,
+					 ck, slice_off);
 	mutex_unlock(&gsp_phys_gddr6_lock);
 	return ret;
 }
 
 int gsp_phys_gddr6_copy_from_fb(u64 slice_off, u64 slice_bytes,
-				u64 guest_fb_off, void *dst_sys, u32 bytes)
+				u64 guest_fb_off, void *dst_sys, u32 bytes,
+				const struct vgsp_gddr6_ck *ck)
 {
 	int ret;
 
@@ -71130,7 +73604,7 @@ int gsp_phys_gddr6_copy_from_fb(u64 slice_off, u64 slice_bytes,
 		return -ERANGE;
 	mutex_lock(&gsp_phys_gddr6_lock);
 	ret = gsp_phys_gddr6_xfer_locked(slice_off + guest_fb_off, dst_sys,
-					 bytes, false, false);
+					 bytes, false, false, ck, slice_off);
 	mutex_unlock(&gsp_phys_gddr6_lock);
 	return ret;
 }
@@ -71145,7 +73619,7 @@ int gsp_phys_gddr6_zero_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 		return -ERANGE;
 	mutex_lock(&gsp_phys_gddr6_lock);
 	ret = gsp_phys_gddr6_xfer_locked(slice_off + guest_fb_off, NULL, bytes,
-					 true, true);
+					 true, true, NULL, 0);
 	mutex_unlock(&gsp_phys_gddr6_lock);
 	return ret;
 }
@@ -71156,16 +73630,20 @@ void gsp_phys_gddr6_pool_teardown(void)
 
 	mutex_lock(&gsp_phys_gddr6_lock);
 	WRITE_ONCE(gddr6_pool.ready, false);
+	WRITE_ONCE(gddr6_pool.compr, false);
 	WRITE_ONCE(gddr6_pool.failed, false);
 	/*
-	 * A range that was never wiped, including one a guest still holds,
-	 * stays out of the next pool too.
+	 * A range that was never wiped stays out of later pools until the RM
+	 * session that may reach it is confirmed gone. One a guest still
+	 * holds stays out until that guest lets it go as well.
 	 */
 	for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++) {
-		if (gddr6_pool.slices[i].used) {
-			gddr6_pool.slices[i].owner = NULL;
-			gddr6_pool.slices[i].quarantined = true;
-		}
+		struct gsp_phys_gddr6_slice *sl = &gddr6_pool.slices[i];
+
+		if (!sl->used || sl->quarantined)
+			continue;
+		sl->held_by = sl->owner;
+		gsp_phys_gddr6_slice_park_locked(sl);
 	}
 
 	if (gddr6_pool.mig_ready &&
@@ -71179,16 +73657,7 @@ void gsp_phys_gddr6_pool_teardown(void)
 		gddr6_pool.mig_ready = false;
 		gddr6_pool.mig_ce.stuck = true;
 	} else if (gddr6_pool.mig_ready) {
-		u32 c, p;
-
-		gsp_phys_hw_vas_destroy(&gddr6_pool.mig_vas);
-		for (p = 0; p < GSP_PHYS_GDDR6_FB_WIN_PDES; p++)
-			gsp_phys_hw_pt_free(&gddr6_pool.mig_fb_pt[p]);
-		gsp_phys_hw_pt_free(&gddr6_pool.mig_sys_pt);
-		gsp_phys_hw_pt_free(&gddr6_pool.mig_pb);
-		for (c = 0; c < GSP_PHYS_GDDR6_BOUNCE_CHUNKS; c++)
-			gsp_phys_hw_pages_free(&gddr6_pool.mig_bounce[c],
-					       GSP_PHYS_GDDR6_BOUNCE_CHUNK_PGS);
+		gsp_phys_gddr6_mig_release_locked();
 		gddr6_pool.mig_ready = false;
 		gddr6_pool.mig_fb_win_base = ~0ULL;
 		pr_info("vgsp-gddr6: PMA arena torn down (to_fb=%llu/%lluB from_fb=%llu/%lluB zero=%llu/%lluB tlb_inval=%llu)\n",

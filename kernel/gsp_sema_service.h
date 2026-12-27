@@ -60,17 +60,30 @@ struct sema_channel_desc {
 	u64 notifier_cand_pa[4];
 	u32 notifier_cand_size[4];
 	u8 notifier_cand_n;
+	u32 gen;		/* registration generation (never 0) */
 };
 
+/* A new registration generation for sema_channel_desc.gen. */
+u32 gsp_sema_service_channel_gen_next(void);
 void gsp_sema_service_channel_add(const struct sema_channel_desc *desc);
 void gsp_sema_service_channel_del(struct nv_vgpu_device *vgpu, u32 h_object);
 void gsp_sema_service_channel_del_client(struct nv_vgpu_device *vgpu,
 					 u32 h_client, u32 h_object);
 void gsp_sema_service_scrub_release(struct nv_vgpu_device *vgpu, u32 h_client,
 				    u32 h_object);
+/* Write the channel's error notifier; 0 when written. */
+int gsp_sema_service_channel_error(struct nv_vgpu_device *vgpu, u32 h_client,
+				   u32 h_object, u32 gen, u32 except_type);
+/* True while that registration of the channel is live. */
+bool gsp_sema_service_channel_live(struct nv_vgpu_device *vgpu, u32 h_client,
+				   u32 h_object, u32 gen);
 void gsp_sema_service_channel_mark_verbatim(struct nv_vgpu_device *vgpu,
 					    u32 h_client, u32 h_object,
 					    bool verbatim);
+void gsp_sema_service_channel_move(struct nv_vgpu_device *vgpu, u32 h_client,
+				   u32 h_object, u64 gpfifo_va,
+				   u32 gpfifo_entries, u64 userd_pa,
+				   u32 userd_as);
 int gsp_sema_fb_shadow_page_vgpu(struct nv_vgpu_device *vgpu, u64 fb_off,
 				 u64 *hpa_out, struct page **page_out);
 int gsp_sema_service_guest_read(struct nv_vgpu_device *vgpu, u64 pa, u32 ap,
@@ -169,13 +182,24 @@ struct sema_vaspace_desc {
 	 * the directory another client registered.
 	 */
 	u32 h_client;
+	/*
+	 * h_vaspace is the client's handle mixed with its client
+	 * (gsp_rm_vas_key()): it names one client's VA space only. Another
+	 * client's different directory under the same key is a collision of
+	 * the mix and is not registered.
+	 */
+	bool keyed;
 };
 
-void gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc);
+/* False if the directory was not registered (a keyed collision). */
+bool gsp_sema_service_vaspace_add(const struct sema_vaspace_desc *desc);
 void gsp_sema_service_vaspace_del(struct nv_vgpu_device *vgpu, u32 h_vaspace);
 /* As above, but only drops a directory h_client registered (or of unknown owner). */
 void gsp_sema_service_vaspace_del_client(struct nv_vgpu_device *vgpu,
 					 u32 h_client, u32 h_vaspace);
+/* False if another client registered the keyed VA space with this key. */
+bool gsp_sema_service_vaspace_owner_ok(struct nv_vgpu_device *vgpu,
+				       u32 h_vaspace, u32 h_client);
 bool gsp_sema_service_vaspace_known_vgpu(struct nv_vgpu_device *vgpu,
 					 u32 h_vaspace);
 /*
@@ -202,10 +226,16 @@ void gsp_sema_service_gl_attach(u32 h_object, u32 subch);
  */
 bool gsp_sema_service_vaspace_alias(struct nv_vgpu_device *vgpu, u32 h_dst,
 				    u32 h_src);
-/* As above, naming the RM client that owns each handle (0 = unknown). */
+/*
+ * As above, naming the RM client that owns each handle (0 = unknown) and
+ * which handles are per-client keys (GSP_SEMA_ALIAS_*_KEYED).
+ */
+#define GSP_SEMA_ALIAS_DST_KEYED	0x1u
+#define GSP_SEMA_ALIAS_SRC_KEYED	0x2u
 bool gsp_sema_service_vaspace_alias_client(struct nv_vgpu_device *vgpu,
 					   u32 h_dst_client, u32 h_dst,
-					   u32 h_src_client, u32 h_src);
+					   u32 h_src_client, u32 h_src,
+					   u32 keyed);
 
 /*
  * r820: a driver-declared kernel-buffer translation from an

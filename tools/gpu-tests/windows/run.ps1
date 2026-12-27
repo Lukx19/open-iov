@@ -11,7 +11,8 @@
 # Linux run.sh: every program runs with its fast defaults under a timeout;
 # exit 0 is "ok", 77 is "SKIP", anything else is "not ok"; CHECK and SKIP
 # lines are echoed as TAP comments; -Bench collects "TEST KEY value unit"
-# lines. Exit status: 0 when no test failed, 1 otherwise.
+# lines of the tests that passed (exit 0). Exit status: 0 when no test
+# failed, 1 otherwise.
 
 param(
     [string]$Only = "",
@@ -25,8 +26,10 @@ $ErrorActionPreference = "Stop"
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-# Name, program and arguments of every test, in run order.
+# Name, program and arguments of every test, in run order. Tests marked
+# Optional (benchmarks) run only when -Only names them.
 $all = @(
+    @{ Name = "vk_bigalloc"; Exe = "vk_bigalloc.exe"; Args = "" },
     @{ Name = "vk_lat"; Exe = "vk_lat.exe"; Args = "" },
     @{ Name = "vk_semlat"; Exe = "vk_semlat.exe"; Args = "" },
     @{ Name = "vk_pairs"; Exe = "vk_pairs.exe"; Args = "" },
@@ -35,7 +38,10 @@ $all = @(
     @{ Name = "vk_churn"; Exe = "vk_churn.exe"; Args = "" },
     @{ Name = "d3d11_test"; Exe = "d3d11_test.exe"; Args = "" },
     @{ Name = "nv_video"; Exe = "nv_video.exe"; Args = "" },
-    @{ Name = "nv_video_d3d11"; Exe = "nv_video.exe"; Args = "-i d3d11" }
+    @{ Name = "nv_video_d3d11"; Exe = "nv_video.exe"; Args = "-i d3d11" },
+    @{ Name = "vk_raster"; Exe = "vk_raster.exe"; Args = ""; Optional = $true },
+    @{ Name = "vk_game"; Exe = "vk_game.exe"; Args = ""; Optional = $true },
+    @{ Name = "vk_compr"; Exe = "vk_compr.exe"; Args = ""; Optional = $true }
 )
 
 if ($Only -ne "") {
@@ -47,7 +53,7 @@ if ($Only -ne "") {
     }
     $tests = @($all | Where-Object { $wanted -contains $_.Name })
 } else {
-    $tests = $all
+    $tests = @($all | Where-Object { -not $_.ContainsKey("Optional") })
 }
 if ($Logs -eq "") {
     $Logs = Join-Path $here "logs"
@@ -113,15 +119,16 @@ foreach ($test in $tests) {
             Write-Output "# $line"
         }
     }
-    if ($testBench -ne "" -and (Test-Path $testBench)) {
-        Get-Content -Path $testBench | ForEach-Object { "$name $_" } |
-            Add-Content -Path $Bench -Encoding Ascii
-    }
     if ($null -eq $rc) {
         Write-Output "not ok $n - $name (timeout ${TimeoutSec}s)"
         $failed = 1
     } elseif ($rc -eq 0) {
         Write-Output "ok $n - $name"
+        # Only a test that passed publishes its numbers.
+        if ($testBench -ne "" -and (Test-Path $testBench)) {
+            Get-Content -Path $testBench | ForEach-Object { "$name $_" } |
+                Add-Content -Path $Bench -Encoding Ascii
+        }
     } elseif ($rc -eq 77) {
         $reason = ($lines | Where-Object { $_ -match "^SKIP " } | Select-Object -First 1)
         if ($null -eq $reason) {

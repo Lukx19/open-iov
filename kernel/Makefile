@@ -61,21 +61,53 @@ ifneq ($(KERNELRELEASE),)
 	vgsp-y += rust/vgsp_rust_iso.o
 ccflags-y += -DCONFIG_VFIO_VGSP_RUST=1
 RUSTC ?= rustc
+ifneq ($(CONFIG_CFI)$(CONFIG_CFI_CLANG),)
+$(error VGSP_RUST=1 does not support kCFI kernels (CONFIG_CFI) yet)
+endif
+# The bare-metal target must be installed: its core library is needed.
+_vgsp_rust_tgt = $(shell test -d "$$(MAKEFLAGS= $(RUSTC) --print sysroot)/lib/rustlib/$(1)" && echo --target=$(1))
 ifeq ($(ARCH),arm64)
-_VGSP_RUST_TGT := $(shell $(RUSTC) --print target-list 2>/dev/null | grep -qx aarch64-unknown-none-softfloat && $(RUSTC) --target=aarch64-unknown-none-softfloat --print sysroot >/dev/null 2>&1 && echo --target=aarch64-unknown-none-softfloat)
+_VGSP_RUST_TGT := $(call _vgsp_rust_tgt,aarch64-unknown-none-softfloat)
+ifeq ($(_VGSP_RUST_TGT),)
+$(error VGSP_RUST=1 needs the aarch64-unknown-none-softfloat Rust target: rustup target add aarch64-unknown-none-softfloat)
+endif
 _VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=small -C relocation-model=pic -C target-feature=-neon
 else
-_VGSP_RUST_TGT := $(shell test -d "$$($(RUSTC) --print sysroot)/lib/rustlib/x86_64-unknown-none" && echo --target=x86_64-unknown-none)
-_VGSP_RUST_RETHUNK := $(if $(CONFIG_MITIGATION_RETHUNK),$(shell RUSTC_BOOTSTRAP=1 $(RUSTC) -Z function-return=thunk-extern --version >/dev/null 2>&1 && echo -Zfunction-return=thunk-extern))
-_VGSP_RUST_NOJT := $(if $(CONFIG_MITIGATION_RETPOLINE),$(shell RUSTC_BOOTSTRAP=1 $(RUSTC) -Z no-jump-tables --version >/dev/null 2>&1 && echo -Zno-jump-tables))
-_VGSP_RUST_FP := $(if $(CONFIG_FRAME_POINTER),-C force-frame-pointers=yes)
-_VGSP_RUST_Z := $(_VGSP_RUST_RETHUNK) $(_VGSP_RUST_NOJT)
-_VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=kernel -C relocation-model=static -C no-redzone=yes $(_VGSP_RUST_FP) $(_VGSP_RUST_Z) $(if $(_VGSP_RUST_TGT),,-C target-feature=-mmx,-sse,-sse2,-avx,-avx2)
+_VGSP_RUST_TGT := $(call _vgsp_rust_tgt,x86_64-unknown-none)
+ifeq ($(_VGSP_RUST_TGT),)
+$(error VGSP_RUST=1 needs the x86_64-unknown-none Rust target: rustup target add x86_64-unknown-none)
+endif
+_VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=kernel -C relocation-model=static -C no-redzone=yes
+# The code generation settings the kernel uses for its own Rust code (top
+# Makefile, arch/x86/Makefile), so objtool accepts the object. Headers that
+# do not export the Rust variants of a flag get the same flag spelled out.
+# Some are -Z flags; the kernel enables them on stable rustc the same way.
+_vgsp_comma := ,
+_VGSP_RUSTC_VER := $(shell MAKEFLAGS= $(RUSTC) --version 2>/dev/null | awk '{ split($$2, v, "."); print v[1] * 10000 + v[2] * 100 }')
+ifdef CONFIG_MITIGATION_RETHUNK
+_VGSP_RUST_FLAGS += $(or $(RETHUNK_RUSTFLAGS),-Zfunction-return=thunk-extern)
+endif
+ifdef CONFIG_X86_KERNEL_IBT
+_VGSP_RUST_FLAGS += -Zcf-protection=branch
+endif
+# No jump tables: objtool rejects their indirect jumps under retpoline and
+# IBT. The Rust retpoline flags would not match the prebuilt core library.
+ifneq ($(CONFIG_MITIGATION_RETPOLINE)$(CONFIG_X86_KERNEL_IBT),)
+_VGSP_RUST_FLAGS += $(shell MAKEFLAGS= $(RUSTC) -Cjump-tables=n --print cfg >/dev/null 2>&1 && echo -Cjump-tables=n || echo -Zno-jump-tables)
+endif
+ifdef CONFIG_FRAME_POINTER
+_VGSP_RUST_FLAGS += -Cforce-frame-pointers=y
+# rustc before 1.98 needs this as well (see the kernel's top Makefile).
+_VGSP_RUST_FLAGS += $(shell test "0$(_VGSP_RUSTC_VER)" -ge 19800 || echo -Zllvm_module_flag=frame-pointer:u32:2:max)
+endif
+ifdef CONFIG_CALL_PADDING
+_VGSP_RUST_FLAGS += $(or $(PADDING_RUSTFLAGS),-Zpatchable-function-entry=$(CONFIG_FUNCTION_PADDING_BYTES)$(_vgsp_comma)$(CONFIG_FUNCTION_PADDING_BYTES))
+endif
 endif
 $(obj)/rust/vgsp_rust_iso.o: $(src)/rust/src/lib.rs $(src)/rust/src/rpc.rs $(src)/rust/src/gmmu.rs $(src)/rust/src/vram.rs $(src)/rust/src/nova_abi.rs FORCE
 	@mkdir -p $(dir $@)
-	$(if $(strip $(_VGSP_RUST_Z)),RUSTC_BOOTSTRAP=1 )$(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs
-	@echo "cmd_$@ := $(if $(strip $(_VGSP_RUST_Z)),RUSTC_BOOTSTRAP=1 )$(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs" > $(dir $@).$(notdir $@).cmd
+	MAKEFLAGS= RUSTC_BOOTSTRAP=1 $(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs $(cmd_objtool)
+	@echo "cmd_$@ := $(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs" > $(dir $@).$(notdir $@).cmd
 endif
 endif
 

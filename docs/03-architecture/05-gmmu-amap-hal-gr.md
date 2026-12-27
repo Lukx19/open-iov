@@ -51,16 +51,156 @@ on silicon; not vendor-guaranteed stable across future architectures):
   (`writing WDDM release ... while a guest page table is unread`), since a
   refused or held fence makes the guest reset the GPU. If memory to queue an
   unpin cannot be allocated, the page stays pinned for good rather than
-  being released before the TLB invalidate.
+  being released before the TLB invalidate. When the invalidate after a
+  promotion to GDDR6 fails, the replaced shadow pages stay pinned until a
+  later invalidate of the VAS succeeds (`released N pages kept after a
+  failed invalidate`); a VAS whose channel was not freed keeps them for
+  good, since it can outlive the vGPU and its shadow.
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
-  pages above `gsp_phys_gddr6_min_off` (`32 MiB`) are promoted into real
-  physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with L2-cacheable
-  `VIDMEM` leaf PTEs (`300.6 GB/s` D2D) and per-64 KiB residency tracking
-  (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). The table covers the first
-  4 GiB of guest video memory (`GSP_GDDR6_BLK_MAX` blocks); memory above it
-  stays in the shadow and is never promoted or pinned. Setting
+  pages at or above `gsp_phys_gddr6_min_off` (`32 MiB`; `2 MiB` for Linux
+  guests with exact channels on boards with `VGSP_CAP_PERF_DEFAULTS`,
+  `64 KiB` on those with `VGSP_CAP_LOW_FB_GDDR6` as well, the RTX A4000,
+  whose R570 guests give the low memory to programs too) are promoted into
+  real physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with
+  L2-cacheable `VIDMEM` leaf PTEs (`300.6 GB/s` D2D) and per-64 KiB
+  residency tracking (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). The
+  table is sized from the guest's video memory, up to 64 GiB
+  (`GSP_GDDR6_BLK_MAX` blocks); memory
+  above that stays in the shadow and is never promoted or pinned. A move
+  back to the shadow copies at most 256 MiB at a time. Pages that a move
+  took back to the shadow under a live mapping (the CPU or the software copy
+  path needed the block, maybe for another page in it, such as the scrub of
+  a freed page) are promoted again by a later walk with `verbatim_lock`:
+  after 100 ms, and each further move of the same window doubles the wait,
+  up to 3.2 s, so a block that the software path keeps using does not move
+  back and forth. A software zero fill of a range with a block in GDDR6
+  zeroes the blocks in GDDR6 on the GPU and the others in the shadow,
+  without moving one, so a freed ring that ends next to a pinned block (its
+  USERD) no longer sends a whole range back to the shadow. A range that is
+  partly in the shadow is zeroed in place only past the checks a move makes;
+  when a frozen VAS maps a block of it or a batch is still running, the fill
+  takes the old path, which may move blocks back to the shadow. A block in which a VAS mirror reads a guest page table is
+  pinned (`PT_PIN`) so the walk can trust the shadow. Each block counts the
+  mirrors that read a table in it.
+  A mirror drops its counts at teardown, and also after a walk that went
+  through its whole table tree with `verbatim_lock` held, for blocks where
+  that walk found none of its tables any more: the guest freed or moved
+  them. Such a walk starts at least 100 ms after the start of the last walk
+  of the mirror that swept (`VERBATIM_PT_SWEEP_NS`); only it records the
+  blocks it finds, and other walks only compare, so a small job's walk stays
+  short. A freed table stays pinned until the next sweep that completes,
+  which an idle mirror or failing walks can put off. A PD0 snapshot or a
+  fast compare, which checks a table in the shadow without reading it,
+  counts as found, and is taken only while the table's block is counted for
+  the mirror; otherwise the walk reads the table, which pins and counts it
+  again. The sweep runs on the version 2 page-table format only (measured on
+  GA104).
+  The USERD block of a channel is pinned the same way and counted per channel
+  from its allocation until the RM frees the channel or its client (at
+  most 512 channels per vGPU; a handle that already has a count, or one
+  past the limit, keeps its block pinned for good). A
+  block that no mirror reads, no live channel keeps its USERD in, and
+  nothing else pinned (a USERD the allocation did not count, a moved
+  USERD, the ring, PRAMIN, the WDDM KMD system VAS, a frozen mirror)
+  becomes `BAR1_PIN` at the current BAR1 epoch. The next BAR1 invalidate
+  zaps any guest CPU mapping of it and releases it, and data the guest
+  later keeps there can move to GDDR6 (`N page-table blocks no mirror
+  reads any more can move to GDDR6 again`, `block N of a freed channel's
+  USERD can move to GDDR6 again`). Before, such blocks stayed in the
+  shadow for the guest's lifetime. Surfaces placed on memory that once held
+  page tables (after a program such as `vk_bigalloc`) ran from host
+  memory: `vk_raster` depth fell from 319 to 158 Gpix/s on the A4000. So
+  did 4 KiB pages of render targets placed next to the USERDs of channels
+  that had exited (a CUDA program at guest boot): `vk_raster` blend fell to
+  53 Gpix/s and 4x MSAA varied by 4x between runs. Setting
   `bDisableCompbitBacking = 1` in `MEMSYS_GET_STATIC_CONFIG` routes 3D OpenGL/
   Vulkan surfaces directly into uncompressed physical GDDR6 (`ed723114`).
+* **Guest compression (`gsp_phys_compr_guest`, default 1; verified on the
+  RTX A4000, `VGSP_CAP_GUEST_COMPR`):** the decision is made at run time
+  from what the physical RM reports, so no board needs code of its own.
+  When its `MEMSYS_GET_STATIC_CONFIG` says raw comptagline mode with
+  compbit backing and its compbit store is in video memory with the raw
+  policy (`vgsp-compr: host compression in raw mode ...`), the hardware
+  finds the compbits of a page from its physical address and no comptags
+  are allocated. The GDDR6 pool must also be clear of the compbit store.
+  Then a guest whose board has `VGSP_CAP_GUEST_COMPR` (or any board with
+  `gsp_phys_compr_guest=2`, to verify it) is told its video memory region
+  supports compression (`vgsp-compr: guest video memory supports
+  compression`), and its pages in GDDR6 keep their compressible kinds
+  `0x08`-`0x0e` with comptagline 1 in the host PTEs
+  (`verbatim_gddr6_kind_bits()`). Pages in the sysmem shadow cannot be
+  compressed: their PTEs, and the PTEs of a page moved back to the shadow,
+  get the uncompressed kind (`verbatim_sanitize_kind()`). Every other case
+  (host clients, Blackwell, `gsp_phys_compr_guest=0`, a host not in raw
+  mode) strips the kinds as before. The host keeps, per 4 KiB guest page,
+  the compressible kind the page last got on a host PTE (`gddr6_ck`; an
+  entry goes back to 0 only when the vGPU's slice is released and
+  scrubbed), and the migration copy engine copies a page through that
+  kind: each page of a copy gets its own kind in the migration window, with
+  one TLB invalidate per window change, so a move out of GDDR6 decompresses
+  the page and a move back writes it through the kind. Every write into
+  such a pool carries `DISABLE_PLC`. Zero fills and slice scrubs write kind
+  `0x09` with `DISABLE_PLC`, which clears the compbits as well, as the RM
+  scrubber does. A guest page that gets a compressible kind of another
+  class (generic `0x08`/`0x09`, or a different Z kind) is logged and
+  counted (`changes compressible kind`; the total at slice release). Hardware
+  check: `tools/gpu-tests` `vk_compr` with the `VGSP_DEBUG` switch
+  `gddr6_demote_all` (moves every block of a vGPU out of GDDR6 before the
+  next burst); `gddr6_compr_plain=1` copies uncompressed instead and must
+  make `vk_compr` fail.
+* **Compression diagnostics (`VGSP_CAP_COMPR_INFO`, RTX A4000 only, no
+  parameter):** without guest compression, guests run without framebuffer
+  compression: `verbatim_sanitize_kind()` maps the compressible kinds
+  `0x08`-`0x0e` to their uncompressed equivalents in the host PTEs. (A GA10x
+  guest's `MEMSYS_GET_STATIC_CONFIG` is forwarded to the physical RM, so the
+  guest may well believe compression is available; its `FB_GET_INFO_V2`
+  comes from the TU104 table.) The host logs at load (`vgsp-compr:` lines)
+  what the physical RM reports: its
+  `MEMSYS_GET_STATIC_CONFIG` (comptagline mode, CBC and PLC flags, L2, LTC
+  and LTS counts), `FB_GET_COMPBIT_STORE_INFO` (policy and FB range of the
+  compbit store), the FB topology of `FB_GET_INFO_V2`, and the GR, ROP and
+  ZCULL values of the KGR snapshots. The GDDR6 pool is placed without asking
+  the RM, so before its first write it is checked against the compbit store
+  range: a store below the pool's top (the RM keeps the CBC at the bottom of
+  FB when GSP is in use) moves the pool above it, any other overlap (or a
+  move while slices of an earlier pool are kept) leaves the host without a
+  GDDR6 pool. Kept slices are offsets from the base of the pool they came
+  from, so while any is kept a new pool reuses that base and size, or the
+  host goes without a GDDR6 pool when they no longer fit. Once per guest, the forwarded `MEMSYS_GET_STATIC_CONFIG`
+  reply and the compression and L2 values of the `FB_GET_INFO_V2` reply are
+  logged (`vgsp-compr: guest is told ...`). A torn down VAS mirror logs how
+  many 4 KiB host PTE writes for guest video memory went into GDDR6 and how
+  many onto the sysmem shadow, how many guest PTEs had a compressible kind,
+  and how many PTEs later moved into GDDR6 or back onto the shadow. These
+  host queries, the KGR snapshot getters before them and the ZBC queries
+  below are optional diagnostics, and run only while every RM reply is
+  provably matched to its request: the boot echo probe found that GSP-RM
+  echoes `rpc.sequence` (STRICT) and replies come through vgsp.ko's own
+  status queue. In a NO_ECHO session or on the nova-core transport the
+  compression and ZBC queries are skipped (one `vgsp-boot: rm-call: A4000
+  stage-3 diagnostics ... skipped` line) and the KGR getters are sent as on
+  every other board. When a diagnostic gets no reply within the RPC
+  timeout, its late reply is dropped by its sequence, no further diagnostic
+  query is sent in that GSP-RM session, and stage 3 goes on.
+* **ZBC tables from the host (`VGSP_CAP_ZBC_TABLE`, RTX A4000 only,
+  `gsp_phys_zbc_table=1`, default 0):** the guest's
+  `GET_ZBC_CLEAR_TABLE_SIZE` (`0x90960106`) and `GET_ZBC_CLEAR_TABLE_ENTRY`
+  (`0x90960107`) normally get a fixed reply (index range `[0..1]`, every
+  index in use with one fixed color), which `libnvidia-eglcore` needs to
+  see a non-empty table. With the parameter set, stage 3 allocates a short-lived
+  `GF100_ZBC_CLEAR` object (`0x9096`, handle `0xcaf000d0`) on the host
+  subdevice, reads the physical color, depth and stencil tables (getters
+  only; `vgsp-zbc:` lines list every entry), frees the object, and answers
+  the guest from those tables, as the RM's own vGPU guests get them. The
+  object is freed whenever its alloc was sent and not refused, also after a
+  lost alloc reply; if that FREE fails, the object stays in the stage-3 RM
+  client until the GSP-RM session ends, which releases it, and the tables
+  are not read again in that session. An
+  index outside a host table is answered as an unused entry. A table that
+  could not be read keeps the fixed reply. This changes no rendering while
+  guest compression is off; with it on, the hardware matches a compressed
+  surface's clears against the physical tables, so the reply only tells
+  the guest which clears are fast.
 
 ### 1.2 Blackwell VER3 (5-Level, 57-bit VA: Observed on DGX Spark GB10 / `580.178.04`–`580.196.07`)
 
@@ -84,7 +224,7 @@ Key Blackwell VER3 observations proven on live GB10 silicon (`0e1b9619`,
   guest window maps contiguous 2 MiB THP guest RAM with matching attributes,
   `vgsp.ko` coalesces all 512 × 4 KiB pages into a single `dma_map_sgtable()`
   mapping and one Blackwell `PD0.big` 2 MiB leaf PTE, scaling VAS mirroring up
-  to **128 GiB** (65,536 windows, 65,536-bucket O(1) ownership hash, pinned
+  to **128 GiB** (65,536 windows, page-ownership hash of 2^20 buckets allocated at module load (8 MiB; 2^18 or 2^16 if that allocation fails), pinned
   guest PT cache `pt_cache_ht`).
 * **Blackwell Sparse PTEs:** Encoded as `PCF = 1` (`0x8ULL`).
 * **Blackwell `CA6F` (`0xca6f`) Ring-Wrap Tracking:** `BlackwellBControlGPFifo`

@@ -180,6 +180,20 @@ multiple simultaneous CUDA guests is in progress.
 not complete.
 *If fixed:* multiple CUDA guests execute simultaneously without interference.
 
+The client-session flush runs when the last channel on the host closes, so
+it is global. It keeps the VA spaces of guests with exact channel state
+(`vgsp_exact_guest()`: Linux with `VGSP_CAP_EXACT_CHANNELS`, Windows with
+`VGSP_CAP_WINDOWS`) that their RM published (verified, with a known client):
+those guests free each VA space explicitly or with their client
+(`gsp_sema_service_vaspace_del_client()` then drops every VA space that
+client registered), and `gsp_sema_service_vgpu_cleanup()` drops the rest
+when the guest RM reloads or the vGPU goes. A directory that only the
+parked-candidate age-out registered, unverified, is flushed as before.
+Before this, a Linux guest closing its last channel while a Windows guest
+was booting took the Windows KMD's kernel VA space (it is registered before
+the KMD has a channel); the Windows scrubber then ran without a page
+directory and the adapter came up with Code 43.
+
 ---
 
 ## 6. Lines of investigation (live)

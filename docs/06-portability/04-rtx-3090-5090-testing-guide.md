@@ -223,6 +223,28 @@ sudo python3 tools/test_multi_tenant.py \
 ```
 *(Swap `--mdev-type nvidia-nvidia-vgpu-gb202-4g` on RTX 5090.)*
 
+### 5.1 Guest compression check (optional, non-Blackwell boards)
+
+Guest compression is on by default only where it is verified (RTX A4000).
+To check another board, load a `VGSP_DEBUG=1` module with
+`gsp_phys_compr_guest=2`. The host log must say `vgsp-compr: host
+compression in raw mode ...` (otherwise compression stays off on that
+board and there is nothing to check) and, when the guest boots,
+`vgsp-compr: guest video memory supports compression`. Then run
+`tools/gpu-tests/run.sh --only vk_compr` in the guest while the host
+moves the guest's video memory, and once more with the negative control:
+
+```bash
+# On the host, during the guest run:
+for i in $(seq 20); do echo 3 | sudo tee /sys/module/vgsp/parameters/gddr6_demote_all; sleep 1; done
+# Negative control: this run of vk_compr must fail.
+echo 1 | sudo tee /sys/module/vgsp/parameters/gddr6_compr_plain
+```
+
+`vk_compr` must pass in the first run, the host log must show `debug
+demotion of all blocks` lines, and it must fail with `gddr6_compr_plain=1`
+(set it back to 0 afterwards). Report the three results with the logs.
+
 ---
 
 ## 6. Reporting Results

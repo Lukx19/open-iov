@@ -7,10 +7,12 @@ Codec SDK. In the guest it needs only the NVIDIA driver.
 
 | Test | Program | What it checks |
 |---|---|---|
-| `vk_lat`, `vk_semlat`, `vk_pairs`, `vk_upload`, `vk_mapbw`, `vk_churn` | the Linux sources, unchanged | as on Linux (see `../README.md`); `vk_semlat` SKIPs, as it needs `VK_KHR_external_semaphore_fd` |
+| `vk_lat`, `vk_semlat`, `vk_pairs`, `vk_upload`, `vk_mapbw`, `vk_churn`, `vk_bigalloc` | the Linux sources, unchanged | as on Linux (see `../README.md`); `vk_semlat` SKIPs, as it needs `VK_KHR_external_semaphore_fd` |
 | `d3d11_test` | `d3d11_test.c` | D3D11 compute pattern and FP32 throughput, one-dispatch round trip, copy and upload bandwidth, render target clear; a texture and fence shared with Vulkan by NT handle in both directions; a buffer shared with CUDA in both directions |
 | `nv_video` | `../nv_video.c` | NVENC then NVDEC, H.264 and HEVC, 4 parallel sessions, frames drawn by CUDA |
 | `nv_video_d3d11` | `../nv_video.c -i d3d11` | the same with D3D11 NV12 textures as encoder input |
+| `vk_raster` | `../vk_raster.c`, unchanged | rasterization benchmark, as on Linux; not in the default run, only with `-Only vk_raster` (`run.sh --windows --guest USER@HOST --only vk_raster`) |
+| `vk_game` | `../vk_game.c`, unchanged | submission, frame pacing, object create/destroy, VRAM region and queue overlap costs, as on Linux; not in the default run, only with `-Only vk_game` |
 
 ## Host: what the cross build needs
 

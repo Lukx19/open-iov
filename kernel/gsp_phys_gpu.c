@@ -55,8 +55,9 @@
 #include <linux/pm_runtime.h>
 #include <linux/delay.h>
 #include <linux/io.h>
-#include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/jiffies.h>
+#include <linux/preempt.h>
 #include <linux/slab.h>
 #include <linux/elf.h>
 #include <linux/crc32.h>
@@ -131,6 +132,12 @@ MODULE_PARM_DESC(gsp_phys_gb10b_clk_boost,
 static char *gsp_phys_fw_name;
 module_param_named(gsp_phys_fw, gsp_phys_fw_name, charp, 0644);
 MODULE_PARM_DESC(gsp_phys_fw, "GSP firmware image to load (default auto per GPU: tu10x, ga102, ad102, gb10b, gb202)");
+
+/*
+ * Set by gsp_phys_fw_load() when gsp_phys_fw named an image other than the
+ * per-GPU default or its fallback.
+ */
+static bool gsp_phys_fw_loaded_override;
 
 static char *gsp_phys_bdf_param;
 module_param_named(gsp_phys_bdf, gsp_phys_bdf_param, charp, 0644);
@@ -1817,7 +1824,23 @@ void __iomem *gsp_phys_gpu_runlist_iomem(u64 *bar0_off_out, u64 *size_out)
 #define GSP_PHYS_VF_L2_PEERMEM_INVALIDATE	0x00000f04u
 #define GSP_PHYS_L2_INVAL_PENDING		BIT(0)
 #define GSP_PHYS_L2_INVAL_OUTSTANDING		BIT(1)
+#define GSP_PHYS_L2_INVAL_BUSY \
+	(GSP_PHYS_L2_INVAL_PENDING | GSP_PHYS_L2_INVAL_OUTSTANDING)
 #define GSP_PHYS_L2_INVAL_TIMEOUT_US		10000u
+/*
+ * An invalidate normally completes within a few microseconds, and the
+ * verbatim submit path waits for two of them before each batch. Poll that
+ * long without sleeping: a sleeping poll returns after about 13 us, which
+ * doubled the round trip of small guest jobs. Longer waits sleep. Also how
+ * long a request that timed out earlier may take to finish before the next
+ * one is written (gsp_phys_l2_busy).
+ */
+#define GSP_PHYS_L2_INVAL_SPIN_US		50u
+/* The spinning poll waits 1 us between reads. */
+#define GSP_PHYS_L2_INVAL_SPIN_DELAY_US		1u
+/* The sleeping poll waits 3 to 10 us between reads (as readl_poll_timeout). */
+#define GSP_PHYS_L2_INVAL_SLEEP_MIN_US		3u
+#define GSP_PHYS_L2_INVAL_SLEEP_MAX_US		10u
 /* After a timeout, invalidates that may back off fail at once this long. */
 #define GSP_PHYS_L2_INVAL_BACKOFF_MS		100u
 #define GSP_PHYS_L2_INVAL_DOMAINS		2
@@ -1826,7 +1849,7 @@ void __iomem *gsp_phys_gpu_runlist_iomem(u64 *bar0_off_out, u64 *size_out)
  * Serialises the invalidates, and keeps BAR0 mapped while one runs: every
  * path that clears phys.claimed does it under this lock
  * (gsp_phys_set_unclaimed()) before BAR0 can be unmapped. The callers run in
- * thread context, so the poll sleeps.
+ * thread context, so a poll past GSP_PHYS_L2_INVAL_SPIN_US sleeps.
  */
 static DEFINE_MUTEX(gsp_phys_l2_lock);
 
@@ -1839,6 +1862,19 @@ static DEFINE_MUTEX(gsp_phys_l2_lock);
  */
 static bool gsp_phys_l2_stuck[GSP_PHYS_L2_INVAL_DOMAINS];
 static unsigned long gsp_phys_l2_retry_at[GSP_PHYS_L2_INVAL_DOMAINS];
+
+/*
+ * Per domain, under gsp_phys_l2_lock: the last request written timed out,
+ * that is the register still read PENDING or OUTSTANDING after the deadline
+ * (the poll result before fault injection). Nothing documents that the
+ * register accepts a new request while one is busy, so the next caller of
+ * any kind first polls for both bits clear, for at most
+ * GSP_PHYS_L2_INVAL_SPIN_US, and reports a timeout without writing when they
+ * stay set. Cleared once they read clear. Kept across a release and a new
+ * claim of the GPU: a request may still be busy then, and checking costs
+ * one read.
+ */
+static bool gsp_phys_l2_busy[GSP_PHYS_L2_INVAL_DOMAINS];
 
 #if VGSP_DEBUG
 /*
@@ -1888,10 +1924,51 @@ static void gsp_phys_set_unclaimed(void)
 	mutex_unlock(&gsp_phys_l2_lock);
 }
 
+/*
+ * Polls an invalidate register until PENDING and OUTSTANDING read clear, for
+ * at most @timeout_us from @start, the time taken right before the request
+ * was written. Reads are 1 us apart for the first GSP_PHYS_L2_INVAL_SPIN_US
+ * (or @timeout_us, if shorter) and 3 to 10 us apart, sleeping, after that.
+ * Both limits are absolute times on the monotonic clock, so time spent
+ * preempted counts against them and does not extend the poll. When the
+ * deadline has passed, in either stage, the register is read once more and
+ * only that read decides: a request that finished while the thread was not
+ * running is not reported as timed out.
+ */
+static int gsp_phys_l2_poll(void __iomem *reg, ktime_t start, u32 timeout_us,
+			    u32 *val)
+{
+	ktime_t deadline = ktime_add_us(start, timeout_us);
+	ktime_t spin_end = ktime_add_us(start, min(timeout_us,
+						   GSP_PHYS_L2_INVAL_SPIN_US));
+	ktime_t now;
+	bool expired;
+	u32 v;
+
+	for (;;) {
+		now = ktime_get();
+		expired = ktime_after(now, deadline);
+		/* The read below must not move before the deadline check. */
+		barrier();
+		v = readl(reg);
+		if (!(v & GSP_PHYS_L2_INVAL_BUSY) || expired)
+			break;
+		if (ktime_before(now, spin_end))
+			udelay(GSP_PHYS_L2_INVAL_SPIN_DELAY_US);
+		else
+			usleep_range(GSP_PHYS_L2_INVAL_SLEEP_MIN_US,
+				     GSP_PHYS_L2_INVAL_SLEEP_MAX_US);
+	}
+	*val = v;
+	return v & GSP_PHYS_L2_INVAL_BUSY ? -ETIMEDOUT : 0;
+}
+
 int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 {
 	unsigned int d = what == GSP_PHYS_L2_INVAL_PEERMEM ? 1 : 0;
 	void __iomem *reg;
+	bool not_written = false;
+	ktime_t start;
 	u32 off, val = 0;
 	int ret;
 
@@ -1914,12 +1991,30 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 		return -EAGAIN;
 	}
 	reg = phys.bar0 + GSP_PHYS_VF_FULL_PHYS_OFFSET + off;
-	iowrite32(GSP_PHYS_L2_INVAL_PENDING, reg);
-	ret = readl_poll_timeout(reg, val,
-				 !(val & (GSP_PHYS_L2_INVAL_PENDING |
-					  GSP_PHYS_L2_INVAL_OUTSTANDING)),
-				 10, GSP_PHYS_L2_INVAL_TIMEOUT_US);
-	ret = gsp_phys_l2_inval_injected(ret);
+	/* Never write a request over one that timed out and is still busy. */
+	if (gsp_phys_l2_busy[d] &&
+	    gsp_phys_l2_poll(reg, ktime_get(), GSP_PHYS_L2_INVAL_SPIN_US,
+			     &val)) {
+		not_written = true;
+		ret = -ETIMEDOUT;
+	} else {
+		/*
+		 * The deadline starts with the request: no preemption between
+		 * the clock sample and the write, so a just-written request is
+		 * not timed out for time the thread spent descheduled before
+		 * it. The poll may sleep, so it runs preemptible again.
+		 */
+		preempt_disable();
+		start = ktime_get();
+		iowrite32(GSP_PHYS_L2_INVAL_PENDING, reg);
+		preempt_enable();
+		ret = gsp_phys_l2_poll(reg, start,
+				       GSP_PHYS_L2_INVAL_TIMEOUT_US, &val);
+		/* What the hardware did, before fault injection. */
+		gsp_phys_l2_busy[d] = ret != 0;
+		/* The backoff below follows the result after injection. */
+		ret = gsp_phys_l2_inval_injected(ret);
+	}
 	if (!ret) {
 		gsp_phys_l2_stuck[d] = false;
 	} else if (may_back_off) {
@@ -1929,7 +2024,12 @@ int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 	}
 	mutex_unlock(&gsp_phys_l2_lock);
 
-	if (ret)
+	if (not_written)
+		pr_warn_ratelimited("vgsp-phys: L2 %s invalidate not written: the one that timed out earlier is still busy (reg=0x%x val=0x%x)\n",
+				    what == GSP_PHYS_L2_INVAL_PEERMEM ?
+				    "peermem" : "sysmem",
+				    GSP_PHYS_VF_FULL_PHYS_OFFSET + off, val);
+	else if (ret)
 		pr_warn_ratelimited("vgsp-phys: L2 %s invalidate timed out (reg=0x%x val=0x%x)\n",
 				    what == GSP_PHYS_L2_INVAL_PEERMEM ?
 				    "peermem" : "sysmem",
@@ -3156,10 +3256,33 @@ static struct pci_dev *gsp_phys_find_gpu(void)
 		VGSP_PCI_DEVICE_AD102_L40S,
 		VGSP_PCI_DEVICE_AD103_RTX4080S,
 		VGSP_PCI_DEVICE_AD103_RTX4080,
+		VGSP_PCI_DEVICE_AD103_RTX4070TIS,
 		VGSP_PCI_DEVICE_AD104_RTX4070TI,
+		VGSP_PCI_DEVICE_AD104_RTX4070S,
 		VGSP_PCI_DEVICE_AD104_RTX4070,
+		VGSP_PCI_DEVICE_AD104_RTX4000SFF,
+		VGSP_PCI_DEVICE_AD104_RTX4500ADA,
+		VGSP_PCI_DEVICE_AD104_RTX4000ADA,
+		VGSP_PCI_DEVICE_AD104_L4,
+		VGSP_PCI_DEVICE_AD106_RTX4060TI,
+		VGSP_PCI_DEVICE_AD106_RTX4060TI16,
+		VGSP_PCI_DEVICE_AD106_RTX4060,
+		VGSP_PCI_DEVICE_AD106_RTX4070M,
+		VGSP_PCI_DEVICE_AD106_RTX3000M,
+		VGSP_PCI_DEVICE_AD106_RTX4070M2,
+		VGSP_PCI_DEVICE_AD107_RTX4060,
+		VGSP_PCI_DEVICE_AD107_RTX4060M,
+		VGSP_PCI_DEVICE_AD107_RTX4050M,
+		VGSP_PCI_DEVICE_AD107_RTX2000ADA,
+		VGSP_PCI_DEVICE_AD107_RTX4060M2,
+		VGSP_PCI_DEVICE_AD107_RTX4050M2,
 		GSP_PHYS_DEVICE_GB10B,
 		GSP_PHYS_DEVICE_GB202,
+		VGSP_PCI_DEVICE_GB202_RTX5090D,
+		VGSP_PCI_DEVICE_GB202_PRO6000W,
+		VGSP_PCI_DEVICE_GB202_PRO6000MQ,
+		VGSP_PCI_DEVICE_GB202_PRO5000,
+		VGSP_PCI_DEVICE_GB202_PRO6000S,
 	};
 	const char *bdf = gsp_phys_bdf_filter();
 	struct pci_dev *pdev = NULL;
@@ -3190,10 +3313,11 @@ static struct pci_dev *gsp_phys_find_gpu(void)
 	return NULL;
 }
 
-static const char *gsp_phys_effective_fw_name(void)
+/* @ovr: a copy of gsp_phys_fw taken by gsp_phys_fw_load(), may be empty. */
+static const char *gsp_phys_effective_fw_name(const char *ovr)
 {
-	if (gsp_phys_fw_name && gsp_phys_fw_name[0])
-		return gsp_phys_fw_name;
+	if (ovr[0])
+		return ovr;
 	switch (phys.arch) {
 	case VGSP_ARCH_GA102:
 		return GSP_PHYS_FW_DEFAULT_GA102;
@@ -3205,6 +3329,21 @@ static const char *gsp_phys_effective_fw_name(void)
 		return GSP_PHYS_FW_DEFAULT_GB202;
 	default:
 		return GSP_PHYS_FW_DEFAULT;
+	}
+}
+
+/* The image tried when the per-GPU default is missing, or NULL. */
+static const char *gsp_phys_fw_fallback_name(void)
+{
+	switch (phys.arch) {
+	case VGSP_ARCH_GA102:
+		return GSP_PHYS_FW_FALLBACK_GA102;
+	case VGSP_ARCH_AD102:
+		return GSP_PHYS_FW_FALLBACK_AD102;
+	case VGSP_ARCH_GB202:
+		return GSP_PHYS_FW_FALLBACK_GB202;
+	default:
+		return NULL;
 	}
 }
 
@@ -3224,24 +3363,30 @@ static const char *gsp_phys_effective_sig_section(void)
 	}
 }
 
-static int gsp_phys_fw_load(void)
+bool gsp_phys_fw_overridden(void)
 {
-	const char *fw_name = gsp_phys_effective_fw_name();
+	return READ_ONCE(gsp_phys_fw_loaded_override);
+}
+
+/* @ovr: the copy of gsp_phys_fw that gsp_phys_fw_load() took. */
+static int gsp_phys_fw_load_name(const char *ovr)
+{
 	const char *sig_sec = gsp_phys_effective_sig_section();
+	const char *fw_name;
 	const Elf64_Ehdr *eh;
 	int ret;
 
+	fw_name = gsp_phys_effective_fw_name(ovr);
+	/* Naming the default or its fallback is not an override. */
+	WRITE_ONCE(gsp_phys_fw_loaded_override,
+		   ovr[0] && strcmp(ovr, gsp_phys_effective_fw_name("")) &&
+		   (!gsp_phys_fw_fallback_name() ||
+		    strcmp(ovr, gsp_phys_fw_fallback_name())));
 	ret = request_firmware(&phys.fw, fw_name,
 			       phys.pdev ? &phys.pdev->dev : NULL);
-	if (ret && (!gsp_phys_fw_name || !gsp_phys_fw_name[0])) {
-		const char *fb = NULL;
+	if (ret && !ovr[0]) {
+		const char *fb = gsp_phys_fw_fallback_name();
 
-		if (phys.arch == VGSP_ARCH_GA102)
-			fb = GSP_PHYS_FW_FALLBACK_GA102;
-		else if (phys.arch == VGSP_ARCH_AD102)
-			fb = GSP_PHYS_FW_FALLBACK_AD102;
-		else if (phys.arch == VGSP_ARCH_GB202)
-			fb = GSP_PHYS_FW_FALLBACK_GB202;
 		if (fb) {
 			pr_info("vgsp-fw: %s unavailable (%d); trying fallback %s\n",
 				fw_name, ret, fb);
@@ -3319,6 +3464,26 @@ static int gsp_phys_fw_load(void)
 err:
 	gsp_phys_fw_unload();
 	return -EINVAL;
+}
+
+/*
+ * gsp_phys_fw is writable through sysfs: take one copy under the parameter
+ * lock and use it for the name, the fallback decision and the recorded
+ * override, so they agree and the name stays valid while it is used.
+ */
+static int gsp_phys_fw_load(void)
+{
+	char *ovr;
+	int ret;
+
+	kernel_param_lock(THIS_MODULE);
+	ovr = kstrdup(gsp_phys_fw_name ? gsp_phys_fw_name : "", GFP_KERNEL);
+	kernel_param_unlock(THIS_MODULE);
+	if (!ovr)
+		return -ENOMEM;
+	ret = gsp_phys_fw_load_name(ovr);
+	kfree(ovr);
+	return ret;
 }
 
 /*
@@ -3723,10 +3888,33 @@ static const struct pci_device_id gsp_phys_ids[] = {
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD102_L40S) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD103_RTX4080S) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD103_RTX4080) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD103_RTX4070TIS) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD104_RTX4070TI) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD104_RTX4070S) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD104_RTX4070) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD104_RTX4000SFF) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD104_RTX4500ADA) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD104_RTX4000ADA) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD104_L4) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD106_RTX4060TI) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD106_RTX4060TI16) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD106_RTX4060) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD106_RTX4070M) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD106_RTX3000M) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD106_RTX4070M2) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD107_RTX4060) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD107_RTX4060M) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD107_RTX4050M) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD107_RTX2000ADA) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD107_RTX4060M2) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_AD107_RTX4050M2) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GB10B) },
 	{ PCI_DEVICE(GSP_PHYS_VENDOR, GSP_PHYS_DEVICE_GB202) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GB202_RTX5090D) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GB202_PRO6000W) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GB202_PRO6000MQ) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GB202_PRO5000) },
+	{ PCI_DEVICE(GSP_PHYS_VENDOR, VGSP_PCI_DEVICE_GB202_PRO6000S) },
 	{ }
 };
 MODULE_DEVICE_TABLE(pci, gsp_phys_ids);

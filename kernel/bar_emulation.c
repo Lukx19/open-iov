@@ -2,6 +2,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/ktime.h>
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/vmalloc.h>
 #include <linux/pci.h>
@@ -1000,9 +1001,13 @@ int nv_vgpu_bar_emul_read(struct nv_vgpu_device *vgpu, int bar_idx,
 		u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
 
 		if (fb_off + size <= fb_size) {
-			gsp_phys_verbatim_fb_require_sysmem(vgpu, fb_off,
-							    size, false);
-			memcpy(val, (u8 *)vgpu->bars[1].vaddr + fb_off, size);
+			/* No block of the range moves during the read. */
+			if (gsp_phys_verbatim_fb_access(vgpu, fb_off, val,
+							size, false)) {
+				memset(val, 0xff, size);
+				pr_err_ratelimited("vgsp: PRAMIN read of video memory 0x%llx failed\n",
+						   fb_off);
+			}
 			return 0;
 		}
 		memset(val, 0, size);
@@ -1214,10 +1219,13 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 				     (offset - 0x700000ULL);
 			u64 fb_size = nv_vgpu_fb_emul_size(vgpu);
 
-			if (fb_off + size <= fb_size) {
-				gsp_phys_verbatim_fb_require_sysmem(vgpu, fb_off,
-								    size, false);
-				memcpy((u8 *)vgpu->bars[1].vaddr + fb_off, val, size);
+			/* No block of the range moves during the write. */
+			if (fb_off + size <= fb_size &&
+			    gsp_phys_verbatim_fb_access(vgpu, fb_off, val,
+							size, true)) {
+				pr_err_ratelimited("vgsp: PRAMIN write of video memory 0x%llx failed\n",
+						   fb_off);
+				return -EIO;
 			}
 		}
 		return 0;
@@ -1689,6 +1697,7 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 	}
 
 	spin_unlock_irqrestore(&ctx->shadow_lock, flags);
+	gsp_emu_kick(vgpu, offset);
 
 	if (trapped) {
 		nv_vgpu_dbg(vgpu, "BAR0 trap: offset=0x%llx, size=%zu, write=0x%x",
@@ -1784,6 +1793,9 @@ static void nv_vgpu_pramin_vma_close(struct vm_area_struct *vma)
 		mmdrop(drop_mm);
 }
 
+/* Attempts, 20 ms apart, to allocate what a PRAMIN page pin needs. */
+#define PRAMIN_PIN_OOM_TRIES	50
+
 static vm_fault_t nv_vgpu_pramin_vma_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -1794,7 +1806,7 @@ static vm_fault_t nv_vgpu_pramin_vma_fault(struct vm_fault *vmf)
 	u64 pramin_off;
 	unsigned long pfn;
 	vm_fault_t ret;
-	int retries = 0;
+	int retries = 0, oom_tries = 0;
 
 	if (!vgpu)
 		return VM_FAULT_SIGBUS;
@@ -1815,12 +1827,31 @@ retry_fault:
 
 		if (fb_off + PAGE_SIZE >= fb_off &&
 		    fb_off + PAGE_SIZE <= fb_size) {
-			if (retries < 8 &&
-			    gsp_phys_verbatim_fb_needs_sysmem(
-					vgpu, fb_off, PAGE_SIZE, false)) {
+			/*
+			 * A promotion does not unmap this page: map only a
+			 * block pinned in the shadow, so it cannot move to
+			 * GDDR6 while mapped.
+			 */
+			if (!gsp_phys_verbatim_fb_sysmem_pinned(vgpu, fb_off,
+								PAGE_SIZE)) {
+				int pin = 0;
+
 				up_read(&vgpu->pramin_sem);
-				gsp_phys_verbatim_fb_require_sysmem(
-					vgpu, fb_off, PAGE_SIZE, false);
+				if (retries < 8)
+					pin = gsp_phys_verbatim_fb_pin_sysmem(vgpu,
+									      fb_off,
+									      PAGE_SIZE);
+				/* No memory for the block table: retry for 1 s. */
+				if (pin == -ENOMEM &&
+				    oom_tries++ < PRAMIN_PIN_OOM_TRIES) {
+					msleep(20);
+					goto retry_fault;
+				}
+				if (retries >= 8 || pin) {
+					pr_err_ratelimited("vgsp: PRAMIN fault at video memory 0x%llx: cannot pin it in system memory\n",
+							   fb_off);
+					return VM_FAULT_SIGBUS;
+				}
 				retries++;
 				goto retry_fault;
 			}

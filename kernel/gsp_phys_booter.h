@@ -203,6 +203,33 @@ void gsp_phys_backend_static_invalidate(void);
 int gsp_phys_kgr_snap_get(u32 cmd, void *dst, u32 dst_len, u32 *out_len);
 
 /*
+ * VGSP_CAP_ZBC_TABLE (gsp_phys_zbc_table=1): the physical ZBC clear tables
+ * read at backend boot. Types follow NV9096_CTRL_ZBC_CLEAR_TABLE_TYPE (color
+ * 1, depth 2, stencil 3). An entry is the 56-byte
+ * NV9096_CTRL_GET_ZBC_CLEAR_TABLE_ENTRY_PARAMS reply.
+ * gsp_phys_zbc_table_size() gives the inclusive index range of a table;
+ * gsp_phys_zbc_table_entry() copies GSP_PHYS_ZBC_ENTRY_SIZE bytes to dst.
+ * Both return -ENODATA when no table is stored for the current backend
+ * generation and -EAGAIN when the backend is not READY;
+ * gsp_phys_zbc_table_entry() returns -ENOENT for an index outside the
+ * table. They take gsp_phys_rm_lock.
+ */
+#define GSP_PHYS_ZBC_TYPE_COLOR		1u
+#define GSP_PHYS_ZBC_TYPE_DEPTH		2u
+#define GSP_PHYS_ZBC_TYPE_STENCIL	3u
+#define GSP_PHYS_ZBC_TABLE_TYPES	3u
+#define GSP_PHYS_ZBC_MAX_ENTRIES	32u
+#define GSP_PHYS_ZBC_SIZE_PARAMS	12u
+#define GSP_PHYS_ZBC_ENTRY_SIZE		56u
+#define GSP_PHYS_ZBC_ENTRY_FORMAT_OFF	0x28u
+#define GSP_PHYS_ZBC_ENTRY_INDEX_OFF	0x2cu
+#define GSP_PHYS_ZBC_ENTRY_VALID_OFF	0x30u
+#define GSP_PHYS_ZBC_ENTRY_TYPE_OFF	0x34u
+
+int gsp_phys_zbc_table_size(u32 type, u32 *first, u32 *last);
+int gsp_phys_zbc_table_entry(u32 type, u32 index, u8 *dst);
+
+/*
  * Run one fn1+fn65 probe on a READY backend to fill the static snapshot
  * cache. Takes gsp_phys_rm_lock inside (via gsp_phys_rm_probe), so it must
  * run on a work item, never inline under a caller-held rm lock or on the mdev
@@ -999,12 +1026,21 @@ struct gsp_phys_hw_lane {
 	u32 flcn_ctx_pages;
 	u32 ctxpt_pages, ctx_first_win;
 	u64 main_pa, pm_pa, patch_pa, notif_pa, inst_fb;
+	u32 notif_gen;		/* RM session that allocated h_fb_notif */
 	u32 main_size, pm_size, patch_size;
 	u64 va_base, va_ring, va_pb_tail, va_sem, va_flcn_ctx;
 	u32 gp_fifo_entries;	/* 4096 (or 512 fallback) */
 	u32 token;		/* host PF doorbell token */
 	bool ready;
 	bool stuck;		/* the RM did not free the channel */
+	/*
+	 * VGSP_CAP_CHAN_CONTAIN: GSP-RM reported a channel error on this
+	 * lane and tore its channel down; nothing more is submitted on it.
+	 * Set under the lane registry lock, read with
+	 * gsp_phys_hw_lane_contained().
+	 */
+	bool contained;
+	u32 contain_except;	/* ROBUST_CHANNEL_* (Xid) of that error */
 };
 
 bool gsp_phys_hw_verbatim_ready(void);
@@ -1017,7 +1053,8 @@ struct device *gsp_phys_hw_dma_dev(void);
 int gsp_phys_hw_pt_alloc(struct gsp_phys_hw_pt *pt);
 void gsp_phys_hw_pt_free(struct gsp_phys_hw_pt *pt);
 int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out);
-void gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas);
+int gsp_phys_hw_vas_destroy(struct gsp_phys_hw_vas *vas);
+bool gsp_phys_hw_vas_slot_dead(u32 vas_slot);
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			   struct gsp_phys_hw_lane *out);
 int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw);
@@ -1033,6 +1070,7 @@ int gsp_phys_hw_tlb_invalidate(u32 h_vas);
 int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 			    const struct gsp_phys_gp_entry *entries, u32 count,
 			    u32 *host_put_io, u32 tail_seq, bool append_tail);
+bool gsp_phys_hw_lane_contained(const struct gsp_phys_hw_lane *hw, u32 *except);
 int gsp_phys_boot_adopt_nova_core(struct pci_dev *pdev,
 				  enum vgsp_gpu_arch arch,
 				  u64 fb_size, u64 gsp_fw_rsvd_start,
@@ -1065,17 +1103,30 @@ void gsp_phys_hw_fe_sem_read(u32 *addr_hi, u32 *addr_lo, u32 *payload,
 #define GSP_PHYS_GDDR6_MIG_CE_SLOT	191u
 
 bool gsp_phys_gddr6_enabled(void);
+bool gsp_phys_gddr6_compr_ready(void);
+bool gsp_phys_compr_host_raw(void);
+bool gsp_phys_gddr6_mig_broken(void);
 struct nv_vgpu_device;
 u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu);
 int gsp_phys_gddr6_slice_alloc(const void *owner, u64 bytes,
 			       u64 *out_slice_off, u64 *out_slice_bytes);
 void gsp_phys_gddr6_slice_free(const void *owner);
+void gsp_phys_gddr6_slice_quarantine(const void *owner);
 int gsp_phys_gddr6_fb_pa(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 			 u64 *out_host_fb_pa);
+/*
+ * @ck: the compressible kind of each 4 KiB guest page (indexed by
+ * guest_fb_off >> 12, up to ck->count), through which the page is copied;
+ * NULL copies every page uncompressed. A zero fill scrubs the compbits too when the pool may
+ * hold compressed pages.
+ */
+struct vgsp_gddr6_ck;
 int gsp_phys_gddr6_copy_to_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
-			      const void *src_sys, u32 bytes);
+			      const void *src_sys, u32 bytes,
+			      const struct vgsp_gddr6_ck *ck);
 int gsp_phys_gddr6_copy_from_fb(u64 slice_off, u64 slice_bytes,
-				u64 guest_fb_off, void *dst_sys, u32 bytes);
+				u64 guest_fb_off, void *dst_sys, u32 bytes,
+				const struct vgsp_gddr6_ck *ck);
 int gsp_phys_gddr6_zero_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 			   u32 bytes);
 void gsp_phys_gddr6_pool_teardown(void);

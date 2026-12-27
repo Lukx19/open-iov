@@ -51,6 +51,10 @@ builds and runs them in the guest and removes its temporary directory.
 | `vk_mapbw` | CPU write/read bandwidth of every host-visible memory type; pattern read back per type | 1 MiB x 4 |
 | `vk_cuda` | Vulkan-CUDA interop: shared buffer and semaphores in both directions, device UUIDs match; `-s` adds the speed mode | 4 rounds, 1 MiB |
 | `vk_churn` | memory allocated right after a quiet period is usable at once, Vulkan and CUDA | 8 rounds |
+| `vk_bigalloc` | after a quiet period, two fresh 256 MiB device-local buffers are allocated; the next tiny job must finish within 1 s and a fill of the new buffers must be seen. Buffers stay allocated until the end, so each round uses device memory this run has not touched yet: run it early after the guest boots, as memory used before in the same boot may hide a stall (`run.sh` and `run.ps1` run it first). Fewer rounds run when they do not fit in 3/4 of the device-local heap. A footprint phase then allocates and fills further buffers up to 75% of the heap, so a host that mirrors only part of the guest's memory fails it; it also fails when the driver refuses its first buffer | 3 rounds (1.5 GiB), then up to 75% of the heap |
+| `vk_raster` | headless raster throughput on a 3840x2160 offscreen target, from GPU time stamps (wall time per submit beside it): fill (RGBA8, RGBA16F, alpha blend, 4x MSAA with resolve), depth-only fill, bilinear texture rate, tiny indexed triangles, image clears and draw calls with a push-constant change; probe pixels of every submit are checked. Rates count the work submitted, and the checks are sampled: the probes of fill, fill16f, depth, tex, msaa and clear see only checkpoints (the first, about 1/3, about 2/3 and the last layer or clear), so work dropped between two checkpoints is not seen. A benchmark, not in the default run: `run.sh --only vk_raster` | 9 tests x 11 submits |
+| `vk_game` | costs that slow a game down but no other program here measures, each checked: GPU gap between command buffers submitted one per `vkQueueSubmit` and all in one; frame pacing of 6 submits per frame with 2 frames in flight against the GPU time of the same work; create and destroy time of fences, semaphores, events, query, command and descriptor pools, buffers, memory (64 KiB to 256 MiB, device-local and host-visible), a 1024x1024 image and a compute pipeline; copy rate of each 256 MiB chunk across most of the device-local heap (data checked), so a slow region shows; and whether compute on one queue overlaps a copy on a second queue of the same family and on a transfer-only queue. `-t submit,frames,objects,vram,overlap` picks tests, `-q` is shorter. A benchmark, not in the default run: `run.sh --only vk_game` | about 20 s |
+| `vk_compr` | compressed video memory keeps its contents: each round fills a 2048x2048 RGBA8 and a D32 image with a whole-image clear to a ZBC value (black or white, 1.0 or 0.0, which the GPU may keep in the compression bits only) and 24 rectangles of other values, then reads both back right away, after a 1.5 s pause and once more; every pixel is checked. Half of the rounds draw over the previous pattern. On its own it checks the GPU path; it checks the host when the host moves the guest's video memory in the pause: on an Open-IOV host with a `VGSP_DEBUG` module, `echo 3 > /sys/module/vgsp/parameters/gddr6_demote_all` repeated during the run copies every block out of GDDR6 (and the next promotion copies it back), which must go through the compressed kind. Not in the default run: `run.sh --only vk_compr` | 6 rounds, about 12 s |
 | `gl_tri` | headless desktop GL on the NVIDIA EGL device: shaders, depth test, per-pixel readback | 30 frames |
 | `gl_rate` | tiny-draw frame rate, finished and flushed; last frame's pixels checked | 0.5 s per mode |
 | `nv_video` | NVENC encode and NVDEC decode, H.264 and HEVC: a CUDA kernel draws 1080p NV12 frames (frame number as a bit bar, a moving square), the encoder reads them from CUDA memory, the decoder writes them back; every decoded frame must carry its own frame number and reach a minimum PSNR. All sessions encode in parallel, then decode in parallel. `-s 1,4,8 -n 120` is a longer benchmark | 4 sessions x 30 frames per codec |
@@ -86,9 +90,10 @@ here is BSD-3-Clause.
 
 `windows/` cross-compiles the portable programs on a Linux host and runs them
 in a Windows 10/11 guest over SSH: `vk_lat`, `vk_semlat`, `vk_pairs`,
-`vk_upload`, `vk_mapbw`, `vk_churn`, `nv_video` (CUDA input and, with
-`-i d3d11`, D3D11 input) and `d3d11_test` (D3D11 compute, copies and clears,
-D3D11/Vulkan texture and fence sharing, D3D11/CUDA buffer sharing). The other
-programs use Linux interfaces (file descriptors, `fork`, EGL) and are not
-built for Windows. See [windows/README.md](windows/README.md) for the guest
-VM setup and the host packages.
+`vk_upload`, `vk_mapbw`, `vk_churn`, `vk_bigalloc`, `vk_raster`, `vk_game` and `vk_compr` (only with
+`--only`), `nv_video` (CUDA input and, with `-i d3d11`, D3D11 input) and `d3d11_test`
+(D3D11 compute, copies and clears, D3D11/Vulkan texture and fence sharing,
+D3D11/CUDA buffer sharing). The other programs use Linux interfaces (file
+descriptors, `fork`, EGL) and are not built for Windows. See
+[windows/README.md](windows/README.md) for the guest VM setup and the host
+packages.
