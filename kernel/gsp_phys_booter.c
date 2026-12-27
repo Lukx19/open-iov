@@ -140,6 +140,12 @@ module_param_named(gsp_phys_perf_boost, gsp_phys_perf_boost_param, bool, 0644);
 MODULE_PARM_DESC(gsp_phys_perf_boost,
 		 "Request P0 boost clocks (AC power + PERF_BOOST_SET_2X/3X CMD_BOOST_TO_MAX) on the physical GPU after stage-4 bringup and clear before unload (default 1; 0 = leave idle P8 clocks)");
 
+static int gsp_phys_gpc_min_mhz_param = -1;
+module_param_named(gsp_phys_gpc_min_mhz, gsp_phys_gpc_min_mhz_param, int,
+		   0444);
+MODULE_PARM_DESC(gsp_phys_gpc_min_mhz,
+		 "GA10x/AD10x GPC clock floor in MHz, held with the boot boost through the LOCKED_CLOCKS_MIN perf limit and cleared before unload; set at load (default -1 = the board's value: 1920 on the RTX A4000, none elsewhere; 0 = no floor)");
+
 static uint gsp_phys_gb10b_clk_min_mhz = 2418u;
 vgsp_dbg_param_named(gsp_phys_gb10b_clk_min_mhz, gsp_phys_gb10b_clk_min_mhz,
 		   uint, 0644);
@@ -946,6 +952,17 @@ bool gsp_phys_boot_requested(void)
 #define GSP_PHYS_RMCALL_PERF_BOOST_CMD_CLEAR	0x00u
 #define GSP_PHYS_RMCALL_PERF_BOOST_CMD_MAX	0x02u
 #define GSP_PHYS_RMCALL_PERF_BOOST_INF		0xffffffffu
+/*
+ * PERF_LIMITS_SET_STATUS_V2 parameters (the `nvidia-smi -lgc` request): a
+ * count at +0, then entries of 0x13c bytes from +8, each {limitId, input
+ * type, ..., frequency in kHz at +0xc, clock domain at +0x10}. Limit 0x79
+ * is the locked-clocks minimum; input type 0 clears a limit.
+ */
+#define GSP_PHYS_PERF_LIMITS_SET_STATUS_V2_SIZE	80904u
+#define GSP_PHYS_PERF_LIMIT_LOCKED_CLOCKS_MIN	0x79u
+#define GSP_PHYS_PERF_LIMIT_INPUT_DISABLED	0u
+#define GSP_PHYS_PERF_LIMIT_INPUT_FREQ		2u
+#define GSP_PHYS_CLK_DOMAIN_GPCCLK		0x1u
 #define GSP_PHYS_RMCALL_CTRL_GR_SET_CTXSW_PREEMPTION_MODE	0x20801210u
 #define GSP_PHYS_RMCALL_CTRL_DEVICE_SCHED	0x00802009u
 /*
@@ -3204,6 +3221,7 @@ static struct gsp_phys_boot_stage {
 	bool rmcall_ce_lane_valid;	/* alloc + BIND/schedules + token done */
 	bool rmcall_perf_boosted;	/* P0 boost active on physical subdevice */
 	u32 rmcall_perf_boost_api;	/* 2 = BOOST_SET_2X, 3 = BOOST_SET_3X */
+	u32 rmcall_gpc_min_mhz;		/* GPC floor held with the boost, 0 = none */
 	u32 rmcall_pstate_before;	/* PERF_GET_CURRENT_PSTATE before boost */
 	u32 rmcall_pstate_after;	/* PERF_GET_CURRENT_PSTATE after boost */
 	u16 rmcall_lnksta_before;	/* PCI_EXP_LNKSTA before boost */
@@ -4268,6 +4286,7 @@ static void gsp_phys_rmcall_reset(void)
 	boot_stage.rmcall_ce_lane_valid = false;
 	boot_stage.rmcall_perf_boosted = false;
 	boot_stage.rmcall_perf_boost_api = 0;
+	boot_stage.rmcall_gpc_min_mhz = 0;
 	boot_stage.rmcall_pstate_before = 0;
 	boot_stage.rmcall_pstate_after = 0;
 	boot_stage.rmcall_lnksta_before = 0;
@@ -12749,8 +12768,8 @@ static u32 gsp_phys_rmcall_query_pstate_locked(void __iomem *bar0)
  * GDDR6 + PCIe Gen3 clocks instead of idle P8 (300 MHz / 405 MHz / Gen1).
  * Best-effort: never fails stage 4, and cleanly clears before unload.
  */
-static u32 gsp_phys_gb10b_measure_clk_khz_locked(void __iomem *bar0,
-						 u32 clk_domain)
+static u32 gsp_phys_measure_clk_khz_locked(void __iomem *bar0,
+					   u32 clk_domain)
 {
 	__le32 mf[2] = { cpu_to_le32(clk_domain), 0 };
 	u32 rpc_result = 0, status = 0;
@@ -12760,7 +12779,7 @@ static u32 gsp_phys_gb10b_measure_clk_khz_locked(void __iomem *bar0,
 	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
 				      0x20809006u, mf, sizeof(mf), 16,
 				      mf, sizeof(mf), &rpc_result, &status,
-				      "GB10B CLK_MEASURE_FREQ");
+				      "CLK_MEASURE_FREQ");
 	if (ret || status)
 		return 0;
 	return le32_to_cpu(mf[1]);
@@ -12809,7 +12828,7 @@ static void gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0,
 		kvfree(pub);
 	}
 
-	meas_before = gsp_phys_gb10b_measure_clk_khz_locked(bar0, clk_domain);
+	meas_before = gsp_phys_measure_clk_khz_locked(bar0, clk_domain);
 
 	/*
 	 * 2. Disable LPWR PG sub-feature 2 (GR-RG) via
@@ -12871,7 +12890,7 @@ static void gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0,
 							"GB10B CLEAR_GPC_CLOCKS");
 		if (min_khz && max_khz) {
 			msleep(50);
-			meas_after = gsp_phys_gb10b_measure_clk_khz_locked(bar0, clk_domain);
+			meas_after = gsp_phys_measure_clk_khz_locked(bar0, clk_domain);
 			/*
 			 * If CLIENT_LOW_STRICT did not lift the measured clock
 			 * near min_khz, also assert LockedClocksMode (0x2080e086)
@@ -12894,7 +12913,7 @@ static void gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0,
 							&rpc_result, &status,
 							"GB10B LOCK_GPC_CLOCKS(STRICT)");
 				msleep(50);
-				meas_strict = gsp_phys_gb10b_measure_clk_khz_locked(bar0, clk_domain);
+				meas_strict = gsp_phys_measure_clk_khz_locked(bar0, clk_domain);
 			}
 		} else {
 			/* Clear CLIENT_STRICT pair too on unload. */
@@ -12930,6 +12949,56 @@ static void gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0,
 		clk_domain, freq_adj_pct, ret, status,
 		meas_before, meas_after, meas_strict,
 		info_actual, info_target);
+}
+
+static const struct vgsp_ga10x_variant *gsp_phys_ga10x(void);
+
+/* The GPC clock floor for this board in MHz (gsp_phys_gpc_min_mhz), 0 = none. */
+static u32 gsp_phys_gpc_min_mhz(void)
+{
+	const struct vgsp_ga10x_variant *v = gsp_phys_ga10x();
+	int mhz = READ_ONCE(gsp_phys_gpc_min_mhz_param);
+
+	if (!v || v->pci_device != boot_stage.pdev->device)
+		return 0;
+	if (mhz < 0)
+		return v->gpc_min_mhz;
+	return min_t(u32, mhz, 5000u);
+}
+
+/*
+ * Hold the GPC clock at or above @mhz (0 clears the floor). BOOST_TO_MAX
+ * keeps the GPU in P2 but holds the GPC clock at the rated boost clock
+ * (1560 MHz on the RTX A4000), while the stock driver under sustained load
+ * reaches 1920-1935 MHz. A locked-clocks minimum lets the GPU run there:
+ * GSP-RM still lowers the clock for its power and thermal limits.
+ */
+static int gsp_phys_rmcall_gpc_floor_locked(void __iomem *bar0, u32 mhz)
+{
+	u32 rpc_result = 0, status = 0;
+	__le32 *p;
+	int ret;
+
+	p = kvzalloc(GSP_PHYS_PERF_LIMITS_SET_STATUS_V2_SIZE, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	p[0] = cpu_to_le32(1u);
+	p[2] = cpu_to_le32(GSP_PHYS_PERF_LIMIT_LOCKED_CLOCKS_MIN);
+	if (mhz) {
+		p[3] = cpu_to_le32(GSP_PHYS_PERF_LIMIT_INPUT_FREQ);
+		p[5] = cpu_to_le32(mhz * 1000u);
+		p[6] = cpu_to_le32(GSP_PHYS_CLK_DOMAIN_GPCCLK);
+	} else {
+		p[3] = cpu_to_le32(GSP_PHYS_PERF_LIMIT_INPUT_DISABLED);
+	}
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				      GSP_PHYS_RMCALL_CTRL_PERF_LIMITS_SET_STATUS_V2,
+				      p, GSP_PHYS_PERF_LIMITS_SET_STATUS_V2_SIZE,
+				      16, NULL, 0, &rpc_result, &status,
+				      mhz ? "PERF_LIMITS GPC floor" :
+					    "PERF_LIMITS GPC floor clear");
+	kvfree(p);
+	return ret ?: (status ? -EIO : 0);
 }
 
 static void gsp_phys_rmcall_perf_boost_locked(void __iomem *bar0)
@@ -13028,6 +13097,25 @@ static void gsp_phys_rmcall_perf_boost_locked(void __iomem *bar0)
 		}
 	}
 
+	boot_stage.rmcall_gpc_min_mhz = 0;
+	if (boot_stage.rmcall_perf_boosted && !boot_stage.is_gb10b) {
+		u32 mhz = gsp_phys_gpc_min_mhz(), khz;
+
+		if (mhz) {
+			ret = gsp_phys_rmcall_gpc_floor_locked(bar0, mhz);
+			/*
+			 * A request that got no clear answer may still have
+			 * been applied: clear it on unload all the same.
+			 */
+			if (ret != -ENOMEM)
+				boot_stage.rmcall_gpc_min_mhz = mhz;
+			khz = gsp_phys_measure_clk_khz_locked(bar0,
+							      GSP_PHYS_CLK_DOMAIN_GPCCLK);
+			pr_info("vgsp-boot: perf-boost: GPC floor %u MHz: %d, GPC now %u kHz\n",
+				mhz, ret, khz);
+		}
+	}
+
 	if (boot_stage.is_gb10b) {
 		u32 cmin = READ_ONCE(gsp_phys_gb10b_clk_min_mhz);
 		u32 cmax = READ_ONCE(gsp_phys_gb10b_clk_max_mhz);
@@ -13063,6 +13151,14 @@ static void gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0)
 
 	if (boot_stage.is_gb10b && READ_ONCE(gsp_phys_gb10b_clk_min_mhz))
 		gsp_phys_gb10b_lock_clocks_locked(bar0, 0, 0);
+	if (boot_stage.rmcall_gpc_min_mhz) {
+		int ret = gsp_phys_rmcall_gpc_floor_locked(bar0, 0);
+
+		if (ret)
+			pr_warn("vgsp-boot: GPC floor %u MHz not cleared before unload: %d\n",
+				boot_stage.rmcall_gpc_min_mhz, ret);
+		boot_stage.rmcall_gpc_min_mhz = 0;
+	}
 
 	if (boot_stage.rmcall_perf_boost_api == 3u) {
 		struct {

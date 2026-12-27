@@ -237,6 +237,24 @@ family, the module allocates real objects: device/subdevice, virtual address
 spaces, channels, and memory mappings. This replaces "call the host driver's
 RM" with "be the RM client".
 
+**Clocks.** After bring-up the client asks for boost clocks
+(`PERF_BOOST_SET_2X`, `BOOST_TO_MAX`, `gsp_phys_perf_boost`), so a guest's
+first work does not wait for the GPU to leave P8, and clears the request
+before unload. The boost keeps the GPU in P2 but holds the GPC clock at the
+rated boost clock: 1558-1592 MHz on the RTX A4000 under load, where the
+stock driver reaches 1920-1935 MHz under sustained load (`logs/clk4/`,
+`logs/clk-native2/`). Without the boost the guest's bursty work lets the
+GPU fall back to P8 between submissions (500-1667 MHz). A board with a
+measured floor (`gpc_min_mhz` in `vgsp_board.h`, 1920 MHz on the RTX A4000)
+therefore also sets the locked-clocks minimum (limit `0x79` of
+`PERF_LIMITS_SET_STATUS_V2`, as `nvidia-smi -lgc` does) together with the
+boost and clears it before the boost. GSP-RM still lowers the clock for its
+power and thermal limits (1790-1925 MHz seen under load). With the floor,
+`vk_raster` fill goes from 147.8 to 180.5 Gpixel/s (native 182.0) and MSAA
+from 101 to 119 (native 127). The GPU then also idles at the floor, which
+costs idle power. `gsp_phys_gpc_min_mhz` overrides the board value (0 = no
+floor); GB10B keeps its own GPC lock.
+
 ### 4.5 Guest mediation
 
 The guest-facing GSP-RM emulation stays as it is for everything the guest
