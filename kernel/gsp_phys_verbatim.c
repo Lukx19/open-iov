@@ -3345,6 +3345,41 @@ static int verbatim_fb_access_in_place(struct nv_vgpu_device *vgpu, u64 fb_off,
 }
 
 /*
+ * Read @len bytes at @fb_off of the guest's video memory from the vidmem
+ * shadow, for a guess that must not move anything: -EBUSY when a block of
+ * the range is in GDDR6 (the shadow holds old data there) or a move holds
+ * the block table, checked and copied with the table held.
+ */
+int gsp_phys_verbatim_fb_read_shadow(struct nv_vgpu_device *vgpu, u64 fb_off,
+				     void *buf, size_t len)
+{
+	u64 end = fb_off + len;
+	const u8 *blk;
+	u32 b, b1;
+	int ret = 0;
+
+	if (!vgpu || !vgpu->bars[1].vaddr || !len || end < fb_off ||
+	    end > nv_vgpu_fb_emul_size(vgpu))
+		return -EINVAL;
+	if (!mutex_trylock(&verbatim_gddr6_lock))
+		return -EBUSY;
+	/*
+	 * The block states themselves, whatever the floor and the GDDR6
+	 * switch are now: either may have changed since a block moved.
+	 */
+	blk = vgpu->gddr6_blk;
+	b1 = (u32)((end - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
+	for (b = (u32)(fb_off >> GSP_GDDR6_BLK_SHIFT);
+	     blk && b <= b1 && b < vgpu->gddr6_blk_count && !ret; b++)
+		if (blk[b] == GDDR6_BLK_GDDR6)
+			ret = -EBUSY;
+	if (!ret)
+		memcpy(buf, (u8 *)vgpu->bars[1].vaddr + fb_off, len);
+	mutex_unlock(&verbatim_gddr6_lock);
+	return ret;
+}
+
+/*
  * Read (@write false) or write @len bytes at @fb_off of the guest's video
  * memory through the vidmem shadow, while no block of the range can move
  * between the shadow and GDDR6. A range a batch may still use is accessed

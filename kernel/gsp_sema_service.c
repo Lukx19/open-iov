@@ -48801,7 +48801,12 @@ static void svc_ring_autopin(struct nv_vgpu_device *vgpu,
 		return;
 
 	pa = SVC_CE_RING_FB_BASE + SVC_CE_RING_FB_STRIDE * ch->ce_index;
-	if (svc_read_ap(vgpu, pa, SVC_APERTURE_FB, e, sizeof(e)))
+	/*
+	 * A guess: a block in GDDR6 holds old data in the shadow that may
+	 * still look like a ring entry. Skip it (and a block being moved)
+	 * rather than move a mere candidate.
+	 */
+	if (gsp_phys_verbatim_fb_read_shadow(vgpu, pa, e, sizeof(e)))
 		return;
 	memcpy(&e0, e, 4);
 	memcpy(&e1, e + 4, 4);
