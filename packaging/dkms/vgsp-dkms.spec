@@ -12,7 +12,7 @@
 %{!?_modprobedir:%global _modprobedir %{_prefix}/lib/modprobe.d}
 
 Name:           vgsp-dkms
-Version:        1.0.10
+Version:        1.0.11
 Release:        1%{?dist}
 Summary:        Open-IOV vGSP VFIO mediated virtual GPU kernel module (DKMS)
 
@@ -138,6 +138,12 @@ dkms remove -m %{dkms_name} -v %{version} -q --all --rpm_safe_upgrade || :
 %{_modprobedir}/vgsp-dkms.conf
 
 %changelog
+* Sun Dec 27 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.11-1
+- Move host NV_PDISP vblank/flip-notifier polling onto a dedicated vgsp-disp kthread (eliminating >15 ms display poll gaps during process churn: 42 -> 0, max gap 63.1 ms -> 1.0 ms)
+- Lower host display GDDR6 promotion floor to 2 MiB with lockless BAR2 VIDMEM pinning, O(1) scanout skip, raster-beam fallback, and Blackwell EN1 head-timing IRQ support
+- Move host-video physical HW lane bring-up onto an ordered async workqueue outside verbatim_lock, drop verbatim_lock across lane and in-place VAS mirror teardown, batch reconcile TLB invalidates, and add sub-ms host hrtimeout wakeup (cutting steady 60 Hz EGL frame latency 1.44 ms -> 0.32 ms, churn p95 20.1 ms -> 6.1 ms, idle kthread CPU 13.2% -> 6.2%)
+- Fix multi-kernel DKMS header probes in kernel/Makefile using Kbuild $(srctree) (and pass KDIR/KVER in dkms.conf) and add /usr/lib/modprobe.d/vgsp-dkms.conf blacklist parity to .deb packages
+
 * Sun Dec 27 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.10-1
 - Add unmodified Linux 7.5 compatibility: Driver Core support_driver_override opt-in (zero TAINT_DRIVER_OVERRIDE), KVM page-track struct file * API (preserving trap-free intr_view), huge-vmap 4-KiB hybrid BAR0 PTE fix, BTF strip in elf-audit, and Rust mitigation flags
 - Fix translated-IOMMU discrete SYSMEM/NISO DMA mapping and sysmem flush across Turing, Ampere, Ada, and Blackwell (DMAR_FAULTS=0)

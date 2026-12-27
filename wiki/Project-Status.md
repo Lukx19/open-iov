@@ -1,6 +1,6 @@
 # Project Status
 
-**Current release: [Open-IOV vGSP 1.0.10](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.10), 27 December 2026.**
+**Current release: [Open-IOV vGSP 1.0.11](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.11), 27 December 2026.**
 Status reviewed 27 December 2026. Use this release for KVM guests across
 **Turing (TU104)**, **Ampere (GA102/GA104)**, **Ada Lovelace (AD102/AD10x)**,
 **Blackwell PCIe (GB202)**, and **Blackwell SoC (DGX Spark GB10)** on Linux
@@ -14,10 +14,26 @@ Status reviewed 27 December 2026. Use this release for KVM guests across
 
 | Goal | Start here | What to expect |
 | --- | --- | --- |
-| Give a guest a GPU | [Install and First Run](Install-and-First-Run.md) | Linux host module from source or the `vgsp-dkms_1.0.10_all.deb` package (`VGSP_HOST_VIDEO=1` built in, `vgsp_host_video=0` runtime default). The VM uses its normal Linux or Windows NVIDIA driver. |
+| Give a guest a GPU | [Install and First Run](Install-and-First-Run.md) | Linux host module from source or the `vgsp-dkms_1.0.11_all.deb` / EL10 `.rpm` DKMS packages (`VGSP_HOST_VIDEO=1` built in, `vgsp_host_video=0` runtime default). The VM uses its normal Linux or Windows NVIDIA driver. |
 | Run a small guest per job | [GPU Deployment Models](GPU-Deployment-Models.md) | One mdev and one memory budget per VM. The machine model must expose PCIe and VFIO. |
-| Run the host and guests together | [Host Video Output](Host-Video-Output.md) | Built in by default in `1.0.10`; opt in at load time with `vgsp_host_video=1`. The driver on the host binds to a software PCIe function (`8000:00:00.0`). |
+| Run the host and guests together | [Host Video Output](Host-Video-Output.md) | Built in by default in `1.0.11`; opt in at load time with `vgsp_host_video=1`. The driver on the host binds to a software PCIe function (`8000:00:00.0`). |
 | Try a different board or firmware | [Porting vGSP](Porting-vGSP.md) | Compare with a working combination first. Discovery of a PCI ID alone does not establish support. |
+
+## What changed in 1.0.11
+
+* **Host-video low-jitter / tear-free display pipeline and async lane lifecycle:**
+  * Dedicated `vgsp-disp` kthread (`120-220 us` active / `2-4 ms` idle) taking host `NV_PDISP` vblank and flip-notifier polling off `gsp_emu_0`, with cached `disp_inst` ctxdma lookups, `1 ms` ktime flip retries, immediate `gsp-verbatim` wakeups, and separate critical event-burst accounting.
+  * Lowered default host-display GDDR6 promotion floor from `32 MiB` to `2 MiB` with lockless BAR2 VIDMEM pinning/demotion, O(1) `gsp_phys_verbatim_fb_all_gddr6()` scanout skip, `PDISP_RG_DPCA` raster-beam safe fallback for CPU-backed scanout surfaces, and Blackwell `EN1` (`0x611ef0`) head-timing IRQ support.
+  * Moved host-video physical HW lane bring-up (`gsp_phys_hw_vas_create`, `gsp_phys_hw_lane_build`, `gsp_phys_hw_ce_lane_build`, initial VAS sync) onto an ordered async workqueue (`VERBATIM_LANE_BUILDING`) outside `verbatim_lock`, dropped `verbatim_lock` across lane teardown (`VERBATIM_LANE_TEARING_DOWN`) and in-place VAS mirror teardown (`gsp_phys_hw_vas_destroy(&vas->hw_vas)`), enabled `lazy_on_kick` for host wire-USERD channels, added per-VAS GDDR6 prepromote quiesce (`500 us` cap + `2 MiB` host multi-lane promote budget) and single batched reconcile TLB invalidation, and switched `verbatim_kthread_fn()` to sub-ms `250 us` `hrtimeout` wakeups when a host client is active while eliminating the `50 ms` busy-spin trap.
+* **Multi-kernel DKMS `.deb` and `.rpm` packaging fixes:**
+  * Switched all `kernel/Makefile` kernel-header feature probes to Kbuild `$(srctree)` (with `KDIR=${kernel_source_dir} KVER=${kernelver}` in `kernel/dkms.conf`), fixing multi-kernel DKMS builds and split-header trees when the target kernel differs from `uname -r`.
+  * Added `/usr/lib/modprobe.d/vgsp-dkms.conf` (`blacklist vgsp`) to `packaging/dkms/build-deb.sh` (matching `vgsp-dkms.spec`) so udev does not auto-load `vgsp.ko` with default parameters at boot while keeping explicit `modprobe vgsp ...` intact, and broadened `vgsp-dkms.spec` `%check` to verify every conditional C object source.
+* **Head-to-head A/B live verification on Linux 7.5 (`TU104`, `1.0.10` vs `1.0.11`, headless EGLDevice + `vgsp-disp`; external HDMI monitor physically disconnected):**
+  * **Display poll gap during 3-round GL+CUDA+Vulkan process churn (`vgsp-disp` vs `gsp_emu_0`):** `>15 ms` gaps **`42 -> 0`** (`100%` eliminated), max gap **`63.131 ms -> 1.003 ms`** (`63x` lower).
+  * **Concurrent 60 Hz EGL frame latency during 3-round process churn (`480` frames):** mean `4.595 ms -> 1.367 ms` (`-70.3%`), p50 `1.476 ms -> 0.366 ms` (`-75.2%`), p95 `20.106 ms -> 6.129 ms` (`-69.5%`), p99 `43.829 ms -> 18.698 ms` (`-57.3%`), max `54.183 ms -> 25.117 ms` (`-53.6%`), `dt_sd` `9.678 ms -> 3.410 ms` (`-64.8%`), frames `>16 ms` `31 -> 7` (`-77.4%`), frames `>25 ms` `19 -> 1` (`-94.7%`).
+  * **Steady-state 60 Hz EGL frame latency (`240` frames):** mean `1.438 ms -> 0.322 ms` (`4.5x` faster), p50 `1.411 ms -> 0.320 ms` (`4.4x` faster), p99 `1.528 ms -> 0.497 ms`.
+  * **Total `vgsp` kthread CPU:** idle (`5 s`) `13.18% -> 6.19%` (`-53.0%`); steady-state 60 Hz (`4 s`) `16.72% -> 10.23%` (`-38.8%`).
+  * **Coexistence & Linux 7.5 regression:** `08-host-video.sh` `8/8` PASS, simultaneous Host Video + Linux guest `2g` (`gl_tri`, `gl_rate` `4,314 / 74,966` fps, `vram_scan` `0/67M`) + Win10 guest `4g` (`D3D11 17/17`, D3D12, OpenGL, CUDA, Vulkan + concurrent Host CUDA/GL) PASS, Linux 7.5 `driver_override=open-iov-gsp-phys` PASS (`denied=0`), `DMAR_FAULTS=0`, `guest_ram: active=0`, `faults: seen=0`, `tainted=12288` unchanged, clean zero-reboot bare-metal `nvidia` rebind PASS.
 
 ## What changed in 1.0.10
 

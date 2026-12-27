@@ -5,13 +5,15 @@
 > `dri-devel@lists.freedesktop.org`, `nouveau@lists.freedesktop.org`,
 > `linux-pci@vger.kernel.org`, and `linux-kernel@vger.kernel.org`.
 >
-> **Updated:** 2026-12-27 (`v1.0.10` baseline on `master`: unmodified Linux `7.5`
-> live-verified alongside Linux `6.8`, Turing `TU104`, Ampere `GA104`/`GA102`,
-> Ada `AD102`, Blackwell `GB202` incl. Windows 11 `572.83`/`621.47` + 16-GiB
-> ReBAR `vgsp_host_video=1`, and `GB10`; `nova-core` ABI v2 auxiliary-bus
-> prototype and opt-in `#![no_std]` Rust isolation core merged; Dec 19-23 LKML
-> `[RFC]` thread and our Dec 23 follow-up on keeping mediated vGPU in-kernel
-> under GPLv2 on `nova-core` recorded below).
+> **Updated:** 2026-12-27 (`v1.0.11` baseline on `master`: dedicated `vgsp-disp`
+> kthread, 2-MiB zero-copy host GDDR6 scanout, async host lane bring-up/teardown,
+> and multi-kernel DKMS `srctree` header-probe fix on top of `v1.0.10` unmodified
+> Linux `7.5` + Linux `6.8` + Turing `TU104`, Ampere `GA104`/`GA102`, Ada `AD102`,
+> Blackwell `GB202` incl. Windows 11 `572.83`/`621.47` + 16-GiB ReBAR
+> `vgsp_host_video=1`, and `GB10`; `nova-core` ABI v2 auxiliary-bus prototype and
+> opt-in `#![no_std]` Rust isolation core merged; Dec 19-23 LKML `[RFC]` thread
+> and our Dec 23 follow-up on keeping mediated vGPU in-kernel under GPLv2 on
+> `nova-core` recorded below).
 
 ---
 
@@ -86,27 +88,27 @@ Key messages on the thread:
 
 ---
 
-## 2. Architecture Tracks in This Repository (`v1.0.10` on `master`)
+## 2. Architecture Tracks in This Repository (`v1.0.11` on `master`)
 
 Both tracks previously prototyped in PR #12 (`feat/nova-core-adoption`) and
 PR #13 (`feat/rust-isolation-components`) are merged into `master`:
 
-| Track | Status in `master` (`v1.0.10`) | 1st-Level GPU/GSP Owner | Language Boundary | Best Fit |
+| Track | Status in `master` (`v1.0.11`) | 1st-Level GPU/GSP Owner | Language Boundary | Best Fit |
 |---|---|---|---|---|
 | **Track C (Target Upstream Design): In-Kernel Rust 2nd-Level `nova-core` VFIO/mdev Driver** | Proposed in Dec 23 LKML follow-up; aligned with `Documentation/gpu/nova/core/todo.rst` | Upstream `drivers/gpu/nova-core/` (`drm-rust-next`) | Incremental Rust 2nd-level auxiliary driver behind typed, firmware-independent `nova-core` traits (standard VFIO/mdev only) | Long-term upstream Linux inclusion covering non-SR-IOV GeForce, workstation, embedded, and datacenter GPUs under GPLv2 |
 | **Track B (Out-of-Tree Prototype): `nova-core` Auxiliary-Bus Client + Opt-In Rust Isolation Core** | Merged on `master` (`VGSP_NOVA_CORE=1`, `VGSP_RUST=1`, `patches/nova-core/0001-*.patch`) | Local patched `nova-core` via `auxiliary_bus` (`nova-core.vgsp`), ABI v2 (`vgsp_nova_core_abi.h`), automatic fallback | C VFIO/mdev shell + optional `#![no_std]` Rust validator (`rpc.rs`, `gmmu.rs`, `vram.rs`, `nova_abi.rs`) | Out-of-tree integration prototype only (raw `Cmdq` RPC pass-through must be replaced with typed traits before any upstream submission) |
-| **Track A (Shipping Out-of-Tree Baseline): Standalone Pure-C VFIO Driver** | Shipping on `master` (`v1.0.10`, `.deb` / EL10 `.rpm` DKMS) | Self-contained `vgsp.ko` (`request_firmware()` only, zero embedded firmware) | 100% C (Linux `6.6` to unmodified `7.5`, `x86_64` and `aarch64`) | Production out-of-tree users on LTS and latest kernels (`6.6`-`7.5`), stock QEMU/KVM, and `GB10` SoCs today |
+| **Track A (Shipping Out-of-Tree Baseline): Standalone Pure-C VFIO Driver** | Shipping on `master` (`v1.0.11`, `.deb` / EL10 `.rpm` DKMS) | Self-contained `vgsp.ko` (`request_firmware()` only, zero embedded firmware) | 100% C (Linux `6.6` to unmodified `7.5`, `x86_64` and `aarch64`) | Production out-of-tree users on LTS and latest kernels (`6.6`-`7.5`), stock QEMU/KVM, and `GB10` SoCs today |
 
 ---
 
-## 3. Hard Upstream Acceptance Gates (Current Assessment, `v1.0.10`)
+## 3. Hard Upstream Acceptance Gates (Current Assessment, `v1.0.11`)
 
-| # | Upstream Kernel Gate | Current State (`2026-12-27`, `v1.0.10`) | Status | Remaining Pre-Upstream-Patch Action |
+| # | Upstream Kernel Gate | Current State (`2026-12-27`, `v1.0.11`) | Status | Remaining Pre-Upstream-Patch Action |
 |---|---|---|---|---|
 | 1 | `W=1` compiler warnings (`DEBUG={0,1}`) | **0 warnings, 0 errors** across default, `VGSP_HOST_VIDEO=0`, `VGSP_NOVA_CORE=0`, `VGSP_RUST=1`, and `VGSP_DEBUG=0` on Linux `6.8` and unmodified Linux `7.5` (`x86_64` and `aarch64`) | **READY** | None |
 | 2 | `scripts/checkpatch.pl --strict` | **0 errors, 0 warnings, 0 checks** on all new/modified kernel code; **0 errors** across `kernel/` | **READY** | Keep clean on any new upstream patch series |
 | 3 | `SPDX-License-Identifier: GPL-2.0` & `MODULE_*` metadata | 100% compliant (`//` in `.c`, `/* */` in `.h`), deduplicated `MODULE_*` | **READY** | None |
-| 4 | Release attack surface (`VGSP_DEBUG=0` & `elf-audit`) | **`ELF AUDIT PASS`**: `0` forbidden debug/fault hooks (`.BTF` stripped); `00-static.sh` `47/47` PASS; `make test-fast` `72/72` PASS | **READY** | Prune out-of-tree bring-up module params in any in-tree series |
+| 4 | Release attack surface (`VGSP_DEBUG=0` & `elf-audit`) | **`ELF AUDIT PASS`**: `0` forbidden debug/fault hooks (`.BTF` stripped); `00-static.sh` `50/50` PASS; `make test-fast` `75/75` PASS | **READY** | Prune out-of-tree bring-up module params in any in-tree series |
 | 5 | `EXPORT_SYMBOL` hygiene | `12` `EXPORT_SYMBOL_GPL` (down from `206`) | **READY** | Remove out-of-tree test exports in upstream patches |
 | 6 | Firmware loading (`request_firmware()` only) | **100% `request_firmware()`** with `MODULE_FIRMWARE()` declarations; zero embedded firmware or registry hex arrays in `kernel/` | **READY** | None |
 | 7 | Upstream `nova-core` tree alignment | `patches/nova-core/0001-*.patch` applies cleanly to `torvalds/linux v7.4` (`nova-core`), but exposes raw `Cmdq` RPC pass-through which violates `Documentation/gpu/nova/core/guidelines.rst` | **OUT-OF-TREE PROTOTYPE ONLY** | Contribute to and adopt typed, firmware-independent `nova-core` base API and `vGPU manager API` traits from `todo.rst` (shared with `nova-drm` and `vfio/nova-vgpu`) |
