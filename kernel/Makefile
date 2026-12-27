@@ -62,12 +62,16 @@ _VGSP_RUST_TGT := $(shell $(RUSTC) --print target-list 2>/dev/null | grep -qx aa
 _VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=small -C relocation-model=pic -C target-feature=-neon
 else
 _VGSP_RUST_TGT := $(shell test -d "$$($(RUSTC) --print sysroot)/lib/rustlib/x86_64-unknown-none" && echo --target=x86_64-unknown-none)
-_VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=kernel -C relocation-model=static -C no-redzone=yes $(if $(_VGSP_RUST_TGT),,-C target-feature=-mmx,-sse,-sse2,-avx,-avx2)
+_VGSP_RUST_RETHUNK := $(if $(CONFIG_MITIGATION_RETHUNK),$(shell RUSTC_BOOTSTRAP=1 $(RUSTC) -Z function-return=thunk-extern --version >/dev/null 2>&1 && echo -Zfunction-return=thunk-extern))
+_VGSP_RUST_NOJT := $(if $(CONFIG_MITIGATION_RETPOLINE),$(shell RUSTC_BOOTSTRAP=1 $(RUSTC) -Z no-jump-tables --version >/dev/null 2>&1 && echo -Zno-jump-tables))
+_VGSP_RUST_FP := $(if $(CONFIG_FRAME_POINTER),-C force-frame-pointers=yes)
+_VGSP_RUST_Z := $(_VGSP_RUST_RETHUNK) $(_VGSP_RUST_NOJT)
+_VGSP_RUST_FLAGS := $(_VGSP_RUST_TGT) --edition=2021 --crate-type=lib --emit=obj -O --cfg 'feature="kernel-obj"' -C panic=abort -C code-model=kernel -C relocation-model=static -C no-redzone=yes $(_VGSP_RUST_FP) $(_VGSP_RUST_Z) $(if $(_VGSP_RUST_TGT),,-C target-feature=-mmx,-sse,-sse2,-avx,-avx2)
 endif
 $(obj)/rust/vgsp_rust_iso.o: $(src)/rust/src/lib.rs $(src)/rust/src/rpc.rs $(src)/rust/src/gmmu.rs $(src)/rust/src/vram.rs $(src)/rust/src/nova_abi.rs FORCE
 	@mkdir -p $(dir $@)
-	$(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs
-	@echo "cmd_$@ := $(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs" > $(dir $@).$(notdir $@).cmd
+	$(if $(strip $(_VGSP_RUST_Z)),RUSTC_BOOTSTRAP=1 )$(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs
+	@echo "cmd_$@ := $(if $(strip $(_VGSP_RUST_Z)),RUSTC_BOOTSTRAP=1 )$(RUSTC) $(_VGSP_RUST_FLAGS) -o $@ $(src)/rust/src/lib.rs" > $(dir $@).$(notdir $@).cmd
 endif
 endif
 
@@ -87,6 +91,12 @@ ccflags-y += -DVGSP_HAVE_ZAP_SPECIAL_VMA_RANGE=1
 endif
 ifneq ($(shell grep -q "struct file \*kvm;" $(KDIR)/include/linux/vfio.h 2>/dev/null && echo 1),)
 ccflags-y += -DVGSP_HAVE_VFIO_KVM_FILE=1
+endif
+ifneq ($(shell grep -q "kvm_write_track_add_gfn.struct file \*" $(KDIR)/arch/x86/include/asm/kvm_page_track.h 2>/dev/null && echo 1),)
+ccflags-y += -DVGSP_HAVE_KVM_PAGE_TRACK_FILE=1
+endif
+ifneq ($(shell grep -qw "support_driver_override" $(KDIR)/include/linux/device/driver.h 2>/dev/null && echo 1),)
+ccflags-y += -DVGSP_HAVE_DRIVER_SUPPORT_OVERRIDE=1
 endif
 
 ccflags-y += -I$(src)/include -I$(src)/architecture -I$(src)/version -DVGSP_DEBUG=$(VGSP_DEBUG) -Wall -Wextra -Wno-error -Wno-unused-parameter -Wno-unused-function
@@ -122,7 +132,7 @@ elf-audit: vgsp.ko
 	@if [ "$(VGSP_DEBUG)" != "0" ]; then \
 		echo "SKIP: elf-audit enforces release surface (VGSP_DEBUG=0)"; \
 	else \
-		objcopy --strip-debug vgsp.ko vgsp-audit.ko || exit 1; \
+		objcopy --strip-debug --remove-section=.BTF vgsp.ko vgsp-audit.ko || exit 1; \
 		BAD=$$(strings vgsp-audit.ko | grep -E '^(parm=)?(poke_guest|dump_guest|scan_guest_ram|scan_vidmem|scan_seq|shadow_dump|shadow_scan|poke_fill|poke_vidmem|fill_vidmem|dump_vidmem|dump_bar0|scan_bar0|gsp_phys_fault_inject|grfaultpoke|oserrlog|inject_irq|rmpost|vgsp-vdisp|gsp-phys-va-read|gsp-phys-pgraph-rw|gsp-phys-gr-raw|gsp-phys-gr-override|gsp-phys-mme-dump|gsp-phys-ds-spy|gsp-phys-ctx-read|gsp-phys-ctx-dump|gsp-phys-pbdma|gsp-phys-userd-set)(:|$$)' | sort -u); \
 		rm -f vgsp-audit.ko; \
 		if [ -n "$$BAD" ]; then \

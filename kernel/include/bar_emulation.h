@@ -57,11 +57,12 @@ struct nv_vgpu_bar_emul_ctx {
 /* Page of CPU_INTR_LEAF/TOP in BAR0 */
 #define NV_VGPU_INTR_VIEW_OFFSET	0xb81000ULL
 
-struct kvm;
+struct vfio_device;
 struct vm_area_struct;
 
 #ifdef CONFIG_VFIO_VGSP_KVM_INTR_VIEW
-void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu, struct kvm *kvm);
+void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu,
+			    struct vfio_device *vdev);
 void nv_vgpu_intr_view_close(struct nv_vgpu_device *vgpu);
 bool nv_vgpu_intr_view_active(const struct nv_vgpu_device *vgpu);
 int nv_vgpu_intr_view_mmap(struct nv_vgpu_device *vgpu,
@@ -69,7 +70,9 @@ int nv_vgpu_intr_view_mmap(struct nv_vgpu_device *vgpu,
 void nv_vgpu_intr_view_sync_locked(struct nv_vgpu_bar_emul_ctx *ctx);
 #else
 static inline void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu,
-					  struct kvm *kvm) { }
+					  struct vfio_device *vdev)
+{
+}
 static inline void nv_vgpu_intr_view_close(struct nv_vgpu_device *vgpu) { }
 
 static inline bool nv_vgpu_intr_view_active(const struct nv_vgpu_device *vgpu)

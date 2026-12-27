@@ -301,5 +301,14 @@ grep -q 'gsp_phys_probe_direct_identity_dma' "$REPO/kernel/gsp_phys_gpu.c" && \
     t_ok "GA102/AD102/GB202 direct identity DMA, sysmem flush, VER3 kind sanitize, GB202 FLR & FSP hooks present" || \
     t_not_ok "GA102/AD102/GB202 direct identity DMA, sysmem flush, VER3 kind sanitize, GB202 FLR & FSP hooks present" "missing"
 
+# Linux 7.5+ Driver Core driver_override opt-in, KVM page-track file API, and BTF elf-audit.
+grep -q 'VGSP_HAVE_DRIVER_SUPPORT_OVERRIDE' "$REPO/kernel/Makefile" && \
+    grep -q 'support_driver_override = true' "$REPO/kernel/gsp_phys_gpu.c" && \
+    grep -q 'VGSP_HAVE_KVM_PAGE_TRACK_FILE' "$REPO/kernel/Makefile" && \
+    grep -q 'VGSP_HAVE_KVM_PAGE_TRACK_FILE' "$REPO/kernel/intr_view.c" && \
+    grep -q -- '--remove-section=\.BTF' "$REPO/kernel/Makefile" && \
+    t_ok "Linux 7.5+ driver_override opt-in, KVM page-track file API, and BTF elf-audit present" || \
+    t_not_ok "Linux 7.5+ driver_override opt-in, KVM page-track file API, and BTF elf-audit present" "missing"
+
 rm -rf "$REPO/scripts/__pycache__" "$REPO/tools/guest-diag/__pycache__" 2>/dev/null || true
 t_finish

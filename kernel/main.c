@@ -1029,7 +1029,7 @@ static int nv_vgpu_vfio_dev_open(struct vfio_device *vdev)
 	vgpu->stall_vec_gsp = U32_MAX;
 	atomic_set(&vgpu->vfio_closing, 0);
 	atomic_inc(&vgpu->vfio_dev_open_count);
-	nv_vgpu_intr_view_open(vgpu, vgsp_vfio_dev_kvm(vdev));
+	nv_vgpu_intr_view_open(vgpu, vdev);
 	return 0;
 }
 

@@ -18,6 +18,7 @@
 *.ko
 *.mod
 *.mod.c
+*.mod.S
 *.mod.o
 Module.symvers
 modules.order

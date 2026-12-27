@@ -3681,6 +3681,11 @@ static struct pci_driver gsp_phys_driver = {
 	.id_table = gsp_phys_ids,
 	.probe = gsp_phys_probe,
 	.remove = gsp_phys_remove,
+#ifdef VGSP_HAVE_DRIVER_SUPPORT_OVERRIDE
+	.driver = {
+		.support_driver_override = true,
+	},
+#endif
 };
 
 /*
@@ -4125,6 +4130,11 @@ int gsp_phys_gpu_claim(void)
 		phys.target_pdev = NULL;
 		mutex_unlock(&phys_probe_lock);
 		pr_err("vgsp: our driver did not bind %s\n", pci_name(pdev));
+#ifdef VGSP_HAVE_DRIVER_SUPPORT_OVERRIDE
+		if (device_has_driver_override(&pdev->dev))
+			pr_err("vgsp: %s has driver_override set; clear it or set it to %s\n",
+			       pci_name(pdev), gsp_phys_driver.name);
+#endif
 		ret = -ENODEV;
 		goto err_recover;
 	}

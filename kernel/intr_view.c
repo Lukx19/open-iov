@@ -49,6 +49,9 @@ struct nv_vgpu_intr_view {
 	struct kvm_page_track_notifier_node node;
 	struct nv_vgpu_device *vgpu;
 	struct kvm *kvm;
+#ifdef VGSP_HAVE_KVM_PAGE_TRACK_FILE
+	struct file *kvm_file;
+#endif
 	void *page;			/* what the guest reads */
 	struct mutex lock;		/* gfn, tracked, mapping */
 	struct address_space *mapping;
@@ -61,6 +64,12 @@ struct nv_vgpu_intr_view {
 	typeof(kvm_write_track_add_gfn) *add;
 	typeof(kvm_write_track_remove_gfn) *remove;
 };
+
+#ifdef VGSP_HAVE_KVM_PAGE_TRACK_FILE
+#define intr_view_track_ctx(v) ((v)->kvm_file)
+#else
+#define intr_view_track_ctx(v) ((v)->kvm)
+#endif
 
 static u64 intr_view_file_off(void)
 {
@@ -214,7 +223,7 @@ static vm_fault_t nv_vgpu_intr_view_fault(struct vm_fault *vmf)
 		return VM_FAULT_SIGBUS;
 	}
 	if (!v->tracked) {
-		if (v->add(v->kvm, gfn)) {
+		if (v->add(intr_view_track_ctx(v), gfn)) {
 			mutex_unlock(&v->lock);
 			nv_vgpu_err(vgpu, "intr-view: cannot track the interrupt page\n");
 			return VM_FAULT_SIGBUS;
@@ -275,10 +284,12 @@ static void intr_view_put_symbols(struct nv_vgpu_intr_view *v)
 		symbol_put(kvm_write_track_remove_gfn);
 }
 
-/* Device open: @kvm is valid until the device is closed. */
-void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu, struct kvm *kvm)
+/* Device open: @vdev->kvm is valid until the device is closed. */
+void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu,
+			    struct vfio_device *vdev)
 {
 	struct nv_vgpu_bar_emul_ctx *ctx = vgpu->bar_emul_ctx;
+	struct kvm *kvm = vdev ? vgsp_vfio_dev_kvm(vdev) : NULL;
 	struct nv_vgpu_intr_view *v;
 
 	if (!intr_view_param || !kvm || !ctx || !ctx->bar0_shadow ||
@@ -299,10 +310,13 @@ void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu, struct kvm *kvm)
 
 	v->vgpu = vgpu;
 	v->kvm = kvm;
+#ifdef VGSP_HAVE_KVM_PAGE_TRACK_FILE
+	v->kvm_file = vdev->kvm;
+#endif
 	mutex_init(&v->lock);
 	v->node.track_write = nv_vgpu_intr_view_write;
 	v->node.track_remove_region = nv_vgpu_intr_view_remove;
-	if (v->reg(kvm, &v->node))
+	if (v->reg(intr_view_track_ctx(v), &v->node))
 		goto err;
 	WRITE_ONCE(ctx->intr_view, v);
 	return;
@@ -322,9 +336,9 @@ void nv_vgpu_intr_view_close(struct nv_vgpu_device *vgpu)
 
 	if (!v)
 		return;
-	v->unreg(v->kvm, &v->node);
+	v->unreg(intr_view_track_ctx(v), &v->node);
 	if (v->tracked)
-		v->remove(v->kvm, v->gfn);
+		v->remove(intr_view_track_ctx(v), v->gfn);
 	/* The emulation threads use the view under shadow_lock. */
 	spin_lock_irqsave(&ctx->shadow_lock, flags);
 	WRITE_ONCE(ctx->intr_view, NULL);
@@ -337,7 +351,10 @@ void nv_vgpu_intr_view_close(struct nv_vgpu_device *vgpu)
 #else
 
 void nv_vgpu_intr_view_sync_locked(struct nv_vgpu_bar_emul_ctx *ctx) { }
-void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu, struct kvm *kvm) { }
+void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu,
+			    struct vfio_device *vdev)
+{
+}
 void nv_vgpu_intr_view_close(struct nv_vgpu_device *vgpu) { }
 
 bool nv_vgpu_intr_view_active(const struct nv_vgpu_device *vgpu)
