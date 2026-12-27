@@ -37,12 +37,12 @@ typedef uint64_t u64;
 // may answer guest ZBC table queries from the physical ZBC tables, matches RM
 // replies to their request once the firmware is seen to echo rpc.sequence,
 // contains a host lane that GSP-RM reports a channel error on, cuts every
-// WDDM software method on subchannels 5 and 6 and has guest compression
-// verified.
+// WDDM software method on subchannels 5 and 6, has guest compression
+// verified and moves Linux guests' low video memory into GDDR6 from 64 KiB.
 #define A4000_CAPS                                                                                 \
     (FULL_CAPS | VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |              \
      VGSP_CAP_COMPR_INFO | VGSP_CAP_ZBC_TABLE | VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN |   \
-     VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR)
+     VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR | VGSP_CAP_LOW_FB_GDDR6)
 // Boards outside the GA10x table (vgsp_arch_caps()).
 #define TU104_CAPS                                                                                 \
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT | VGSP_CAP_SCRUB_EXEC |                        \
@@ -292,6 +292,15 @@ static void check_guest_compr(void) {
         expect_true(what, compr == (b->dev == 0x24b0));
     }
     expect_u64("guest compression is bit 20", VGSP_CAP_GUEST_COMPR, BIT(20));
+    expect_u64("low video memory in GDDR6 is bit 21", VGSP_CAP_LOW_FB_GDDR6, BIT(21));
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: low video memory in GDDR6", b->name);
+        expect_true(what,
+                    vgsp_guest_has_cap(arch, b->dev, VGSP_CAP_LOW_FB_GDDR6) == (b->dev == 0x24b0));
+    }
     expect_u64("guest compression has a bit of its own",
                VGSP_CAP_GUEST_COMPR &
                    (FULL_CAPS | VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
@@ -367,7 +376,7 @@ static void check_guests(void) {
         VGSP_CAP_FB_ORIGIN_2M,   VGSP_CAP_PERF_DEFAULTS, VGSP_CAP_EMU_KICK,
         VGSP_CAP_L2_INVAL_FAST,  VGSP_CAP_FROZEN_FAULT,  VGSP_CAP_COMPR_INFO,
         VGSP_CAP_ZBC_TABLE,      VGSP_CAP_RPC_SEQ_MATCH, VGSP_CAP_CHAN_CONTAIN,
-        VGSP_CAP_WDDM_SW_STRIP,  VGSP_CAP_GUEST_COMPR,
+        VGSP_CAP_WDDM_SW_STRIP,  VGSP_CAP_GUEST_COMPR,   VGSP_CAP_LOW_FB_GDDR6,
     };
     char what[128];
 

@@ -57,11 +57,15 @@ on silicon; not vendor-guaranteed stable across future architectures):
   failed invalidate`); a VAS whose channel was not freed keeps them for
   good, since it can outlive the vGPU and its shadow.
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
-  pages above `gsp_phys_gddr6_min_off` (`32 MiB`) are promoted into real
-  physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with L2-cacheable
-  `VIDMEM` leaf PTEs (`300.6 GB/s` D2D) and per-64 KiB residency tracking
-  (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). The table is sized from the
-  guest's video memory, up to 64 GiB (`GSP_GDDR6_BLK_MAX` blocks); memory
+  pages at or above `gsp_phys_gddr6_min_off` (`32 MiB`; `2 MiB` for Linux
+  guests with exact channels on boards with `VGSP_CAP_PERF_DEFAULTS`,
+  `64 KiB` on those with `VGSP_CAP_LOW_FB_GDDR6` as well, the RTX A4000,
+  whose R570 guests give the low memory to programs too) are promoted into
+  real physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with
+  L2-cacheable `VIDMEM` leaf PTEs (`300.6 GB/s` D2D) and per-64 KiB
+  residency tracking (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). The
+  table is sized from the guest's video memory, up to 64 GiB
+  (`GSP_GDDR6_BLK_MAX` blocks); memory
   above that stays in the shadow and is never promoted or pinned. A move
   back to the shadow copies at most 256 MiB at a time. Pages that a move
   took back to the shadow under a live mapping (the CPU or the software copy

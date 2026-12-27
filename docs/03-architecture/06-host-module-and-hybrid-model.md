@@ -86,8 +86,11 @@ reads them for validation:
 
 ### 2.3 Physical Memory Backing (Turing GDDR6 PMA & Blackwell 0FB Unified)
 
-* **Turing TU104 (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM` pages above
-  `gsp_phys_gddr6_min_off` (`32 MiB`) are backed by real physical **GDDR6**
+* **Turing TU104 (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM` pages at or
+  above `gsp_phys_gddr6_min_off` (`32 MiB`; `2 MiB` for Linux guests with
+  exact channels on boards with `VGSP_CAP_PERF_DEFAULTS`; on the RTX A4000,
+  which also has `VGSP_CAP_LOW_FB_GDDR6`, `64 KiB`) are backed by real
+  physical **GDDR6**
   from the host-owned lower PMA region (`[0x04000000, gsp_fw_rsvd_start)`),
   managed in 64 KiB residency blocks (`SYSMEM` / `GDDR6` / `BAR1_PIN` /
   `PT_PIN`) with L2-cacheable Turing GMMU v2 leaf PTEs (`300.6 GB/s` D2D) and

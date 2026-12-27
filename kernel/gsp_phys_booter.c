@@ -159,12 +159,13 @@ MODULE_PARM_DESC(gsp_phys_gddr6_vram,
 
 #define GSP_PHYS_GDDR6_MIN_OFF		0x2000000ULL
 #define GSP_PHYS_GDDR6_MIN_OFF_TUNED	0x200000ULL
+#define GSP_PHYS_GDDR6_MIN_OFF_LOW	0x10000ULL
 
 static unsigned long long gsp_phys_gddr6_min_off_param;
 module_param_named(gsp_phys_gddr6_min_off, gsp_phys_gddr6_min_off_param,
 		   ullong, 0644);
 MODULE_PARM_DESC(gsp_phys_gddr6_min_off,
-		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM)");
+		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS, 64 KiB with VGSP_CAP_LOW_FB_GDDR6 as well, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM; at least 64 KiB with VGSP_CAP_LOW_FB_GDDR6, else 2 MiB)");
 
 /*
  * phys_gr_dump_push: development-only raw-push capture. Hexdump the captured
@@ -72626,26 +72627,31 @@ bool gsp_phys_gddr6_mig_broken(void)
  * render targets stay behind PCIe while that range is excluded. For Linux
  * guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS,
  * page tables, USERD and BAR1 pages below 32 MiB are pinned to host sysmem one
- * by one; boards without exact channel tracking keep the 32 MiB floor so UVM
- * CE rings/USERDs read by gsp_sema_service never collide with GDDR6 blocks.
+ * by one. With VGSP_CAP_LOW_FB_GDDR6 everything above block 0 can move: an
+ * R570 guest also places render targets in its low 2 MiB once its boot
+ * session frees them. Boards without
+ * exact channel tracking keep the 32 MiB floor so UVM CE rings/USERDs read by
+ * gsp_sema_service never collide with GDDR6 blocks.
  */
 u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 {
 	u64 v = READ_ONCE(gsp_phys_gddr6_min_off_param);
+	bool low = vgsp_exact_channels(vgpu) && vgsp_perf_defaults(vgpu) &&
+		   vgsp_has_cap(vgpu, VGSP_CAP_LOW_FB_GDDR6);
+	u64 floor = low ? GSP_PHYS_GDDR6_MIN_OFF_LOW : 0x200000ULL;
 
 	if (!v)
 		/*
-		 * Host display clients keep 32 MiB so frontbuffer scanouts stay
-		 * directly CPU-accessible in host SYSMEM; Linux exact-channel
-		 * guests and Windows WDDM guests promote from 2 MiB into GDDR6.
+		 * Host display clients and Windows WDDM guests keep 32 MiB so
+		 * frontbuffer scanouts stay directly CPU-accessible in host
+		 * SYSMEM; Linux exact-channel guests promote from 2 MiB into
+		 * GDDR6, and from 64 KiB on boards with VGSP_CAP_LOW_FB_GDDR6.
 		 */
-		v = (vgsp_exact_channels(vgpu) ||
-		     (vgpu && vgpu->is_wddm_guest)) &&
-		    vgsp_perf_defaults(vgpu) &&
-		    !vgsp_is_host_client(vgpu) ?
+		v = low ? GSP_PHYS_GDDR6_MIN_OFF_LOW :
+		    vgsp_exact_channels(vgpu) && vgsp_perf_defaults(vgpu) ?
 		    GSP_PHYS_GDDR6_MIN_OFF_TUNED : GSP_PHYS_GDDR6_MIN_OFF;
-	/* Keep at least low 2 MiB aligned to 64 KiB boundary. */
-	return ALIGN(max_t(u64, v, 0x200000ULL), 0x10000ULL);
+	/* Keep at least block 0 (64 KiB) or the low 2 MiB, block aligned. */
+	return ALIGN(max_t(u64, v, floor), 0x10000ULL);
 }
 
 static void gsp_phys_gddr6_state_show(struct seq_file *m)
