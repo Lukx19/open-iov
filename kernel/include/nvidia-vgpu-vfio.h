@@ -411,9 +411,10 @@ static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
 		       VGSP_CAP_SCRUB_EXEC | VGSP_CAP_FB_ORIGIN_2M |
 		       VGSP_CAP_PERF_DEFAULTS;
 	case VGSP_ARCH_GB202:
-		return VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_RUNLIST_TOKEN |
-		       VGSP_CAP_LANE_VA_EXT | VGSP_CAP_SCRUB_EXEC |
-		       VGSP_CAP_FB_ORIGIN_2M | VGSP_CAP_PERF_DEFAULTS;
+		return VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS |
+		       VGSP_CAP_RUNLIST_TOKEN | VGSP_CAP_LANE_VA_EXT |
+		       VGSP_CAP_SCRUB_EXEC | VGSP_CAP_FB_ORIGIN_2M |
+		       VGSP_CAP_PERF_DEFAULTS;
 	case VGSP_ARCH_GB10B:
 		return VGSP_CAP_PERF_DEFAULTS;
 	default:
@@ -464,7 +465,12 @@ static inline enum vgsp_gpu_arch vgsp_arch_from_pci_dev(u16 dev_id)
 		return VGSP_ARCH_AD102;
 	case 0x2e12u:
 		return VGSP_ARCH_GB10B;
-	case 0x2b85u:
+	case 0x2b85u:	/* RTX 5090 */
+	case 0x2b87u:	/* RTX 5090 D */
+	case 0x2bb1u:	/* RTX PRO 6000 Blackwell Workstation Edition */
+	case 0x2bb3u:	/* RTX PRO 6000 Blackwell Max-Q Workstation Edition */
+	case 0x2bb4u:	/* RTX PRO 5000 Blackwell */
+	case 0x2bb5u:	/* RTX PRO 6000 Blackwell Server Edition */
 		return VGSP_ARCH_GB202;
 	default:
 		return VGSP_ARCH_TU104;

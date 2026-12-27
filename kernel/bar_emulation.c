@@ -350,6 +350,43 @@ void nv_vgpu_vdisp_debugfs_fini(void)
 	nv_vgpu_vdisp_dbg_dir = NULL;
 }
 
+/*
+ * Copy physical PTOP (0x22400..0x225ff, incl. NV_PTOP_DEVICE_INFO_CFG at
+ * 0x224fc), the full NV_PTOP device-info table (0x22800..0x22fff; GB202 uses
+ * 152+ rows up to 0x22a5c), and SKU fuses (0x820000..0x823fff) into the guest
+ * BAR0 shadow for WDDM guests (VGSP_CAP_WINDOWS). Linux obtains these from
+ * GSP-RM, whereas Windows reads them directly during StartDevice before
+ * booting GSP. Skip PRI error holes (0xbadf....) so unused offsets remain 0.
+ */
+static void nv_vgpu_copy_phys_windows_regs(struct nv_vgpu_device *vgpu,
+					   void *shadow)
+{
+	u8 __iomem *phys_bar0;
+	u32 foff, fv;
+
+	if (!vgsp_has_cap(vgpu, VGSP_CAP_WINDOWS) || !vgpu->bars[0].vaddr)
+		return;
+	phys_bar0 = (u8 __iomem *)vgpu->bars[0].vaddr;
+
+	for (foff = 0x22400; foff < 0x22600; foff += 4) {
+		fv = readl(phys_bar0 + foff);
+		if ((fv >> 16) != 0xbadf)
+			*(u32 *)((u8 *)shadow + foff) = fv;
+	}
+	for (foff = 0x22800; foff < 0x23000; foff += 4) {
+		fv = readl(phys_bar0 + foff);
+		if ((fv >> 16) != 0xbadf)
+			*(u32 *)((u8 *)shadow + foff) = fv;
+	}
+	for (foff = 0x820000; foff < 0x824000; foff += 4) {
+		fv = readl(phys_bar0 + foff);
+		if ((fv >> 16) != 0xbadf)
+			*(u32 *)((u8 *)shadow + foff) = fv;
+	}
+	/* Preserve production-fused OPT_SECURE_GSP_DEBUG_DIS = 1. */
+	*(u32 *)((u8 *)shadow + 0x82074c) = 0x00000001;
+}
+
 int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 {
 	struct nv_vgpu_bar_emul_ctx *ctx;
@@ -476,6 +513,8 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x000084) = 0x00000104;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x000088) = 0x01040000;
 
+		nv_vgpu_copy_phys_windows_regs(vgpu, ctx->bar0_shadow);
+
 		/* Load GB202 VBIOS PROM from firmware file or live physical PROM window. */
 		{
 			const struct firmware *vbios_fw;
@@ -551,33 +590,7 @@ int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu)
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x840118) = 0x00000002;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0x841668) = 0x00000001;
 		*(u32 *)((u8 *)ctx->bar0_shadow + 0xad00bc) = 0x000000ff;
-		/*
-		 * PTOP (0x22400..0x225ff, DEVICE_INFO_CFG at 0x224fc) and the
-		 * device info table (0x22800..0x229ff). The Linux driver gets
-		 * the engines from GSP; the Windows driver reads these
-		 * registers and waits while DEVICE_INFO_CFG is 0. The guest
-		 * runs on the engines of the physical card, so copy them.
-		 */
-		if (vgsp_has_cap(vgpu, VGSP_CAP_WINDOWS) && vgpu->bars[0].vaddr) {
-			for (foff = 0x22400; foff < 0x22600; foff += 4)
-				*(u32 *)((u8 *)ctx->bar0_shadow + foff) =
-					readl((u8 __iomem *)vgpu->bars[0].vaddr + foff);
-			for (foff = 0x22800; foff < 0x22a00; foff += 4)
-				*(u32 *)((u8 *)ctx->bar0_shadow + foff) =
-					readl((u8 __iomem *)vgpu->bars[0].vaddr + foff);
-			/*
-			 * GA10x fuses (0x820000..0x823fff). The Windows driver
-			 * reads the SKU fuses before it picks its boot path;
-			 * GSP reads them for the Linux driver. Copy the card's
-			 * values, keep holes (0xbadf....) at 0.
-			 */
-			for (foff = 0x820000; foff < 0x824000; foff += 4) {
-				u32 fv = readl((u8 __iomem *)vgpu->bars[0].vaddr + foff);
-
-				if ((fv >> 16) != 0xbadf)
-					*(u32 *)((u8 *)ctx->bar0_shadow + foff) = fv;
-			}
-		}
+		nv_vgpu_copy_phys_windows_regs(vgpu, ctx->bar0_shadow);
 	} else {
 		u64 fb = nv_vgpu_fb_emul_size(ctx->vgpu);
 

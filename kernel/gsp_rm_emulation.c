@@ -4736,20 +4736,28 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 			if (rm->pt.levels[0].page_shift == 56) {
 				struct sema_vaspace_desc vdesc;
 
+				if (h_object == 0xff000870u || h_object == 0xff000850u)
+					ctx->vgpu->is_wddm_guest = true;
+				if (h_object == 0xbu || h_object == 0xcu)
+					gsp_rm_kern_vas_note(rm, h_client, h_object);
 				memset(&vdesc, 0, sizeof(vdesc));
 				vdesc.vgpu = ctx->vgpu;
-				vdesc.h_vaspace = h_object;
+				vdesc.h_vaspace = gsp_rm_vas_key(ctx->vgpu, h_client,
+								 h_object);
+				vdesc.h_client = h_client;
 				vdesc.pdb = rm->pt.levels[0].phys;
 				vdesc.num_entries = (u32)(rm->pt.levels[0].size / 8);
 				vdesc.b_vidmem = vidmem;
 				vdesc.verified = true;
 				gsp_sema_service_vaspace_add(&vdesc);
-				gsp_phys_verbatim_vas_note(ctx->vgpu, h_client, h_object,
+				gsp_phys_verbatim_vas_note(ctx->vgpu, h_client,
+							   vdesc.h_vaspace,
 							   vdesc.pdb, vdesc.num_entries,
 							   vidmem);
 				nv_vgpu_info(ctx->vgpu,
-					     "vgsp-gb10b-rm: VAS 0x%x page directory registered pdb=0x%llx entries=%u (%s)",
-					     h_object, vdesc.pdb, vdesc.num_entries,
+					     "vgsp-gb10b-rm: VAS 0x%x (key=0x%x) page directory registered pdb=0x%llx entries=%u (%s)",
+					     h_object, vdesc.h_vaspace, vdesc.pdb,
+					     vdesc.num_entries,
 					     vidmem ? "vidmem" : "sysmem");
 			}
 		} else if ((h_object == 0xcu || h_object == 0xbu ||
@@ -6542,6 +6550,20 @@ static void gsp_rm_handle_rm_alloc(struct gsp_emu_context *ctx,
 	}
 
 	/*
+	 * NV_SCHEDULER (0xcbcb) is the WDDM HAGS hardware scheduler object.
+	 * Emulated vGPUs do not expose an independent GSP hardware scheduler
+	 * partition; returning NV_ERR_NOT_SUPPORTED lets unmodified Windows 11
+	 * WDDM 3.2 guests fall back cleanly to standard WDDM scheduling.
+	 */
+	if (class_id == 0xcbcbu && !vgsp_is_host_client(ctx->vgpu)) {
+		rpc_res = 0x56u; /* NV_ERR_NOT_SUPPORTED */
+
+		memcpy(reply + 16, &rpc_res, 4);
+		pr_info_ratelimited("vgsp-rm: alloc NV_SCHEDULER (0xcbcb) h=0x%x parent=0x%x -> NV_ERR_NOT_SUPPORTED\n",
+				    ho, hp);
+	}
+
+	/*
 	 * CONT.406: the direct-GL client allocates a TURING_A (0xc597) 3D
 	 * object on its channel immediately before it would submit its first
 	 * kick, and then frees it again. Record the exact reply the client
@@ -7897,9 +7919,16 @@ static bool gsp_rm_gb10b_ctrl_should_forward(u32 cmd, bool is_gb10b)
 	case 0x20800a9cu: /* INTERNAL_MMU_ACCESS_COUNTER_* */
 	case 0x20800a9du: /* INTERNAL_MMU_* */
 	case 0x20801210u: /* GR_SET_CTXSW_PREEMPTION_MODE */
+	case 0x20801211u: /* WDDM preemption buffers (guest handle) */
+	case 0x20801220u: /* GR_GFX_POOL_INITIALIZE (guest hMemory) */
+	case 0x20801221u: /* GR_GFX_POOL_ADD_SLOTS (guest hMemory) */
+	case 0x20801222u: /* GR_GFX_POOL_REMOVE_SLOTS (guest hMemory) */
+	case 0x20801111u: /* WDDM FIFO channel property (guest handle) */
 	case 0x00801809u: /* DMA_FLUSH */
 	case 0x0080180cu: /* DMA_INVALIDATE_TLB */
+	case 0x00801812u: /* DMA_SET_DEFAULT_VASPACE (guest VAS handle) */
 	case 0x00802009u: /* DEVICE_SCHED */
+	case 0x0080170eu: /* FIFO_GET_LATENCY_BUFFER_SIZE (local; R620 ids assert) */
 	case 0x20801360u: /* FB_GET_CARVEOUT_REGION_INFO (host-only carveout) */
 	case 0x2080a613u: /* PERF telemetry poll (times out 4s on 0FB GB10B) */
 		return false;
@@ -8031,6 +8060,14 @@ static bool gsp_rm_copy_ctrl_request(u32 cmd, const u8 *src, u32 src_len,
 		if (src_len >= src_sz)
 			memcpy(dst + dst_sz - 4u, src + src_sz - 4u, 4);
 	}
+	/* NVJPG_GET_CAPS_V2: {u8 caps[8 or 9+pad], u32 instanceId} */
+	if (cmd == 0x00801f02u &&
+	    ((src_sz == 12u && dst_sz == 16u) ||
+	     (src_sz == 16u && dst_sz == 12u))) {
+		memset(dst, 0, dst_sz);
+		if (src_len >= src_sz)
+			memcpy(dst + dst_sz - 4u, src + src_sz - 4u, 4);
+	}
 	return true;
 }
 
@@ -8113,6 +8150,16 @@ static bool gsp_rm_translate_ctrl_reply(u32 cmd, const u8 *src, u32 src_sz,
 	     (src_sz == 12u && req_sz == 8u))) {
 		memset(dst, 0, req_sz);
 		memcpy(dst, src, 4u);
+		memcpy(dst + req_sz - 4u, src + src_sz - 4u, 4u);
+		return true;
+	}
+
+	/* NVJPG_GET_CAPS_V2: {u8 caps[8 or 9+pad], u32 instanceId} */
+	if (cmd == 0x00801f02u &&
+	    ((src_sz == 12u && req_sz == 16u) ||
+	     (src_sz == 16u && req_sz == 12u))) {
+		memset(dst, 0, req_sz);
+		memcpy(dst, src, 8u);
 		memcpy(dst + req_sz - 4u, src + src_sz - 4u, 4u);
 		return true;
 	}
@@ -8428,6 +8475,34 @@ static void gsp_rm_intr_vec(struct nv_vgpu_device *vgpu,
 	}
 }
 
+static void gsp_rm_strip_classlist_hags(struct gsp_emu_context *ctx, u32 cmd,
+					u32 status, u8 *params, u32 params_sz)
+{
+	u32 n_cls = 0, ci, out_i = 0;
+	u32 max_cls;
+
+	if (cmd != GSPRM_VGPU_CTRL_GET_CLASSLIST_V2 || status != 0 ||
+	    params_sz < 8u || vgsp_is_host_client(ctx->vgpu))
+		return;
+	max_cls = (params_sz - 4u) / 4u;
+	memcpy(&n_cls, params, 4);
+	if (n_cls > max_cls)
+		n_cls = max_cls;
+	for (ci = 0; ci < n_cls; ci++) {
+		u32 cls_id = 0;
+
+		memcpy(&cls_id, params + 4u + ci * 4u, 4);
+		if (cls_id == 0xcbcbu)
+			continue;
+		memcpy(params + 4u + out_i * 4u, &cls_id, 4);
+		out_i++;
+	}
+	if (out_i < n_cls) {
+		memset(params + 4u + out_i * 4u, 0, (n_cls - out_i) * 4u);
+		memcpy(params, &out_i, 4);
+	}
+}
+
 static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 					   const u8 *elem, size_t elem_bytes,
 					   u32 sequence)
@@ -8647,9 +8722,24 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 				     n_tries < ARRAY_SIZE(try_sizes); ti++)
 				if (sky_alts[ti] != req.paramsSize)
 					try_sizes[n_tries++] = sky_alts[ti];
+		} else if (req.cmd == GSPRM_VGPU_CTRL_GET_CLASSLIST_V2) {
+			/*
+			 * NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE grew from 100
+			 * (404 B in R570) to 200 (804 B in R610/R620+).
+			 */
+			try_sizes[n_tries++] = (req.paramsSize == 804u) ? 404u : 804u;
+		} else if (req.cmd == 0x00801306u) {
+			/*
+			 * NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO: R610+
+			 * appends u64 cbcRegionSize (80 B in R570 -> 88 B).
+			 */
+			try_sizes[n_tries++] = (req.paramsSize == 88u) ? 80u : 88u;
 		} else if (req.cmd == 0x00801b02u) {
 			/* MSENC_GET_CAPS_V2: 570 and R620 */
 			try_sizes[n_tries++] = (req.paramsSize == 12u) ? 8u : 12u;
+		} else if (req.cmd == 0x00801f02u) {
+			/* NVJPG_GET_CAPS_V2: 12 B <-> 16 B */
+			try_sizes[n_tries++] = (req.paramsSize == 16u) ? 12u : 16u;
 		} else if (req.cmd == 0x20800ab8u) {
 			/* INTERNAL_GET_PCIE_P2P_CAPS: R620 adds two flags at the end */
 			try_sizes[n_tries++] = (req.paramsSize == 5u) ? 3u : 5u;
@@ -8757,7 +8847,10 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 						       req.cmd == 0x20800a41u ||
 						       req.cmd == 0x20800102u ||
 						       req.cmd == 0x2080121bu ||
+						       req.cmd == 0x00800292u ||
+						       req.cmd == 0x00801306u ||
 						       req.cmd == 0x00801b02u ||
+						       req.cmd == 0x00801f02u ||
 						       req.cmd == 0x20800ab8u ||
 						       req.cmd == 0x20800aa2u)) ?
 						     req.paramsSize : ps;
@@ -8798,6 +8891,8 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 								memcpy(reply + hdr_sz + 40u, &b1_sz, 8);
 							}
 						}
+						gsp_rm_strip_classlist_hags(ctx, req.cmd, st,
+									    reply + hdr_sz, out_ps);
 						if (req.cmd == TU104_CTRL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO &&
 						    st == 0)
 							gsp_rm_kgr_snap_sanitize_ctxbuf(
