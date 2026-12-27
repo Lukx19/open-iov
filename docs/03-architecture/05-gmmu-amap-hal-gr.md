@@ -63,7 +63,18 @@ on silicon; not vendor-guaranteed stable across future architectures):
   (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). The table is sized from the
   guest's video memory, up to 64 GiB (`GSP_GDDR6_BLK_MAX` blocks); memory
   above that stays in the shadow and is never promoted or pinned. A move
-  back to the shadow copies at most 256 MiB at a time. Setting
+  back to the shadow copies at most 256 MiB at a time. A block in which a
+  VAS mirror reads a guest page table is pinned (`PT_PIN`) so the walk can
+  trust the shadow. Each block counts the mirrors that read a table in it,
+  and a teardown drops the mirror's counts. A block that no mirror reads any
+  more and that nothing else pinned (USERD, ring, PRAMIN, the WDDM KMD
+  system VAS, a frozen mirror) becomes `BAR1_PIN` at the current BAR1 epoch,
+  so the next BAR1 invalidate zaps any guest CPU mapping of it and releases
+  it, and data the guest later keeps there can move to GDDR6 (`N page-table blocks no mirror reads any more can move
+  to GDDR6 again`). Before, such blocks stayed in the shadow for the
+  guest's lifetime, and surfaces placed on memory that once held page
+  tables (after a program such as `vk_bigalloc`) ran from host memory:
+  `vk_raster` depth fell from 319 to 158 Gpix/s on the A4000. Setting
   `bDisableCompbitBacking = 1` in `MEMSYS_GET_STATIC_CONFIG` routes 3D OpenGL/
   Vulkan surfaces directly into uncompressed physical GDDR6 (`ed723114`).
 * **Guest compression (`gsp_phys_compr_guest`, default 1; verified on the
