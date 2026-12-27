@@ -7151,7 +7151,13 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 					}
 					if (!big && !small)
 						continue;
-					if (!is_gb10b)
+					/*
+					 * Only a walk that sweeps uses the
+					 * marks of the tables it does not read:
+					 * it starts a new epoch, so marks that
+					 * other walks would store never count.
+					 */
+					if (sweep_walk)
 						verbatim_pt_ref_seen_pde(vas, big,
 									 small,
 									 is_v3);
