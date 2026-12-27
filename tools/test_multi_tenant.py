@@ -145,27 +145,35 @@ def test_sysfs_budget_and_scaling(arch, pci_addr):
         elif arch == "ga102":
             small_k, small_d = find_type("ga102-2g")
             med_k, med_d = find_type("ga102-8g")
+            if not med_d or types[med_k]["available"] == 0:
+                med_k, med_d = find_type("ga102-4g")
             full_k, full_d = find_type("ga102-20g")
-            if not full_d:
+            if not full_d or types[full_k]["available"] == 0:
                 full_k, full_d = find_type("ga102-12g")
-            if not full_d:
+            if not full_d or types[full_k]["available"] == 0:
                 full_k, full_d = med_k, med_d
             expected_small_cap = types[small_k]["available"] if small_k else 0
         elif arch == "ga104":
             small_k, small_d = find_type("ga104-2g")
             med_k, med_d = find_type("ga104-6g")
+            if not med_d or types[med_k]["available"] == 0:
+                med_k, med_d = find_type("ga104-4g")
             full_k, full_d = find_type("ga104-12g")
-            if not full_d:
+            if not full_d or types[full_k]["available"] == 0:
                 full_k, full_d = find_type("ga104-4g")
             expected_small_cap = types[small_k]["available"] if small_k else 0
         elif arch == "ad102":
             small_k, small_d = find_type("ad102-2g")
             med_k, med_d = find_type("ad102-8g")
+            if not med_d or types[med_k]["available"] == 0:
+                med_k, med_d = find_type("ad102-4g")
             full_k, full_d = find_type("ad102-20g")
-            if not full_d:
+            if not full_d or types[full_k]["available"] == 0:
                 full_k, full_d = find_type("ad102-12g")
-            if not full_d:
-                full_k, full_d = med_k, med_d
+            if not full_d or types[full_k]["available"] == 0:
+                full_k, full_d = find_type("ad102-8g")
+            if not full_d or types[full_k]["available"] == 0:
+                full_k, full_d = find_type("ad102-4g")
             expected_small_cap = types[small_k]["available"] if small_k else 0
         elif arch == "gb202":
             small_k, small_d = find_type("gb202-4g")
