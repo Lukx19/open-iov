@@ -76131,7 +76131,7 @@ static int svc_thread(void *arg)
 
 	pr_info("sema-svc: thread started\n");
 
-	while (!kthread_should_stop() && !svc.stop) {
+	while (!kthread_should_stop() && !READ_ONCE(svc.stop)) {
 		bool pumped = false;
 		bool any_verb_busy = false;
 
@@ -76509,7 +76509,7 @@ static int svc_thread(void *arg)
 				u64 spin_until = now_ns + 150000ULL;
 				u64 deadline = now_ns + 5000000ULL;
 
-				while (!svc.stop && !kthread_should_stop() &&
+				while (!READ_ONCE(svc.stop) && !kthread_should_stop() &&
 				       ktime_get_ns() < deadline) {
 					bool still_inflight = false;
 					bool completed = false;
@@ -76680,8 +76680,8 @@ pass_put:
 
 	pr_info("sema-svc: thread stopping (pairs=%llu releases_seen=%llu applied=%llu map=%u)\n",
 		svc.pairs_seen, svc.releases_seen, svc.releases_applied, svc.map_n);
-	complete(&svc.stopped);
-	return 0;
+	/* Signal and exit in one step: no return through module text after. */
+	kthread_complete_and_exit(&svc.stopped, 0);
 }
 
 /*
@@ -76746,10 +76746,10 @@ int gsp_sema_service_start(void)
 }
 
 /*
- * Stop the service thread without kthread_stop(): the thread can also end on
- * its own if it ever faults, and joining a task that is already gone faults in
- * the caller (which wedges the whole module). The completion tells us the
- * thread function has returned, whatever ended it. The shadow work item is
+ * Stop the service thread without kthread_stop(): joining a task that is
+ * already gone faults in the caller (which wedges the whole module). The
+ * completion tells us the thread has exited. A thread that faulted never
+ * completes it, and unload then waits for good. The shadow work item is
  * cancelled after the thread stops (so no new request can be queued) and
  * before the workqueue is destroyed; the submit's own poll is bounded to
  * 200 ms, so this wait is bounded.
@@ -76757,9 +76757,19 @@ int gsp_sema_service_start(void)
 void gsp_sema_service_stop(void)
 {
 	if (svc.task) {
-		svc.stop = true;
-		if (!wait_for_completion_timeout(&svc.stopped, 5 * HZ))
-			pr_err("sema-svc: thread did not stop within 5s\n");
+		WRITE_ONCE(svc.stop, true);
+		/*
+		 * Wait until the thread has ended, however long: its state
+		 * below and the module text are freed after this returns. A
+		 * stuck unload is recoverable; a live thread on freed memory
+		 * is not.
+		 */
+		if (!wait_for_completion_timeout(&svc.stopped, 5 * HZ)) {
+			pr_err("sema-svc: thread did not stop within 5s; still waiting\n");
+			while (!wait_for_completion_timeout(&svc.stopped,
+							    30 * HZ))
+				pr_err("sema-svc: thread still running; unload waits\n");
+		}
 		svc.task = NULL;
 	}
 	/*

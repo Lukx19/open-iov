@@ -693,7 +693,11 @@ checklist below. Evidence is property of the change that follows.
 `UNLOADING_GUEST_DRIVER` once (only after a boot), quiesces the falcon, runs
 the FWSEC teardown, frees staging, and rebinds the distribution driver only
 after a WPR2-down and board-liveness check, with the D0 locks held through a
-bounded post-rebind readiness gate.
+bounded post-rebind readiness gate. Unload waits for the semaphore-service
+thread to exit before it frees the thread's state: past 5 s it logs
+`sema-svc: thread did not stop within 5s; still waiting`, then a line every
+30 s, and `rmmod` does not return until the thread is gone. Leave such a
+host for an approved reboot (rule 7).
 
 **Mandatory clean-release checklist** (every line must hold; any failure stops
 the cycle and invokes the fail-safe):
