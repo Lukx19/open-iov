@@ -2519,6 +2519,14 @@ vgsp_dbg_param_desc(sema_gl_mme_reload_win,
 #define GSP_PHYS_RMCALL_LAUNCH_DMA			\
 	(0x1u | (0x1u << 2) | (0x1u << 3) |		\
 	 (0x1u << 7) | (0x1u << 8))
+/*
+ * LAUNCH_DMA DISABLE_PLC (bit 26, AMPERE_DMA_COPY_A on): the write is not
+ * compressed after L2. With kind 0x09 (generic compressible, PLC disabled)
+ * it leaves the compbits of the written lines uncompressed, as the RM
+ * scrubber does (memmgrGetPteKindForScrubber_TU102).
+ */
+#define GSP_PHYS_CE_LAUNCH_DISABLE_PLC		BIT(26)
+#define GSP_PHYS_KIND_SCRUB			0x09u
 
 /*
  * PCIe config-space mirror window, as carried in GspSystemInfo. The field is
@@ -19248,11 +19256,26 @@ static void gsp_phys_rmcall_user_lane_kgr_queries(void __iomem *bar0)
 struct gsp_phys_cbc_info {
 	bool valid;
 	u32 aperture;		/* NV_ADDRESS_SPACE: 2 = FBMEM */
+	u32 policy;		/* comptagline policy: 3 = raw */
 	u64 addr;
 	u64 size;
 };
 
 static struct gsp_phys_cbc_info gsp_phys_cbc;
+
+/*
+ * The physical RM runs compression in raw mode with compbit backing, as
+ * MEMSYS_GET_STATIC_CONFIG and FB_GET_COMPBIT_STORE_INFO report: the
+ * hardware finds the compbits of a page from its physical address, so a
+ * page needs no comptag allocation. Set by the boot thread at the end of
+ * the compression queries, cleared before them.
+ */
+static bool gsp_phys_compr_raw;
+
+bool gsp_phys_compr_host_raw(void)
+{
+	return READ_ONCE(gsp_phys_compr_raw);
+}
 
 /* NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO comptagline policy. */
 static const char *gsp_phys_cbc_policy_str(u32 policy)
@@ -19378,6 +19401,7 @@ static void gsp_phys_compr_info_log_cbc(void __iomem *bar0)
 	gsp_phys_cbc.addr = get_unaligned_le64(buf + 8);
 	gsp_phys_cbc.size = get_unaligned_le64(buf + 0);
 	gsp_phys_cbc.aperture = get_unaligned_le32(buf + 16);
+	gsp_phys_cbc.policy = policy;
 	gsp_phys_cbc.valid = true;
 	pr_info("vgsp-compr: host compbit store: policy %s (%u), aperture %u, [0x%llx..0x%llx), backing store base 0x%llx, CBC base 0x%x, max line %u, %u comptags per line, line 0x%x B (0x%x per slice), fetch align 0x%x, coverage per slice 0x%x, CBC region 0x%llx B (%u B reply)\n",
 		gsp_phys_cbc_policy_str(policy), policy,
@@ -19473,8 +19497,10 @@ static void gsp_phys_rmcall_compr_info_log(void __iomem *bar0)
 {
 	u8 cfg[40];
 	u32 rpc = 0, st = 0;
+	bool raw = false;
 	int ret;
 
+	WRITE_ONCE(gsp_phys_compr_raw, false);
 	memset(&gsp_phys_cbc, 0, sizeof(gsp_phys_cbc));
 	if (!gsp_phys_diag_correlated())
 		return;
@@ -19498,12 +19524,21 @@ static void gsp_phys_rmcall_compr_info_log(void __iomem *bar0)
 			get_unaligned_le32(cfg + 28),
 			get_unaligned_le32(cfg + 32),
 			get_unaligned_le32(cfg + 36));
+		/* bUseRawModeComptaglineAllocation, !bDisableCompbitBacking */
+		raw = cfg[2] && !cfg[3];
 	}
 	if (!gsp_phys_diag_stopped())
 		gsp_phys_compr_info_log_cbc(bar0);
 	if (!gsp_phys_diag_stopped())
 		gsp_phys_compr_info_log_fb(bar0);
 	gsp_phys_compr_info_log_gr();
+	raw = raw && gsp_phys_cbc.valid && gsp_phys_cbc.policy == 3u &&
+	      gsp_phys_cbc.aperture == 2u && gsp_phys_cbc.size &&
+	      !vgsp_arch_is_blackwell(boot_stage.arch);
+	pr_info("vgsp-compr: host compression %s\n",
+		raw ? "in raw mode with compbit backing: guests may keep compressible kinds" :
+		      "not in raw mode, or not known: guest kinds stay uncompressed");
+	WRITE_ONCE(gsp_phys_compr_raw, raw);
 }
 
 static const char *const gsp_phys_zbc_type_str[GSP_PHYS_ZBC_TABLE_TYPES] = {
@@ -21072,9 +21107,10 @@ static u32 *gsp_phys_rmcall_push(u32 *p, u32 method, u32 data)
  * the value the release writes; every legacy call site passes
  * GSP_PHYS_RMCALL_SEM_PAYLOAD so the block is byte-identical to before.
  */
-static u32 gsp_phys_rmcall_build_methods(u32 *pb, u64 sem_va, u64 src_va,
-					 u64 dst_va, u32 bytes,
-					 u32 sem_payload)
+static u32 gsp_phys_rmcall_build_methods_launch(u32 *pb, u64 sem_va,
+						u64 src_va, u64 dst_va,
+						u32 bytes, u32 sem_payload,
+						u32 launch)
 {
 	u32 *p = pb;
 
@@ -21098,9 +21134,17 @@ static u32 gsp_phys_rmcall_build_methods(u32 *pb, u64 sem_va, u64 src_va,
 	p = gsp_phys_rmcall_push(p, GSP_PHYS_RMCALL_CE_PITCH_IN, bytes);
 	p = gsp_phys_rmcall_push(p, GSP_PHYS_RMCALL_CE_LINE_LENGTH_IN, bytes);
 	p = gsp_phys_rmcall_push(p, GSP_PHYS_RMCALL_CE_LINE_COUNT, 1);
-	p = gsp_phys_rmcall_push(p, GSP_PHYS_RMCALL_CE_LAUNCH_DMA,
-				 GSP_PHYS_RMCALL_LAUNCH_DMA);
+	p = gsp_phys_rmcall_push(p, GSP_PHYS_RMCALL_CE_LAUNCH_DMA, launch);
 	return (u32)(p - pb);
+}
+
+static u32 gsp_phys_rmcall_build_methods(u32 *pb, u64 sem_va, u64 src_va,
+					 u64 dst_va, u32 bytes,
+					 u32 sem_payload)
+{
+	return gsp_phys_rmcall_build_methods_launch(pb, sem_va, src_va, dst_va,
+						    bytes, sem_payload,
+						    GSP_PHYS_RMCALL_LAUNCH_DMA);
 }
 
 /*
@@ -72523,6 +72567,12 @@ static struct {
 	bool bounce_zeroed;
 	u64 pma_base;		/* physical host GDDR6 PMA arena base */
 	u64 total_bytes;	/* total PMA arena bytes available to all vGPUs */
+	/*
+	 * Base and size of the last pool: slices kept past its teardown are
+	 * offsets from that base, so the next pool keeps it.
+	 */
+	u64 slice_base;
+	u64 slice_span;
 	struct gsp_phys_gddr6_slice slices[GSP_PHYS_GDDR6_MAX_SLICES];
 	struct gsp_phys_hw_vas mig_vas;
 	struct gsp_phys_hw_lane mig_ce;
@@ -72531,6 +72581,14 @@ static struct {
 	struct gsp_phys_hw_pt mig_sys_pt;
 	struct gsp_phys_hw_pt mig_fb_pt[GSP_PHYS_GDDR6_FB_WIN_PDES];
 	u64 mig_fb_win_base;
+	/* PTE kind of each window page (valid with mig_fb_win_base) */
+	u8 mig_fb_kind[GSP_PHYS_GDDR6_FB_WIN_PDES * 512u];
+	/*
+	 * Guest pages may keep compressible kinds (gsp_phys_compr_host_raw()
+	 * and the pool is clear of the compbit store): zeroing scrubs the
+	 * compbits too, and copies go through each page's kind.
+	 */
+	bool compr;
 	u32 mig_host_put;
 	u32 mig_seq;
 	u64 stat_to_fb_ops;
@@ -72543,6 +72601,12 @@ static struct {
 } gddr6_pool = {
 	.mig_fb_win_base = ~0ULL,
 };
+
+/* Guest pages in the pool may keep compressible kinds. */
+bool gsp_phys_gddr6_compr_ready(void)
+{
+	return READ_ONCE(gddr6_pool.ready) && READ_ONCE(gddr6_pool.compr);
+}
 
 bool gsp_phys_gddr6_enabled(void)
 {
@@ -72788,7 +72852,9 @@ err_vas:
 }
 
 static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
-				      u32 bytes, bool to_fb, bool zero_src);
+				      u32 bytes, bool to_fb, bool zero_src,
+				      const struct vgsp_gddr6_ck *ck,
+				      u64 ck_base);
 
 /* True if [off, off + len) of the pool overlaps a slice in use or kept. */
 static bool gsp_phys_gddr6_slice_at_locked(u64 off, u64 len)
@@ -72862,7 +72928,8 @@ static void gsp_phys_gddr6_reclaim_locked(void)
 					       16ULL << 20);
 
 			if (gsp_phys_gddr6_xfer_locked(sl->off + done, NULL,
-						       chunk, true, true))
+						       chunk, true, true,
+						       NULL, 0))
 				break;
 			done += chunk;
 		}
@@ -72880,28 +72947,66 @@ static void gsp_phys_gddr6_reclaim_locked(void)
 
 /*
  * VGSP_CAP_COMPR_INFO: guest writes into the pool must never reach the
- * compbit store that the physical RM reported, or compressed surfaces of
- * every tenant would decode wrongly once compression is in use.
+ * compbit store that the physical RM reported, or the compression state of
+ * every client would decode wrongly. The pool is placed without asking the
+ * RM, so before any write the range [*@base, *@base + *@span) is checked
+ * against it: a store below the pool's top moves the base above it (the RM
+ * keeps it at the bottom of FB), any other overlap refuses the pool.
+ * Returns -EBUSY to refuse it, else 0; *@clear says the pool is known to be
+ * clear of a compbit store in video memory.
  */
-static void gsp_phys_gddr6_cbc_check(void)
+static int gsp_phys_gddr6_cbc_place(u64 *base, u64 *span, u64 limit,
+				    bool *clear)
 {
 	const struct gsp_phys_cbc_info *c = &gsp_phys_cbc;
-	u64 lo = gddr6_pool.pma_base;
-	u64 hi = lo + gddr6_pool.total_bytes;
+	u64 lo = *base, hi = *base + *span, c_end, nb;
 
+	*clear = false;
+	if (!gsp_phys_has_cap(VGSP_CAP_COMPR_INFO))
+		return 0;
 	if (!c->valid) {
 		pr_info("vgsp-compr: GDDR6 pool [0x%llx..0x%llx): compbit store not known\n",
 			lo, hi);
-	} else if (c->aperture != 2u || !c->size) {
+		return 0;
+	}
+	if (c->aperture != 2u || !c->size) {
 		pr_info("vgsp-compr: GDDR6 pool [0x%llx..0x%llx): compbit store not in video memory (aperture %u, size 0x%llx)\n",
 			lo, hi, c->aperture, c->size);
-	} else if (c->addr < hi && lo < c->addr + c->size) {
-		pr_warn("vgsp-compr: GDDR6 pool [0x%llx..0x%llx) overlaps the compbit store [0x%llx..0x%llx); guest compression must stay off\n",
-			lo, hi, c->addr, c->addr + c->size);
-	} else {
-		pr_info("vgsp-compr: GDDR6 pool [0x%llx..0x%llx) is clear of the compbit store [0x%llx..0x%llx)\n",
-			lo, hi, c->addr, c->addr + c->size);
+		return 0;
 	}
+	if (c->size > U64_MAX - c->addr) {
+		pr_err("vgsp-compr: compbit store [0x%llx +0x%llx) does not fit the address space; no GDDR6 pool\n",
+		       c->addr, c->size);
+		return -EBUSY;
+	}
+	c_end = c->addr + c->size;
+	if (c->addr < hi && lo < c_end) {
+		int i;
+
+		/* Slices kept from an earlier pool are offsets from its base. */
+		for (i = 0; i < (int)GSP_PHYS_GDDR6_MAX_SLICES; i++)
+			if (gddr6_pool.slices[i].used)
+				break;
+		nb = round_up(c_end, SZ_2M);
+		if (c->addr > lo || nb < c_end || nb >= limit ||
+		    limit - nb < 0x04000000ULL ||
+		    i < (int)GSP_PHYS_GDDR6_MAX_SLICES) {
+			pr_err("vgsp-compr: GDDR6 pool [0x%llx..0x%llx) overlaps the compbit store [0x%llx..0x%llx); no GDDR6 pool\n",
+			       lo, hi, c->addr, c_end);
+			return -EBUSY;
+		}
+		*base = nb;
+		*span = min_t(u64, limit - nb, GSP_PHYS_GDDR6_MAX_BYTES) &
+			~0x1fffffULL;
+		pr_warn("vgsp-compr: GDDR6 pool moved above the compbit store [0x%llx..0x%llx): [0x%llx..0x%llx)\n",
+			c->addr, c_end, *base, *base + *span);
+		lo = *base;
+		hi = *base + *span;
+	}
+	pr_info("vgsp-compr: GDDR6 pool [0x%llx..0x%llx) is clear of the compbit store [0x%llx..0x%llx)\n",
+		lo, hi, c->addr, c_end);
+	*clear = true;
+	return 0;
 }
 
 static int gsp_phys_gddr6_pool_ensure_locked(void)
@@ -72909,6 +73014,7 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 	u64 pma_base = GSP_PHYS_GDDR6_PMA_LOW_GUARD;
 	u64 rsvd_start, pma_limit, span;
 	u32 *pat = NULL, *rb = NULL;
+	bool cbc_clear;
 	u32 i;
 	int ret = 0;
 
@@ -72932,6 +73038,27 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 		WRITE_ONCE(gddr6_pool.failed, true);
 		return -ENOSPC;
 	}
+	for (i = 0; i < GSP_PHYS_GDDR6_MAX_SLICES; i++)
+		if (gddr6_pool.slices[i].used)
+			break;
+	if (i < GSP_PHYS_GDDR6_MAX_SLICES) {
+		/* Kept slices: the earlier base and size, or no pool. */
+		if (gddr6_pool.slice_base > pma_limit ||
+		    gddr6_pool.slice_span > pma_limit - gddr6_pool.slice_base) {
+			pr_err("vgsp-gddr6: the earlier pool [0x%llx +0x%llx) that kept slices refer to no longer fits below 0x%llx (falling back to host DRAM)\n",
+			       gddr6_pool.slice_base, gddr6_pool.slice_span,
+			       pma_limit);
+			WRITE_ONCE(gddr6_pool.failed, true);
+			return -EBUSY;
+		}
+		pma_base = gddr6_pool.slice_base;
+		span = gddr6_pool.slice_span;
+	}
+	if (gsp_phys_gddr6_cbc_place(&pma_base, &span, pma_limit,
+				     &cbc_clear)) {
+		WRITE_ONCE(gddr6_pool.failed, true);
+		return -EBUSY;
+	}
 
 	ret = gsp_phys_gddr6_mig_init_locked();
 	if (ret) {
@@ -72943,6 +73070,8 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 
 	gddr6_pool.pma_base = pma_base;
 	gddr6_pool.total_bytes = span;
+	gddr6_pool.slice_base = pma_base;
+	gddr6_pool.slice_span = span;
 	gddr6_pool.ready = true;
 
 	/*
@@ -72965,11 +73094,11 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 			pat[i] = 0x5a3c9600u ^ (i * 0x01010101u);
 		ret = gsp_phys_gddr6_xfer_locked(test_off, pat,
 						 GSP_PHYS_PAGE_SIZE, true,
-						 false);
+						 false, NULL, 0);
 		if (!ret)
 			ret = gsp_phys_gddr6_xfer_locked(test_off, rb,
 							 GSP_PHYS_PAGE_SIZE,
-							 false, false);
+							 false, false, NULL, 0);
 		if (!ret && memcmp(pat, rb, GSP_PHYS_PAGE_SIZE) != 0) {
 			pr_err("vgsp-gddr6: SELF-TEST MISMATCH at host_fb=0x%llx want=%08x,%08x got=%08x,%08x (disabling GDDR6 backing)\n",
 			       pma_base + test_off, pat[0], pat[1], rb[0],
@@ -72979,7 +73108,7 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 		if (!ret)
 			ret = gsp_phys_gddr6_xfer_locked(test_off, NULL,
 							 GSP_PHYS_PAGE_SIZE,
-							 true, true);
+							 true, true, NULL, 0);
 	}
 	kfree(pat);
 	kfree(rb);
@@ -72999,8 +73128,7 @@ static int gsp_phys_gddr6_pool_ensure_locked(void)
 		gddr6_pool.pma_base, gddr6_pool.pma_base + gddr6_pool.total_bytes,
 		gddr6_pool.total_bytes >> 20, rsvd_start,
 		gddr6_pool.mig_ce.token);
-	if (gsp_phys_has_cap(VGSP_CAP_COMPR_INFO))
-		gsp_phys_gddr6_cbc_check();
+	WRITE_ONCE(gddr6_pool.compr, cbc_clear && gsp_phys_compr_host_raw());
 	gsp_phys_gddr6_reclaim_locked();
 	return 0;
 }
@@ -73112,7 +73240,7 @@ void gsp_phys_gddr6_slice_free(const void *owner)
 			u32 chunk = (u32)min_t(u64, bytes - done, 16ULL << 20);
 
 			if (gsp_phys_gddr6_xfer_locked(off + done, NULL, chunk,
-						       true, true))
+						       true, true, NULL, 0))
 				break;
 			done += chunk;
 		}
@@ -73165,9 +73293,62 @@ void gsp_phys_gddr6_slice_quarantine(const void *owner)
 	mutex_unlock(&gsp_phys_gddr6_lock);
 }
 
-static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
-				      u32 bytes, bool to_fb, bool zero_src)
+#if VGSP_DEBUG
+/*
+ * Negative control (VGSP_DEBUG builds): copy every page uncompressed, as
+ * before guest compression; tools/gpu-tests vk_compr must then fail.
+ */
+static bool gsp_phys_gddr6_compr_plain;
+vgsp_dbg_param_named(gddr6_compr_plain, gsp_phys_gddr6_compr_plain, bool, 0644);
+vgsp_dbg_param_desc(gddr6_compr_plain,
+		    "negative control: copy guest pages uncompressed (compressed data goes wrong)");
+#define GSP_PHYS_GDDR6_COMPR_PLAIN() READ_ONCE(gsp_phys_gddr6_compr_plain)
+#else
+#define GSP_PHYS_GDDR6_COMPR_PLAIN() false
+#endif
+
+/*
+ * The PTE kind for the pool page at @off: the scrub kind for a zero fill of
+ * a pool that may hold compressed pages, else the compressible kind @ck
+ * records for the guest page (@ck indexed from pool offset @ck_base), else
+ * 0. Reading or writing a page through the kind its data was compressed
+ * with keeps the data and its compbits in step.
+ */
+static u8 gsp_phys_gddr6_xfer_kind(u64 off, bool zero_src,
+				   const struct vgsp_gddr6_ck *ck, u64 ck_base)
 {
+	u64 idx;
+	u8 kind;
+
+	if (zero_src)
+		return gddr6_pool.compr ? GSP_PHYS_KIND_SCRUB : 0u;
+	if (!ck || !gddr6_pool.compr || off < ck_base ||
+	    GSP_PHYS_GDDR6_COMPR_PLAIN())
+		return 0u;
+	idx = (off - ck_base) >> 12;
+	if (idx >= ck->count)
+		return 0u;
+	kind = READ_ONCE(ck->kind[idx]);
+	return (kind >= 0x08u && kind <= 0x0eu) ? kind : 0u;
+}
+
+/* The VER2/VER3 migration-window PTE of the pool page at @fb_off. */
+static u64 gsp_phys_gddr6_win_pte(u64 fb_off, u8 kind, bool bw)
+{
+	u64 pa = gddr6_pool.pma_base + fb_off;
+
+	if (bw)
+		return 0x001ULL | (pa & 0x000000fffffff000ULL);
+	return 0x1ULL | ((pa >> 12) << 8) |
+	       (kind ? (((u64)kind << 56) | BIT_ULL(36)) : 0ULL);
+}
+
+static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
+				      u32 bytes, bool to_fb, bool zero_src,
+				      const struct vgsp_gddr6_ck *ck,
+				      u64 ck_base)
+{
+	bool bw = vgsp_arch_is_blackwell(boot_stage.arch);
 	u32 done = 0;
 
 	if (!gddr6_pool.ready || !gddr6_pool.mig_ready ||
@@ -73184,14 +73365,14 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 		u32 slice = min_t(u32, bytes - done,
 				  min_t(u32, GSP_PHYS_GDDR6_BOUNCE_BYTES,
 					(u32)(GSP_PHYS_GDDR6_FB_WIN_BYTES - off_in_win)));
-		u64 src_va, dst_va, sem_scratch;
+		u64 src_va, dst_va, sem_scratch, pg, pte;
 		struct gsp_phys_gp_entry ent;
-		u32 words, seq, got, c;
+		u32 words, seq, got, c, launch;
+		bool dirty = false;
 		ktime_t deadline;
 		int ret;
 
 		if (win_base != gddr6_pool.mig_fb_win_base) {
-			bool bw = vgsp_arch_is_blackwell(boot_stage.arch);
 			u32 p, s;
 
 			for (p = 0; p < GSP_PHYS_GDDR6_FB_WIN_PDES; p++) {
@@ -73209,17 +73390,34 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 						pt[s] = 0;
 						continue;
 					}
-					{
-						u64 pa = gddr6_pool.pma_base + fb_off;
-						u64 pte = bw ?
-							(0x001ULL |
-							 (pa & 0x000000fffffff000ULL)) :
-							(0x1ULL | ((pa >> 12) << 8));
-
-						pt[s] = cpu_to_le64(pte);
-					}
+					pte = gsp_phys_gddr6_win_pte(fb_off, 0u, bw);
+					pt[s] = cpu_to_le64(pte);
 				}
 			}
+			memset(gddr6_pool.mig_fb_kind, 0,
+			       sizeof(gddr6_pool.mig_fb_kind));
+			dirty = true;
+		}
+		/*
+		 * Each page this copy touches gets its own kind; pages of
+		 * other kinds or other tenants in the window keep theirs.
+		 */
+		for (pg = cur & ~0xfffULL; pg < cur + slice; pg += 0x1000ULL) {
+			u32 idx = (u32)((pg - win_base) >> 12);
+			u8 kind = bw ? 0u :
+				  gsp_phys_gddr6_xfer_kind(pg, zero_src, ck,
+							   ck_base);
+			__le64 *pt;
+
+			if (kind == gddr6_pool.mig_fb_kind[idx])
+				continue;
+			pt = (__le64 *)gddr6_pool.mig_fb_pt[idx >> 9].va;
+			pte = gsp_phys_gddr6_win_pte(pg, kind, bw);
+			pt[idx & 511u] = cpu_to_le64(pte);
+			gddr6_pool.mig_fb_kind[idx] = kind;
+			dirty = true;
+		}
+		if (dirty) {
 			dma_wmb();
 			ret = gsp_phys_hw_tlb_invalidate(
 				gddr6_pool.mig_vas.h_vas);
@@ -73266,9 +73464,18 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 		if (!seq)
 			seq = ++gddr6_pool.mig_seq;
 		sem_scratch = gddr6_pool.mig_ce.va_sem + 0x100ULL;
-		words = gsp_phys_rmcall_build_methods(
+		/*
+		 * Writes into a pool that may hold compressed pages leave
+		 * their compbits uncompressed; pages of an uncompressed kind
+		 * do not see the flag.
+		 */
+		launch = GSP_PHYS_RMCALL_LAUNCH_DMA;
+		if (to_fb && gddr6_pool.compr && !bw)
+			launch |= GSP_PHYS_CE_LAUNCH_DISABLE_PLC;
+		words = gsp_phys_rmcall_build_methods_launch(
 				(u32 *)gddr6_pool.mig_pb.va,
-				sem_scratch, src_va, dst_va, slice, seq);
+				sem_scratch, src_va, dst_va, slice, seq,
+				launch);
 		dma_wmb();
 
 		ent.e0 = (u32)(GSP_PHYS_GDDR6_VA_PB & ~3ULL);
@@ -73333,7 +73540,8 @@ static int gsp_phys_gddr6_xfer_locked(u64 guest_fb_off, void *sys_buf,
 }
 
 int gsp_phys_gddr6_copy_to_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
-			      const void *src_sys, u32 bytes)
+			      const void *src_sys, u32 bytes,
+			      const struct vgsp_gddr6_ck *ck)
 {
 	int ret;
 
@@ -73342,13 +73550,15 @@ int gsp_phys_gddr6_copy_to_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 		return -ERANGE;
 	mutex_lock(&gsp_phys_gddr6_lock);
 	ret = gsp_phys_gddr6_xfer_locked(slice_off + guest_fb_off,
-					 (void *)src_sys, bytes, true, false);
+					 (void *)src_sys, bytes, true, false,
+					 ck, slice_off);
 	mutex_unlock(&gsp_phys_gddr6_lock);
 	return ret;
 }
 
 int gsp_phys_gddr6_copy_from_fb(u64 slice_off, u64 slice_bytes,
-				u64 guest_fb_off, void *dst_sys, u32 bytes)
+				u64 guest_fb_off, void *dst_sys, u32 bytes,
+				const struct vgsp_gddr6_ck *ck)
 {
 	int ret;
 
@@ -73357,7 +73567,7 @@ int gsp_phys_gddr6_copy_from_fb(u64 slice_off, u64 slice_bytes,
 		return -ERANGE;
 	mutex_lock(&gsp_phys_gddr6_lock);
 	ret = gsp_phys_gddr6_xfer_locked(slice_off + guest_fb_off, dst_sys,
-					 bytes, false, false);
+					 bytes, false, false, ck, slice_off);
 	mutex_unlock(&gsp_phys_gddr6_lock);
 	return ret;
 }
@@ -73372,7 +73582,7 @@ int gsp_phys_gddr6_zero_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 		return -ERANGE;
 	mutex_lock(&gsp_phys_gddr6_lock);
 	ret = gsp_phys_gddr6_xfer_locked(slice_off + guest_fb_off, NULL, bytes,
-					 true, true);
+					 true, true, NULL, 0);
 	mutex_unlock(&gsp_phys_gddr6_lock);
 	return ret;
 }
@@ -73383,6 +73593,7 @@ void gsp_phys_gddr6_pool_teardown(void)
 
 	mutex_lock(&gsp_phys_gddr6_lock);
 	WRITE_ONCE(gddr6_pool.ready, false);
+	WRITE_ONCE(gddr6_pool.compr, false);
 	WRITE_ONCE(gddr6_pool.failed, false);
 	/*
 	 * A range that was never wiped stays out of later pools until the RM

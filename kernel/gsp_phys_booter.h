@@ -1103,6 +1103,8 @@ void gsp_phys_hw_fe_sem_read(u32 *addr_hi, u32 *addr_lo, u32 *payload,
 #define GSP_PHYS_GDDR6_MIG_CE_SLOT	191u
 
 bool gsp_phys_gddr6_enabled(void);
+bool gsp_phys_gddr6_compr_ready(void);
+bool gsp_phys_compr_host_raw(void);
 bool gsp_phys_gddr6_mig_broken(void);
 struct nv_vgpu_device;
 u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu);
@@ -1112,10 +1114,19 @@ void gsp_phys_gddr6_slice_free(const void *owner);
 void gsp_phys_gddr6_slice_quarantine(const void *owner);
 int gsp_phys_gddr6_fb_pa(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 			 u64 *out_host_fb_pa);
+/*
+ * @ck: the compressible kind of each 4 KiB guest page (indexed by
+ * guest_fb_off >> 12, up to ck->count), through which the page is copied;
+ * NULL copies every page uncompressed. A zero fill scrubs the compbits too when the pool may
+ * hold compressed pages.
+ */
+struct vgsp_gddr6_ck;
 int gsp_phys_gddr6_copy_to_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
-			      const void *src_sys, u32 bytes);
+			      const void *src_sys, u32 bytes,
+			      const struct vgsp_gddr6_ck *ck);
 int gsp_phys_gddr6_copy_from_fb(u64 slice_off, u64 slice_bytes,
-				u64 guest_fb_off, void *dst_sys, u32 bytes);
+				u64 guest_fb_off, void *dst_sys, u32 bytes,
+				const struct vgsp_gddr6_ck *ck);
 int gsp_phys_gddr6_zero_fb(u64 slice_off, u64 slice_bytes, u64 guest_fb_off,
 			   u32 bytes);
 void gsp_phys_gddr6_pool_teardown(void);

@@ -129,6 +129,12 @@ struct nv_vgpu_vma_mm_track {
 	bool overflow;
 };
 
+/* Compressible kind of each 4 KiB page of a vGPU's guest video memory. */
+struct vgsp_gddr6_ck {
+	u32 count;	/* pages */
+	u8 kind[];
+};
+
 struct nv_vgpu_device {
 	/* VFIO device for VFIO group - must be first for vfio_alloc_device */
 	struct vfio_device vfio_dev;
@@ -257,6 +263,17 @@ struct nv_vgpu_device {
 	u32 gddr6_blk_count;
 	atomic_t gddr6_active_blks;
 	atomic64_t gddr6_state_gen;
+	/*
+	 * Guest compression (gsp_rm_compr_guest_allowed()): the region the
+	 * guest was told about is compression-capable, and its pages in GDDR6
+	 * keep their compressible kinds. gddr6_ck holds, per 4 KiB page of
+	 * guest video memory, the compressible kind the page last got on a
+	 * host PTE (0: its compbits are clean); host copies of the page go
+	 * through that kind. Allocated on first use, freed with gddr6_blk,
+	 * which is also the only time an entry goes back to 0.
+	 */
+	bool guest_compr;
+	struct vgsp_gddr6_ck *gddr6_ck;
 
 	/* Per-vGPU GB10B mid-batch non-stall IRQ rate limiter */
 	u64 verbatim_last_mid_irq_ns;
@@ -423,6 +440,13 @@ static inline void nv_vgpu_trigger_set(struct nv_vgpu_device *vgpu, u32 idx,
 	spin_unlock_irqrestore(&vgpu->trigger_lock, flags);
 	if (trigger)
 		eventfd_ctx_put(trigger);
+}
+
+/* The kind table of @vgpu's guest pages (see gddr6_ck), or NULL. */
+static inline const struct vgsp_gddr6_ck *
+vgsp_gddr6_ck(const struct nv_vgpu_device *vgpu)
+{
+	return READ_ONCE(vgpu->gddr6_ck);
 }
 
 /* VGSP_CAP_* of the board under this vGPU across supported families. */

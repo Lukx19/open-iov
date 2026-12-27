@@ -893,6 +893,8 @@ static DEFINE_MUTEX(verbatim_gddr6_lock);		/* L2b */
 static atomic64_t verbatim_gddr6_promotes = ATOMIC64_INIT(0);
 static atomic64_t verbatim_gddr6_demotes = ATOMIC64_INIT(0);
 static atomic64_t verbatim_gddr6_zero_fast = ATOMIC64_INIT(0);
+/* Guest pages that got a second compressible kind of another class. */
+static atomic64_t verbatim_ck_conflicts = ATOMIC64_INIT(0);
 static u32 verbatim_gddr6_log_cnt;
 
 static int verbatim_gddr6_vgpu_ensure_l2b(struct nv_vgpu_device *vgpu,
@@ -1015,12 +1017,14 @@ static void verbatim_vas_mark_stuck_locked(struct gsp_verbatim_vas *vas)
 
 static void verbatim_gddr6_vgpu_release_l2b(struct nv_vgpu_device *vgpu)
 {
+	struct vgsp_gddr6_ck *ck;
 	u8 *blk;
 	u64 *epoch;
 	bool had_slice, unsafe;
 
 	if (!vgpu)
 		return;
+	ck = xchg(&vgpu->gddr6_ck, NULL);
 	blk = vgpu->gddr6_blk;
 	epoch = vgpu->gddr6_bar1_epoch;
 	had_slice = vgpu->gddr6_slice_valid;
@@ -1045,10 +1049,14 @@ static void verbatim_gddr6_vgpu_release_l2b(struct nv_vgpu_device *vgpu)
 	 * faults, fills on the semaphore-service thread) do so under
 	 * rcu_read_lock(): wait for them before the free.
 	 */
-	if (blk || epoch)
+	if (ck)
+		pr_info("vgsp-compr: vgpu=%p: kind table released (%lld kind changes across classes since load)\n",
+			vgpu, (long long)atomic64_read(&verbatim_ck_conflicts));
+	if (blk || epoch || ck)
 		synchronize_rcu();
 	kvfree(blk);
 	kvfree(epoch);
+	kvfree(ck);
 }
 
 /*
@@ -1126,6 +1134,93 @@ static bool verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
 	}
 }
 
+static u32 verbatim_sanitize_kind(u32 kind);
+
+/*
+ * The kind table of @vgpu (vgpu->gddr6_ck), allocated on first use; NULL
+ * without memory, and then no kind is kept. Called with the VAS mirror
+ * lock held; the table goes with the block table, once no VAS is left.
+ */
+static struct vgsp_gddr6_ck *verbatim_ck_table(struct nv_vgpu_device *vgpu)
+{
+	struct vgsp_gddr6_ck *ck = READ_ONCE(vgpu->gddr6_ck);
+	u32 n;
+
+	if (ck)
+		return ck;
+	n = (u32)min_t(u64, DIV_ROUND_UP(nv_vgpu_fb_emul_size(vgpu), SZ_4K),
+		       (u64)GSP_GDDR6_BLK_MAX * (GSP_GDDR6_BLK_SIZE / SZ_4K));
+	if (!n)
+		return NULL;
+	ck = kvzalloc(struct_size(ck, kind, n), GFP_KERNEL | __GFP_NOWARN);
+	if (!ck) {
+		pr_warn_ratelimited("vgsp-compr: vgpu=%p: no memory for the kind table; compressible kinds are stripped\n",
+				    vgpu);
+		return NULL;
+	}
+	ck->count = n;
+	/* The count before the table (cmpxchg orders both). */
+	if (cmpxchg(&vgpu->gddr6_ck, NULL, ck)) {
+		kvfree(ck);
+		ck = READ_ONCE(vgpu->gddr6_ck);
+	}
+	return ck;
+}
+
+/* 0x08 and 0x09 are both generic memory; each Z kind is its own class. */
+static u8 verbatim_ck_class(u8 kind)
+{
+	return kind == 0x09u ? 0x08u : kind;
+}
+
+/*
+ * Kind and comptagline bits of a VER2 host PTE for the guest page at
+ * @g_pa, which lives in GDDR6, from its guest PTE @e. With guest
+ * compression (vgpu->guest_compr) and a pool that allows it, a
+ * compressible kind (0x08..0x0e) stays, with comptagline 1 as the raw-mode
+ * RM writes it, and the kind table records it before the PTE can reach
+ * the hardware, so that host copies of the page go through it. Any other
+ * kind is made uncompressed.
+ */
+static u64 verbatim_gddr6_kind_bits(struct nv_vgpu_device *vgpu, u64 e,
+				    u64 g_pa)
+{
+	u32 kind = (u32)((e >> 56) & 0xffu);
+	u64 pg = g_pa >> 12;
+	struct vgsp_gddr6_ck *ck;
+	u8 old;
+
+	if (kind >= 0x08u && kind <= 0x0eu && READ_ONCE(vgpu->guest_compr) &&
+	    gsp_phys_gddr6_compr_ready()) {
+		ck = verbatim_ck_table(vgpu);
+		if (ck && pg < ck->count) {
+			old = READ_ONCE(ck->kind[pg]);
+			/*
+			 * xchg: two walks of different VASes may set the
+			 * same page at once, and each change is counted.
+			 */
+			if (old != (u8)kind)
+				old = xchg(&ck->kind[pg], (u8)kind);
+			if (old && verbatim_ck_class(old) !=
+				   verbatim_ck_class((u8)kind)) {
+				/*
+				 * Compressed data of the old kind may
+				 * still be there; copies now go through
+				 * the new one. Counted to see whether
+				 * guests do this.
+				 */
+				atomic64_inc(&verbatim_ck_conflicts);
+				pr_info_ratelimited("vgsp-compr: vgpu=%p: guest page 0x%llx changes compressible kind 0x%x -> 0x%x\n",
+						    vgpu, g_pa, old, kind);
+			}
+			/* The table entry before the PTE that uses it. */
+			smp_wmb();
+			return ((u64)kind << 56) | BIT_ULL(36);
+		}
+	}
+	return (u64)verbatim_sanitize_kind(kind) << 56;
+}
+
 static void verbatim_fb_inval_covered_locked(struct gsp_verbatim_vas *vas);
 static void verbatim_fb_inval_note_locked(struct gsp_verbatim_vas *vas,
 					  bool inval_ok);
@@ -1178,8 +1273,8 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
 			    !pg)
 				continue;
 			e = w->guest_pte[s];
-			kind = (u32)((le64_to_cpu(w->host_pte[s]) >> 56) &
-				     0xffu);
+			/* No compressible kind in system memory. */
+			kind = verbatim_sanitize_kind((u32)((e >> 56) & 0xffu));
 			w->host_pte[s] = cpu_to_le64(
 				pte_low |
 				(e & 0x60ULL) |
@@ -1552,13 +1647,12 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 						(host_fb_pa &
 						 0x000000fffffff000ULL));
 				} else {
-					kind = (u32)((le64_to_cpu(w->host_pte[s]) >> 56) &
-						     0xffu);
 					w->host_pte[s] = cpu_to_le64(
 						0x1ULL |
 						(e & 0x68ULL) |
 						((host_fb_pa >> 12) << 8) |
-						((u64)kind << 56));
+						verbatim_gddr6_kind_bits(vgpu, e,
+									 g_pa));
 				}
 				if (w->pinned[s]) {
 					pb.pg[pb.n++] = w->pinned[s];
@@ -1595,8 +1689,8 @@ static void verbatim_fb_reconcile_one_vas_locked(struct gsp_verbatim_vas *vas)
 						verbatim_gb10b_pte_low12(e, false) |
 						(hpa & 0x000ffffffffff000ULL));
 				} else {
-					kind = (u32)((le64_to_cpu(w->host_pte[s]) >> 56) &
-						     0xffu);
+					/* No compressible kind in system memory. */
+					kind = verbatim_sanitize_kind((u32)((e >> 56) & 0xffu));
 					w->host_pte[s] = cpu_to_le64(
 						pte_low |
 						(e & 0x60ULL) |
@@ -1699,7 +1793,7 @@ static int verbatim_fb_copy_back(struct nv_vgpu_device *vgpu, u64 roff,
 	return gsp_phys_gddr6_copy_from_fb(vgpu->gddr6_slice_off,
 					   vgpu->gddr6_slice_bytes, roff,
 					   (u8 *)vgpu->bars[1].vaddr + roff,
-					   rlen);
+					   rlen, vgsp_gddr6_ck(vgpu));
 }
 
 /*
@@ -2070,6 +2164,42 @@ static int verbatim_fb_ensure_sysmem_locked(struct nv_vgpu_device *vgpu,
 	return ret;
 }
 
+#if VGSP_DEBUG
+/*
+ * Verification (VGSP_DEBUG builds, tools/gpu-tests vk_compr): before the
+ * next N bursts, move every GDDR6 block of the vGPU back to the vidmem
+ * shadow while no batch may use it, so that a guest can check its data
+ * after a copy out of GDDR6 and, on the next promotion, back in.
+ */
+static unsigned int gsp_phys_gddr6_demote_all;
+vgsp_dbg_param_named(gddr6_demote_all, gsp_phys_gddr6_demote_all, uint, 0644);
+vgsp_dbg_param_desc(gddr6_demote_all,
+		    "move all GDDR6 blocks of a vGPU to the shadow before the next N bursts");
+
+/* Caller holds verbatim_lock and no mirror_lock. */
+static void verbatim_dbg_demote_all_locked(struct nv_vgpu_device *vgpu)
+{
+	unsigned int left = READ_ONCE(gsp_phys_gddr6_demote_all);
+	int ret;
+
+	if (!left || vgpu->is_gb10b || !READ_ONCE(vgpu->gddr6_blk) ||
+	    !atomic_read(&vgpu->gddr6_active_blks))
+		return;
+	ret = verbatim_fb_ensure_sysmem_locked(vgpu, 0,
+					       nv_vgpu_fb_emul_size(vgpu),
+					       GDDR6_BLK_SYSMEM, 0, NULL, true);
+	if (ret == -EBUSY)
+		return;	/* a batch may use a block: before the next burst */
+	WRITE_ONCE(gsp_phys_gddr6_demote_all, left - 1u);
+	pr_info("vgsp-gddr6: vgpu=%p: debug demotion of all blocks: ret %d, %d blocks left in GDDR6 (%u more)\n",
+		vgpu, ret, atomic_read(&vgpu->gddr6_active_blks), left - 1u);
+}
+#else
+static inline void verbatim_dbg_demote_all_locked(struct nv_vgpu_device *vgpu)
+{
+}
+#endif
+
 #define GSP_VERBATIM_PROMOTE_RETRY_NS	(50ULL * NSEC_PER_MSEC)
 
 /* Collect the blocks of @eff_pte that are still in sysmem. */
@@ -2355,7 +2485,7 @@ flush_and_start:
 					vgpu->gddr6_slice_off,
 					vgpu->gddr6_slice_bytes,
 					roff, (u8 *)vgpu->bars[1].vaddr + roff,
-					rlen)) {
+					rlen, vgsp_gddr6_ck(vgpu))) {
 				for (k = 0; k < run_cnt; k++)
 					WRITE_ONCE(blk[run_b + k],
 						   GDDR6_BLK_GDDR6);
@@ -2379,7 +2509,7 @@ flush_run:
 					vgpu->gddr6_slice_off,
 					vgpu->gddr6_slice_bytes,
 					roff, (u8 *)vgpu->bars[1].vaddr + roff,
-					rlen)) {
+					rlen, vgsp_gddr6_ck(vgpu))) {
 				for (k = 0; k < run_cnt; k++)
 					WRITE_ONCE(blk[run_b + k],
 						   GDDR6_BLK_GDDR6);
@@ -2400,7 +2530,8 @@ flush_run:
 		if (!gsp_phys_gddr6_copy_to_fb(
 				vgpu->gddr6_slice_off,
 				vgpu->gddr6_slice_bytes,
-				roff, (u8 *)vgpu->bars[1].vaddr + roff, rlen)) {
+				roff, (u8 *)vgpu->bars[1].vaddr + roff, rlen,
+				vgsp_gddr6_ck(vgpu))) {
 			for (k = 0; k < run_cnt; k++)
 				WRITE_ONCE(blk[run_b + k], GDDR6_BLK_GDDR6);
 			atomic_add((int)run_cnt, &vgpu->gddr6_active_blks);
@@ -2601,11 +2732,13 @@ static int verbatim_fb_access_in_place(struct nv_vgpu_device *vgpu, u64 fb_off,
 		} else if (write) {
 			ret = gsp_phys_gddr6_copy_to_fb(vgpu->gddr6_slice_off,
 							vgpu->gddr6_slice_bytes,
-							off, p, n);
+							off, p, n,
+							vgsp_gddr6_ck(vgpu));
 		} else {
 			ret = gsp_phys_gddr6_copy_from_fb(vgpu->gddr6_slice_off,
 							  vgpu->gddr6_slice_bytes,
-							  off, p, n);
+							  off, p, n,
+							  vgsp_gddr6_ck(vgpu));
 		}
 		if (ret)
 			break;
@@ -2862,6 +2995,10 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 	if (!gsp_phys_gddr6_zero_fb(vgpu->gddr6_slice_off,
 				    vgpu->gddr6_slice_bytes, fb_off,
 				    (u32)len)) {
+		/*
+		 * The kind table keeps its entries: a compressible PTE of
+		 * the page may still be live and compress it again.
+		 */
 		atomic64_inc(&verbatim_gddr6_zero_fast);
 		handled = true;
 	}
@@ -5119,7 +5256,8 @@ static void verbatim_host_vas_demote_unshared_gddr6(struct nv_vgpu_device *vgpu,
 			/* A run that fails to copy back stays in GDDR6. */
 			if (!gsp_phys_gddr6_copy_from_fb(vgpu->gddr6_slice_off,
 							 vgpu->gddr6_slice_bytes,
-							 roff, shadow, rlen)) {
+							 roff, shadow, rlen,
+							 vgsp_gddr6_ck(vgpu))) {
 				for (k = 0; k < run_cnt; k++)
 					WRITE_ONCE(blk[run_start + k],
 						   GDDR6_BLK_SYSMEM);
@@ -5333,9 +5471,9 @@ static u32 verbatim_sanitize_kind(u32 kind)
 	/*
 	 * Preserve all uncompressed Turing GMMU v2 PTE kinds (dev_mmu.h) and
 	 * map compressed kinds 0x08..0x0e to their exact uncompressed hardware
-	 * equivalents (host PMA GDDR6 does not attach a CBC backing store, so
-	 * host PTEs always emit comptagline=0 with the matching uncompressed
-	 * surface kind so Turing 3D-Z/PROP kind checks succeed).
+	 * equivalents with comptagline 0, so that Turing 3D-Z/PROP kind
+	 * checks succeed. Guest compression keeps the compressible kinds of
+	 * pages in GDDR6 instead (verbatim_gddr6_kind_bits()).
 	 */
 	switch (kind) {
 	case 0x00u: /* PITCH */
@@ -6869,7 +7007,8 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 										0x1ULL |
 										(e & 0x68ULL) |
 										((host_fb_pa >> 12) << 8) |
-										((u64)kind << 56));
+										verbatim_gddr6_kind_bits(vas->vgpu,
+													 e, g_pa));
 								}
 								w->guest_pte[s] = e;
 								w->pinned[s] = NULL;
@@ -10096,6 +10235,8 @@ static bool verbatim_va_is_z_kind(struct gsp_verbatim_vas *vas, u64 va,
 	kind = (u32)((pte >> 56) & 0xffu);
 	if (kind_out)
 		*kind_out = kind;
+	/* Compressible Z kinds (0x0a..0x0e) are Z kinds too. */
+	kind = verbatim_sanitize_kind(kind);
 	return kind >= 0x01u && kind <= 0x05u;
 }
 
@@ -13989,10 +14130,13 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 
 		if (!lane->burst_active) {
 			u32 deb_ms = READ_ONCE(gsp_phys_verb_mirror_debounce_ms);
-			u64 ggen_before = (u64)atomic64_read(&vgpu->gddr6_state_gen);
+			u64 ggen_before;
 			bool skip_mirror = false, check_skip = false;
 			bool inval_hold, inval_faulted = false;
 			int smart = verbatim_pte_smart(vgpu);
+
+			verbatim_dbg_demote_all_locked(vgpu);
+			ggen_before = (u64)atomic64_read(&vgpu->gddr6_state_gen);
 
 			/* Pre-submission incremental VAS mirror sync. */
 			mutex_lock(&lane->vas->mirror_lock);

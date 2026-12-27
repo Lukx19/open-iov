@@ -150,6 +150,13 @@ enum vgsp_gpu_arch {
  *	a guest's GET_ZBC_CLEAR_TABLE_SIZE and GET_ZBC_CLEAR_TABLE_ENTRY
  *	(0x90960106, 0x90960107) from them (default: the fixed reply, as on
  *	the other boards). Written for the RTX A4000 only.
+ * VGSP_CAP_GUEST_COMPR: guest compression is verified on this board. With
+ *	gsp_phys_compr_guest=1 (default) and the physical RM in raw
+ *	compression mode, guests are told their video memory supports
+ *	compression and their pages in GDDR6 keep their compressible kinds;
+ *	host copies and scrubs go through those kinds. On other boards
+ *	gsp_phys_compr_guest=2 enables the same, to verify them with
+ *	tools/gpu-tests vk_compr. Verified on the RTX A4000.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -170,6 +177,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_RPC_SEQ_MATCH		BIT(17)
 #define VGSP_CAP_CHAN_CONTAIN		BIT(18)
 #define VGSP_CAP_WDDM_SW_STRIP		BIT(19)
+#define VGSP_CAP_GUEST_COMPR		BIT(20)
 
 #define VGSP_GA10X_FULL_CAPS ( \
 	VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | \
@@ -312,7 +320,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 				VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
 				VGSP_CAP_COMPR_INFO | VGSP_CAP_ZBC_TABLE |
 				VGSP_CAP_RPC_SEQ_MATCH |
-				VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP,
+				VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP |
+				VGSP_CAP_GUEST_COMPR,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 		},

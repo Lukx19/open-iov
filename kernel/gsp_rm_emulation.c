@@ -2547,16 +2547,32 @@ static void gsp_rm_apply_static_overlay_layout(struct gsp_emu_context *ctx,
 }
 
 /*
- * VGSP_CAP_COMPR_INFO boards (RTX A4000): gsp_phys_compr_guest=1 tells the
- * guest that its video memory region supports compression, as the physical
- * RM reports for the host (raw mode). A diagnostic for now: host PTEs keep
- * uncompressed kinds, so the guest's compressible allocations run
- * uncompressed. Default 0, the region stays uncompressed.
+ * Guest compression. A guest is told that its video memory supports
+ * compression, and its pages in GDDR6 keep their compressible kinds, only
+ * while the physical RM runs compression in raw mode with compbit backing
+ * (gsp_phys_compr_host_raw(): the compbits of a page follow from its
+ * physical address, so no comptags are allocated). The host learns that
+ * from the load-time queries of VGSP_CAP_COMPR_INFO boards.
+ * gsp_phys_compr_guest: 0 off; 1 (default) on boards where guest
+ * compression is verified (VGSP_CAP_GUEST_COMPR); 2 on other boards too, to
+ * verify them. Never for host clients or Blackwell.
  */
-static bool gsp_phys_compr_guest;
-module_param_named(gsp_phys_compr_guest, gsp_phys_compr_guest, bool, 0444);
+static unsigned int gsp_phys_compr_guest = 1;
+module_param_named(gsp_phys_compr_guest, gsp_phys_compr_guest, uint, 0444);
 MODULE_PARM_DESC(gsp_phys_compr_guest,
-		 "A4000: report a compression-capable video memory region to guests (diagnostic; host PTEs stay uncompressed; default 0)");
+		 "Guest compression when the physical RM runs it in raw mode: 0 off, 1 on verified boards (default), 2 also on unverified boards");
+
+static bool gsp_rm_compr_guest_allowed(const struct nv_vgpu_device *vgpu)
+{
+	unsigned int mode = READ_ONCE(gsp_phys_compr_guest);
+
+	if (!vgpu || !mode || vgsp_is_host_client(vgpu) || vgpu->is_gb10b ||
+	    vgsp_arch_is_blackwell(vgpu->arch))
+		return false;
+	if (mode < 2u && !vgsp_has_cap(vgpu, VGSP_CAP_GUEST_COMPR))
+		return false;
+	return gsp_phys_compr_host_raw();
+}
 
 static void gsp_rm_patch_slice_static_info_layout(struct nv_vgpu_device *vgpu,
 						  u8 *buf,
@@ -2593,10 +2609,17 @@ static void gsp_rm_patch_slice_static_info_layout(struct nv_vgpu_device *vgpu,
 		memcpy(&region->reserved, &val64, 8);
 		val32 = 0;
 		memcpy(&region->performance, &val32, 4);
-		region->supportCompressed =
-			(gsp_phys_compr_guest && vgpu &&
-			 !vgsp_is_host_client(vgpu) &&
-			 vgsp_has_cap(vgpu, VGSP_CAP_COMPR_INFO)) ? 1 : 0;
+		region->supportCompressed = 0;
+		if (vgpu) {
+			bool compr = gsp_rm_compr_guest_allowed(vgpu);
+
+			if (compr != READ_ONCE(vgpu->guest_compr))
+				nv_vgpu_info(vgpu, "vgsp-compr: guest video memory %s",
+					     compr ? "supports compression (raw mode)" :
+						     "is uncompressed");
+			WRITE_ONCE(vgpu->guest_compr, compr);
+			region->supportCompressed = compr;
+		}
 		region->supportISO = 1;
 		region->bProtected = 0;
 	}

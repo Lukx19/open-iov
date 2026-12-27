@@ -66,21 +66,58 @@ on silicon; not vendor-guaranteed stable across future architectures):
   back to the shadow copies at most 256 MiB at a time. Setting
   `bDisableCompbitBacking = 1` in `MEMSYS_GET_STATIC_CONFIG` routes 3D OpenGL/
   Vulkan surfaces directly into uncompressed physical GDDR6 (`ed723114`).
+* **Guest compression (`gsp_phys_compr_guest`, default 1; verified on the
+  RTX A4000, `VGSP_CAP_GUEST_COMPR`):** the decision is made at run time
+  from what the physical RM reports, so no board needs code of its own.
+  When its `MEMSYS_GET_STATIC_CONFIG` says raw comptagline mode with
+  compbit backing and its compbit store is in video memory with the raw
+  policy (`vgsp-compr: host compression in raw mode ...`), the hardware
+  finds the compbits of a page from its physical address and no comptags
+  are allocated. The GDDR6 pool must also be clear of the compbit store.
+  Then a guest whose board has `VGSP_CAP_GUEST_COMPR` (or any board with
+  `gsp_phys_compr_guest=2`, to verify it) is told its video memory region
+  supports compression (`vgsp-compr: guest video memory supports
+  compression`), and its pages in GDDR6 keep their compressible kinds
+  `0x08`-`0x0e` with comptagline 1 in the host PTEs
+  (`verbatim_gddr6_kind_bits()`). Pages in the sysmem shadow cannot be
+  compressed: their PTEs, and the PTEs of a page moved back to the shadow,
+  get the uncompressed kind (`verbatim_sanitize_kind()`). Every other case
+  (host clients, Blackwell, `gsp_phys_compr_guest=0`, a host not in raw
+  mode) strips the kinds as before. The host keeps, per 4 KiB guest page,
+  the compressible kind the page last got on a host PTE (`gddr6_ck`; an
+  entry goes back to 0 only when the vGPU's slice is released and
+  scrubbed), and the migration copy engine copies a page through that
+  kind: each page of a copy gets its own kind in the migration window, with
+  one TLB invalidate per window change, so a move out of GDDR6 decompresses
+  the page and a move back writes it through the kind. Every write into
+  such a pool carries `DISABLE_PLC`. Zero fills and slice scrubs write kind
+  `0x09` with `DISABLE_PLC`, which clears the compbits as well, as the RM
+  scrubber does. A guest page that gets a compressible kind of another
+  class (generic `0x08`/`0x09`, or a different Z kind) is logged and
+  counted (`changes compressible kind`; the total at slice release). Hardware
+  check: `tools/gpu-tests` `vk_compr` with the `VGSP_DEBUG` switch
+  `gddr6_demote_all` (moves every block of a vGPU out of GDDR6 before the
+  next burst); `gddr6_compr_plain=1` copies uncompressed instead and must
+  make `vk_compr` fail.
 * **Compression diagnostics (`VGSP_CAP_COMPR_INFO`, RTX A4000 only, no
-  parameter):** guests run without framebuffer compression:
-  `verbatim_sanitize_kind()` maps the compressible kinds `0x08`-`0x0e` to
-  their uncompressed equivalents in the host PTEs. (A GA10x guest's
-  `MEMSYS_GET_STATIC_CONFIG` is forwarded to the physical RM, so the guest
-  may well believe compression is available; its `FB_GET_INFO_V2` comes
-  from the TU104 table.) To plan compression, the host logs at load
-  (`vgsp-compr:` lines) what the physical RM reports: its
+  parameter):** without guest compression, guests run without framebuffer
+  compression: `verbatim_sanitize_kind()` maps the compressible kinds
+  `0x08`-`0x0e` to their uncompressed equivalents in the host PTEs. (A GA10x
+  guest's `MEMSYS_GET_STATIC_CONFIG` is forwarded to the physical RM, so the
+  guest may well believe compression is available; its `FB_GET_INFO_V2`
+  comes from the TU104 table.) The host logs at load (`vgsp-compr:` lines)
+  what the physical RM reports: its
   `MEMSYS_GET_STATIC_CONFIG` (comptagline mode, CBC and PLC flags, L2, LTC
   and LTS counts), `FB_GET_COMPBIT_STORE_INFO` (policy and FB range of the
   compbit store), the FB topology of `FB_GET_INFO_V2`, and the GR, ROP and
-  ZCULL values of the KGR snapshots. When the GDDR6 pool is created it is
-  checked against the compbit store range (a warning on overlap: the pool is
-  placed without asking the RM, and the RM keeps the CBC at the bottom of FB
-  when GSP is in use). Once per guest, the forwarded `MEMSYS_GET_STATIC_CONFIG`
+  ZCULL values of the KGR snapshots. The GDDR6 pool is placed without asking
+  the RM, so before its first write it is checked against the compbit store
+  range: a store below the pool's top (the RM keeps the CBC at the bottom of
+  FB when GSP is in use) moves the pool above it, any other overlap (or a
+  move while slices of an earlier pool are kept) leaves the host without a
+  GDDR6 pool. Kept slices are offsets from the base of the pool they came
+  from, so while any is kept a new pool reuses that base and size, or the
+  host goes without a GDDR6 pool when they no longer fit. Once per guest, the forwarded `MEMSYS_GET_STATIC_CONFIG`
   reply and the compression and L2 values of the `FB_GET_INFO_V2` reply are
   logged (`vgsp-compr: guest is told ...`). A torn down VAS mirror logs how
   many 4 KiB host PTE writes for guest video memory went into GDDR6 and how
@@ -112,8 +149,9 @@ on silicon; not vendor-guaranteed stable across future architectures):
   are not read again in that session. An
   index outside a host table is answered as an unused entry. A table that
   could not be read keeps the fixed reply. This changes no rendering while
-  guest compression is off; it is the table a compressed guest surface's
-  ZBC clears would have to match.
+  guest compression is off; with it on, the hardware matches a compressed
+  surface's clears against the physical tables, so the reply only tells
+  the guest which clears are fast.
 
 ### 1.2 Blackwell VER3 (5-Level, 57-bit VA: Observed on DGX Spark GB10 / `580.178.04`–`580.196.07`)
 
