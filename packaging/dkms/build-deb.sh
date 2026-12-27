@@ -15,10 +15,11 @@ trap 'rm -rf "${STAGE}"' EXIT
 
 SRC_DEST="${STAGE}/usr/src/${MOD_NAME}-${VERSION}"
 DOC_DEST="${STAGE}/usr/share/doc/${PKG_NAME}"
+MODPROBE_DEST="${STAGE}/usr/lib/modprobe.d"
 DEB_DIR="${STAGE}/DEBIAN"
 
 mkdir -p "${SRC_DEST}/include" "${SRC_DEST}/architecture" "${SRC_DEST}/version" \
-	 "${DOC_DEST}" "${DEB_DIR}" "${OUT_DIR}"
+	 "${DOC_DEST}" "${MODPROBE_DEST}" "${DEB_DIR}" "${OUT_DIR}"
 
 # Copy clean kernel module sources only (no build artifacts, local-only headers, or unit test modules)
 cp -a "${REPO_ROOT}/kernel/Makefile" "${REPO_ROOT}/kernel/Kconfig" "${SRC_DEST}/"
@@ -33,6 +34,17 @@ cp -a "${REPO_ROOT}/kernel/version/"*.c "${REPO_ROOT}/kernel/version/"*.h \
 # Generate version-stamped dkms.conf
 sed "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"${VERSION}\"/" \
 	"${REPO_ROOT}/kernel/dkms.conf" > "${SRC_DEST}/dkms.conf"
+
+# Prevent udev from auto-loading vgsp.ko with default parameters on boot
+# (vgsp.ko declares PCI aliases for supported GPUs; explicit modprobe still works).
+cat <<'EOF' > "${MODPROBE_DEST}/vgsp-dkms.conf"
+# Installed by vgsp-dkms. vgsp.ko declares PCI aliases for the GPUs it drives,
+# so udev and DKMS would otherwise load it automatically with default
+# parameters. Load it explicitly instead (modprobe/insmod or
+# scripts/stack_manager.sh). To allow automatic loading, create an empty
+# /etc/modprobe.d/vgsp-dkms.conf to override this file.
+blacklist vgsp
+EOF
 
 # Documentation & copyright
 cat <<'EOF' > "${DOC_DEST}/copyright"
@@ -73,9 +85,12 @@ kernel with headers.
 Check DKMS status:
   dkms status vgsp
 
-Load the module manually (example; see https://open-iov.org for GPU-specific
-firmware and operational flags):
+Load the module manually (vgsp.ko is blacklisted from udev auto-loading by
+/usr/lib/modprobe.d/vgsp-dkms.conf so it does not pre-load with default
+parameters; see https://open-iov.org for GPU-specific firmware and operational
+flags):
   sudo modprobe vgsp
+To allow automatic loading, create an empty /etc/modprobe.d/vgsp-dkms.conf.
 
 Host video output (built in by default, runtime opt-in):
   Built into vgsp.ko (VGSP_HOST_VIDEO=1) and disabled at runtime until enabled

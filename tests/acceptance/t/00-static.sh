@@ -331,5 +331,15 @@ grep -q 'vgsp_host_disp_thread_running' "$REPO/kernel/vgsp_host_video.c" && \
     t_ok "Host-video vgsp-disp kthread, sub-ms host verbatim wakeup, async build/teardown & chunked GDDR6 migration present" || \
     t_not_ok "Host-video vgsp-disp kthread, sub-ms host verbatim wakeup, async build/teardown & chunked GDDR6 migration present" "missing"
 
+# Multi-kernel DKMS header probes use Kbuild $(srctree) and both .deb/.rpm stage modprobe.d blacklist.
+grep -q '_VGSP_HDR_DIR := \$(if \$(srctree),\$(srctree),\$(KDIR))' "$REPO/kernel/Makefile" && \
+    ! grep -q '\$(KDIR)/include/' "$REPO/kernel/Makefile" && \
+    ! grep -q '\$(KDIR)/arch/' "$REPO/kernel/Makefile" && \
+    grep -q 'KDIR=\${kernel_source_dir}' "$REPO/kernel/dkms.conf" && \
+    grep -q 'vgsp-dkms.conf' "$REPO/packaging/dkms/build-deb.sh" && \
+    grep -q 'vgsp-dkms.conf' "$REPO/packaging/dkms/vgsp-dkms.spec" && \
+    t_ok "Multi-kernel DKMS uses Kbuild srctree header probes and stages modprobe.d blacklist in both .deb and .rpm" || \
+    t_not_ok "Multi-kernel DKMS uses Kbuild srctree header probes and stages modprobe.d blacklist in both .deb and .rpm" "missing"
+
 rm -rf "$REPO/scripts/__pycache__" "$REPO/tools/guest-diag/__pycache__" 2>/dev/null || true
 t_finish

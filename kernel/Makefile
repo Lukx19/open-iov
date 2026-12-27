@@ -31,6 +31,10 @@ vgsp-y := \
 
 KVER ?= $(shell uname -r)
 KDIR ?= /lib/modules/$(KVER)/build
+# Inside Kbuild (including multi-kernel DKMS builds where uname -r differs from
+# the target kernel, and Debian split-header trees), $(srctree) points at the
+# exact target kernel header tree.
+_VGSP_HDR_DIR := $(if $(srctree),$(srctree),$(KDIR))
 
 VGSP_DEBUG ?= 0
 VGSP_NOVA_CORE ?= 1
@@ -78,24 +82,24 @@ endif
 ifeq ($(VGSP_HOST_VIDEO),1)
 vgsp-y += vgsp_host_video.o
 ccflags-y += -DCONFIG_VFIO_VGSP_HOST_VIDEO=1 -DCONFIG_VFIO_VGSP_EXP_HOST_VIDEO=1
-ifneq ($(wildcard $(KDIR)/include/linux/irqchip/irq-msi-lib.h),)
+ifneq ($(wildcard $(_VGSP_HDR_DIR)/include/linux/irqchip/irq-msi-lib.h),)
 ccflags-y += -DVGSP_HAVE_MSI_PARENT_LIB=1
 endif
-ifneq ($(shell grep -q "(\*map_phys)" $(KDIR)/include/linux/dma-map-ops.h 2>/dev/null && echo 1),)
+ifneq ($(shell grep -q "(\*map_phys)" $(_VGSP_HDR_DIR)/include/linux/dma-map-ops.h 2>/dev/null && echo 1),)
 ccflags-y += -DVGSP_HAVE_DMA_MAP_PHYS=1
 endif
 endif
 
-ifneq ($(shell grep -qw "zap_special_vma_range" $(KDIR)/include/linux/mm.h 2>/dev/null && echo 1),)
+ifneq ($(shell grep -qw "zap_special_vma_range" $(_VGSP_HDR_DIR)/include/linux/mm.h 2>/dev/null && echo 1),)
 ccflags-y += -DVGSP_HAVE_ZAP_SPECIAL_VMA_RANGE=1
 endif
-ifneq ($(shell grep -q "struct file \*kvm;" $(KDIR)/include/linux/vfio.h 2>/dev/null && echo 1),)
+ifneq ($(shell grep -q "struct file \*kvm;" $(_VGSP_HDR_DIR)/include/linux/vfio.h 2>/dev/null && echo 1),)
 ccflags-y += -DVGSP_HAVE_VFIO_KVM_FILE=1
 endif
-ifneq ($(shell grep -q "kvm_write_track_add_gfn.struct file \*" $(KDIR)/arch/x86/include/asm/kvm_page_track.h 2>/dev/null && echo 1),)
+ifneq ($(shell grep -q "kvm_write_track_add_gfn.struct file \*" $(_VGSP_HDR_DIR)/arch/x86/include/asm/kvm_page_track.h 2>/dev/null && echo 1),)
 ccflags-y += -DVGSP_HAVE_KVM_PAGE_TRACK_FILE=1
 endif
-ifneq ($(shell grep -qw "support_driver_override" $(KDIR)/include/linux/device/driver.h 2>/dev/null && echo 1),)
+ifneq ($(shell grep -qw "support_driver_override" $(_VGSP_HDR_DIR)/include/linux/device/driver.h 2>/dev/null && echo 1),)
 ccflags-y += -DVGSP_HAVE_DRIVER_SUPPORT_OVERRIDE=1
 endif
 

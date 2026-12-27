@@ -106,8 +106,8 @@ chmod 0644 %{buildroot}%{_modprobedir}/vgsp-dkms.conf
 %check
 dest=%{buildroot}%{_usrsrc}/%{dkms_name}-%{version}
 grep -qx 'PACKAGE_VERSION="%{version}"' "${dest}/dkms.conf"
-# Every object kbuild links into vgsp.ko must have its source staged.
-objs=$(sed -n '/^vgsp-y/,/^$/p' "${dest}/Makefile" | grep -o '[[:alnum:]_/]*\.o')
+# Every C object kbuild links into vgsp.ko must have its source staged.
+objs=$(grep -E '^(vgsp-y[[:space:]]*[:+]?=|[[:space:]]+[[:alnum:]_/]+\.o)' "${dest}/Makefile" | grep -v 'rust/' | grep -o '[[:alnum:]_/]*\.o' | sort -u)
 test -n "${objs}"
 for obj in ${objs}; do
     test -f "${dest}/${obj%%.o}.c" || { echo "missing source for ${obj}" >&2; exit 1; }
