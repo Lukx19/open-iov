@@ -5785,6 +5785,33 @@ void gsp_sema_service_vaspace_del_client(struct nv_vgpu_device *vgpu,
 	int i;
 
 	spin_lock_irqsave(&svc.vas_lock, flags);
+	/*
+	 * The client of an exact guest is gone: so is every VA space it
+	 * registered, as the session flush keeps them. A handle that the
+	 * next client reuses must not find this client's directory. An
+	 * alias that another client holds is its own entry and stays.
+	 */
+	if (!h_vaspace && h_client && vgsp_exact_guest(vgpu)) {
+		bool dropped = false;
+
+		for (i = 0; i < SVC_MAX_VASPACES; i++) {
+			/* Client handles repeat across guests: this vGPU's. */
+			if (!svc.vas[i].valid || svc_vas_owner[i] != h_client ||
+			    svc.vas[i].vgpu != vgpu)
+				continue;
+			pr_info("sema-svc: VA space 0x%x page directory dropped with client 0x%x\n",
+				svc.vas[i].h_vaspace, h_client);
+			svc.vas[i].valid = false;
+			svc.vas[i].vgpu = NULL;
+			svc.vas[i].fb_sys_pdb = 0;
+			svc.vas[i].fb_sys_entries = 0;
+			svc.vas[i].fb_sys_ap = 0;
+			atomic_inc(&svc.vas_drop_seq);
+			dropped = true;
+		}
+		if (dropped)
+			svc_lat_flush_vgpu_locked(vgpu);
+	}
 	if (h_vaspace) {
 		for (i = 0; i < SVC_MAX_VASPACES; i++) {
 			if (svc.vas[i].valid &&
@@ -35870,6 +35897,23 @@ static void svc_session_flush(void)
 			if (preserve || vgsp_exact_channels(svc.vas[i].vgpu))
 				continue;
 		}
+		/*
+		 * A guest with exact channel state (Linux with
+		 * VGSP_CAP_EXACT_CHANNELS, or Windows with VGSP_CAP_WINDOWS)
+		 * frees each VA space that its RM published explicitly (or
+		 * its whole client, gsp_sema_service_vaspace_del_client()),
+		 * and gsp_sema_service_vgpu_cleanup() drops the rest when its
+		 * RM reloads or the vGPU goes. The flush is global: another
+		 * guest's last channel must not take a VA space that this
+		 * guest registered before its first channel (a Windows KMD's
+		 * kernel VA space while it boots, whose scrubber then ran
+		 * without a page directory: Code 43). A directory that only
+		 * the age-out registered, unverified, or whose client is not
+		 * known (so no client free can drop it) goes as before.
+		 */
+		if (svc.vas[i].valid && svc.vas[i].verified &&
+		    svc_vas_owner[i] && vgsp_exact_guest(svc.vas[i].vgpu))
+			continue;
 		svc.vas[i].valid = false;
 		svc.vas[i].fb_sys_pdb = 0;
 		svc.vas[i].fb_sys_entries = 0;
