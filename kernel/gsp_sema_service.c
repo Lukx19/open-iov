@@ -2800,6 +2800,66 @@ static int svc_read_ap(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 	return svc_read_ap_raw(vgpu, addr, aperture, buf, len);
 }
 
+/*
+ * A copy or fill touched video memory whose block is still in GDDR6 (its
+ * copy back failed, so the shadow is stale). The op is retried and its
+ * releases are withheld until it runs: they are never delivered without it.
+ * A live read returns it when the copy engine could not read such a block.
+ */
+#define SVC_FB_UNREADY	(-EREMOTEIO)
+
+/*
+ * The read hit video memory in GDDR6 that cannot be read now: -EBUSY while
+ * a move holds it, SVC_FB_UNREADY when the copy engine failed. No other
+ * source may answer for it; what depends on it waits.
+ */
+static bool svc_fb_held(int rc)
+{
+	return rc == -EBUSY || rc == SVC_FB_UNREADY;
+}
+
+/*
+ * Read memory a guest GPU VA resolved to, as the guest sees it now: a block
+ * of video memory that lives in GDDR6 is read there (nothing moves) rather
+ * than from the shadow, which holds older data for it. Speculative scans
+ * keep svc_read_ap(): they may cross many blocks.
+ */
+static int svc_read_ap_live(struct nv_vgpu_device *vgpu, u64 addr,
+			    u32 aperture, void *buf, size_t len)
+{
+	int rc;
+
+	if (aperture == SVC_APERTURE_FB) {
+		if (!vgpu->bars[1].vaddr ||
+		    !svc_span_ok(addr, len, svc_fb_shadow_size(vgpu)))
+			return -EINVAL;
+		rc = gsp_phys_verbatim_fb_read_live(vgpu, addr, buf, len);
+		if (rc == -EIO) {
+			pr_warn_ratelimited("sema-svc: video memory at 0x%llx in GDDR6 unreadable; its users wait\n",
+					    addr);
+			return SVC_FB_UNREADY;
+		}
+		return rc;
+	}
+	return svc_read_ap_raw(vgpu, addr, aperture, buf, len);
+}
+
+/*
+ * A guess that must not start copies: video memory is read from the shadow
+ * only where no block is in GDDR6 (-EBUSY otherwise).
+ */
+static int svc_read_ap_guess(struct nv_vgpu_device *vgpu, u64 addr,
+			     u32 aperture, void *buf, size_t len)
+{
+	if (aperture == SVC_APERTURE_FB) {
+		if (!vgpu->bars[1].vaddr ||
+		    !svc_span_ok(addr, len, svc_fb_shadow_size(vgpu)))
+			return -EINVAL;
+		return gsp_phys_verbatim_fb_read_shadow(vgpu, addr, buf, len);
+	}
+	return svc_read_ap_raw(vgpu, addr, aperture, buf, len);
+}
+
 static int svc_write_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 			    void *buf, size_t len)
 {
@@ -2824,13 +2884,6 @@ static int svc_write_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 	}
 	return svc_write(vgpu, addr, buf, len);
 }
-
-/*
- * A copy or fill touched video memory whose block is still in GDDR6 (its
- * copy back failed, so the shadow is stale). The op is retried and its
- * releases are withheld until it runs: they are never delivered without it.
- */
-#define SVC_FB_UNREADY	(-EREMOTEIO)
 
 static int svc_write_ap(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 			void *buf, size_t len)
@@ -10256,9 +10309,11 @@ static int svc_sem_read(struct nv_vgpu_device *vgpu, u64 va, u32 *val)
 
 	if (!(vgpu && vgpu->is_wddm_guest) && svc_pool_sem_va(va)) {
 		if (!svc_pool_pa_resolve(vgpu, 0, va, &addr, &ap, NULL)) {
-			if (!svc_read_ap(vgpu, addr, svc_ap_of(ap), val,
-					 sizeof(*val)))
-				return 0;
+			rc = svc_read_ap_live(vgpu, addr, svc_ap_of(ap), val,
+					      sizeof(*val));
+			/* Held in GDDR6: the translation stays good. */
+			if (!rc || svc_fb_held(rc))
+				return rc;
 			/*
 			 * The verified translation became unreadable (the
 			 * guest reallocated the pool). Re-resolve the live
@@ -10281,7 +10336,7 @@ static int svc_sem_read(struct nv_vgpu_device *vgpu, u64 va, u32 *val)
 		rc = -ENOENT;
 		goto out;
 	}
-	rc = svc_read_ap(vgpu, addr, svc_ap_of(ap), val, sizeof(*val));
+	rc = svc_read_ap_live(vgpu, addr, svc_ap_of(ap), val, sizeof(*val));
 out:
 	if (gsp_sema_dbg && va >= 0x120001000ULL && va < 0x120001100ULL) {
 		static u32 trk_log;
@@ -10294,6 +10349,41 @@ out:
 		}
 	}
 	return rc;
+}
+
+/*
+ * svc_sem_read() for a caller that writes the word next. A word held in
+ * GDDR6 is moved back to the shadow first, as the write itself would move
+ * it (svc_write_ap()), and read there. Still held after a few tries (the
+ * copy engine failed, or the block keeps moving): SVC_FB_UNREADY, and the
+ * write would fail the same way.
+ */
+static int svc_sem_read_wr(struct nv_vgpu_device *vgpu, u64 va, u32 *val)
+{
+	u32 tries = 0;
+	int rc;
+
+	for (;;) {
+		u64 addr = 0;
+		u32 ap = 0;
+
+		rc = svc_sem_read(vgpu, va, val);
+		/* Once held, a failure is never a plain miss. */
+		if (!rc || (!tries && !svc_fb_held(rc)))
+			return rc;
+		if (++tries == 3)
+			return SVC_FB_UNREADY;
+		if (!(vgpu && vgpu->is_wddm_guest) && svc_pool_sem_va(va)) {
+			if (svc_pool_pa_resolve(vgpu, 0, va, &addr, &ap, NULL))
+				return SVC_FB_UNREADY;
+		} else if (svc_resolve_va(vgpu, va, &addr, &ap)) {
+			return SVC_FB_UNREADY;
+		}
+		if (svc_ap_of(ap) != SVC_APERTURE_FB ||
+		    gsp_phys_verbatim_fb_require_sysmem(vgpu, addr,
+							sizeof(*val), false))
+			return SVC_FB_UNREADY;
+	}
 }
 
 static void svc_pending_add(u64 va, u32 payload, u32 op);
@@ -23919,7 +24009,7 @@ static void svc_run_ops(struct nv_vgpu_device *vgpu, struct svc_memset_op *ops,
 	 */
 	if (svc_wait_n && gsp_sema_wait_gate) {
 		struct svc_wait_hold *gh;
-		bool hold = false;
+		bool hold = false, busy_hold = false;
 		u32 wi;
 		/*
 		 * Kill switch: a wait that never satisfies (a counter our
@@ -23942,11 +24032,24 @@ static void svc_run_ops(struct nv_vgpu_device *vgpu, struct svc_memset_op *ops,
 			const struct svc_wait_op *w = &svc_waits[wi];
 			u32 cur = 0, waited_ms = 0;
 			bool ok = true, same_rel = false, pend = false;
+			int rrc;
 
 			if (gh)
 				waited_ms = jiffies_to_msecs(jiffies - gh->since);
-			if (svc_sem_read(vgpu, w->va, &cur))
-				continue;	/* unreadable: fail-open */
+			rrc = svc_sem_read(vgpu, w->va, &cur);
+			/*
+			 * In GDDR6 and unreadable: hold the entry. A move
+			 * that holds it ends soon and stays outside the hold
+			 * budget of the kill switch; a copy engine failure
+			 * counts against it.
+			 */
+			if (svc_fb_held(rrc)) {
+				hold = true;
+				busy_hold = rrc == -EBUSY;
+				break;
+			}
+			if (rrc)
+				continue;	/* unresolved: fail-open */
 			ok = svc_wait_satisfied(cur, w->op, w->payload);
 			if (!ok && svc_wait_rel_have &&
 			    svc_wait_rel_va == w->va &&
@@ -23957,7 +24060,13 @@ static void svc_run_ops(struct nv_vgpu_device *vgpu, struct svc_memset_op *ops,
 			}
 			if (!ok) {
 				svc_apply_pending(vgpu);
-				if (!svc_sem_read(vgpu, w->va, &cur))
+				rrc = svc_sem_read(vgpu, w->va, &cur);
+				if (svc_fb_held(rrc)) {
+					hold = true;
+					busy_hold = rrc == -EBUSY;
+					break;
+				}
+				if (!rrc)
 					ok = svc_wait_satisfied(cur, w->op,
 								w->payload);
 			}
@@ -24036,7 +24145,8 @@ static void svc_run_ops(struct nv_vgpu_device *vgpu, struct svc_memset_op *ops,
 			break;	/* one unsatisfied wait holds the entry */
 		}
 		if (hold) {
-			svc_wait_held++;
+			if (!busy_hold)
+				svc_wait_held++;
 			svc_wait_hold_h = ch_h;
 			svc_wait_hold_idx = entry_idx;
 			/*
@@ -34827,10 +34937,11 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 									&pap, NULL))
 							rrc2 = -ENOENT;
 						else
-							rrc2 = svc_read_ap(vgpu, ppa,
-									   svc_ap_of(pap),
-									   &cur,
-									   sizeof(cur));
+							rrc2 = svc_read_ap_live(vgpu,
+										ppa,
+										svc_ap_of(pap),
+										&cur,
+										sizeof(cur));
 					} else {
 						/*
 						 * r84d: the X/DDX nvPush tracker is
@@ -36181,8 +36292,8 @@ static void svc_apply_pending(struct nv_vgpu_device *vgpu)
 				i++;
 				continue;
 			}
-			if (svc_read_ap(vgpu, ppa, svc_ap_of(pap), &cur,
-					sizeof(cur))) {
+			if (svc_read_ap_live(vgpu, ppa, svc_ap_of(pap), &cur,
+					     sizeof(cur))) {
 				p->tries++;
 				svc_pending_note_starved(p);
 				i++;
@@ -36951,9 +37062,14 @@ static void svc_apply_mapped(struct nv_vgpu_device *vgpu)
 /* ------------------------------------------------------------------ */
 /* GPFIFO-driven push execution                                        */
 /* ------------------------------------------------------------------ */
-/* Read `len` bytes at a GPU VA through the discovered VA->PA map. */
-static int svc_read_va(struct nv_vgpu_device *vgpu, u64 va, void *buf,
-		       size_t len)
+/*
+ * Read `len` bytes at a GPU VA through the discovered VA->PA map: as the
+ * guest sees them (@guess false), or for a guess from the shadow only.
+ * -EBUSY or SVC_FB_UNREADY when video memory in GDDR6 could not be read
+ * now (svc_fb_held()): try again later.
+ */
+static int svc_read_va_mode(struct nv_vgpu_device *vgpu, u64 va, void *buf,
+			    size_t len, bool guess)
 {
 	u8 *p = buf;
 
@@ -36962,19 +37078,35 @@ static int svc_read_va(struct nv_vgpu_device *vgpu, u64 va, void *buf,
 		size_t chunk = min_t(size_t, len,
 				     SEMA_PAGE_SIZE - (va & (SEMA_PAGE_SIZE - 1)));
 		int ap = SVC_APERTURE_SYS;
+		u32 aper;
+		int rc;
 
 		if (svc_lookup(vgpu, va, &pa, &ap))
 			return -ENOENT;
-		if (svc_read_ap(vgpu, pa,
-				ap == SVC_APERTURE_FB ? SVC_APERTURE_FB
-						      : SVC_APERTURE_SYS,
-				p, chunk))
-			return -EIO;
+		aper = ap == SVC_APERTURE_FB ? SVC_APERTURE_FB :
+					       SVC_APERTURE_SYS;
+		rc = guess ? svc_read_ap_guess(vgpu, pa, aper, p, chunk) :
+			     svc_read_ap_live(vgpu, pa, aper, p, chunk);
+		if (rc)
+			return svc_fb_held(rc) ? rc : -EIO;
 		p += chunk;
 		va += chunk;
 		len -= chunk;
 	}
 	return 0;
+}
+
+static int svc_read_va(struct nv_vgpu_device *vgpu, u64 va, void *buf,
+		       size_t len)
+{
+	return svc_read_va_mode(vgpu, va, buf, len, false);
+}
+
+/* A ring entry read only to test a candidate: it never starts a copy. */
+static int svc_read_va_guess(struct nv_vgpu_device *vgpu, u64 va, void *buf,
+			     size_t len)
+{
+	return svc_read_va_mode(vgpu, va, buf, len, true);
 }
 
 /*
@@ -36993,14 +37125,16 @@ static int svc_read_va_trusted(struct nv_vgpu_device *vgpu, u64 va, void *buf,
 		size_t chunk = min_t(size_t, len,
 				     SEMA_PAGE_SIZE - (va & (SEMA_PAGE_SIZE - 1)));
 		int ap = SVC_APERTURE_SYS;
+		int rc;
 
 		if (svc_lookup_trusted(vgpu, va, &pa, &ap))
 			return -ENOENT;
-		if (svc_read_ap(vgpu, pa,
-				ap == SVC_APERTURE_FB ? SVC_APERTURE_FB
-						      : SVC_APERTURE_SYS,
-				p, chunk))
-			return -EIO;
+		rc = svc_read_ap_live(vgpu, pa,
+				      ap == SVC_APERTURE_FB ? SVC_APERTURE_FB
+							    : SVC_APERTURE_SYS,
+				      p, chunk);
+		if (rc)
+			return svc_fb_held(rc) ? rc : -EIO;
 		p += chunk;
 		va += chunk;
 		len -= chunk;
@@ -37721,6 +37855,7 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 		(total_len > SEMA_PAGE_SIZE ||
 		 (start_va & (SEMA_PAGE_SIZE - 1)) + total_len >
 		 SEMA_PAGE_SIZE);
+	int rc;
 
 	/* r820: per-read; the decode reads it right after the call. */
 	svc_read_last_promote = false;
@@ -37740,9 +37875,10 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 		if ((va & ~(u64)(SEMA_PAGE_SIZE - 1)) != rc_va_page ||
 		    rc_off + len > SEMA_PAGE_SIZE)
 			return -ENOENT;
-		if (svc_read_ap(vgpu, rc_pa_page | rc_off,
-				svc_ap_of(ch->notifier_as), buf, len))
-			return -ENOENT;
+		rc = svc_read_ap_live(vgpu, rc_pa_page | rc_off,
+				      svc_ap_of(ch->notifier_as), buf, len);
+		if (rc)
+			return svc_fb_held(rc) ? -EBUSY : -ENOENT;
 		svc_read_last_src = 6;
 		svc_read_last_pa = rc_pa_page | rc_off;
 		return 0;
@@ -37784,13 +37920,22 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 			u64 vpa = 0;
 			int vap = SVC_APERTURE_SYS;
 			u64 in_page = va & (SEMA_PAGE_SIZE - 1);
+			int vrc = -ENOENT;
 
 			if (svc_walk_vas_owned(vgpu, ch->h_vaspace,
 					       ch->h_client, page_va, &vpa,
 					       &vap) &&
-			    (vpa || vap == SVC_APERTURE_FB) &&
-			    !svc_read_ap(vgpu, vpa + in_page, vap, p,
-					 chunk) &&
+			    (vpa || vap == SVC_APERTURE_FB))
+				vrc = svc_read_ap_live(vgpu, vpa + in_page,
+						       vap, p, chunk);
+			/*
+			 * The channel's own page is in GDDR6 and could not be
+			 * read (a move held it, or the copy engine failed): no
+			 * other source may answer for it. The push waits.
+			 */
+			if (svc_fb_held(vrc))
+				return -EBUSY;
+			if (!vrc &&
 			    (vgpu->is_gb10b || vgpu->is_wddm_guest ||
 			     !first || memchr_inv(p, 0, chunk))) {
 				pa = vpa + in_page;
@@ -37837,8 +37982,9 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 			if (!svc_walk_discovered(vgpu, page_va, &tpa, &tap) &&
 			    tpa && svc_ap_of(tap) == SVC_APERTURE_SYS) {
 				tpa += va & (SEMA_PAGE_SIZE - 1);
-				if (!svc_read_ap(vgpu, tpa, SVC_APERTURE_SYS,
-						 p, chunk) &&
+				if (!svc_read_ap_live(vgpu, tpa,
+						      SVC_APERTURE_SYS,
+						      p, chunk) &&
 				    (!first || memchr_inv(p, 0, chunk))) {
 					pa = tpa;
 					svc_read_last_src = 4;
@@ -37963,11 +38109,14 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 				last_rc = -EIO;
 				continue;
 			}
-			if (svc_read_ap(vgpu, pa,
-					ap == SVC_APERTURE_FB ?
+			rc = svc_read_ap_live(vgpu, pa,
+					      ap == SVC_APERTURE_FB ?
 						SVC_APERTURE_FB :
 						SVC_APERTURE_SYS,
-					p, chunk)) {
+					      p, chunk);
+			if (rc == -EBUSY)
+				return rc;	/* no other source for it */
+			if (rc) {
 				last_rc = -EIO;
 				continue;
 			}
@@ -38064,8 +38213,12 @@ static int svc_read_va_push_ex(struct nv_vgpu_device *vgpu,
 				     (pa & ~(u64)(SEMA_PAGE_SIZE - 1)))) {
 					u64 rpa = ppa +
 						(va & (SEMA_PAGE_SIZE - 1));
-					int rrc = svc_read_ap(vgpu, rpa, pap,
-							      p, chunk);
+					int rrc = svc_read_ap_live(vgpu, rpa,
+								   pap, p,
+								   chunk);
+
+					if (rrc == -EBUSY)
+						return rrc;
 
 					if (!rrc && memchr_inv(p, 0, chunk)) {
 						pa = rpa;
@@ -41517,9 +41670,9 @@ static bool svc_ce_declared_userd(struct nv_vgpu_device *vgpu,
 		u64 eva;
 
 		slot = (p - 1 - k) % ch->gpfifo_entries;
-		if (svc_read_va(vgpu, ch->gpfifo_va +
-				(u64)slot * SVC_GPFIFO_ENTRY_SIZE,
-				e, sizeof(e)))
+		if (svc_read_va_guess(vgpu, ch->gpfifo_va +
+				      (u64)slot * SVC_GPFIFO_ENTRY_SIZE,
+				      e, sizeof(e)))
 			continue;
 		memcpy(&e0, e, 4);
 		memcpy(&e1, e + 4, 4);
@@ -41541,9 +41694,9 @@ static bool svc_ce_declared_userd(struct nv_vgpu_device *vgpu,
 		u64 eva;
 
 		slot = k % ch->gpfifo_entries;
-		if (svc_read_va(vgpu, ch->gpfifo_va +
-				(u64)slot * SVC_GPFIFO_ENTRY_SIZE,
-				e, sizeof(e)))
+		if (svc_read_va_guess(vgpu, ch->gpfifo_va +
+				      (u64)slot * SVC_GPFIFO_ENTRY_SIZE,
+				      e, sizeof(e)))
 			continue;
 		memcpy(&e0, e, 4);
 		memcpy(&e1, e + 4, 4);
@@ -42521,10 +42674,10 @@ ce_fb_scan:
 					u32 elen, a0, a1;
 					int rdrc;
 
-					rdrc = svc_read_va(vgpu,
-							ch->gpfifo_va +
-							(u64)k * 8,
-							e, sizeof(e));
+					rdrc = svc_read_va_guess(vgpu,
+								 ch->gpfifo_va +
+								 (u64)k * 8,
+								 e, sizeof(e));
 					if (rdrc) {
 						/*
 						 * CONT-76 walk fallback: a stale
@@ -42545,10 +42698,12 @@ ce_fb_scan:
 						if (wp &&
 						    (u64)woff + (u64)k * 8 + 8 <=
 						    SEMA_PAGE_SIZE) {
-							rdrc = svc_read_ap(vgpu,
-								wp + woff +
-								(u64)k * 8,
-								wap, e, sizeof(e));
+							u64 epa = wp + woff +
+								  (u64)k * 8;
+
+							rdrc = svc_read_ap_guess(vgpu, epa,
+										 wap, e,
+										 sizeof(e));
 							if (!rdrc)
 								wused = true;
 						}
@@ -51968,7 +52123,7 @@ static void svc_fwd_rel_apply_launch_deferred(struct nv_vgpu_device *vgpu,
 	bool pending = r->op != 0;
 	bool inc = DMA_SEM_REDUCTION_EN(r->dma) &&
 		   DMA_SEM_REDUCTION(r->dma) == SEM_REDUCTION_INC;
-	int rd = svc_sem_read(vgpu, r->va, &cur);
+	int rd = svc_sem_read_wr(vgpu, r->va, &cur);
 
 	/*
 	 * C2 (GAP-1 H2/H3): prove the opdef apply handed the record to the
@@ -51979,6 +52134,21 @@ static void svc_fwd_rel_apply_launch_deferred(struct nv_vgpu_device *vgpu,
 		pr_info("sema-diag: relx kind=%u op=%u inc_claim=%u va=0x%llx pay=%u rd=%d\n",
 			(unsigned int)r->kind, (unsigned int)r->op,
 			(unsigned int)r->inc_claimed, r->va, r->payload, rd);
+	}
+	/*
+	 * A word that stays in GDDR6 cannot be written either: no base is
+	 * guessed for it and nothing is queued. An exact-slot counter release
+	 * does not read it: it goes to its slot directly, once.
+	 */
+	if (rd == SVC_FB_UNREADY) {
+		if (ch->engine_type == 0 && svc_counter_va(r->va)) {
+			svc_rel_apply_launch(vgpu, ch, r->va, r->payload, 0,
+					     pending, inc, r->inc_claimed);
+			return;
+		}
+		pr_warn_ratelimited("sema-svc: deferred release va=0x%llx pay=%u h=0x%x held in GDDR6; not applied\n",
+				    r->va, r->payload, ch->h_object);
+		return;
 	}
 	if (rd) {
 		svc_pending_add(r->va, r->payload, inc ? 1 : 0);
@@ -53122,11 +53292,19 @@ static void svc_gr_sw_release(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 			      u32 payload)
 {
 	u32 cur = 0;
+	int rc;
 
 	if (!vgpu || !va || !payload)
 		return;
-	if (!svc_sem_read(vgpu, va, &cur) && cur >= payload)
+	rc = svc_sem_read_wr(vgpu, va, &cur);
+	if (!rc && cur >= payload)
 		return;
+	/* Stays in GDDR6: the write would fail too, and nothing is compared. */
+	if (rc == SVC_FB_UNREADY) {
+		pr_warn_ratelimited("sema-svc: GR release va=0x%llx pay=%u h=0x%x held in GDDR6; not applied\n",
+				    va, payload, h);
+		return;
+	}
 	/*
 	 * F1-a: this is the hold/fallback authorship of the forwarded launch's
 	 * release word (src="hold"), budgeted with the sweep tag so one
@@ -64701,6 +64879,26 @@ static struct {
 	u32 payload;
 	u64 va;
 } svc_rb_acq;
+
+/*
+ * Is the push's own host acquire still unsatisfied? One held in GDDR6
+ * (svc_fb_held()) is; one whose value cannot be resolved is not. @cur gets
+ * the value read (0 when none was).
+ */
+static bool svc_rb_acq_waits(struct nv_vgpu_device *vgpu, u32 *cur)
+{
+	int rc;
+
+	*cur = 0;
+	if (!svc_rb_acq.have)
+		return false;
+	rc = svc_sem_read(vgpu, svc_rb_acq.va, cur);
+	if (svc_fb_held(rc))
+		return true;
+	return !rc && !svc_wait_satisfied(*cur, svc_rb_acq.op,
+					  svc_rb_acq.payload);
+}
+
 struct svc_rb_hold_rec {
 	bool used;
 	bool gaveup;
@@ -64787,8 +64985,7 @@ static noinline bool svc_rb_order_hold(struct nv_vgpu_device *vgpu,
 	if (dst_va >= 0x10000000ULL || src_va < SEMA_VA_LO ||
 	    src_va >= SEMA_VA_HI)
 		return false;
-	if (svc_rb_acq.have && !svc_sem_read(vgpu, svc_rb_acq.va, &cur) &&
-	    !svc_wait_satisfied(cur, svc_rb_acq.op, svc_rb_acq.payload))
+	if (svc_rb_acq_waits(vgpu, &cur))
 		why = "acquire";
 	else if (slot != ~0u && svc_ro_lane(ch) &&
 		 svc_ro_window_before(vgpu, ch, slot))
@@ -66082,11 +66279,14 @@ static int svc_util_walk_read(struct nv_vgpu_device *vgpu, u64 va, void *buf,
 		size_t chunk = min_t(size_t, len, SEMA_PAGE_SIZE - off);
 		u64 pa = 0;
 		int ap = SVC_APERTURE_SYS;
+		int rc;
 
 		if (svc_walk_vaspaces(vgpu, page, &pa, &ap))
 			return -ENOENT;
-		if (svc_read_ap(vgpu, pa + off, svc_ap_of(ap), p, chunk))
-			return -EIO;
+		/* GDDR6-resident memory is read there, never the shadow. */
+		rc = svc_read_ap_live(vgpu, pa + off, svc_ap_of(ap), p, chunk);
+		if (rc)
+			return svc_fb_held(rc) ? rc : -EIO;
 		p += chunk;
 		va += chunk;
 		len -= chunk;
@@ -66837,7 +67037,7 @@ static u32 svc_gr_util_sweep_n(struct nv_vgpu_device *vgpu,
 		 * arbitrates which content is the method stream.
 		 */
 		{
-			u32 push_rc, parse_a = 0, parse_b = 0;
+			u32 parse_a = 0, parse_b = 0;
 			u32 tl_a = 0, tl_b = 0;
 			u32 lidn, lidsc = 0xff, slot;
 			u64 nva = 0;
@@ -66845,9 +67045,17 @@ static u32 svc_gr_util_sweep_n(struct nv_vgpu_device *vgpu,
 			u64 hkey;
 			u8 *pbuf = ubuf;
 			bool ut = false, seen = false;
+			int push_rc, nrc;
 
 			push_rc = svc_read_va_push(vgpu, ch, va, ubuf,
 						   rlen);
+			/*
+			 * The push is in GDDR6 and cannot be read now: no
+			 * other source may answer for it, and the entries
+			 * after it wait too (in order, like the decode).
+			 */
+			if (push_rc == -EBUSY)
+				break;
 			/*
 			 * The payload of a trailing LOAD_INLINE_DATA run rides
 			 * the next GPFIFO entry (the driver's source-view
@@ -66855,11 +67063,14 @@ static u32 svc_gr_util_sweep_n(struct nv_vgpu_device *vgpu,
 			 * idx08->idx09): read it as the tail exactly like
 			 * svc_gr_ahead_sweep does.
 			 */
-			if (svc_read_va(vgpu,
-					ch->gpfifo_va +
-					(u64)((i + 1) % ch->gpfifo_entries) *
-					      SVC_GPFIFO_ENTRY_SIZE,
-					nent, sizeof(nent)) == 0) {
+			nrc = svc_read_va(vgpu,
+					  ch->gpfifo_va +
+					  (u64)((i + 1) % ch->gpfifo_entries) *
+						SVC_GPFIFO_ENTRY_SIZE,
+					  nent, sizeof(nent));
+			if (svc_fb_held(nrc))
+				break;
+			if (nrc == 0) {
 				u32 ne0, ne1;
 
 				memcpy(&ne0, nent, 4);
@@ -66870,8 +67081,11 @@ static u32 svc_gr_util_sweep_n(struct nv_vgpu_device *vgpu,
 			}
 			if (!push_rc && nva && nlen && nlen < SVC_PUSH_MAX) {
 				tl_a = min_t(u32, nlen, sizeof(nbuf));
-				if (svc_read_va_push(vgpu, ch, nva, nbuf,
-						     tl_a))
+				nrc = svc_read_va_push(vgpu, ch, nva, nbuf,
+						       tl_a);
+				if (nrc == -EBUSY)
+					break;
+				if (nrc)
 					tl_a = 0;
 			}
 			if (!push_rc)
@@ -66967,19 +67181,13 @@ static u32 svc_gr_util_sweep_n(struct nv_vgpu_device *vgpu,
 						   svc_swce_sems_n &&
 						   svc_swce_is_soft_ce(vgpu, ch) &&
 						   svc_swce_slot_submitted(vgpu, ch, i)) {
-						u32 acur = 0;
+						u32 acur;
 						static u32 acq_h;
 						static u32 acq_slot = ~0u;
 						static unsigned long acq_since;
 						bool acq_wait =
-							svc_rb_acq.have &&
-							!svc_sem_read(vgpu,
-								svc_rb_acq.va,
-								&acur) &&
-							!svc_wait_satisfied(
-								acur,
-								svc_rb_acq.op,
-								svc_rb_acq.payload);
+							svc_rb_acq_waits(vgpu,
+									 &acur);
 
 						if (acq_wait) {
 							if (acq_h != ch->h_object ||
@@ -70171,6 +70379,15 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 					svc_read_last_pa = 0;
 					rd_rc = svc_read_va_push(vgpu, ch, va,
 								 pb, len);
+					/*
+					 * The push is in GDDR6 and a move holds
+					 * it: park without consuming, before any
+					 * rescue, and read it on a later pass.
+					 */
+					if (rd_rc == -EBUSY) {
+						kfree(pb);
+						break;
+					}
 					unreadable = rd_rc != 0;
 					if (gsp_sema_dbg && svc_rdw_log < 6000 &&
 					    !ch->engine_type) {

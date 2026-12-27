@@ -147,6 +147,8 @@ int gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
 					      bool pin_bar1, u64 bar1_epoch);
 int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 				void *buf, size_t len, bool write);
+int gsp_phys_verbatim_fb_read_live(struct nv_vgpu_device *vgpu, u64 fb_off,
+				   void *buf, size_t len);
 int gsp_phys_verbatim_fb_read_shadow(struct nv_vgpu_device *vgpu, u64 fb_off,
 				     void *buf, size_t len);
 int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,

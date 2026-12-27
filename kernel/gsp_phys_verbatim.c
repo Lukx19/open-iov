@@ -3305,14 +3305,41 @@ static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
  * For a range a batch may still use: copying it back could lose GPU writes
  * made after the copy, and failing would lose the CPU access.
  */
-static int verbatim_fb_access_in_place(struct nv_vgpu_device *vgpu, u64 fb_off,
-				       void *buf, size_t len, bool write)
+/*
+ * Whether a block of [fb_off, fb_off + len) is in GDDR6 by its state alone,
+ * whatever the floor and the GDDR6 switch are now: either may have changed
+ * since the block moved. Lockless; under verbatim_gddr6_lock the answer
+ * holds until the lock is dropped.
+ */
+static bool verbatim_fb_range_resident(struct nv_vgpu_device *vgpu,
+				       u64 fb_off, size_t len)
+{
+	u32 blk_count, b, b1;
+	bool res = false;
+	u8 *blk;
+
+	if (!atomic_read(&vgpu->gddr6_active_blks))
+		return false;
+	rcu_read_lock();
+	blk = READ_ONCE(vgpu->gddr6_blk);
+	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
+	b1 = (u32)((fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
+	for (b = (u32)(fb_off >> GSP_GDDR6_BLK_SHIFT);
+	     blk && b <= b1 && b < blk_count && !res; b++)
+		res = READ_ONCE(blk[b]) == GDDR6_BLK_GDDR6;
+	rcu_read_unlock();
+	return res;
+}
+
+static int verbatim_fb_access_in_place_locked(struct nv_vgpu_device *vgpu,
+					      u64 fb_off, void *buf, size_t len,
+					      bool write)
 {
 	u64 end = fb_off + len;
 	u64 off = fb_off;
 	int ret = 0;
 
-	mutex_lock(&verbatim_gddr6_lock);
+	lockdep_assert_held(&verbatim_gddr6_lock);
 	while (off < end) {
 		u64 blk_end = min(end, round_down(off, GSP_GDDR6_BLK_SIZE) +
 				       GSP_GDDR6_BLK_SIZE);
@@ -3320,7 +3347,7 @@ static int verbatim_fb_access_in_place(struct nv_vgpu_device *vgpu, u64 fb_off,
 		u8 *p = (u8 *)buf + (off - fb_off);
 		u8 *shadow = (u8 *)vgpu->bars[1].vaddr + off;
 
-		if (!gsp_phys_verbatim_fb_needs_sysmem(vgpu, off, n, false)) {
+		if (!verbatim_fb_range_resident(vgpu, off, n)) {
 			if (write)
 				memcpy(shadow, p, n);
 			else
@@ -3340,8 +3367,62 @@ static int verbatim_fb_access_in_place(struct nv_vgpu_device *vgpu, u64 fb_off,
 			break;
 		off = blk_end;
 	}
+	return ret;
+}
+
+static int verbatim_fb_access_in_place(struct nv_vgpu_device *vgpu, u64 fb_off,
+				       void *buf, size_t len, bool write)
+{
+	int ret;
+
+	mutex_lock(&verbatim_gddr6_lock);
+	ret = verbatim_fb_access_in_place_locked(vgpu, fb_off, buf, len, write);
 	mutex_unlock(&verbatim_gddr6_lock);
 	return ret;
+}
+
+/*
+ * Read @len bytes at @fb_off of the guest's video memory where each block
+ * lives, without moving any, for a reader that must see the guest's current
+ * data. A range with no block in GDDR6 is read from the vidmem shadow as
+ * before; otherwise the GDDR6 blocks are read through the migration copy
+ * engine with the block table held. -EBUSY when a move holds the table:
+ * the caller may hold its own locks, so it never waits for one. -EIO when
+ * the copy engine could not read a block, -EINVAL for a bad range.
+ */
+int gsp_phys_verbatim_fb_read_live(struct nv_vgpu_device *vgpu, u64 fb_off,
+				   void *buf, size_t len)
+{
+	u64 end = fb_off + len;
+	u32 tries;
+	int ret;
+
+	if (!vgpu || !vgpu->bars[1].vaddr || !len || end < fb_off ||
+	    end > nv_vgpu_fb_emul_size(vgpu))
+		return -EINVAL;
+	/*
+	 * Copy from the shadow while no block of the range is in GDDR6 and no
+	 * block moved during the copy (every move bumps gddr6_state_gen after
+	 * its state changes); otherwise read where the blocks are, with the
+	 * table held.
+	 */
+	for (tries = 0; tries < GSP_VERBATIM_FB_ACCESS_TRIES; tries++) {
+		u64 gen = (u64)atomic64_read(&vgpu->gddr6_state_gen);
+
+		smp_rmb();	/* gen before the states; pairs with the movers' smp_wmb() */
+		if (verbatim_fb_range_resident(vgpu, fb_off, len))
+			break;
+		memcpy(buf, (u8 *)vgpu->bars[1].vaddr + fb_off, len);
+		smp_rmb();	/* the copy before the second gen read */
+		if ((u64)atomic64_read(&vgpu->gddr6_state_gen) == gen)
+			return 0;
+	}
+	if (!mutex_trylock(&verbatim_gddr6_lock))
+		return -EBUSY;
+	ret = verbatim_fb_access_in_place_locked(vgpu, fb_off, buf, len, false);
+	mutex_unlock(&verbatim_gddr6_lock);
+	/* The address was good: the copy engine failed to read it. */
+	return ret ? -EIO : 0;
 }
 
 /*
