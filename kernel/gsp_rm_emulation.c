@@ -4754,6 +4754,11 @@ static void gsp_rm_handle_copy_server_pdes(struct gsp_emu_context *ctx,
 							   vdesc.h_vaspace,
 							   vdesc.pdb, vdesc.num_entries,
 							   vidmem);
+				if (ctx->vgpu->is_wddm_guest &&
+				    va_lo == 0x40000000ULL)
+					gsp_phys_verbatim_vas_mark_wddm_paging(ctx->vgpu,
+									       h_client,
+									       vdesc.h_vaspace);
 				nv_vgpu_info(ctx->vgpu,
 					     "vgsp-gb10b-rm: VAS 0x%x (key=0x%x) page directory registered pdb=0x%llx entries=%u (%s)",
 					     h_object, vdesc.h_vaspace, vdesc.pdb,
@@ -11970,9 +11975,21 @@ static u32 gsp_rm_encode_sci_nvkv(struct gsp_emu_context *ctx,
 	eng_masks[1]  = 0x1ULL;                    /* GR0 */
 	eng_masks[2]  = (ctx->vgpu && vgsp_arch_is_blackwell(ctx->vgpu->arch)) ?
 			0x3ffULL : 0x1fULL;        /* COPY (CE0..4 / CE0..9) */
-	eng_masks[3]  = 0x1ULL;                    /* NVDEC0 */
-	eng_masks[4]  = 0x1ULL;                    /* NVENC0 */
-	eng_masks[9]  = 0x1ULL;                    /* SW */
+	/*
+	 * R620 reads the decoded engine types a second time as NV2080 types:
+	 * RM_ENGINE_TYPE_NVDEC0 (29) collides with NV2080_ENGINE_TYPE_NVENC2,
+	 * and RM_ENGINE_TYPE_SW (45) collides with NV2080_ENGINE_TYPE_NVJPEG2.
+	 * On Blackwell WDDM (621.47 on RTX 5090), NVJPEG2 is fused off while
+	 * NVCFD1_VIDEO_NVJPG is in the class list, so setting eng_masks[9]
+	 * makes nvlddmkm probe NVJPEG2 (0x00801f02 -> 0x1f) and abort adapter
+	 * init with Code 43. Omit those three masks on Blackwell WDDM.
+	 */
+	if (!(ctx->vgpu && vgsp_arch_is_blackwell(ctx->vgpu->arch) &&
+	      ctx->vgpu->is_wddm_guest)) {
+		eng_masks[3] = 0x1ULL;             /* NVDEC0 */
+		eng_masks[4] = 0x1ULL;             /* NVENC0 */
+		eng_masks[9] = 0x1ULL;             /* SW */
+	}
 	eng_masks[13] = 0x1ULL;                    /* SEC2 */
 	eng_masks[14] = 0x1ULL;                    /* HOST */
 	/*

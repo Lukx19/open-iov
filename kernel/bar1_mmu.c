@@ -493,11 +493,18 @@ static bool bar1_validate_pd3(struct nv_vgpu_device *vgpu, const u64 pd3[4],
 		u64 pe = sc->pd1[i];
 		int pap;
 
-		if (!pe)
+		/* Skip empty and sparse 512 MiB PDEs (V2 0x8, VER3 0x8/0x18). */
+		if (!pe || (!(pe & 0x7ULL) && !(pe & ~0x38ULL)))
 			continue;
 		if (pe & 1ULL) {
-			diag->reason = "pd1_mid";
-			return false;
+			pap = gmmu_v2_pte_ap(pe);
+			if (pap < 0 ||
+			    !bar1_pa_valid(gmmu_v2_addr_4k(pe, pap == BAR1_AP_FB),
+					   pap)) {
+				diag->reason = "pd1_mid";
+				return false;
+			}
+			continue;
 		}
 		pap = gmmu_v2_pde_ap(pe);
 		if (pap < 0 ||

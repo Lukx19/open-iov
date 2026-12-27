@@ -461,6 +461,7 @@ struct gsp_verbatim_vas {
 	struct kref ref;
 	struct list_head list;
 	bool dead;
+	bool is_wddm_paging;
 
 	struct nv_vgpu_device *vgpu;
 	u32 h_client;
@@ -1012,7 +1013,15 @@ static inline __le64 verbatim_encode_fb_sys_pte(bool is_bw, u64 guest_pte,
 	u64 val;
 
 	if (is_bw)
-		val = verbatim_gb10b_pte_low12(guest_pte, false) |
+		/*
+		 * Discrete PCIe Blackwell (GB202) lacks GB10B's NVLink-C2C L2
+		 * coherency: set VER3 PTE PCF bit 0 (BIT(3), UNCACHED) on
+		 * host-SYSMEM leaf PTEs so CPU semaphore/page-table writes to
+		 * bars[1].vaddr / guest RAM never stall behind stale 96 MiB L2
+		 * cache lines.
+		 */
+		val = (verbatim_gb10b_pte_low12(guest_pte, false) |
+		       (pte_low & 0x8ULL)) |
 		      (dev_addr & 0x000ffffffffff000ULL);
 	else
 		val = pte_low | (guest_pte & 0x60ULL) |
@@ -1660,16 +1669,22 @@ static int verbatim_fb_ensure_sysmem_locked(struct nv_vgpu_device *vgpu,
 
 #define GSP_VERBATIM_PROMOTE_RETRY_NS	(50ULL * NSEC_PER_MSEC)
 
+static inline u64 verbatim_eff_pte_pa(u64 e, bool is_v3)
+{
+	return is_v3 ? (e & 0x000000fffffff000ULL) :
+		       (((e >> 8) & 0x01ffffffULL) << 12);
+}
+
 /* Collect the blocks of @eff_pte that are still in sysmem. */
 static u32 verbatim_fb_promote_list(const u64 *eff_pte, const u8 *blk,
-				    u32 blk_count, u32 *want)
+				    u32 blk_count, bool is_v3, u32 *want)
 {
 	u32 s, n = 0;
 
 	for (s = 0; s < 512u; s++) {
 		u64 e = eff_pte[s];
-		u32 b = (u32)(((e >> 8) & 0x01ffffffULL) >>
-			      (GSP_GDDR6_BLK_SHIFT - 12));
+		u64 g_pa = verbatim_eff_pte_pa(e, is_v3);
+		u32 b = (u32)(g_pa >> GSP_GDDR6_BLK_SHIFT);
 
 		if (!(e & 1ULL) || ((e >> 1) & 3u) != 0u || b >= blk_count ||
 		    READ_ONCE(blk[b]) != GDDR6_BLK_SYSMEM ||
@@ -1745,7 +1760,9 @@ static bool verbatim_fb_quiesce_users_locked(struct gsp_verbatim_vas *vas,
 
 	/* Without a residency table, any running lane may use the blocks. */
 	n = blk && blk_count ?
-	    verbatim_fb_promote_list(eff_pte, blk, blk_count, want) : 0;
+	    verbatim_fb_promote_list(eff_pte, blk, blk_count,
+				     vgsp_arch_is_blackwell(vgpu->arch),
+				     want) : 0;
 	vas->scratch->want_n = blk && blk_count ? n : U32_MAX;
 	verbatim_fb_mark_running_locked(vgpu);
 	list_for_each_entry(v, &verbatim_vas_list, list) {
@@ -1782,6 +1799,7 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 					      bool allow_promote)
 {
 	struct nv_vgpu_device *vgpu = vas->vgpu;
+	bool is_v3 = vgpu && vgsp_arch_is_blackwell(vgpu->arch);
 	u64 min_off, max_off, fb_size;
 	u32 run_b = 0, run_cnt = 0, promoted = 0;
 	bool only_checked = false, skipped = false;
@@ -1828,7 +1846,7 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 
 				if (!(e & 1ULL) || ((e >> 1) & 3u) != 0u)
 					continue;
-				g_pa = ((e >> 8) & 0x01ffffffULL) << 12;
+				g_pa = verbatim_eff_pte_pa(e, is_v3);
 				if (g_pa < min_off ||
 				    g_pa + GSP_GDDR6_BLK_SIZE > fb_size)
 					continue;
@@ -1865,7 +1883,7 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 
 			if (!(e & 1ULL) || ((e >> 1) & 3u) != 0u)
 				continue;
-			g_pa = ((e >> 8) & 0x01ffffffULL) << 12;
+			g_pa = verbatim_eff_pte_pa(e, is_v3);
 			if (g_pa < min_off ||
 			    g_pa + GSP_GDDR6_BLK_SIZE > max_off)
 				continue;
@@ -1907,7 +1925,7 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 
 		if (!(e & 1ULL) || ((e >> 1) & 3u) != 0u)
 			goto flush_run;
-		g_pa = ((e >> 8) & 0x01ffffffULL) << 12;
+		g_pa = verbatim_eff_pte_pa(e, is_v3);
 		if (g_pa < min_off || g_pa + GSP_GDDR6_BLK_SIZE > max_off)
 			goto flush_run;
 		b = (u32)(g_pa >> GSP_GDDR6_BLK_SHIFT);
@@ -5809,9 +5827,17 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 								((u64)dev_dma &
 								 0x000ffffffffff000ULL));
 						} else if (is_v3) {
-							/* Blackwell GB202 discrete PCIe VER3 SYSMEM leaf PTE */
+							/*
+							 * GB202 PCIe VER3 SYSMEM leaf PTE:
+							 * set PCF UNCACHED (BIT(3)) when
+							 * pte_low has VOL=1 for L2 coherency.
+							 */
+							u64 lo12;
+
+							lo12 = verbatim_gb10b_pte_low12(e, false);
+							lo12 |= (pte_low & 0x8ULL);
 							w->host_pte[s] = cpu_to_le64(
-								verbatim_gb10b_pte_low12(e, false) |
+								lo12 |
 								(dev_addr &
 								 0x000ffffffffff000ULL));
 						} else {
@@ -7366,15 +7392,14 @@ static bool verbatim_cand_kind(const struct sema_channel_desc *desc,
 	*is_gr = (desc->raw_engine_type == 1u) &&
 		     (mode != 1u || (desc->h_tsg && desc->h_ctxshare));
 	/*
-	 * Windows WDDM VidMm paging CE channels (KMD VAS 0xff000870) emit
-	 * privileged NVC5B5_LAUNCH_DMA with SRC/DST_TYPE_PHYSICAL=1 to update
-	 * VRAM page tables and transfer allocations. Hardware AUTH=USER CE
-	 * lanes reject physical-mode DMA, so keep KMD paging CE on
-	 * gsp_sema_service's physical CE executor, while promoting all
-	 * user-process D3D11/D3D12/Vulkan CE transfer queues (non-KMD VAS,
-	 * COPY0..COPY4 eng=9..13, 16384+ entry GPFIFO — notably D3D11's
-	 * eng=10 COPY1 initial-data block-linear/3D texture upload queue and
-	 * eng=12 COPY3 async-CE queue) onto real physical CE lanes.
+	 * Windows WDDM VidMm paging CE channels (KMD VAS 0xff000870 or NT
+	 * System process pid=4, which on Blackwell allocates paging CEs on
+	 * eng=13/16384 in a dedicated VidMm VAS) emit privileged LAUNCH_DMA
+	 * with SRC/DST_TYPE_PHYSICAL=1 to update VRAM page tables and transfer
+	 * allocations. Hardware AUTH=USER CE lanes reject physical-mode DMA,
+	 * so keep KMD/VidMm paging CEs on gsp_sema_service's physical CE
+	 * executor, while promoting user-process D3D11/D3D12/Vulkan CE
+	 * transfer queues onto real physical CE lanes.
 	 */
 	*is_ce = (ce_mode != 0u) &&
 		     desc->h_vaspace != 0u &&
@@ -7384,18 +7409,62 @@ static bool verbatim_cand_kind(const struct sema_channel_desc *desc,
 			       (vgsp_arch_is_blackwell(desc->vgpu->arch) ? 18u : 13u)) ||
 		      (desc->vgpu->is_wddm_guest &&
 		       desc->h_vaspace != 0xff000870u &&
+		       desc->process_id != 4u &&
 		       ((desc->raw_engine_type >= 10u &&
-			 desc->raw_engine_type <= 13u &&
+			 desc->raw_engine_type <=
+				 (vgsp_arch_is_blackwell(desc->vgpu->arch) ? 18u : 13u) &&
 			 desc->gpfifo_entries >= 32768u) ||
 			(desc->raw_engine_type >= 12u &&
-			 desc->raw_engine_type <= 13u &&
-			 desc->gpfifo_entries >= 16384u))));
+			 desc->raw_engine_type <=
+				 (vgsp_arch_is_blackwell(desc->vgpu->arch) ? 18u : 13u) &&
+			 desc->gpfifo_entries >=
+				 (vgsp_arch_is_blackwell(desc->vgpu->arch) ? 8192u : 16384u)))));
 	/* Video shares the async slot pool, never the copy engine object. */
 	if (ce_mode && desc->h_vaspace && verbatim_video_allowed(desc->vgpu) &&
 	    desc->ch_class == GSP_VERBATIM_CLASS_CH_AMPERE &&
 	    gsp_phys_hw_video_child(desc->raw_engine_type))
 		*is_ce = true;
 	return *is_gr || *is_ce;
+}
+
+void gsp_phys_verbatim_vas_mark_wddm_paging(struct nv_vgpu_device *vgpu,
+					    u32 h_client, u32 h_vaspace)
+{
+	struct gsp_verbatim_vas *vas;
+
+	if (!READ_ONCE(gsp_phys_verbatim_gl) || !vgpu || !h_vaspace)
+		return;
+	mutex_lock(&verbatim_lock);
+	vas = verbatim_vas_find_locked(vgpu, h_client, h_vaspace);
+	if (!vas && h_client)
+		vas = verbatim_vas_find_locked(vgpu, 0, h_vaspace);
+	if (vas)
+		vas->is_wddm_paging = true;
+	mutex_unlock(&verbatim_lock);
+}
+
+static bool verbatim_vas_is_wddm_kmd_locked(struct nv_vgpu_device *vgpu,
+					    u32 h_client, u32 h_vaspace)
+{
+	struct gsp_verbatim_vas *vas;
+	u32 i;
+
+	if (h_vaspace == 0xff000870u)
+		return true;
+	vas = verbatim_vas_find_locked(vgpu, h_client, h_vaspace);
+	if (!vas && h_client)
+		vas = verbatim_vas_find_locked(vgpu, 0, h_vaspace);
+	if (vas && (vas->h_vaspace == 0xff000870u || vas->is_wddm_paging))
+		return true;
+	for (i = 0; i < GSP_VERBATIM_MAX_VAS_ALIASES; i++) {
+		const struct gsp_verbatim_vas_alias_ent *a =
+			&verbatim_vas_aliases[i];
+
+		if (a->vgpu == vgpu && a->dst_client == h_client &&
+		    a->dst_obj == h_vaspace && a->src_obj == 0xff000870u)
+			return true;
+	}
+	return false;
 }
 
 bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
@@ -7410,6 +7479,15 @@ bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 		return false;
 
 	mutex_lock(&verbatim_lock);
+	if (is_ce_cand && desc->vgpu->is_wddm_guest &&
+	    verbatim_vas_is_wddm_kmd_locked(desc->vgpu, desc->h_client,
+					    desc->h_vaspace)) {
+		is_ce_cand = false;
+		if (!is_gr_cand) {
+			mutex_unlock(&verbatim_lock);
+			return false;
+		}
+	}
 	if (verbatim_lane_find_locked(desc->vgpu, desc->h_client,
 				      desc->h_object)) {
 		mutex_unlock(&verbatim_lock);
