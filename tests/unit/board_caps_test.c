@@ -541,6 +541,28 @@ static void check_doorbell_eventfd(void) {
                 !vgsp_doorbell_eventfd(VGSP_ARCH_GA102, 0));
 }
 
+// The host skips the peermem L2 invalidate by default only on boards where
+// that was verified (only the RTX A4000), for GA10x and AD10x guest identities
+// on that board.
+static void check_l2_skip_peermem(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: peermem L2 invalidate skipped", b->name);
+        expect_true(what, vgsp_l2_skip_peermem(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: peermem L2 invalidate skipped",
+                vgsp_l2_skip_peermem(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, AD102 identity: peermem L2 invalidate skipped",
+                vgsp_l2_skip_peermem(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: both L2 invalidates",
+                !vgsp_l2_skip_peermem(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("no host board: both L2 invalidates", !vgsp_l2_skip_peermem(VGSP_ARCH_GA102, 0));
+}
+
 // A capability without its prerequisite is dropped.
 struct complete_case {
     const char *name;
@@ -705,6 +727,7 @@ int main(void) {
     check_poll_yield();
     check_intr_view_resend_defer();
     check_doorbell_eventfd();
+    check_l2_skip_peermem();
     check_complete();
     check_va_slots();
     check_bounds();

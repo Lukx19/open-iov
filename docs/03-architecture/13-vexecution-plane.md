@@ -656,9 +656,19 @@ bounds the polling cost of a stuck L2; any completed invalidate of the
 domain ends the backoff. A dropped `MEM_OP_D` entry cannot wait in the
 stream, so each of its domains is polled once per submit attempt, right
 before the submit (not while the batch is deferred), with no backoff, and its
-timeout does not extend the register path's backoff; on failure the batch
-is not held and the error is logged with the lane. If every entry of a batch
+timeout does not extend the register path's backoff. On failure the error
+is logged with the lane; a Linux guest's batch on an exact-channel board
+with `VGSP_CAP_L2_INVAL_FAST` is held and retried for up to 1 s (then the
+lane is faulted), any other batch is not held. If every entry of a batch
 matches, nothing is dropped and the host does no invalidate.
+
+The host's page tables never map peer memory (a guest PEER PTE becomes an
+invalid host PTE), so the peermem invalidate cannot drop a line the guest's
+work uses. `gsp_phys_verb_l2_mode` 1 skips it; auto (-1) does so on boards
+where it was verified (board flag `l2_skip_peermem`, the RTX A4000) for
+guest vGPUs; other boards and the host video client keep both. With a Linux guest on the A4000 that took the
+`vk_lat` median from 30.4 to 28.3 us (nop, poll) and from 37.4 to 35.4 us
+(fill, poll), two rounds in one boot (`logs/p10/l2ab/`).
 
 ### 3.5a Copy-out change detection: fingerprint rule
 
