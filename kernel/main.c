@@ -2616,6 +2616,8 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 		      vgsp_ga10x_variant(device_id) : NULL;
 	vgpu->is_gb10b = (vgpu->arch == VGSP_ARCH_GB10B);
 	vgpu->poll_yield = vgsp_poll_yield(vgpu->arch, pdev->device);
+	vgpu->intr_view_resend_defer =
+		vgsp_intr_view_resend_defer(vgpu->arch, pdev->device);
 	if (vgpu->is_gb10b) {
 		/*
 		 * Expose NVIDIA's reference GB10 subsystem ID (10de:21ec) by

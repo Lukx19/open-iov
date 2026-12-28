@@ -1279,6 +1279,7 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			leaf = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81000ULL);
 			top  = (u32 *)((u8 *)ctx->bar0_shadow + 0xB81600ULL);
 			leaf[idx] &= ~w;
+			nv_vgpu_intr_view_leaf_cleared_locked(ctx, idx, w);
 			if (leaf[subtree * 2u] | leaf[subtree * 2u + 1u])
 				top[subtree >> 5] |= (1U << (subtree & 31u));
 			else

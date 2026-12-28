@@ -240,6 +240,13 @@ struct vgsp_ga10x_variant {
 	 * guest interrupt injection runs at once (gsp_phys_poll_yield).
 	 */
 	bool poll_yield;
+	/*
+	 * Verified on this board with Windows guests: an interrupt still
+	 * pending after a guest write to the interrupt view is signalled
+	 * again only if it is still pending 200 us later
+	 * (gsp_intr_view_resend_us), not at once.
+	 */
+	bool intr_view_resend_defer;
 };
 
 /*
@@ -363,6 +370,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			/* Measured sustained GPC floor on the RTX A4000. */
 			.gpc_min_mhz = 1920,
 			.poll_yield = true,
+			.intr_view_resend_defer = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -689,6 +697,22 @@ static inline bool vgsp_poll_yield(enum vgsp_gpu_arch arch, u16 host_dev)
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->poll_yield;
+}
+
+/*
+ * Whether the interrupt view of a vGPU with a GA10x or AD10x guest identity
+ * (@arch) on the physical board @host_dev signals a still-pending interrupt
+ * again only after a delay: only on a board where that was verified.
+ */
+static inline bool vgsp_intr_view_resend_defer(enum vgsp_gpu_arch arch,
+					       u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->intr_view_resend_defer;
 }
 
 static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)

@@ -170,6 +170,8 @@ struct nv_vgpu_device {
 	bool is_wddm_guest;
 	/* Board flag poll_yield of the host board, fixed at creation. */
 	bool poll_yield;
+	/* Board flag intr_view_resend_defer, fixed at creation. */
+	bool intr_view_resend_defer;
 #ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
 	bool is_host_client;
 	void *host_priv;
