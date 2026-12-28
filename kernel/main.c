@@ -2622,6 +2622,7 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 	vgpu->intr_view_resend_defer =
 		vgsp_intr_view_resend_defer(vgpu->arch, pdev->device);
 	vgpu->doorbell_eventfd = vgsp_doorbell_eventfd(vgpu->arch, pdev->device);
+	vgpu->l2_skip_peermem = vgsp_l2_skip_peermem(vgpu->arch, pdev->device);
 	if (vgpu->is_gb10b) {
 		/*
 		 * Expose NVIDIA's reference GB10 subsystem ID (10de:21ec) by

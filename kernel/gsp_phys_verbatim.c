@@ -185,15 +185,17 @@ MODULE_PARM_DESC(gsp_phys_verbatim_grwd,
 
 /*
  * Boards with VGSP_CAP_L2_INVAL_FAST: which L2 invalidates the host does for
- * a dropped MEM_OP_D entry (see verbatim_memop_d_do_invalidates()). A module
- * parameter so that the modes can be measured against each other; it is read
- * for each batch, so a runtime write applies from the next batch on.
+ * a dropped MEM_OP_D entry (see verbatim_memop_d_do_invalidates()). Auto (-1)
+ * is 1 on boards where it was verified (board flag l2_skip_peermem, the RTX
+ * A4000) and 0 elsewhere. It is read for each batch, so a runtime write
+ * applies from the next batch on.
  */
-static uint gsp_phys_verb_l2_mode;
-module_param_named(gsp_phys_verb_l2_mode, gsp_phys_verb_l2_mode, uint, 0644);
+static int gsp_phys_verb_l2_mode = -1;
+module_param_named(gsp_phys_verb_l2_mode, gsp_phys_verb_l2_mode, int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_l2_mode,
 		 "L2 invalidates of a dropped MEM_OP_D entry on boards with VGSP_CAP_L2_INVAL_FAST; "
-		 "0 = sysmem then peermem before the ring write [default]; "
+		 "-1 = auto: 1 on verified boards, else 0 [default]; "
+		 "0 = sysmem then peermem before the ring write; "
 		 "1 = sysmem only (host page tables never map peer memory); "
 		 "other values = 0; "
 		 "a runtime write takes effect on the next batch");
@@ -11684,15 +11686,18 @@ static int verbatim_l2_invalidate(const struct gsp_verbatim_lane *lane,
 
 /*
  * gsp_phys_verb_l2_mode for @vgpu: 0 unless the board has
- * VGSP_CAP_L2_INVAL_FAST, so other boards keep both invalidates.
+ * VGSP_CAP_L2_INVAL_FAST, so those boards keep both invalidates; auto is 1
+ * only with the board flag l2_skip_peermem.
  */
 static u32 verbatim_l2_mode(const struct nv_vgpu_device *vgpu)
 {
-	u32 mode = READ_ONCE(gsp_phys_verb_l2_mode);
+	int mode = READ_ONCE(gsp_phys_verb_l2_mode);
 
-	if (mode != 1u || !vgsp_has_cap(vgpu, VGSP_CAP_L2_INVAL_FAST))
+	if (mode == -1)
+		mode = vgpu->l2_skip_peermem ? 1 : 0;
+	if (mode != 1 || !vgsp_has_cap(vgpu, VGSP_CAP_L2_INVAL_FAST))
 		return 0;
-	return mode;
+	return 1;
 }
 
 /*

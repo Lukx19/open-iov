@@ -131,7 +131,8 @@ enum vgsp_gpu_arch {
  *	thread at once instead of at its next poll. Enabled across all boards.
  * VGSP_CAP_L2_INVAL_FAST: the L2 invalidates that the host does for a
  *	guest's dropped MEM_OP_D entry may skip peermem, as
- *	gsp_phys_verb_l2_mode selects (default 0: both), and failed Linux-guest
+ *	gsp_phys_verb_l2_mode selects (auto: only with the board flag
+ *	l2_skip_peermem; otherwise both), and failed Linux-guest
  *	L2 invalidates hold and retry up to 1 s. Enabled on all discrete GPUs.
  * VGSP_CAP_FROZEN_FAULT: with VGSP_CAP_EXACT_CHANNELS, a lane whose VA space
  *	mirror is frozen (a channel on it was not freed) is faulted when it has
@@ -253,6 +254,12 @@ struct vgsp_ga10x_variant {
 	 * thread.
 	 */
 	bool doorbell_eventfd;
+	/*
+	 * Verified on this board with Linux guests: the host does only the
+	 * sysmem L2 invalidate for a guest's dropped MEM_OP_D entry, not the
+	 * peermem one (gsp_phys_verb_l2_mode).
+	 */
+	bool l2_skip_peermem;
 };
 
 /*
@@ -380,6 +387,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.poll_yield = true,
 			.intr_view_resend_defer = true,
 			.doorbell_eventfd = true,
+			.l2_skip_peermem = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -771,6 +779,21 @@ static inline bool vgsp_doorbell_eventfd(enum vgsp_gpu_arch arch, u16 host_dev)
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->doorbell_eventfd;
+}
+
+/*
+ * Whether the host skips the peermem L2 invalidate for a dropped MEM_OP_D
+ * entry of a vGPU with a GA10x or AD10x guest identity (@arch) on the
+ * physical board @host_dev: only on a board where that was verified.
+ */
+static inline bool vgsp_l2_skip_peermem(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->l2_skip_peermem;
 }
 
 static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
