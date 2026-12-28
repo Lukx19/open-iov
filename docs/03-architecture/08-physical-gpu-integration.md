@@ -321,6 +321,20 @@ Decoded guest pushes are rebuilt into real push streams on real channels
 to the same physical pages in the real MMU; the real doorbell is rung and the
 GSP firmware schedules the work.
 
+Since 1.0.10, copy and video channels of a Windows guest in a VAS marked as
+WDDM paging stay on the emulated copy path. The marking covers paging PDEs
+at VA 0x40000000 and aliases of the kernel-mode VAS `0xff000870`. The move
+was made for Blackwell. A board whose table entry has
+`wddm_paging_ce_lanes` (`vgsp_wddm_paging_ce_lanes()` in `vgsp_board.h`)
+gives those channels hardware CE lanes, as before 1.0.10. Only the RTX
+A4000 has the flag. Channels in `0xff000870` itself and those of process 4
+never get a lane on any board. Without it,
+the first D3D NVENC session of a 572.83 boot stalls after its submissions
+(`venc h264 d3d`: 5 fps, then `cuvidCreateDecoder` fails), and the guest
+resets its driver. With it, that session runs at 57 fps encode and 174 fps
+decode (28 December 2026). Other boards keep the emulated path until
+someone verifies them.
+
 ### 4.7 Completion relay
 
 Hardware-completed semaphores land in memory the guest already polls. Events

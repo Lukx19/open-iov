@@ -226,6 +226,13 @@ struct vgsp_ga10x_variant {
 	 * DUP_OBJECT replies need no 2 ms delay (gsp_rm_free_reply_delay_us).
 	 */
 	bool quick_free_reply;
+	/*
+	 * Verified on this board with Windows guests: the WDDM kernel-mode
+	 * paging copy channels keep a hardware CE lane, as before 1.0.10.
+	 * Without it, the first D3D NVENC session of a boot stalls and the
+	 * guest resets its driver (572.83 on the RTX A4000).
+	 */
+	bool wddm_paging_ce_lanes;
 };
 
 /*
@@ -349,6 +356,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			/* The stock driver's GPC clock under sustained load. */
 			.gpc_min_mhz = 1920,
 			.quick_free_reply = true,
+			.wddm_paging_ce_lanes = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -676,6 +684,24 @@ static inline bool vgsp_quick_free_reply(enum vgsp_gpu_arch arch,
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->quick_free_reply;
+}
+
+/*
+ * Whether a vGPU with a GA10x or AD10x guest identity (@arch) on the
+ * physical board @host_dev keeps hardware CE lanes for the WDDM
+ * kernel-mode paging channels: only on a board where that was verified.
+ * Elsewhere those channels stay on the emulated copy path (added for
+ * Blackwell in 1.0.10).
+ */
+static inline bool vgsp_wddm_paging_ce_lanes(enum vgsp_gpu_arch arch,
+					     u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->wddm_paging_ce_lanes;
 }
 
 static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)

@@ -10306,7 +10306,17 @@ bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 		return false;
 
 	mutex_lock(&verbatim_lock);
+	/*
+	 * Copy and video candidates in a VAS marked as WDDM paging (paging
+	 * PDEs at VA 0x40000000, or an alias of 0xff000870) stay on the
+	 * emulated copy path, except on boards verified to need their
+	 * hardware lanes. Channels in 0xff000870 itself and those of
+	 * process 4 never become candidates (verbatim_cand_kind()).
+	 */
 	if (is_ce_cand && desc->vgpu->is_wddm_guest &&
+	    !vgsp_wddm_paging_ce_lanes(desc->vgpu->arch,
+				       desc->vgpu->pdev ?
+				       desc->vgpu->pdev->device : 0) &&
 	    verbatim_vas_is_wddm_kmd_locked(desc->vgpu, desc->h_client,
 					    desc->h_vaspace)) {
 		is_ce_cand = false;

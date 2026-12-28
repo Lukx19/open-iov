@@ -432,6 +432,29 @@ static void check_quick_free_reply(void) {
     expect_true("no host board: no quick FREE reply", !vgsp_quick_free_reply(VGSP_ARCH_GA102, 0));
 }
 
+// Hardware CE lanes for the WDDM kernel-mode paging channels are limited to
+// boards where they were verified (only the RTX A4000), for GA10x and AD10x
+// guest identities on that board.
+static void check_wddm_paging_ce_lanes(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: WDDM paging CE lanes", b->name);
+        expect_true(what, vgsp_wddm_paging_ce_lanes(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: WDDM paging CE lanes",
+                vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no WDDM paging CE lanes",
+                !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no WDDM paging CE lanes",
+                !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no WDDM paging CE lanes",
+                !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GA102, 0));
+}
+
 // A capability without its prerequisite is dropped.
 struct complete_case {
     const char *name;
@@ -590,6 +613,7 @@ int main(void) {
     check_identity();
     check_guests();
     check_quick_free_reply();
+    check_wddm_paging_ce_lanes();
     check_complete();
     check_va_slots();
     check_bounds();
