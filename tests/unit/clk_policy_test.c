@@ -193,12 +193,43 @@ static void check_clear_refusals(void) {
                vgsp_clk_clear_keeps(VGSP_CLK_ANS_REFUSED, false, &refusals), 0);
 }
 
+// Each component (floor, each boost API) counts its own refusals: two floor
+// refusals do not use up the boost's retries.
+static void check_interleaved_refusals(void) {
+    u32 floor = 0, boost2 = 0;
+
+    expect_u64("interleaved: floor 1 kept",
+               vgsp_clk_clear_keeps(VGSP_CLK_ANS_REFUSED, true, &floor), 1);
+    expect_u64("interleaved: floor 2 kept",
+               vgsp_clk_clear_keeps(VGSP_CLK_ANS_REFUSED, true, &floor), 1);
+    expect_u64("interleaved: boost 1 kept",
+               vgsp_clk_clear_keeps(VGSP_CLK_ANS_REFUSED, true, &boost2), 1);
+    expect_u64("interleaved: floor 3 given up",
+               vgsp_clk_clear_keeps(VGSP_CLK_ANS_REFUSED, true, &floor), 0);
+    expect_u64("interleaved: boost 2 kept",
+               vgsp_clk_clear_keeps(VGSP_CLK_ANS_REFUSED, true, &boost2), 1);
+}
+
+// A request of several steps (the GB10B clear) answers with its worst step.
+static void check_answer_worse(void) {
+    expect_u64("worse: ok ok", vgsp_clk_answer_worse(VGSP_CLK_ANS_OK, VGSP_CLK_ANS_OK),
+               VGSP_CLK_ANS_OK);
+    expect_u64("worse: ok refused", vgsp_clk_answer_worse(VGSP_CLK_ANS_OK, VGSP_CLK_ANS_REFUSED),
+               VGSP_CLK_ANS_REFUSED);
+    expect_u64("worse: none refused",
+               vgsp_clk_answer_worse(VGSP_CLK_ANS_NONE, VGSP_CLK_ANS_REFUSED), VGSP_CLK_ANS_NONE);
+    expect_u64("worse: ok none", vgsp_clk_answer_worse(VGSP_CLK_ANS_OK, VGSP_CLK_ANS_NONE),
+               VGSP_CLK_ANS_NONE);
+}
+
 int main(void) {
     check_policy();
     check_steps();
     check_answers();
     check_boost_mask();
     check_clear_refusals();
+    check_interleaved_refusals();
+    check_answer_worse();
     printf("clk_policy_test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -3237,7 +3237,8 @@ static struct gsp_phys_boot_stage {
 	u32 rmcall_perf_boost_sure;	/* of those, set with a clean answer */
 	bool rmcall_gpc_floor_refused;	/* GSP-RM refused the floor this boot */
 	bool rmcall_gpc_floor_sure;	/* the floor was set with a clean answer */
-	u32 rmcall_clk_clear_refusals;	/* refused clears of confirmed requests */
+	u32 rmcall_boost_clear_refusals[4]; /* per boost API: refused clears */
+	u32 rmcall_floor_clear_refusals;	/* refused clears of the floor */
 	u32 rmcall_gpc_min_mhz;		/* GPC floor held with the boost, 0 = none */
 	u32 rmcall_pstate_before;	/* PERF_GET_CURRENT_PSTATE before boost */
 	u32 rmcall_pstate_after;	/* PERF_GET_CURRENT_PSTATE after boost */
@@ -4307,7 +4308,9 @@ static void gsp_phys_rmcall_reset(void)
 	boot_stage.rmcall_gpc_floor_refused = false;
 	boot_stage.rmcall_perf_boost_sure = 0;
 	boot_stage.rmcall_gpc_floor_sure = false;
-	boot_stage.rmcall_clk_clear_refusals = 0;
+	memset(boot_stage.rmcall_boost_clear_refusals, 0,
+	       sizeof(boot_stage.rmcall_boost_clear_refusals));
+	boot_stage.rmcall_floor_clear_refusals = 0;
 	boot_stage.rmcall_gpc_min_mhz = 0;
 	boot_stage.rmcall_pstate_before = 0;
 	boot_stage.rmcall_pstate_after = 0;
@@ -12823,7 +12826,9 @@ gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0, u32 min_mhz,
 	u32 info_actual = 0, info_target = 0;
 	__le32 *pub, *lpwr, *p, *cinfo;
 	u32 rpc_result = 0, status = 0;
-	enum vgsp_clk_answer ans;
+	/* The clear also restores power gating and clears the STRICT pair. */
+	enum vgsp_clk_answer ans, lpwr_ans = VGSP_CLK_ANS_NONE;
+	enum vgsp_clk_answer strict_ans = VGSP_CLK_ANS_OK;
 	int ret;
 
 	if (!bar0 || !boot_stage.is_gb10b || !boot_stage.rmcall_subdevice)
@@ -12876,6 +12881,7 @@ gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0, u32 min_mhz,
 					      0x2080e802u, lpwr, 1028u, 16,
 					      lpwr, 1028u, &rpc_result, &status,
 					      "GB10B LPWR_FEATURE_PARAMETER_SET");
+		lpwr_ans = vgsp_clk_answer(ret, status);
 		pr_info("vgsp-gb10b: LPWR PG/sub2 set val=%u -> ret=%d status=0x%x param_flag=0x%x\n",
 			(min_mhz && max_mhz) ? 0u : 1u, ret, status,
 			(le32_to_cpu(lpwr[2]) >> 16) & 0xffffu);
@@ -12946,14 +12952,18 @@ gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0, u32 min_mhz,
 				meas_strict = gsp_phys_measure_clk_khz_locked(bar0, clk_domain);
 			}
 		} else {
+			u32 cmd = GSP_PHYS_RMCALL_CTRL_PERF_LIMITS_SET_STATUS_V2;
+
 			/* Clear CLIENT_STRICT pair too on unload. */
 			p[2] = cpu_to_le32(0x4cu);
 			p[81] = cpu_to_le32(0x4bu);
-			gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
-						GSP_PHYS_RMCALL_CTRL_PERF_LIMITS_SET_STATUS_V2,
-						p, params_sz, 16, NULL, 0,
-						&rpc_result, &status,
-						"GB10B CLEAR_GPC_CLOCKS(STRICT)");
+			ret = gsp_phys_rmcall_control(bar0,
+						      boot_stage.rmcall_subdevice,
+						      cmd, p, params_sz, 16,
+						      NULL, 0, &rpc_result,
+						      &status,
+						      "GB10B CLEAR_GPC_CLOCKS(STRICT)");
+			strict_ans = vgsp_clk_answer(ret, status);
 		}
 	}
 	kvfree(p);
@@ -12979,6 +12989,10 @@ gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0, u32 min_mhz,
 		clk_domain, freq_adj_pct, ret, status,
 		meas_before, meas_after, meas_strict,
 		info_actual, info_target);
+	/* A clear is done only when every part of it is. */
+	if (!(min_mhz && max_mhz))
+		ans = vgsp_clk_answer_worse(ans, vgsp_clk_answer_worse(lpwr_ans,
+								       strict_ans));
 	return ans;
 }
 
@@ -13123,6 +13137,7 @@ static int gsp_phys_rmcall_boost_try_locked(void __iomem *bar0, u32 api,
 	if (ans != VGSP_CLK_ANS_OK)
 		return -EIO;
 	boot_stage.rmcall_perf_boost_sure |= BIT(api);
+	boot_stage.rmcall_boost_clear_refusals[api] = 0;
 	boot_stage.rmcall_perf_boosted = true;
 	boot_stage.rmcall_perf_boost_api = api;
 	return 0;
@@ -13202,8 +13217,10 @@ static int gsp_phys_rmcall_floor_set_locked(void __iomem *bar0, bool log)
 	}
 	boot_stage.rmcall_gpc_min_mhz = pol.floor_mhz;
 	/* Sticky: a later set without an answer does not undo a set one. */
-	if (ans == VGSP_CLK_ANS_OK)
+	if (ans == VGSP_CLK_ANS_OK) {
 		boot_stage.rmcall_gpc_floor_sure = true;
+		boot_stage.rmcall_floor_clear_refusals = 0;
+	}
 	/* The GB10B lock logs its own result. */
 	if (log && pol.kind == VGSP_CLK_FLOOR_LOCKED_MIN) {
 		khz = gsp_phys_measure_clk_khz_locked(bar0,
@@ -13290,13 +13307,14 @@ static void gsp_phys_rmcall_boost_cleared(u32 api, int ret, u32 status)
 		vgsp_clk_boost_clear_mask(boot_stage.rmcall_perf_boost_maybe,
 					  boot_stage.rmcall_perf_boost_sure,
 					  api, ans,
-					  &boot_stage.rmcall_clk_clear_refusals);
+					  &boot_stage.rmcall_boost_clear_refusals[api]);
 	if (boot_stage.rmcall_perf_boost_maybe & BIT(api))
 		return;
 	if (ans == VGSP_CLK_ANS_REFUSED &&
 	    (boot_stage.rmcall_perf_boost_sure & BIT(api)))
 		pr_warn("vgsp-boot: boost %uX: clear refused %u times, given up\n",
-			api, boot_stage.rmcall_clk_clear_refusals);
+			api, boot_stage.rmcall_boost_clear_refusals[api]);
+	boot_stage.rmcall_boost_clear_refusals[api] = 0;
 	boot_stage.rmcall_perf_boost_sure &= ~BIT(api);
 	if (boot_stage.rmcall_perf_boost_api == api)
 		boot_stage.rmcall_perf_boosted = false;
@@ -13328,11 +13346,12 @@ static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0)
 					    ans == VGSP_CLK_ANS_NONE ?
 					    "no answer" : "refused");
 		if (!vgsp_clk_clear_keeps(ans, boot_stage.rmcall_gpc_floor_sure,
-					  &boot_stage.rmcall_clk_clear_refusals)) {
+					  &boot_stage.rmcall_floor_clear_refusals)) {
 			if (ans == VGSP_CLK_ANS_REFUSED &&
 			    boot_stage.rmcall_gpc_floor_sure)
 				pr_warn("vgsp-boot: GPC floor: clear refused %u times, given up\n",
-					boot_stage.rmcall_clk_clear_refusals);
+					boot_stage.rmcall_floor_clear_refusals);
+			boot_stage.rmcall_floor_clear_refusals = 0;
 			boot_stage.rmcall_gpc_min_mhz = 0;
 			boot_stage.rmcall_gpc_floor_sure = false;
 		}
@@ -13363,12 +13382,8 @@ static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0)
 					      "PERF_BOOST_SET_2X CLEAR");
 		gsp_phys_rmcall_boost_cleared(2u, ret, status);
 	}
-	if (!boot_stage.rmcall_perf_boost_maybe &&
-	    !boot_stage.rmcall_gpc_min_mhz) {
-		boot_stage.rmcall_clk_clear_refusals = 0;
-		return 0;
-	}
-	return -EIO;
+	return boot_stage.rmcall_perf_boost_maybe ||
+	       boot_stage.rmcall_gpc_min_mhz ? -EIO : 0;
 }
 
 /*

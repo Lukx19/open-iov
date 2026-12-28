@@ -111,6 +111,13 @@ static inline u32 vgsp_clk_boost_set_mask(u32 mask, u32 api,
 	return a == VGSP_CLK_ANS_REFUSED ? mask : mask | (1u << api);
 }
 
+/* The worse of two answers of the steps of one request: none, refused, ok. */
+static inline enum vgsp_clk_answer vgsp_clk_answer_worse(enum vgsp_clk_answer a,
+							 enum vgsp_clk_answer b)
+{
+	return a > b ? a : b;
+}
+
 #define VGSP_CLK_CLEAR_REFUSALS_MAX 3u
 
 /*
