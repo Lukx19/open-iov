@@ -16718,8 +16718,6 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 							      submit_n,
 							      &lane->host_put,
 							      seq, append_tail);
-			if (!ret && submit_n)
-				gsp_phys_clk_note_work();
 			perf_last_ns = ktime_get_ns();
 			kvfree(patched);
 			kvfree(wddm_stripped);
@@ -17416,6 +17414,9 @@ static int verbatim_kthread_fn(void *data)
 		if (n_vgpus > 1u)
 			rr_start++;
 		up_read(&verbatim_vgpu_rwsem);
+		/* Wired lanes run guest work without a host submission. */
+		if (any_inflight || any_busy)
+			gsp_phys_clk_note_work();
 
 		spin_ns = (any_host && n_vgpus == 1u) ? 40000ULL : 150000ULL;
 

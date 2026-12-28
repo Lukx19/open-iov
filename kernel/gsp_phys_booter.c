@@ -13419,9 +13419,13 @@ static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0)
  * boost and a GPC floor held for good, an idle GPU stays in P2 at the floor
  * clock. The stock driver lets an idle GPU drop to P8 and takes it up
  * within about 0.5 s of new work. Here the boost and the floor are released
- * once no guest work was submitted for the idle time, and a worker takes
- * them again as soon as the next guest submission is seen. The submission
- * path only stores a time stamp and, while released, queues the worker.
+ * once the GPU had no work for the idle time, and a worker takes them again
+ * as soon as new work is seen. Work is every host submission
+ * (gsp_phys_hw_ring_submit(): guest lanes, migration and scrub copies) and
+ * every lane the polling thread sees busy or in flight, which includes the
+ * work a guest runs on a wired lane without a host submission. The
+ * submission path only stores a time stamp and, while released, queues the
+ * worker; the worker also checks the lanes before it releases.
  */
 static void gsp_phys_clk_dyn_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(gsp_phys_clk_dyn_work, gsp_phys_clk_dyn_fn);
@@ -13542,6 +13546,9 @@ static void gsp_phys_clk_dyn_fn(struct work_struct *work)
 		mutex_unlock(&gsp_phys_rm_lock);
 		return;
 	}
+	/* A lane with work in the idle window counts as new work. */
+	if (gsp_phys_verbatim_busy_ms(NULL, jiffies_to_msecs(idle)))
+		WRITE_ONCE(gsp_phys_clk_dyn.last, jiffies);
 	last = READ_ONCE(gsp_phys_clk_dyn.last);
 	f = gsp_phys_clk_dyn.f;
 	step = vgsp_clk_follow_step(&f, time_before(jiffies, last + idle),
@@ -72055,6 +72062,8 @@ int gsp_phys_hw_ring_submit(struct gsp_phys_hw_lane *hw,
 		spin_unlock_irqrestore(&gsp_phys_hw_lane_reg_lock, flags);
 
 	*host_put_io = new_put;
+	/* Guest lanes, migration and scrub copies alike keep the clocks up. */
+	gsp_phys_clk_note_work();
 	return 0;
 }
 

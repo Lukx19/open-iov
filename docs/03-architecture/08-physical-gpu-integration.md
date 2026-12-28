@@ -271,11 +271,18 @@ floor clock. The stock driver on the RTX A4000 idles in P8 at 210 MHz and
 7.2 W; with `nvidia-smi -lgc 1920` the idle GPU stays at 1905 MHz and
 17.9 W (`logs/clk-native3/`). So on a board with a floor the clocks follow
 the load (`gsp_phys_clk_idle_ms`, default 3000 ms there, 0 elsewhere and
-0 = hold them until unload). The submission path stores the time of the
-last guest submission. A worker clears the floor and the boost once no
-guest work was submitted for that time, and sets both again when the next
-submission is seen; the submission path only queues the worker while
-released. A request that gets no answer from GSP-RM may or may not have
+0 = hold them until unload). The GPU has work while the host submits to
+any channel (`gsp_phys_hw_ring_submit()`: guest lanes, migration and scrub
+copies) and while the polling thread sees any lane busy or in flight; the
+latter also covers the work a Windows guest runs on a wired lane without a
+host submission. Both store the time of the last work. A worker clears the
+floor and the boost once the GPU had no work for that time, and only if no
+lane was active within it, and sets both again when new work is seen; the
+work paths only queue the worker while released. The first version counted
+only host submissions on guest lanes. In its first Windows run it released
+the clocks during an NVENC test about 1 s before the guest driver reset;
+the migration copy engine then hung during the scrub and the GPU was lost
+(`logs/r112g/qual/win/`, 28 December 2026; the likely cause, not proven). A request that gets no answer from GSP-RM may or may not have
 been applied, so it is recorded as possibly held (per boost API and for
 the floor) and the clear, also the one at unload, sends its clear; a set or
 clear without an answer is sent again every second until it gets one,
