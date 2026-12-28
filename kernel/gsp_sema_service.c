@@ -2148,9 +2148,8 @@ struct sema_svc {
 	u64			gpfifo_entry_log;	/* per-entry log budget */
 	u64			walk_dbg;	/* C4: GR put/walk witness budget */
 	u64			gr_rel_auth_log;	/* F1: GR-REL-AUTHOR budget, 256/session */
-	u64			doorbell_count;		/* NV_VIRTUAL_FUNCTION_DOORBELL pokes */
+	atomic64_t		doorbell_count;		/* NV_VIRTUAL_FUNCTION_DOORBELL pokes */
 	u32			doorbell_token;		/* last token written */
-	u32			doorbell_log;		/* token log budget */
 	bool			doorbell_pending;	/* pump on next service pass */
 
 	/*
@@ -76661,7 +76660,7 @@ static int svc_thread(void *arg)
 			 * was just scheduled; run everything now.
 			 */
 			done_before = svc.gpfifo_entries_done;
-			svc.doorbell_pending = false;
+			WRITE_ONCE(svc.doorbell_pending, false);
 			svc_pump_channels(vgpu);
 			if (svc.gpfifo_entries_done != done_before ||
 			    svc_ddx_applied != ddx_before)
@@ -77038,9 +77037,11 @@ pass_put:
  */
 void gsp_sema_service_doorbell(u32 token)
 {
-	svc.doorbell_token = token;
-	svc.doorbell_count++;
-	svc.doorbell_pending = true;
+	u64 count = atomic64_inc_return(&svc.doorbell_count);
+
+	/* Concurrent callers: vCPU threads deliver doorbell eventfds. */
+	WRITE_ONCE(svc.doorbell_token, token);
+	WRITE_ONCE(svc.doorbell_pending, true);
 
 	/*
 	 * Wake the service thread: a doorbell means a channel just became
@@ -77051,12 +77052,9 @@ void gsp_sema_service_doorbell(u32 token)
 	if (svc.task)
 		wake_up_process(svc.task);
 
-	if (gsp_sema_dbg && svc.doorbell_log < 64) {
+	if (gsp_sema_dbg && count <= 64)
 		pr_info("sema-svc: doorbell token=0x%x runlist=%u vector=%u (count=%llu)\n",
-			token, (token >> 16) & 0x7f, token & 0xfff,
-			svc.doorbell_count);
-		svc.doorbell_log++;
-	}
+			token, (token >> 16) & 0x7f, token & 0xfff, count);
 }
 
 int gsp_sema_service_start(void)

@@ -39,6 +39,7 @@
 #include "gsp_phys_booter.h"
 #include "gsp_phys_verbatim.h"
 #include "vgsp_nova_core.h"
+#include "vgsp_doorbell.h"
 
 #define NV_VERSION_STRING "550.163.01"
 
@@ -886,6 +887,7 @@ static int nv_vgpu_mdev_create(struct mdev_device *mdev)
 			(unsigned long long)(vgpu->fb_emul_size >> 20));
 	}
 	mutex_init(&vgpu->lock);
+	mutex_init(&vgpu->db_efd_lock);
 	spin_lock_init(&vgpu->trigger_lock);
 	INIT_WORK(&vgpu->init_work, nv_vgpu_device_init_work);
 	INIT_WORK(&vgpu->cleanup_work, nv_vgpu_device_cleanup_work);
@@ -1116,6 +1118,7 @@ static void nv_vgpu_vfio_dev_close(struct vfio_device *vdev)
 	int i;
 
 	pr_info("vgsp: VFIO device close\n");
+	nv_vgpu_db_efd_close(vgpu);
 	nv_vgpu_intr_view_close(vgpu);
 
 	/*
@@ -1322,11 +1325,8 @@ static ssize_t nv_vgpu_vfio_dev_write(struct vfio_device *vdev, const char __use
 					(u64)pos, count, v);
 				db_log++;
 			}
-			if (count == 4) {
-				gsp_sema_service_doorbell((u32)v);
-				if (gsp_phys_verbatim_active())
-					gsp_phys_verbatim_doorbell_note(vgpu, (u32)v);
-			}
+			if (count == 4)
+				nv_vgpu_doorbell_kick(vgpu, (u32)v);
 		} else if ((u64)pos == 0x88704 ||
 			   (gsp_sema_dbg && bar0_log < 64)) {
 			u64 v = 0;
@@ -1923,6 +1923,9 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 		kfree(irq_set_ptr);
 		return -EINVAL;
 	}
+
+	if (cmd == VFIO_DEVICE_IOEVENTFD)
+		return nv_vgpu_db_efd_ioctl(vgpu, arg);
 
 	if (cmd == VFIO_DEVICE_RESET) {
 		nv_vgpu_info(vgpu, "VFIO_DEVICE_RESET: clearing emulated GSP/WPR2 and BAR1 state");
@@ -2618,6 +2621,7 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 	vgpu->poll_yield = vgsp_poll_yield(vgpu->arch, pdev->device);
 	vgpu->intr_view_resend_defer =
 		vgsp_intr_view_resend_defer(vgpu->arch, pdev->device);
+	vgpu->doorbell_eventfd = vgsp_doorbell_eventfd(vgpu->arch, pdev->device);
 	if (vgpu->is_gb10b) {
 		/*
 		 * Expose NVIDIA's reference GB10 subsystem ID (10de:21ec) by

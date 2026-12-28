@@ -110,6 +110,8 @@ int nv_vgpu_bar_emul_read(struct nv_vgpu_device *vgpu, int bar_idx,
 			   u64 offset, void *val, size_t size);
 int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			    u64 offset, void *val, size_t size);
+int nv_vgpu_bar_emul_pcfg_store(struct nv_vgpu_device *vgpu, u64 offset,
+				u32 val);
 
 int nv_vgpu_bar_emul_handle_fault(struct nv_vgpu_device *vgpu,
 				   unsigned long addr, bool write);

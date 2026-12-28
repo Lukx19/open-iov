@@ -1709,6 +1709,37 @@ int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 	return 0;
 }
 
+/*
+ * Store a 4-byte guest write to a register of the PCI config mirror (BAR0 +
+ * 0x88000) in the shadow; callable in atomic context. No special case of
+ * nv_vgpu_bar_emul_write() covers that page. Returns -EAGAIN for a trapped
+ * register, which needs nv_vgpu_bar_emul_write() in process context.
+ */
+int nv_vgpu_bar_emul_pcfg_store(struct nv_vgpu_device *vgpu, u64 offset,
+				u32 val)
+{
+	struct nv_vgpu_bar_emul_ctx *ctx = vgpu->bar_emul_ctx;
+	unsigned long flags;
+	int i;
+
+	if (!ctx || offset < 0x88000ULL || offset > 0x89000ULL - 4 ||
+	    (offset & 3) || offset + 4 > ctx->bar0_shadow_size)
+		return -EINVAL;
+
+	spin_lock_irqsave(&ctx->shadow_lock, flags);
+	for (i = 0; i < ctx->trap_count; i++) {
+		if (ctx->trap_regs[i].offset == offset &&
+		    ctx->trap_regs[i].trapped) {
+			spin_unlock_irqrestore(&ctx->shadow_lock, flags);
+			return -EAGAIN;
+		}
+	}
+	*(u32 *)((u8 *)ctx->bar0_shadow + offset) = val;
+	spin_unlock_irqrestore(&ctx->shadow_lock, flags);
+	gsp_emu_kick(vgpu, offset);
+	return 0;
+}
+
 int nv_vgpu_bar_emul_handle_fault(struct nv_vgpu_device *vgpu,
 				   unsigned long addr, bool write)
 {

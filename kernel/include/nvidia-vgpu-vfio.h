@@ -135,6 +135,8 @@ struct vgsp_gddr6_ck {
 	u8 kind[];
 };
 
+struct nv_vgpu_db_efd;
+
 struct nv_vgpu_device {
 	/* VFIO device for VFIO group - must be first for vfio_alloc_device */
 	struct vfio_device vfio_dev;
@@ -172,6 +174,11 @@ struct nv_vgpu_device {
 	bool poll_yield;
 	/* Board flag intr_view_resend_defer, fixed at creation. */
 	bool intr_view_resend_defer;
+	/* Board flag doorbell_eventfd, fixed at creation. */
+	bool doorbell_eventfd;
+	/* Doorbell eventfds handled in the kernel (doorbell_eventfd.c) */
+	struct mutex db_efd_lock;
+	struct nv_vgpu_db_efd *db_efd;
 #ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
 	bool is_host_client;
 	void *host_priv;

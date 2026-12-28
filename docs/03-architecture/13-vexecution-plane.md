@@ -321,6 +321,25 @@ the RTX A4000; the board flag `poll_yield`) the `gsp-verbatim` and
 item runs within a few microseconds. Other boards keep the old behaviour
 until it is verified there.
 
+The guest's submission doorbell (BAR0 + 0x88704) lies in the PCI config
+mirror page, which QEMU traps for NVIDIA devices. After ten identical
+writes QEMU turns the doorbell into a KVM ioeventfd and asks the VFIO
+driver to perform the write (`VFIO_DEVICE_IOEVENTFD`). Without that ioctl
+the QEMU main thread woke on the eventfd and wrote through the device
+fd: 8-16 us from the guest's write to the doorbell note with a Windows
+guest, 4-8 us with a Linux guest (`logs/p10/prof6/`). With
+`gsp_doorbell_eventfd` (auto: on for boards where it was verified, the
+RTX A4000; the board flag `doorbell_eventfd`) vgsp takes the eventfd
+itself for 4-byte writes in that page (`kernel/doorbell_eventfd.c`): the
+eventfd wake-up in the writing vCPU thread kicks the service threads and
+stores the value in the BAR0 shadow. Other boards keep the QEMU path.
+The doorbell then reaches the note within 1 us (96-98% of doorbells with
+`vk_lat` nop poll, 76-99% over its four modes; 4-16 us before), but the
+small-job round trip did not change
+(`logs/p10/dbA-off/`, `logs/p10/dbA-on/`): `gsp-verbatim` submits when
+its running pass reaches the ring, and a pass takes 8-32 us, much of it
+in the pre-submission VAS walk (`logs/p10/win1/`, `logs/p10/walk1/`).
+
 | Stage | What happens | State (2026-10-08) |
 |---|---|---|
 | 1 | Guest CUDA builds the launch (push methods, QMD, params, SASS refs) | `[live]` observed with the stock driver |

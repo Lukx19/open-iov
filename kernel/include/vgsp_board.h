@@ -246,6 +246,13 @@ struct vgsp_ga10x_variant {
 	 * (gsp_intr_view_resend_us), not at once.
 	 */
 	bool intr_view_resend_defer;
+	/*
+	 * Verified on this board with Windows and Linux guests: a guest
+	 * doorbell write that QEMU turned into a KVM ioeventfd is handled
+	 * in the host kernel (gsp_doorbell_eventfd), not by the QEMU main
+	 * thread.
+	 */
+	bool doorbell_eventfd;
 };
 
 /*
@@ -372,6 +379,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.wddm_paging_ce_lanes = true,
 			.poll_yield = true,
 			.intr_view_resend_defer = true,
+			.doorbell_eventfd = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -748,6 +756,21 @@ static inline bool vgsp_intr_view_resend_defer(enum vgsp_gpu_arch arch,
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->intr_view_resend_defer;
+}
+
+/*
+ * Whether the doorbell eventfds of a vGPU with a GA10x or AD10x guest
+ * identity (@arch) on the physical board @host_dev are handled in the host
+ * kernel: only on a board where that was verified.
+ */
+static inline bool vgsp_doorbell_eventfd(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->doorbell_eventfd;
 }
 
 static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
