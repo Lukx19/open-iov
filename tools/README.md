@@ -11,6 +11,7 @@ tools/
 ├── gr-regs/              # Read-only GR/FECS/SKED register sampler + ground truth
 ├── test/                 # Test runners and validation scripts
 ├── gpu-tests/            # Guest GPU tests and benchmarks (Vulkan, CUDA, EGL/GL)
+├── trace/                # Host bpftrace timeline of vgsp GPU work
 ├── vm/                   # VM/QEMU management for vGPU testing
 ├── firmware/             # GSP firmware management
 └── monitoring/           # Real-time monitoring utilities
