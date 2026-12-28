@@ -682,6 +682,7 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 	{
 		u32 peer_read = 0;
 		bool have_peer = false;
+		bool relocked = false;
 		int w;
 		int wait_iters = 500;
 		u32 need_space = elem_count;
@@ -781,6 +782,19 @@ static int gsp_rm_send_flags(struct gsp_emu_context *ctx, u32 function,
 			gsp_sema_service_scrub_pump(ctx->vgpu);
 			usleep_range(1000, 1500);
 			mutex_lock(&rm->stat_lock);
+			relocked = true;
+		}
+		/*
+		 * The wait dropped stat_lock, so another sender may have
+		 * published a record: stamp this one with the transport
+		 * sequence that is current now (same size, same elements).
+		 */
+		if (relocked &&
+		    !gsp_rm_build_record(rm, buf, buf_size, function, sequence,
+					 result, data, data_len, &elem_count)) {
+			kvfree(buf);
+			mutex_unlock(&rm->stat_lock);
+			return -EOVERFLOW;
 		}
 		if (have_peer) {
 			u32 used, space;
