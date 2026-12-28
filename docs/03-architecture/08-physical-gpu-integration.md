@@ -252,22 +252,34 @@ boost and clears it before the boost. GSP-RM still lowers the clock for its
 power and thermal limits (1790-1925 MHz seen under load). With the floor,
 `vk_raster` fill goes from 147.8 to 180.5 Gpixel/s (native 182.0) and MSAA
 from 101 to 119 (native 127). `gsp_phys_gpc_min_mhz` overrides the board
-value (0 = no floor); GB10B keeps its own GPC lock.
+value (0 = no floor).
+
+The clock code is one generic core with a floor adapter per platform; the
+policy and the load-following steps sit in `kernel/include/vgsp_clk.h`,
+which `tests/unit/clk_policy_test.c` checks. The core sets the boost on
+every board and may hold a floor and let both follow the load. Adapters:
+none (boost only), the locked-clocks minimum above (GA10x and AD10x boards
+of the board table) and the GB10B GPC clock lock (min 2418, max 3003 MHz),
+which GB10B sets with the boost as before. By default only the RTX A4000
+holds a floor and follows the load; `gsp_phys_gpc_min_mhz` gives another
+GA10x/AD10x board a floor (it then follows the load too) and
+`gsp_phys_clk_idle_ms` lets any board's boost, and its floor, follow it.
+Those settings are untested on other boards.
 
 Held for good, the boost and the floor would also hold an idle GPU at the
 floor clock. The stock driver on the RTX A4000 idles in P8 at 210 MHz and
 7.2 W; with `nvidia-smi -lgc 1920` the idle GPU stays at 1905 MHz and
 17.9 W (`logs/clk-native3/`). So on a board with a floor the clocks follow
 the load (`gsp_phys_clk_idle_ms`, default 3000 ms there, 0 elsewhere and
-0 = hold them until unload; a value set on a board without a floor lets the
-boost alone follow the load, never on GB10B). The submission path stores the time of the
+0 = hold them until unload). The submission path stores the time of the
 last guest submission. A worker clears the floor and the boost once no
 guest work was submitted for that time, and sets both again when the next
 submission is seen; the submission path only queues the worker while
 released. A set or clear that gets no clean answer from GSP-RM may or may
 not have been applied: it is sent again every second until it gets one,
-and the next clear and the next set send both parts whatever is recorded. The released GPU reaches P8 at 210 MHz and stays there until the
-next submission (`logs/cdyn2/`, debug probe `gsp_phys_clk_probe_ms`). The
+and the next clear and the next set send both parts whatever is recorded.
+The released GPU reaches P8 at 210 MHz and stays there until the next
+submission (`logs/cdyn2/`, debug probe `gsp_phys_clk_probe_ms`). The
 guest's new work has GSP-RM leave P8 on its own (P5 at 0.8-1.1 GHz when the
 worker runs), and the worker brings the boost and the floor back. The
 `vk_raster` and latency numbers match the always-held build
