@@ -12887,6 +12887,9 @@ gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0, u32 min_mhz,
 					      lpwr, 1028u, &rpc_result, &status,
 					      "GB10B LPWR_FEATURE_PARAMETER_SET");
 		lpwr_ans = vgsp_clk_answer(ret, status);
+		/* Kept on every return below: the clear restores it. */
+		if (applied && min_mhz && max_mhz && lpwr_ans == VGSP_CLK_ANS_OK)
+			*applied = true;
 		pr_info("vgsp-gb10b: LPWR PG/sub2 set val=%u -> ret=%d status=0x%x param_flag=0x%x\n",
 			(min_mhz && max_mhz) ? 0u : 1u, ret, status,
 			(le32_to_cpu(lpwr[2]) >> 16) & 0xffffu);
@@ -12993,10 +12996,9 @@ gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0, u32 min_mhz,
 	}
 
 	if (min_mhz && max_mhz) {
-		if (applied)
-			*applied = ans == VGSP_CLK_ANS_OK ||
-				   lpwr_ans == VGSP_CLK_ANS_OK ||
-				   (strict_sent && strict_ans == VGSP_CLK_ANS_OK);
+		if (applied && (ans == VGSP_CLK_ANS_OK ||
+				(strict_sent && strict_ans == VGSP_CLK_ANS_OK)))
+			*applied = true;
 	} else {
 		/* A clear is done only when every part of it is. */
 		ans = vgsp_clk_answer_worse(ans, vgsp_clk_answer_worse(lpwr_ans,
