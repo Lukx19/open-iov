@@ -16028,11 +16028,44 @@ static int gsp_phys_rmcall_golden9_fb_aux_prepare(void __iomem *bar0)
 	 * rmcall_ctx_pt_pages. MAIN's pages were already sized/allocated.
 	 */
 	if (gsp_phys_rmcall_ad102_layout()) {
+		u32 first_win = (u32)(GSP_PHYS_RMCALL_VA_GR_CTX >> 21);
+		u32 last_lo = (u32)((gsp_phys_rmcall_va_pagepool() +
+				     boot_stage.rmcall_pagepool_size - 1) >> 21);
+		u32 need_lo = last_lo - first_win + 1;
 		u32 first_hi = (u32)(gsp_phys_rmcall_va_attr() >> 21);
 		u32 last_hi = (u32)((gsp_phys_rmcall_va_rtv() +
 				     boot_stage.rmcall_rtv_size - 1) >> 21);
 		u32 need = last_hi - first_hi + 1;
 
+		/*
+		 * Smaller Ada dies (AD104/AD106/AD107) have a < 2 MiB MAIN ctx
+		 * (e.g. 0xf4000 on AD106, 1 PT page), while PATCH/FECS/PRIV/
+		 * UNR/BUNDLE/PAGEPOOL live at VA 0x2440000..0x25affff (slot 18).
+		 * Extend rmcall_ctx_pt[] to cover the low aux/global windows
+		 * before PDB build and DMA_UPDATE_PDE_2 installs run.
+		 */
+		if (need_lo > GSP_PHYS_RMCALL_GR_CTX_PT_MAX) {
+			pr_err("vgsp-boot: rm-call: GOLDEN9K AD10x low ctx needs %u PT pages > max %u; aborting with no promote and no retry\n",
+			       need_lo, GSP_PHYS_RMCALL_GR_CTX_PT_MAX);
+			return -E2BIG;
+		}
+		for (i = boot_stage.rmcall_ctx_pt_pages; i < need_lo; i++) {
+			ret = gsp_phys_chunk_alloc(boot_stage.pdev,
+						   &boot_stage.rmcall_ctx_pt[i],
+						   1u);
+			if (ret) {
+				pr_err("vgsp-boot: rm-call: GOLDEN9K AD10x low ctx PT page %u/%u allocation failed: %d; aborting the ladder with no retry\n",
+				       i, need_lo, ret);
+				return ret;
+			}
+			gsp_phys_chunk_zero(&boot_stage.rmcall_ctx_pt[i]);
+		}
+		if (need_lo > boot_stage.rmcall_ctx_pt_pages) {
+			pr_info("vgsp-boot: rm-call: GOLDEN9K AD10x low ctx PT pages extended %u -> %u (slots %u..%u)\n",
+				boot_stage.rmcall_ctx_pt_pages, need_lo,
+				first_win, last_lo);
+			boot_stage.rmcall_ctx_pt_pages = need_lo;
+		}
 		if (need > GSP_PHYS_RMCALL_AD102_CTX_HI_PT_MAX) {
 			pr_err("vgsp-boot: rm-call: GOLDEN9K AD102 hi ctx needs %u PT pages > max %u; aborting the ladder with no promote and no retry\n",
 			       need, GSP_PHYS_RMCALL_AD102_CTX_HI_PT_MAX);
