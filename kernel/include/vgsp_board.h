@@ -172,7 +172,10 @@ enum vgsp_gpu_arch {
  *	VGSP_CAP_PERF_DEFAULTS move guest video memory into GDDR6 from 64 KiB
  *	(block 0 stays in the shadow) instead of from 2 MiB: an R570 guest
  *	keeps its FB region at 0 and places render targets there once its boot
- *	session frees the memory. Enabled on all discrete GPUs.
+ *	session frees the memory. Windows guests do so as well where
+ *	gsp_phys_gddr6_wddm_low selects it (auto: only with the board flag
+ *	wddm_low_fb_gddr6): their driver places small buffers there.
+ *	Enabled on all discrete GPUs.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -260,6 +263,12 @@ struct vgsp_ga10x_variant {
 	 * peermem one (gsp_phys_verb_l2_mode).
 	 */
 	bool l2_skip_peermem;
+	/*
+	 * Verified on this board with Windows guests: with
+	 * VGSP_CAP_LOW_FB_GDDR6 their video memory moves into GDDR6 from
+	 * 64 KiB, as a Linux guest's does (gsp_phys_gddr6_wddm_low).
+	 */
+	bool wddm_low_fb_gddr6;
 };
 
 /*
@@ -388,6 +397,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.intr_view_resend_defer = true,
 			.doorbell_eventfd = true,
 			.l2_skip_peermem = true,
+			.wddm_low_fb_gddr6 = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -794,6 +804,72 @@ static inline bool vgsp_l2_skip_peermem(enum vgsp_gpu_arch arch, u16 host_dev)
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->l2_skip_peermem;
+}
+
+/*
+ * Whether a Windows guest's video memory moves into GDDR6 from 64 KiB by
+ * default, for a vGPU with a GA10x or AD10x guest identity (@arch) on the
+ * physical board @host_dev: only on a board where that was verified.
+ */
+static inline bool vgsp_wddm_low_fb_gddr6(enum vgsp_gpu_arch arch,
+					  u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->wddm_low_fb_gddr6;
+}
+
+/* What gsp_phys_gddr6_min_off() decides from, for one vGPU. */
+struct vgsp_gddr6_floor_in {
+	bool exact_channels;	/* vgsp_exact_channels() */
+	bool wddm;		/* a Windows (WDDM) guest */
+	bool host_client;	/* the host video client */
+	bool perf_cap;		/* VGSP_CAP_PERF_DEFAULTS */
+	bool low_cap;		/* VGSP_CAP_LOW_FB_GDDR6 */
+	bool wddm_low_board;	/* board flag wddm_low_fb_gddr6 */
+	int wddm_low_mode;	/* gsp_phys_gddr6_wddm_low */
+	u64 param;		/* gsp_phys_gddr6_min_off, 0 = auto */
+};
+
+#define VGSP_GDDR6_MIN_OFF		0x2000000ULL	/* 32 MiB */
+#define VGSP_GDDR6_MIN_OFF_TUNED	0x200000ULL	/* 2 MiB */
+#define VGSP_GDDR6_MIN_OFF_LOW		0x10000ULL	/* 64 KiB, block 1 */
+
+/*
+ * The lowest guest video memory offset that may move into GDDR6, 64 KiB
+ * aligned. Auto: 64 KiB for Linux exact-channel guests on boards with
+ * VGSP_CAP_PERF_DEFAULTS and VGSP_CAP_LOW_FB_GDDR6, and for Windows guests
+ * on such boards where gsp_phys_gddr6_wddm_low selects it (-1: the board
+ * flag); 2 MiB for other Linux exact-channel guests and the host client on
+ * boards with VGSP_CAP_PERF_DEFAULTS; 32 MiB otherwise. A set parameter is
+ * used, but never below 64 KiB where auto is 64 KiB, else 2 MiB.
+ */
+static inline u64 vgsp_gddr6_min_off_pick(const struct vgsp_gddr6_floor_in *in)
+{
+	bool perf_linux = !in->wddm && in->perf_cap;
+	bool wddm_low = in->wddm && !in->host_client && in->perf_cap &&
+			in->low_cap &&
+			(in->wddm_low_mode == -1 ? in->wddm_low_board :
+						   in->wddm_low_mode == 1);
+	bool low = (in->exact_channels && perf_linux && in->low_cap) ||
+		   wddm_low;
+	u64 floor = low ? VGSP_GDDR6_MIN_OFF_LOW : VGSP_GDDR6_MIN_OFF_TUNED;
+	u64 v = in->param;
+
+	if (!v)
+		v = low ? VGSP_GDDR6_MIN_OFF_LOW :
+		    ((in->exact_channels || in->wddm || in->host_client) &&
+		     perf_linux) ? VGSP_GDDR6_MIN_OFF_TUNED :
+				   VGSP_GDDR6_MIN_OFF;
+	if (v < floor)
+		v = floor;
+	/* Past the last 64 KiB boundary: nothing is eligible, no wrap to 0. */
+	if (v > ~0xffffULL)
+		return ~0xffffULL;
+	return (v + 0xffffULL) & ~0xffffULL;
 }
 
 static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)

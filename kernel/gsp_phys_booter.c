@@ -175,15 +175,28 @@ module_param_named(gsp_phys_gddr6_vram, gsp_phys_gddr6_vram_param, bool, 0644);
 MODULE_PARM_DESC(gsp_phys_gddr6_vram,
 		 "Back eligible guest VIDMEM blocks (>= gsp_phys_gddr6_min_off) in real physical host GDDR6 FBMEM with L2-cacheable VIDMEM PTEs and coherent CE migration (default 1; 0 = legacy host DRAM SYSMEM)");
 
-#define GSP_PHYS_GDDR6_MIN_OFF		0x2000000ULL
-#define GSP_PHYS_GDDR6_MIN_OFF_TUNED	0x200000ULL
-#define GSP_PHYS_GDDR6_MIN_OFF_LOW	0x10000ULL
+/*
+ * Windows guests on boards with VGSP_CAP_LOW_FB_GDDR6 and
+ * VGSP_CAP_PERF_DEFAULTS: whether their video memory moves into GDDR6 from
+ * 64 KiB, as a Linux exact-channel guest's does, instead of from 32 MiB.
+ * Fixed at load: raising the floor at run time would leave blocks in GDDR6
+ * below it.
+ */
+static int gsp_phys_gddr6_wddm_low = -1;
+module_param_named(gsp_phys_gddr6_wddm_low, gsp_phys_gddr6_wddm_low, int, 0444);
+MODULE_PARM_DESC(gsp_phys_gddr6_wddm_low,
+		 "Windows guests on boards with VGSP_CAP_LOW_FB_GDDR6 and VGSP_CAP_PERF_DEFAULTS, fixed at load: -1 = auto: 1 on verified boards, else 0 [default]; 0 = GDDR6 from 32 MiB; 1 = GDDR6 from 64 KiB (the driver places small buffers there); other values = 0");
 
+
+/*
+ * Fixed at load, as gsp_phys_gddr6_wddm_low: the paths that skip memory
+ * below the floor would miss a block a higher floor left in GDDR6.
+ */
 static unsigned long long gsp_phys_gddr6_min_off_param;
 module_param_named(gsp_phys_gddr6_min_off, gsp_phys_gddr6_min_off_param,
-		   ullong, 0644);
+		   ullong, 0444);
 MODULE_PARM_DESC(gsp_phys_gddr6_min_off,
-		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS, 64 KiB with VGSP_CAP_LOW_FB_GDDR6 as well, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM; at least 64 KiB with VGSP_CAP_LOW_FB_GDDR6, else 2 MiB)");
+		 "Minimum guest FB offset eligible for physical host GDDR6 backing, fixed at load (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS, 64 KiB with VGSP_CAP_LOW_FB_GDDR6 as well, 64 KiB for Windows guests where gsp_phys_gddr6_wddm_low selects it, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM; a set value is rounded up to 64 KiB and is at least 64 KiB where that low floor applies, else 2 MiB)");
 
 /*
  * phys_gr_dump_push: development-only raw-push capture. Hexdump the captured
@@ -73249,31 +73262,28 @@ u64 gsp_phys_gddr6_usable_mb(void)
  */
 u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 {
-	u64 v = READ_ONCE(gsp_phys_gddr6_min_off_param);
-	bool low = vgsp_exact_channels(vgpu) && vgsp_perf_defaults(vgpu) &&
-		   vgsp_has_cap(vgpu, VGSP_CAP_LOW_FB_GDDR6);
-	u64 floor = low ? GSP_PHYS_GDDR6_MIN_OFF_LOW : 0x200000ULL;
+	/*
+	 * Linux exact-channel guests and the host display client promote from
+	 * 2 MiB so that double-buffered Reverse PRIME scanout surfaces (often
+	 * around 16-32 MiB) live wholly in GDDR6, and from 64 KiB on boards
+	 * with VGSP_CAP_LOW_FB_GDDR6, where R570 render targets sit in the low
+	 * 2 MiB too. Windows guests keep 32 MiB unless gsp_phys_gddr6_wddm_low
+	 * selects 64 KiB: their driver places small vertex and index buffers
+	 * there, which the GPU reads for every draw. BAR1/BAR2 and single-page
+	 * NISO surfaces pin their own blocks in SYSMEM automatically.
+	 */
+	struct vgsp_gddr6_floor_in in = {
+		.exact_channels = vgsp_exact_channels(vgpu),
+		.wddm = vgpu && vgpu->is_wddm_guest,
+		.host_client = vgsp_is_host_client(vgpu),
+		.perf_cap = vgpu && vgsp_has_cap(vgpu, VGSP_CAP_PERF_DEFAULTS),
+		.low_cap = vgpu && vgsp_has_cap(vgpu, VGSP_CAP_LOW_FB_GDDR6),
+		.wddm_low_board = vgpu && vgpu->wddm_low_fb_gddr6,
+		.wddm_low_mode = READ_ONCE(gsp_phys_gddr6_wddm_low),
+		.param = READ_ONCE(gsp_phys_gddr6_min_off_param),
+	};
 
-	if (!v)
-		/*
-		 * Promote from 2 MiB into physical GDDR6 for Linux exact-channel
-		 * guests, Windows WDDM guests, and host display clients so double-
-		 * buffered Reverse PRIME scanout surfaces (often allocated around
-		 * 16-32 MiB) live wholly in zero-copy physical GDDR6 instead of
-		 * straddling a 32 MiB SYSMEM/GDDR6 split. On boards with
-		 * VGSP_CAP_LOW_FB_GDDR6, Linux exact-channel guests promote
-		 * from 64 KiB so R570 render targets in the low 2 MiB also run
-		 * from GDDR6. BAR1/BAR2 and single-page NISO surfaces pin their
-		 * own blocks in SYSMEM automatically.
-		 */
-		v = low ? GSP_PHYS_GDDR6_MIN_OFF_LOW :
-		    ((vgsp_exact_channels(vgpu) ||
-		      (vgpu && vgpu->is_wddm_guest) ||
-		      vgsp_is_host_client(vgpu)) &&
-		     vgsp_perf_defaults(vgpu)) ?
-		    GSP_PHYS_GDDR6_MIN_OFF_TUNED : GSP_PHYS_GDDR6_MIN_OFF;
-	/* Keep at least block 0 (64 KiB) or the low 2 MiB, block aligned. */
-	return ALIGN(max_t(u64, v, floor), 0x10000ULL);
+	return vgsp_gddr6_min_off_pick(&in);
 }
 
 static void gsp_phys_gddr6_state_show(struct seq_file *m)

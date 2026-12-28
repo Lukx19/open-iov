@@ -178,6 +178,8 @@ struct nv_vgpu_device {
 	bool doorbell_eventfd;
 	/* Board flag l2_skip_peermem, fixed at creation. */
 	bool l2_skip_peermem;
+	/* Board flag wddm_low_fb_gddr6, fixed at creation. */
+	bool wddm_low_fb_gddr6;
 	/* Doorbell eventfds handled in the kernel (doorbell_eventfd.c) */
 	struct mutex db_efd_lock;
 	struct nv_vgpu_db_efd *db_efd;

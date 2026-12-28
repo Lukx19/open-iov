@@ -60,7 +60,11 @@ on silicon; not vendor-guaranteed stable across future architectures):
   pages at or above `gsp_phys_gddr6_min_off` (`32 MiB`; `2 MiB` for Linux
   guests with exact channels on boards with `VGSP_CAP_PERF_DEFAULTS`,
   `64 KiB` on those with `VGSP_CAP_LOW_FB_GDDR6` as well, the RTX A4000,
-  whose R570 guests give the low memory to programs too) are promoted into
+  whose R570 guests give the low memory to programs too; Windows guests
+  `32 MiB`, or `64 KiB` where `gsp_phys_gddr6_wddm_low` selects it, by
+  default only on the RTX A4000 (board flag `wddm_low_fb_gddr6`); a set
+  `gsp_phys_gddr6_min_off`, fixed at load, is used but never below that
+  `64 KiB`, else `2 MiB`) are promoted into
   real physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with
   L2-cacheable `VIDMEM` leaf PTEs (`300.6 GB/s` D2D) and per-64 KiB
   residency tracking (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). The
@@ -209,7 +213,11 @@ on silicon; not vendor-guaranteed stable across future architectures):
   logged (`vgsp-compr: guest is told ...`). A torn down VAS mirror logs how
   many 4 KiB host PTE writes for guest video memory went into GDDR6 and how
   many onto the sysmem shadow, how many guest PTEs had a compressible kind,
-  and how many PTEs later moved into GDDR6 or back onto the shadow. These
+  and how many PTEs later moved into GDDR6 or back onto the shadow. When
+  any went onto the shadow, a second line gives the reason for each such
+  write (below `gsp_phys_gddr6_min_off`, no GDDR6 slice, and the block's
+  state: `SYSMEM`, `BAR1_PIN` or `PT_PIN`) and how many fell in each
+  256 MiB of guest video memory (the last range takes the rest). These
   host queries, the KGR snapshot getters before them and the ZBC queries
   below are optional diagnostics, and run only while every RM reply is
   provably matched to its request: the boot echo probe found that GSP-RM
