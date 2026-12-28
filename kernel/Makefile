@@ -5,6 +5,7 @@ vgsp-y := \
 	mdev_compat.o \
 	bar_init.o \
 	bar_emulation.o \
+	doorbell_eventfd.o \
 	bar1_mmu.o \
 	gsp_comm.o \
 	gsp_emulation.o \
