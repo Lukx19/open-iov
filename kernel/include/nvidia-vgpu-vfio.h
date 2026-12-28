@@ -175,8 +175,8 @@ struct nv_vgpu_device {
 	u32 stall_vec_gsp;
 	u32 nonstall_vec_gr0;
 	u32 nonstall_vec_ce[20];
-	u32 nonstall_vec_nvenc0;
-	u32 nonstall_vec_nvdec0;
+	u32 nonstall_vec_nvenc[3];
+	u32 nonstall_vec_nvdec[3];
 	u32 nonstall_vec_ce_any;
 	void *irq_ctx;
 

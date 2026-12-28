@@ -157,7 +157,10 @@ struct tu104_get_constructed_falcon_info_params {
 #define TU104_ENG_CES		0x793ceb0e	/* classId(OBJCE) inst 14 (async) */
 #define TU104_ENG_NVDEC0	0x8f99e100	/* classId(OBJBSP)=0x8f99e1, inst 0 */
 #define TU104_ENG_NVDEC1	0x8f99e101
+#define TU104_ENG_NVDEC2	0x8f99e102
 #define TU104_ENG_NVENC0	0xe97b6c00	/* classId(OBJMSENC)=0xe97b6c, inst 0 */
+#define TU104_ENG_NVENC1	0xe97b6c01
+#define TU104_ENG_NVENC2	0xe97b6c02
 #define TU104_ENG_SEC2		0x28c40800	/* classId(OBJSEC2)=0x28c408, inst 0 */
 #define TU104_ENG_NVJPG		0x2b3a5400	/* classId(OBJNVJPG)=0x2b3a54, inst 0 */
 #define TU104_ENG_SW		0x95a6f500	/* classId(OBJSWENG)=0x95a6f5, inst 0 */
@@ -177,7 +180,10 @@ struct tu104_get_constructed_falcon_info_params {
 #define TU104_RM_ENGINE_CES		0x17	/* RM_ENGINE_TYPE_COPY14 */
 #define TU104_RM_ENGINE_NVDEC0		0x1d
 #define TU104_RM_ENGINE_NVDEC1		0x1e
+#define TU104_RM_ENGINE_NVDEC2		0x1f
 #define TU104_RM_ENGINE_NVENC0		0x25
+#define TU104_RM_ENGINE_NVENC1		0x26
+#define TU104_RM_ENGINE_NVENC2		0x27
 #define TU104_RM_ENGINE_SW		0x2d
 #define TU104_RM_ENGINE_SEC2		0x31
 #define TU104_RM_ENGINE_HOST		0x32
@@ -199,7 +205,10 @@ struct tu104_get_constructed_falcon_info_params {
 #define TU104_MC_ENGINE_CES		29	/* MC_ENGINE_IDX_CE14 */
 #define TU104_MC_ENGINE_NVDEC0		65
 #define TU104_MC_ENGINE_NVDEC1		66
+#define TU104_MC_ENGINE_NVDEC2		67
 #define TU104_MC_ENGINE_NVENC0		38
+#define TU104_MC_ENGINE_NVENC1		39
+#define TU104_MC_ENGINE_NVENC2		40
 #define TU104_MC_ENGINE_SEC2		47
 #define TU104_MC_ENGINE_NVJPG		51
 

@@ -6217,11 +6217,25 @@ static u32 gsp_rm_chan_obj_engine_for_class(u32 class_id, const u8 *params,
 	case 0xc7b0u:
 	case 0xc9b0u:
 	case 0xcfb0u:
+		if (params && params_size >= 12u) {
+			u32 inst = 0;
+
+			memcpy(&inst, params + 8, 4);
+			if (inst <= 2u)
+				return TU104_RM_ENGINE_NVDEC0 + inst;
+		}
 		return TU104_RM_ENGINE_NVDEC0;
 	case 0xc4b7u:
 	case 0xc7b7u:
 	case 0xc9b7u:
 	case 0xcfb7u:
+		if (params && params_size >= 12u) {
+			u32 inst = 0;
+
+			memcpy(&inst, params + 8, 4);
+			if (inst <= 2u)
+				return TU104_RM_ENGINE_NVENC0 + inst;
+		}
 		return TU104_RM_ENGINE_NVENC0;
 	case 0xc4d1u:
 	case 0xc9d1u:
@@ -8779,6 +8793,22 @@ static void gsp_rm_send_ctrl_error(struct gsp_emu_context *ctx, u32 sequence,
 #define GSPRM_CTRL_SET_ZBC_REFERENCED		0x20800a69u
 #define GSPRM_CTRL_SET_ZBC_REFERENCED_R620	0x0080200au
 
+/* Reset cached GSP stall and engine non-stall interrupt vectors. */
+static void gsp_rm_intr_vecs_reset(struct nv_vgpu_device *vgpu)
+{
+	unsigned int i;
+
+	vgpu->stall_vec_gsp = U32_MAX;
+	vgpu->nonstall_vec_gr0 = U32_MAX;
+	vgpu->nonstall_vec_ce_any = U32_MAX;
+	for (i = 0; i < ARRAY_SIZE(vgpu->nonstall_vec_nvenc); i++)
+		vgpu->nonstall_vec_nvenc[i] = U32_MAX;
+	for (i = 0; i < ARRAY_SIZE(vgpu->nonstall_vec_nvdec); i++)
+		vgpu->nonstall_vec_nvdec[i] = U32_MAX;
+	for (i = 0; i < ARRAY_SIZE(vgpu->nonstall_vec_ce); i++)
+		vgpu->nonstall_vec_ce[i] = U32_MAX;
+}
+
 /* Remember the interrupt vectors of one INTR_GET_KERNEL_TABLE entry. */
 static void gsp_rm_intr_vec(struct nv_vgpu_device *vgpu,
 			    const struct tu104_intr_table_entry *ent)
@@ -8790,10 +8820,14 @@ static void gsp_rm_intr_vec(struct nv_vgpu_device *vgpu,
 		return;
 	if (ent->engineIdx == 84u) { /* MC_ENGINE_IDX_GR0 */
 		vgpu->nonstall_vec_gr0 = ent->vectorNonStall;
-	} else if (ent->engineIdx == TU104_MC_ENGINE_NVENC0) {
-		vgpu->nonstall_vec_nvenc0 = ent->vectorNonStall;
-	} else if (ent->engineIdx == TU104_MC_ENGINE_NVDEC0) {
-		vgpu->nonstall_vec_nvdec0 = ent->vectorNonStall;
+	} else if (ent->engineIdx >= TU104_MC_ENGINE_NVENC0 &&
+		   ent->engineIdx <= TU104_MC_ENGINE_NVENC2) {
+		vgpu->nonstall_vec_nvenc[ent->engineIdx - TU104_MC_ENGINE_NVENC0] =
+			ent->vectorNonStall;
+	} else if (ent->engineIdx >= TU104_MC_ENGINE_NVDEC0 &&
+		   ent->engineIdx <= TU104_MC_ENGINE_NVDEC2) {
+		vgpu->nonstall_vec_nvdec[ent->engineIdx - TU104_MC_ENGINE_NVDEC0] =
+			ent->vectorNonStall;
 	} else if (ent->engineIdx >= 15u && ent->engineIdx <= 34u) {
 		/* MC_ENGINE_IDX_CE0..CE19 */
 		vgpu->nonstall_vec_ce[ent->engineIdx - 15u] = ent->vectorNonStall;
@@ -9326,13 +9360,7 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 								tlen = TU104_INTR_TABLE_MAX_SIZE;
 							if (4u + tlen * sizeof(struct tu104_intr_table_entry) > ps)
 								tlen = (ps - 4u) / sizeof(struct tu104_intr_table_entry);
-							ctx->vgpu->stall_vec_gsp = U32_MAX;
-							ctx->vgpu->nonstall_vec_gr0 = U32_MAX;
-							ctx->vgpu->nonstall_vec_ce_any = U32_MAX;
-							ctx->vgpu->nonstall_vec_nvenc0 = U32_MAX;
-							ctx->vgpu->nonstall_vec_nvdec0 = U32_MAX;
-							for (ti = 0; ti < ARRAY_SIZE(ctx->vgpu->nonstall_vec_ce); ti++)
-								ctx->vgpu->nonstall_vec_ce[ti] = U32_MAX;
+							gsp_rm_intr_vecs_reset(ctx->vgpu);
 							for (ti = 0; ti < tlen; ti++) {
 								struct tu104_intr_table_entry ent;
 

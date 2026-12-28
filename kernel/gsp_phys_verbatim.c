@@ -9729,15 +9729,19 @@ static bool verbatim_video_allowed(const struct nv_vgpu_device *vgpu)
 	       vgsp_has_cap(vgpu, VGSP_CAP_HW_VIDEO);
 }
 
-/* The allocation parameters are optional. Only instance 0 exists here. */
-static bool verbatim_video_params_valid(const void *params, u32 size)
+/*
+ * The allocation parameters are optional; when present, the requested engine
+ * instance must be in range (0..2) and match the channel's video engine.
+ */
+static bool verbatim_video_params_valid(const void *params, u32 size,
+					u32 want_inst)
 {
 	const u8 *p = params;
 
 	if (!size)
 		return true;
 	return p && size == 12 && get_unaligned_le32(p) == size &&
-	       get_unaligned_le32(p + 8) == 0;
+	       get_unaligned_le32(p + 8) == want_inst;
 }
 
 /*
@@ -10292,9 +10296,11 @@ static u32 verbatim_child_bit(u32 class_id)
 	switch (class_id) {
 	case GSP_PHYS_CLASS_NVENC_AMP:
 	case GSP_PHYS_CLASS_NVENC_ADA:
+	case GSP_PHYS_CLASS_NVENC_BW:
 		return GSP_PHYS_HW_CHILD_NVENC;
 	case GSP_PHYS_CLASS_NVDEC_AMP:
 	case GSP_PHYS_CLASS_NVDEC_ADA:
+	case GSP_PHYS_CLASS_NVDEC_BW:
 		return GSP_PHYS_HW_CHILD_NVDEC;
 	case GSP_VERBATIM_CLASS_2D:
 		return GSP_PHYS_HW_CHILD_2D;
@@ -10340,9 +10346,7 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 	if (!mode || !vgpu || !h_parent || !bit)
 		return false;
 
-	if (video &&
-	    (!verbatim_video_allowed(vgpu) ||
-	     !verbatim_video_params_valid(params, params_size)))
+	if (video && !verbatim_video_allowed(vgpu))
 		return false;
 
 	if (verbatim_is_ce_class(class_id) && params && params_size >= 8u)
@@ -10354,6 +10358,10 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 	lane = verbatim_lane_find_locked(vgpu, h_client, h_parent);
 	if (lane) {
 		if (gsp_phys_hw_video_child(lane->raw_engine_type) != video)
+			goto out_unlock;
+		if (video &&
+		    !verbatim_video_params_valid(params, params_size,
+						 gsp_phys_hw_video_inst(lane->raw_engine_type)))
 			goto out_unlock;
 		lane->child_mask |= bit;
 		lane->guest_mask |= bit;
@@ -10374,6 +10382,9 @@ bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 	if (gsp_phys_hw_video_child(cand->raw_engine_type) != video)
 		goto out_unlock;
 	if (video) {
+		if (!verbatim_video_params_valid(params, params_size,
+						 gsp_phys_hw_video_inst(cand->raw_engine_type)))
+			goto out_unlock;
 		cand->child_mask = bit;
 		cand->ce_ready = true;
 		if (verbatim_vas_has_gr_lane_locked(vgpu, h_client, cand->h_vaspace))
@@ -16742,10 +16753,14 @@ post_unlock:
 
 		if (!nonstall_is_ce) {
 			vec = READ_ONCE(vgpu->nonstall_vec_gr0);
-		} else if (nonstall_ce_eng == GSP_PHYS_ENGINE_NVENC0) {
-			vec = READ_ONCE(vgpu->nonstall_vec_nvenc0);
-		} else if (nonstall_ce_eng == GSP_PHYS_ENGINE_NVDEC0) {
-			vec = READ_ONCE(vgpu->nonstall_vec_nvdec0);
+		} else if (nonstall_ce_eng >= GSP_PHYS_ENGINE_NVENC0 &&
+			   nonstall_ce_eng <= GSP_PHYS_ENGINE_NVENC2) {
+			vec = READ_ONCE(vgpu->nonstall_vec_nvenc[nonstall_ce_eng -
+								 GSP_PHYS_ENGINE_NVENC0]);
+		} else if (nonstall_ce_eng >= GSP_PHYS_ENGINE_NVDEC0 &&
+			   nonstall_ce_eng <= GSP_PHYS_ENGINE_NVDEC2) {
+			vec = READ_ONCE(vgpu->nonstall_vec_nvdec[nonstall_ce_eng -
+								 GSP_PHYS_ENGINE_NVDEC0]);
 		} else {
 			u32 ce_idx = (nonstall_ce_eng >= 9u) ?
 				     (nonstall_ce_eng - 9u) : 0u;

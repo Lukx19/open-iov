@@ -131,7 +131,22 @@ static DEFINE_MUTEX(g_vgpu_type_lock);
  */
 static u64 nv_vgpu_total_vram_budget_mb(struct pci_dev *pdev)
 {
-	return vgsp_board_vram_budget_mb(pdev ? pdev->device : 0);
+	u64 base = vgsp_board_vram_budget_mb(pdev ? pdev->device : 0);
+	u64 phys_mb = gsp_phys_gddr6_usable_mb();
+
+	/*
+	 * Multi-VRAM SKUs can share one PCI device ID (e.g., 8 GiB vs 16 GiB
+	 * RTX 4060 Ti on 0x2803). When physical GSP boot discovered a larger
+	 * usable GDDR6 pool than the conservative static floor, unlock it in
+	 * 1 GiB increments while keeping 2 GiB headroom for host/WPR2.
+	 */
+	if (phys_mb >= base + 4096ULL) {
+		u64 dyn = (phys_mb - 2048ULL) & ~1023ULL;
+
+		if (dyn > base)
+			return dyn;
+	}
+	return base;
 }
 
 /*
@@ -872,11 +887,13 @@ static int nv_vgpu_mdev_create(struct mdev_device *mdev)
 	vgpu->phys_backend_ref = false;
 	vgpu->nonstall_vec_gr0 = U32_MAX;
 	vgpu->nonstall_vec_ce_any = U32_MAX;
-	vgpu->nonstall_vec_nvenc0 = U32_MAX;
-	vgpu->nonstall_vec_nvdec0 = U32_MAX;
 	{
 		unsigned int ci;
 
+		for (ci = 0; ci < ARRAY_SIZE(vgpu->nonstall_vec_nvenc); ci++)
+			vgpu->nonstall_vec_nvenc[ci] = U32_MAX;
+		for (ci = 0; ci < ARRAY_SIZE(vgpu->nonstall_vec_nvdec); ci++)
+			vgpu->nonstall_vec_nvdec[ci] = U32_MAX;
 		for (ci = 0; ci < ARRAY_SIZE(vgpu->nonstall_vec_ce); ci++)
 			vgpu->nonstall_vec_ce[ci] = U32_MAX;
 	}

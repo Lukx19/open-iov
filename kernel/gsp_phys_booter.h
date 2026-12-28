@@ -962,17 +962,40 @@ struct gsp_phys_hw_vas {
 #define GSP_PHYS_HW_CHILD_NVENC		BIT(5)
 #define GSP_PHYS_HW_CHILD_NVDEC		BIT(6)
 #define GSP_PHYS_ENGINE_NVDEC0		0x13u /* NV2080_ENGINE_TYPE_BSP */
+#define GSP_PHYS_ENGINE_NVDEC1		0x14u /* NV2080_ENGINE_TYPE_NVDEC1 */
+#define GSP_PHYS_ENGINE_NVDEC2		0x15u /* NV2080_ENGINE_TYPE_NVDEC2 */
 #define GSP_PHYS_ENGINE_NVENC0		0x1bu /* NV2080_ENGINE_TYPE_MSENC */
+#define GSP_PHYS_ENGINE_NVENC1		0x1cu /* NV2080_ENGINE_TYPE_NVENC1 */
+#define GSP_PHYS_ENGINE_NVENC2		0x1du /* NV2080_ENGINE_TYPE_NVENC2 */
 #define GSP_PHYS_CLASS_NVDEC_AMP	0xc7b0u /* NVC7B0_VIDEO_DECODER */
 #define GSP_PHYS_CLASS_NVENC_AMP	0xc7b7u /* NVC7B7_VIDEO_ENCODER */
 #define GSP_PHYS_CLASS_NVDEC_ADA	0xc9b0u /* NVC9B0_VIDEO_DECODER */
 #define GSP_PHYS_CLASS_NVENC_ADA	0xc9b7u /* NVC9B7_VIDEO_ENCODER */
+#define GSP_PHYS_CLASS_NVDEC_BW		0xcfb0u /* NVCFB0_VIDEO_DECODER */
+#define GSP_PHYS_CLASS_NVENC_BW		0xcfb7u /* NVCFB7_VIDEO_ENCODER */
 
 /* The engine object of a video channel, or 0 for any other engine. */
 static inline u32 gsp_phys_hw_video_child(u32 engine)
 {
-	return engine == GSP_PHYS_ENGINE_NVENC0 ? GSP_PHYS_HW_CHILD_NVENC :
-	       engine == GSP_PHYS_ENGINE_NVDEC0 ? GSP_PHYS_HW_CHILD_NVDEC : 0;
+	if (engine >= GSP_PHYS_ENGINE_NVENC0 &&
+	    engine <= GSP_PHYS_ENGINE_NVENC2)
+		return GSP_PHYS_HW_CHILD_NVENC;
+	if (engine >= GSP_PHYS_ENGINE_NVDEC0 &&
+	    engine <= GSP_PHYS_ENGINE_NVDEC2)
+		return GSP_PHYS_HW_CHILD_NVDEC;
+	return 0;
+}
+
+/* Instance index (0..2) of a video channel engine, or 0 otherwise. */
+static inline u32 gsp_phys_hw_video_inst(u32 engine)
+{
+	if (engine >= GSP_PHYS_ENGINE_NVENC0 &&
+	    engine <= GSP_PHYS_ENGINE_NVENC2)
+		return engine - GSP_PHYS_ENGINE_NVENC0;
+	if (engine >= GSP_PHYS_ENGINE_NVDEC0 &&
+	    engine <= GSP_PHYS_ENGINE_NVDEC2)
+		return engine - GSP_PHYS_ENGINE_NVDEC0;
+	return 0;
 }
 
 struct gsp_phys_hw_lane_cfg {
@@ -1106,6 +1129,7 @@ bool gsp_phys_gddr6_enabled(void);
 bool gsp_phys_gddr6_compr_ready(void);
 bool gsp_phys_compr_host_raw(void);
 bool gsp_phys_gddr6_mig_broken(void);
+u64 gsp_phys_gddr6_usable_mb(void);
 struct nv_vgpu_device;
 u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu);
 int gsp_phys_gddr6_slice_alloc(const void *owner, u64 bytes,

@@ -2953,8 +2953,8 @@ struct gsp_phys_radix3 {
 	u32 l2_pages;
 };
 
-#define GSP_PHYS_LANE_ENGINES	13	/* GR0, COPY0..COPY9, NVENC0, NVDEC0 */
-#define GSP_PHYS_VIDEO_ENGINES	2	/* NVENC0, NVDEC0 */
+#define GSP_PHYS_LANE_ENGINES	17	/* GR0, COPY0..COPY9, NVENC0..2, NVDEC0..2 */
+#define GSP_PHYS_VIDEO_ENGINES	6	/* NVENC0..2, NVDEC0..2 */
 
 static atomic_t nova_gr_nonstall_pending = ATOMIC_INIT(0);
 
@@ -6510,10 +6510,14 @@ static u32 gsp_phys_engine_type_from_name(const char *name)
 	} else if (!strncasecmp(p, "SEC2", 4)) {
 		return 0x26;	/* NV2080_ENGINE_TYPE_SEC2 */
 	} else if (!strncasecmp(p, "NVDEC", 5)) {
-		return 0x13;	/* NV2080_ENGINE_TYPE_NVDEC0 / BSP */
+		u32 inst = (p[5] >= '0' && p[5] <= '2') ? (u32)(p[5] - '0') : 0u;
+
+		return GSP_PHYS_ENGINE_NVDEC0 + inst;
 	} else if (!strncasecmp(p, "NVENC", 5) ||
 		   !strncasecmp(p, "MSENC", 5)) {
-		return GSP_PHYS_ENGINE_NVENC0;
+		u32 inst = (p[5] >= '0' && p[5] <= '2') ? (u32)(p[5] - '0') : 0u;
+
+		return GSP_PHYS_ENGINE_NVENC0 + inst;
 	} else if (!strncasecmp(p, "PMU", 3)) {
 		return 0x29;	/* NV2080_ENGINE_TYPE_PMU */
 	} else if (!strncasecmp(p, "FBFLCN", 6)) {
@@ -71852,7 +71856,11 @@ static int gsp_phys_runlist_token(void __iomem *bar0, u32 engine, u32 *token)
 		{ 14, 0x0eu }, { 15, 0x0fu }, { 16, 0x10u },
 		{ 17, 0x11u }, { 18, 0x12u },
 		{ GSP_PHYS_ENGINE_NVENC0, TU104_RM_ENGINE_NVENC0 },
+		{ GSP_PHYS_ENGINE_NVENC1, TU104_RM_ENGINE_NVENC1 },
+		{ GSP_PHYS_ENGINE_NVENC2, TU104_RM_ENGINE_NVENC2 },
 		{ GSP_PHYS_ENGINE_NVDEC0, TU104_RM_ENGINE_NVDEC0 },
+		{ GSP_PHYS_ENGINE_NVDEC1, TU104_RM_ENGINE_NVDEC1 },
+		{ GSP_PHYS_ENGINE_NVDEC2, TU104_RM_ENGINE_NVDEC2 },
 	};
 	struct tu104_fifo_get_device_info_params *table;
 	u32 rpc, status, i, idx, e, base_idx = 0, pages = 0;
@@ -71940,13 +71948,21 @@ free_table:
  * client.
  */
 static const struct gsp_phys_hw_video {
-	u32 engine, desc, class_id;
+	u32 engine, desc, class_id, inst;
 	const char *name;
 } gsp_phys_hw_videos[] = {
 	{ GSP_PHYS_ENGINE_NVENC0, TU104_ENG_NVENC0, GSP_PHYS_CLASS_NVENC_AMP,
-	  "NVENC0" },
+	  0u, "NVENC0" },
+	{ GSP_PHYS_ENGINE_NVENC1, TU104_ENG_NVENC1, GSP_PHYS_CLASS_NVENC_AMP,
+	  1u, "NVENC1" },
+	{ GSP_PHYS_ENGINE_NVENC2, TU104_ENG_NVENC2, GSP_PHYS_CLASS_NVENC_AMP,
+	  2u, "NVENC2" },
 	{ GSP_PHYS_ENGINE_NVDEC0, TU104_ENG_NVDEC0, GSP_PHYS_CLASS_NVDEC_AMP,
-	  "NVDEC0" },
+	  0u, "NVDEC0" },
+	{ GSP_PHYS_ENGINE_NVDEC1, TU104_ENG_NVDEC1, GSP_PHYS_CLASS_NVDEC_AMP,
+	  1u, "NVDEC1" },
+	{ GSP_PHYS_ENGINE_NVDEC2, TU104_ENG_NVDEC2, GSP_PHYS_CLASS_NVDEC_AMP,
+	  2u, "NVDEC2" },
 };
 
 static_assert(ARRAY_SIZE(gsp_phys_hw_videos) == GSP_PHYS_VIDEO_ENGINES);
@@ -72309,7 +72325,11 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		 * NV_MSENC_ALLOCATION_PARAMETERS and NV_BSP_ALLOCATION_PARAMETERS
 		 * have the same layout: size, exclusive flag, engine instance.
 		 */
-		__le32 vp[3] = { cpu_to_le32(sizeof(vp)), 0, 0 };
+		__le32 vp[3] = {
+			cpu_to_le32(sizeof(vp)),
+			0,
+			cpu_to_le32(video->inst),
+		};
 
 		ret = gsp_phys_hw_video_promote_locked(bar0, out, flcn_size);
 		if (ret)
@@ -72318,11 +72338,17 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 		status = 0;
 		{
 			u32 vcls = video->class_id;
+			u32 vchild = gsp_phys_hw_video_child(video->engine);
 
-			if (vgsp_arch_is_ad102(boot_stage.arch)) {
-				if (video->engine == GSP_PHYS_ENGINE_NVENC0)
+			if (vgsp_arch_is_blackwell(boot_stage.arch)) {
+				if (vchild == GSP_PHYS_HW_CHILD_NVENC)
+					vcls = GSP_PHYS_CLASS_NVENC_BW;
+				else if (vchild == GSP_PHYS_HW_CHILD_NVDEC)
+					vcls = GSP_PHYS_CLASS_NVDEC_BW;
+			} else if (vgsp_arch_is_ad102(boot_stage.arch)) {
+				if (vchild == GSP_PHYS_HW_CHILD_NVENC)
 					vcls = GSP_PHYS_CLASS_NVENC_ADA;
-				else if (video->engine == GSP_PHYS_ENGINE_NVDEC0)
+				else if (vchild == GSP_PHYS_HW_CHILD_NVDEC)
 					vcls = GSP_PHYS_CLASS_NVDEC_ADA;
 			}
 			ret = gsp_phys_rmcall_alloc(bar0,
@@ -72659,6 +72685,20 @@ bool gsp_phys_gddr6_enabled(void)
 bool gsp_phys_gddr6_mig_broken(void)
 {
 	return READ_ONCE(gddr6_pool.mig_broken);
+}
+
+u64 gsp_phys_gddr6_usable_mb(void)
+{
+	u64 bytes = READ_ONCE(gddr6_pool.total_bytes);
+	u64 rsvd, guard;
+
+	if (bytes)
+		return bytes >> 20;
+	rsvd = READ_ONCE(boot_stage.gsp_fw_rsvd_start);
+	guard = GSP_PHYS_GDDR6_PMA_LOW_GUARD + gsp_phys_gddr6_pma_top_guard();
+	if (rsvd > guard)
+		return (rsvd - guard) >> 20;
+	return 0;
 }
 
 /*

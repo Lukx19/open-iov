@@ -75004,6 +75004,7 @@ static int svc_scrub_ce_data(struct nv_vgpu_device *vgpu,
 	u8 *bounce;
 	u32 esz;
 	u64 len;
+	bool fast_scrub;
 	int ret;
 
 	if (!(v & 3u))
@@ -75013,15 +75014,20 @@ static int svc_scrub_ce_data(struct nv_vgpu_device *vgpu,
 	if (!ms->line_len)
 		return 0;
 	/*
-	 * Not emulated: several lines, and bit 23 (VPR on GA10x, the scrub
-	 * engine on later copy classes).
+	 * Hopper/Blackwell CE classes (0xc8b5/0xc9b5/0xcab5) set bit 23
+	 * (MEMORY_SCRUB_ENABLE_TRUE) with REMAP_ENABLE_FALSE for PMA fast
+	 * memory scrubs (channelFillPbFastScrub). On pre-Blackwell classes
+	 * bit 23 is VPR/unsupported, and multi-line transfers (bit 9) are
+	 * not emulated anywhere.
 	 */
-	if (v & (BIT(23) | BIT(9)))
+	fast_scrub = (v & BIT(23)) && vgsp_arch_is_blackwell(vgpu->arch);
+	if ((v & BIT(9)) || ((v & BIT(23)) && !fast_scrub) ||
+	    (fast_scrub && DMA_REMAP_ENABLE(v)))
 		return -EOPNOTSUPP;
 	bounce = kmalloc(SVC_SCRUB_BOUNCE, GFP_KERNEL);
 	if (!bounce)
 		return -ENOMEM;
-	if (!DMA_REMAP_ENABLE(v)) {
+	if (!DMA_REMAP_ENABLE(v) && !fast_scrub) {
 		if (dst.phys && src.phys)
 			ret = svc_scrub_phys_copy(vgpu, &dst, &src,
 						  ms->line_len, bounce);
@@ -75030,10 +75036,21 @@ static int svc_scrub_ce_data(struct nv_vgpu_device *vgpu,
 						  ms->line_len, bounce);
 		goto out;
 	}
-	esz = svc_scrub_fill_pat(ms, bounce, SVC_SCRUB_BOUNCE);
-	if (!esz || (dst.addr & (esz - 1u))) {
-		ret = -EOPNOTSUPP;
-		goto out;
+	if (fast_scrub) {
+		esz = svc_scrub_fill_pat(ms, bounce, SVC_SCRUB_BOUNCE);
+		if (!esz) {
+			memset(bounce, 0, SVC_SCRUB_BOUNCE);
+			esz = 1u;
+		} else if (esz != 1u) {
+			ret = -EOPNOTSUPP;
+			goto out;
+		}
+	} else {
+		esz = svc_scrub_fill_pat(ms, bounce, SVC_SCRUB_BOUNCE);
+		if (!esz || (dst.addr & (esz - 1u))) {
+			ret = -EOPNOTSUPP;
+			goto out;
+		}
 	}
 	len = (u64)ms->line_len * esz;
 	if (!dst.phys || dst.ap == SVC_APERTURE_SYS) {
