@@ -2887,10 +2887,20 @@ static int svc_write_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 static int svc_write_ap(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 			void *buf, size_t len)
 {
-	/* A block still in GDDR6 is authoritative: do not write the shadow. */
-	if (aperture == SVC_APERTURE_FB &&
-	    gsp_phys_verbatim_fb_require_sysmem(vgpu, addr, len, false))
-		return SVC_FB_UNREADY;
+	/*
+	 * A block still in GDDR6 is authoritative: move it to the shadow and
+	 * write it there before any promotion can copy the shadow back, or,
+	 * while a batch uses it, write it where it lives at once.
+	 */
+	if (aperture == SVC_APERTURE_FB) {
+		if (!vgpu->bars[1].vaddr ||
+		    !svc_span_ok(addr, len, svc_fb_shadow_size(vgpu)))
+			return -EINVAL;
+		if (gsp_phys_verbatim_fb_access_now(vgpu, addr, buf, len,
+						    true))
+			return SVC_FB_UNREADY;
+		return 0;
+	}
 	return svc_write_ap_raw(vgpu, addr, aperture, buf, len);
 }
 
@@ -10351,11 +10361,12 @@ out:
 }
 
 /*
- * svc_sem_read() for a caller that writes the word next. A word held in
- * GDDR6 is moved back to the shadow first, as the write itself would move
- * it (svc_write_ap()), and read there. Still held after a few tries (the
- * copy engine failed, or the block keeps moving): SVC_FB_UNREADY, and the
- * write would fail the same way.
+ * svc_sem_read() for a caller that writes the word next. A word the
+ * lock-free read could not get is read the way the write will go
+ * (svc_write_ap()): from the shadow once its block is idle and moved there,
+ * or where it lives while a batch may still use it, waiting for a move in
+ * progress. Still not read after a few tries (the copy engine failed):
+ * SVC_FB_UNREADY, and the write would fail the same way.
  */
 static int svc_sem_read_wr(struct nv_vgpu_device *vgpu, u64 va, u32 *val)
 {
@@ -10378,10 +10389,11 @@ static int svc_sem_read_wr(struct nv_vgpu_device *vgpu, u64 va, u32 *val)
 		} else if (svc_resolve_va(vgpu, va, &addr, &ap)) {
 			return SVC_FB_UNREADY;
 		}
-		if (svc_ap_of(ap) != SVC_APERTURE_FB ||
-		    gsp_phys_verbatim_fb_require_sysmem(vgpu, addr,
-							sizeof(*val), false))
+		if (svc_ap_of(ap) != SVC_APERTURE_FB)
 			return SVC_FB_UNREADY;
+		if (!gsp_phys_verbatim_fb_access_now(vgpu, addr, val,
+						     sizeof(*val), false))
+			return 0;
 	}
 }
 
@@ -10727,6 +10739,16 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	 * Bounded: exactly one re-resolve; its result is read back but never
 	 * re-resolved again, so a hopeless VA costs one extra attempt.
 	 */
+	/*
+	 * Video memory that could not be written now (its block busy and the
+	 * copy engine failed, or the block kept moving) is no sign of a stale
+	 * translation: the caller retries, no write goes to another address.
+	 */
+	if (wap == SVC_APERTURE_FB && svc_fb_held(rc)) {
+		if (is_pool)
+			svc_pool_wr_note(h, va, addr, src, cur, val, "fail");
+		return rc;
+	}
 	/* Exact channels: the owner's own directory cannot be stale. */
 	if (is_pool && vgsp_exact_channels(vgpu)) {
 		if (rc)
@@ -12429,6 +12451,43 @@ static void svc_fill_note_sysmem(struct nv_vgpu_device *vgpu, bool *touched,
 		*touched_out = true;
 }
 
+/*
+ * Store @pat (its first 8 bytes, repeated) over @len bytes at @fb_off of the
+ * vidmem shadow while no block of the range can be promoted; a range a batch
+ * uses now is filled where its blocks live instead, none moved or waited
+ * for. The sysmem note goes right before the store. 0, or SVC_FB_UNREADY
+ * when the range was not (or not wholly) written.
+ */
+static int svc_fill_fb(struct nv_vgpu_device *vgpu, u64 fb_off, size_t len,
+		       const u8 *pat, bool *touched, bool *touched_out)
+{
+	u8 *base = (u8 *)vgpu->bars[1].vaddr + fb_off;
+	size_t i;
+	int ret;
+
+	ret = gsp_phys_verbatim_fb_hold_shadow(vgpu, fb_off, len);
+	if (ret == -EBUSY) {
+		svc_fill_note_sysmem(vgpu, touched, touched_out);
+		if (gsp_phys_verbatim_fb_fill_in_place(vgpu, fb_off, len, pat,
+						       8))
+			return SVC_FB_UNREADY;
+		return 0;
+	}
+	if (ret)
+		return SVC_FB_UNREADY;
+	svc_fill_note_sysmem(vgpu, touched, touched_out);
+	if (!memchr_inv(pat, 0, 8)) {
+		memset(base, 0, len);
+	} else {
+		for (i = 0; i + 8 <= len; i += 8)
+			memcpy(base + i, pat, 8);
+		if (i < len)
+			memcpy(base + i, pat, len - i);
+	}
+	gsp_phys_verbatim_fb_release_shadow();
+	return 0;
+}
+
 static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 elem,
 		       u32 count, u32 phys, u32 aperture, u64 *done_out,
 		       bool *touched_sysmem_out)
@@ -12742,15 +12801,9 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 			/* Zeroed where each block lives, none moved. */
 			gddr6_zeroed = true;
 		} else {
-			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, addr,
-								total, false))
+			if (svc_fill_fb(vgpu, addr, total, pat,
+					&touched_sysmem, touched_sysmem_out))
 				return SVC_FB_UNREADY;
-			svc_fill_note_sysmem(vgpu, &touched_sysmem,
-					     touched_sysmem_out);
-			for (o = 0; o + 8 <= total; o += 8)
-				memcpy(base + addr + o, pat, 8);
-			if (o < total)
-				memcpy(base + addr + o, pat, total - o);
 		}
 		if (done_out)
 			*done_out = (u64)total;
@@ -12878,24 +12931,12 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 					/* Zeroed where each block lives. */
 					gddr6_zeroed = true;
 				} else {
-					if (gsp_phys_verbatim_fb_require_sysmem(
-						vgpu, wpa, run, false)) {
+					if (svc_fill_fb(vgpu, wpa, run, pat,
+							&touched_sysmem,
+							touched_sysmem_out)) {
 						if (done_out)
 							*done_out = (u64)o;
 						return SVC_FB_UNREADY;
-					}
-					svc_fill_note_sysmem(vgpu,
-							     &touched_sysmem,
-							     touched_sysmem_out);
-					if (value == 0) {
-						memset(base + wpa, 0, run);
-					} else {
-						for (i = 0; i + 8 <= run; i += 8)
-							memcpy(base + wpa + i,
-							       pat, 8);
-						if (i < run)
-							memcpy(base + wpa + i,
-							       pat, run - i);
 					}
 				}
 				for (po = 0; po < run; ) {
@@ -12940,17 +12981,13 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 				/* Zeroed where each block lives, none moved. */
 				gddr6_zeroed = true;
 			} else {
-				if (gsp_phys_verbatim_fb_require_sysmem(vgpu,
-									wpa,
-									chunk,
-									false)) {
+				if (svc_fill_fb(vgpu, wpa, chunk, pat,
+						&touched_sysmem,
+						touched_sysmem_out)) {
 					if (done_out)
 						*done_out = (u64)o;
 					return SVC_FB_UNREADY;
 				}
-				svc_fill_note_sysmem(vgpu, &touched_sysmem,
-						     touched_sysmem_out);
-				memcpy(base + wpa, bounce, chunk);
 			}
 		} else {
 			svc_fill_note_sysmem(vgpu, &touched_sysmem,
@@ -22958,8 +22995,9 @@ static int svc_copy_1d(struct nv_vgpu_device *vgpu, u64 dst, u64 src, size_t tot
 				if (!base || pa + chunk > svc_fb_shadow_size(vgpu))
 					SVC_COPY_TRUNC_RET(-EINVAL);
 				/* No block may move until the copy is done. */
-				if (gsp_phys_verbatim_fb_access(vgpu, pa, bounce,
-								chunk, false))
+				if (gsp_phys_verbatim_fb_access_now(vgpu, pa,
+								    bounce, chunk,
+								    false))
 					SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
 			} else if (svc_read(vgpu, pa, bounce, chunk)) {
 				SVC_COPY_TRUNC_RET(-EIO);
@@ -22970,8 +23008,9 @@ static int svc_copy_1d(struct nv_vgpu_device *vgpu, u64 dst, u64 src, size_t tot
 
 			if (!base || src + o + chunk > size)
 				SVC_COPY_TRUNC_RET(-EINVAL);
-			if (gsp_phys_verbatim_fb_access(vgpu, src + o, bounce,
-							chunk, false))
+			if (gsp_phys_verbatim_fb_access_now(vgpu, src + o,
+							    bounce, chunk,
+							    false))
 				SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
 		} else {
 			if (svc_read(vgpu, src + o, bounce, chunk))
@@ -23094,8 +23133,9 @@ src_page_done:
 
 				if (!base || pa + chunk > svc_fb_shadow_size(vgpu))
 					SVC_COPY_TRUNC_RET(-EINVAL);
-				if (gsp_phys_verbatim_fb_access(vgpu, pa, bounce,
-								chunk, true))
+				if (gsp_phys_verbatim_fb_access_now(vgpu, pa,
+								    bounce, chunk,
+								    true))
 					SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
 			} else if (svc_write(vgpu, pa, bounce, chunk)) {
 				SVC_COPY_TRUNC_RET(-EIO);
@@ -23124,8 +23164,9 @@ src_page_done:
 
 			if (!base || dst + o + chunk > size)
 				SVC_COPY_TRUNC_RET(-EINVAL);
-			if (gsp_phys_verbatim_fb_access(vgpu, dst + o, bounce,
-							chunk, true))
+			if (gsp_phys_verbatim_fb_access_now(vgpu, dst + o,
+							    bounce, chunk,
+							    true))
 				SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
 			svc_note_pte_dirty(vgpu);
 			if (audit && (!o || o + chunk == total))

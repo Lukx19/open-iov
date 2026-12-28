@@ -1649,8 +1649,12 @@ static void verbatim_gddr6_vgpu_release_l2b(struct nv_vgpu_device *vgpu)
  * (safe while verbatim_lock is held because the physical GPU updates the
  * semaphore via DMA independently of verbatim_lock).
  */
-/* Returns false when a batch was still running at the deadline. */
-static bool verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
+/*
+ * Returns false when a batch was still running at the deadline, or with
+ * @once when one is running now (no wait).
+ */
+static bool verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu,
+					   bool once)
 {
 	/*
 	 * On Windows WDDM, a GR0 lane (e.g. KMD slot=2 or a user GR0 channel)
@@ -1709,6 +1713,8 @@ static bool verbatim_fb_quiesce_gpu_locked(struct nv_vgpu_device *vgpu)
 		}
 		if (!any_busy)
 			return true;
+		if (once)
+			return false;
 		if (ktime_after(ktime_get(), deadline)) {
 			if (!fast_quiesce)
 				pr_warn_ratelimited("vgsp-gddr6: quiesce_gpu timed out waiting for inflight batch\n");
@@ -2792,17 +2798,28 @@ static bool verbatim_fb_busy_inject(u32 b0, u32 b1)
 }
 
 /*
+ * How a move out of GDDR6 treats a range that a batch may still use:
+ * FORCE moves it after the wait, as callers that cannot handle a failure
+ * expect; STRICT waits and then leaves it in GDDR6 (-EBUSY); TRY does not
+ * wait at all, for a caller that writes a busy range in place instead.
+ */
+enum verbatim_demote {
+	VERBATIM_DEMOTE_FORCE,
+	VERBATIM_DEMOTE_STRICT,
+	VERBATIM_DEMOTE_TRY,
+};
+
+/*
  * Returns 0, or an error when a block of the range could not leave GDDR6
- * (it stays there, authoritative) or the range is invalid. With @strict, a
- * range that a batch may still use is not moved at all and -EBUSY is
- * returned; without it the demotion goes ahead after the wait, as callers
- * that cannot handle a failure expect.
+ * (it stays there, authoritative) or the range is invalid. Unless @mode is
+ * VERBATIM_DEMOTE_FORCE, a range that a batch may still use is not moved
+ * at all and -EBUSY is returned.
  */
 static int verbatim_fb_ensure_sysmem_locked(struct nv_vgpu_device *vgpu,
 					    u64 fb_off, size_t len,
 					    u8 min_state, u64 bar1_epoch,
 					    struct gsp_verbatim_vas *locked_vas,
-					    bool strict)
+					    enum verbatim_demote mode)
 {
 	u64 min_off = gsp_phys_gddr6_min_off(vgpu);
 	u64 end;
@@ -2852,16 +2869,21 @@ static int verbatim_fb_ensure_sysmem_locked(struct nv_vgpu_device *vgpu,
 				}
 			}
 		}
+		if (mode == VERBATIM_DEMOTE_TRY)
+			wait_us = 0;
 		if (need_quiesce && !vgsp_exact_channels(vgpu))
-			idle = verbatim_fb_quiesce_gpu_locked(vgpu);
+			idle = verbatim_fb_quiesce_gpu_locked(vgpu,
+							      mode == VERBATIM_DEMOTE_TRY);
 		else if (need_quiesce)
 			idle = verbatim_fb_quiesce_range_locked(vgpu, b0, b1,
 								wait_us);
-		if (strict && need_quiesce && verbatim_fb_busy_inject(b0, b1))
+		if (mode != VERBATIM_DEMOTE_FORCE && need_quiesce &&
+		    verbatim_fb_busy_inject(b0, b1))
 			idle = false;
-		if (!idle && strict) {
-			pr_info_ratelimited("vgsp-gddr6: blks [%u..%u] still in use; not demoted\n",
-					    b0, b1);
+		if (!idle && mode != VERBATIM_DEMOTE_FORCE) {
+			if (mode == VERBATIM_DEMOTE_STRICT)
+				pr_info_ratelimited("vgsp-gddr6: blks [%u..%u] still in use; not demoted\n",
+						    b0, b1);
 			return -EBUSY;
 		}
 		if (!idle && vgsp_exact_channels(vgpu))
@@ -2911,7 +2933,8 @@ static void verbatim_dbg_demote_all_locked(struct nv_vgpu_device *vgpu)
 		return;
 	ret = verbatim_fb_ensure_sysmem_locked(vgpu, 0,
 					       nv_vgpu_fb_emul_size(vgpu),
-					       GDDR6_BLK_SYSMEM, 0, NULL, true);
+					       GDDR6_BLK_SYSMEM, 0, NULL,
+					       VERBATIM_DEMOTE_STRICT);
 	if (ret == -EBUSY)
 		return;	/* a batch may use a block: before the next burst */
 	WRITE_ONCE(gsp_phys_gddr6_demote_all, left - 1u);
@@ -3179,7 +3202,7 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 			 */
 			if (ktime_get_ns() < vas->promote_retry_ns)
 				return true;
-			if (!verbatim_fb_quiesce_gpu_locked(vgpu) ||
+			if (!verbatim_fb_quiesce_gpu_locked(vgpu, false) ||
 			    !verbatim_fb_quiesce_users_locked(vas, eff_pte)) {
 				vas->promote_retry_ns = ktime_get_ns() +
 					GSP_VERBATIM_PROMOTE_RETRY_NS;
@@ -3187,7 +3210,7 @@ static bool verbatim_fb_prepromote_win_locked(struct gsp_verbatim_vas *vas,
 			}
 			only_checked = true;
 		} else {
-			verbatim_fb_quiesce_gpu_locked(vgpu);
+			verbatim_fb_quiesce_gpu_locked(vgpu, false);
 		}
 	}
 
@@ -3463,20 +3486,21 @@ static void verbatim_fb_wait_unused(struct nv_vgpu_device *vgpu, u64 fb_off,
 
 static int verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
 				      u64 fb_off, size_t len, bool pin_bar1,
-				      u64 bar1_epoch, bool strict)
+				      u64 bar1_epoch,
+				      enum verbatim_demote mode)
 {
 	int ret;
 
 	if (!gsp_phys_verbatim_fb_needs_sysmem_epoch(vgpu, fb_off, len,
 						     pin_bar1, bar1_epoch))
 		return 0;
-	if (vgsp_exact_channels(vgpu))
+	if (vgsp_exact_channels(vgpu) && mode != VERBATIM_DEMOTE_TRY)
 		verbatim_fb_wait_unused(vgpu, fb_off, len);
 	mutex_lock(&verbatim_lock);
 	ret = verbatim_fb_ensure_sysmem_locked(vgpu, fb_off, len,
 					       pin_bar1 ? GDDR6_BLK_BAR1_PIN :
 							  GDDR6_BLK_SYSMEM,
-					       bar1_epoch, NULL, strict);
+					       bar1_epoch, NULL, mode);
 	mutex_unlock(&verbatim_lock);
 	return ret;
 }
@@ -3486,7 +3510,7 @@ int gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
 					      bool pin_bar1, u64 bar1_epoch)
 {
 	return verbatim_fb_require_sysmem(vgpu, fb_off, len, pin_bar1,
-					  bar1_epoch, false);
+					  bar1_epoch, VERBATIM_DEMOTE_FORCE);
 }
 
 int gsp_phys_verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
@@ -3503,10 +3527,11 @@ int gsp_phys_verbatim_fb_require_sysmem(struct nv_vgpu_device *vgpu,
  * Move [fb_off, fb_off + len) of the guest's video memory to the vidmem
  * shadow and return with verbatim_gddr6_lock held, so that no block of the
  * range can be promoted (which copies the shadow to GDDR6) until the caller
- * has accessed the shadow and dropped the lock.
+ * has accessed the shadow and dropped the lock. -EBUSY when a batch may
+ * still use a block of the range (@mode STRICT or TRY).
  */
 static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
-				   size_t len)
+				   size_t len, enum verbatim_demote mode)
 {
 	u32 tries;
 	int ret;
@@ -3516,7 +3541,7 @@ static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 		return -ERANGE;
 	for (tries = 0; tries < GSP_VERBATIM_FB_ACCESS_TRIES; tries++) {
 		ret = verbatim_fb_require_sysmem(vgpu, fb_off, len, false, 0,
-						 true);
+						 mode);
 		if (ret)
 			return ret;
 		mutex_lock(&verbatim_gddr6_lock);
@@ -3526,6 +3551,25 @@ static int verbatim_fb_hold_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 		mutex_unlock(&verbatim_gddr6_lock);
 	}
 	return -EBUSY;
+}
+
+/*
+ * For a caller that writes the vidmem shadow itself: on success the blocks
+ * of [fb_off, fb_off + len) are in the shadow and none can be promoted until
+ * gsp_phys_verbatim_fb_release_shadow(); the caller must not take
+ * verbatim_lock in between. -EBUSY, without waiting, when a batch uses a
+ * block of the range now; it then stays where it is
+ * (gsp_phys_verbatim_fb_fill_in_place() writes it there).
+ */
+int gsp_phys_verbatim_fb_hold_shadow(struct nv_vgpu_device *vgpu, u64 fb_off,
+				     size_t len)
+{
+	return verbatim_fb_hold_sysmem(vgpu, fb_off, len, VERBATIM_DEMOTE_TRY);
+}
+
+void gsp_phys_verbatim_fb_release_shadow(void)
+{
+	mutex_unlock(&verbatim_gddr6_lock);
 }
 
 /*
@@ -3587,6 +3631,15 @@ static int verbatim_fb_access_in_place_locked(struct nv_vgpu_device *vgpu,
 							vgpu->gddr6_slice_bytes,
 							off, p, n,
 							vgsp_gddr6_ck(vgpu));
+			/*
+			 * The block's shadow copy is not authoritative while
+			 * it is in GDDR6 (a move back copies over it with the
+			 * table held), so mirroring the write there is safe,
+			 * and the software path's read-back of its own write
+			 * from the shadow (svc_read_ap()) sees it.
+			 */
+			if (!ret)
+				memcpy(shadow, p, n);
 		} else {
 			ret = gsp_phys_gddr6_copy_from_fb(vgpu->gddr6_slice_off,
 							  vgpu->gddr6_slice_bytes,
@@ -3609,6 +3662,44 @@ static int verbatim_fb_access_in_place(struct nv_vgpu_device *vgpu, u64 fb_off,
 	ret = verbatim_fb_access_in_place_locked(vgpu, fb_off, buf, len, write);
 	mutex_unlock(&verbatim_gddr6_lock);
 	return ret;
+}
+
+/*
+ * Fill @len bytes at @fb_off of the guest's video memory with @pat repeated
+ * from @fb_off on, where each block lives, moving none: for a range that
+ * gsp_phys_verbatim_fb_hold_shadow() found still in use. @pat_len divides
+ * the block size. -EINVAL for a bad range, -ENOMEM, or -EIO when the copy
+ * engine failed (part of the range may be written then).
+ */
+int gsp_phys_verbatim_fb_fill_in_place(struct nv_vgpu_device *vgpu,
+				       u64 fb_off, size_t len, const u8 *pat,
+				       size_t pat_len)
+{
+	u64 end = fb_off + len;
+	size_t chunk, o, n;
+	int ret = 0;
+	u8 *buf;
+
+	if (!vgpu || !vgpu->bars[1].vaddr || !len || end < fb_off ||
+	    end > nv_vgpu_fb_emul_size(vgpu) || !pat_len ||
+	    GSP_GDDR6_BLK_SIZE % pat_len)
+		return -EINVAL;
+	chunk = min_t(size_t, len, GSP_GDDR6_BLK_SIZE);
+	buf = kvmalloc(chunk, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	for (o = 0; o < chunk; o += pat_len)
+		memcpy(buf + o, pat, min(chunk - o, pat_len));
+	/* Each chunk starts a whole number of patterns after @fb_off. */
+	mutex_lock(&verbatim_gddr6_lock);
+	for (o = 0; o < len && !ret; o += n) {
+		n = min(len - o, chunk);
+		ret = verbatim_fb_access_in_place_locked(vgpu, fb_off + o, buf,
+							 n, true);
+	}
+	mutex_unlock(&verbatim_gddr6_lock);
+	kvfree(buf);
+	return ret ? -EIO : 0;
 }
 
 /*
@@ -3690,19 +3781,14 @@ int gsp_phys_verbatim_fb_read_shadow(struct nv_vgpu_device *vgpu, u64 fb_off,
 	return ret;
 }
 
-/*
- * Read (@write false) or write @len bytes at @fb_off of the guest's video
- * memory through the vidmem shadow, while no block of the range can move
- * between the shadow and GDDR6. A range a batch may still use is accessed
- * in place instead (verbatim_fb_access_in_place()).
- */
-int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
-				void *buf, size_t len, bool write)
+static int verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
+			      void *buf, size_t len, bool write,
+			      enum verbatim_demote mode)
 {
 	u8 *base;
 	int ret;
 
-	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len);
+	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len, mode);
 	if (ret == -EBUSY) {
 		/*
 		 * A failed in-place access is still "busy" to the caller: the
@@ -3725,6 +3811,31 @@ int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 }
 
 /*
+ * Read (@write false) or write @len bytes at @fb_off of the guest's video
+ * memory through the vidmem shadow, while no block of the range can move
+ * between the shadow and GDDR6. A range a batch may still use, after a
+ * wait, is accessed in place instead (verbatim_fb_access_in_place()).
+ */
+int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
+				void *buf, size_t len, bool write)
+{
+	return verbatim_fb_access(vgpu, fb_off, buf, len, write,
+				  VERBATIM_DEMOTE_STRICT);
+}
+
+/*
+ * gsp_phys_verbatim_fb_access() without the wait, for the software copy
+ * path's semaphore words: a range a batch uses now is accessed in place at
+ * once, so a word in a block that stays busy never waits for the batch.
+ */
+int gsp_phys_verbatim_fb_access_now(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    void *buf, size_t len, bool write)
+{
+	return verbatim_fb_access(vgpu, fb_off, buf, len, write,
+				  VERBATIM_DEMOTE_TRY);
+}
+
+/*
  * Fill @len bytes at @fb_off of the guest's video memory with @pat repeated
  * (@pat_len divides every offset the fill starts at). A zero fill of memory
  * that lives in GDDR6 runs on the GPU; anything else is written to the
@@ -3742,7 +3853,8 @@ int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,
 		return -EINVAL;
 	if (zero && gsp_phys_verbatim_fb_zero_if_gddr6(vgpu, fb_off, len, NULL))
 		return 0;
-	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len);
+	ret = verbatim_fb_hold_sysmem(vgpu, fb_off, len,
+				      VERBATIM_DEMOTE_STRICT);
 	if (ret)
 		return ret;
 	base = (u8 *)vgpu->bars[1].vaddr + fb_off;
@@ -3859,7 +3971,7 @@ static int verbatim_userd_to_sysmem_locked(struct nv_vgpu_device *vgpu,
 
 	ret = verbatim_fb_ensure_sysmem_locked(vgpu, pa, len,
 					       GDDR6_BLK_PT_PIN, 0, NULL,
-					       false);
+					       VERBATIM_DEMOTE_FORCE);
 	if (!ret && verbatim_fb_range_resident(vgpu, pa, len))
 		ret = -EIO;
 	return ret;
@@ -3953,7 +4065,7 @@ int gsp_phys_verbatim_fb_pin_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,
 	mutex_lock(&verbatim_lock);
 	ret = verbatim_fb_ensure_sysmem_locked(vgpu, fb_off, len,
 					       GDDR6_BLK_PT_PIN, 0, NULL,
-					       false);
+					       VERBATIM_DEMOTE_FORCE);
 	verbatim_pt_ref_other(vgpu, fb_off, len);
 	mutex_unlock(&verbatim_lock);
 	return ret;
@@ -4030,7 +4142,7 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 		if (blk[b] != GDDR6_BLK_GDDR6)
 			goto out_unlock;
 	if (!vgsp_exact_channels(vgpu) &&
-	    !verbatim_fb_quiesce_gpu_locked(vgpu) && mixed)
+	    !verbatim_fb_quiesce_gpu_locked(vgpu, false) && mixed)
 		goto out_unlock;
 	base = (u8 *)vgpu->bars[1].vaddr;
 	for (off = fb_off; off < end; off = run_end) {
@@ -4184,7 +4296,7 @@ static bool verbatim_guest_read_demote(struct nv_vgpu_device *vgpu,
 	u8 state = pin_pt ? GDDR6_BLK_PT_PIN : GDDR6_BLK_SYSMEM;
 
 	if (!verbatim_fb_ensure_sysmem_locked(vgpu, pa, len, state, 0,
-					      locked_vas, false))
+					      locked_vas, VERBATIM_DEMOTE_FORCE))
 		goto check_pin;
 	if (gsp_phys_verbatim_fb_needs_sysmem(vgpu, pa, len, false))
 		return true;

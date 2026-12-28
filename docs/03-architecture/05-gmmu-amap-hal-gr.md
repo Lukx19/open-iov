@@ -80,6 +80,21 @@ on silicon; not vendor-guaranteed stable across future architectures):
   partly in the shadow is zeroed in place only past the checks a move makes;
   when a frozen VAS maps a block of it or a batch is still running, the fill
   takes the old path, which may move blocks back to the shadow. The
+  software path's semaphore writes, other fills and copies move only idle
+  blocks to the shadow, and write it with the block table held until the
+  write is done (`gsp_phys_verbatim_fb_access_now()`,
+  `gsp_phys_verbatim_fb_hold_shadow()`), so a promotion cannot copy the
+  shadow into GDDR6 between the move and the write and lose it. A block a
+  batch uses is read or written where it lives at once, through the
+  migration copy engine (`gsp_phys_verbatim_fb_fill_in_place()`), not
+  moved or waited for (a block that stays busy would make every write
+  wait; only the zero fill on the GPU above keeps its own wait first): a
+  move then could lose a write of the batch that lands in GDDR6 after the
+  copy. Such a write goes to the block's shadow copy too, which is not
+  authoritative while the block is in GDDR6, so the software path's
+  read-back of its own write sees it; a semaphore write to video memory
+  that could not be done at all fails to its caller as before and is no
+  longer re-resolved to another address. The
   semaphore service reads push text, ring entries and semaphore values
   that a guest VA names where each block lives: from the shadow when no
   block of the range is in GDDR6 and none moved during the copy, else in
