@@ -292,6 +292,17 @@ cuLaunchKernel
   -> channel event -> MSI-X -> guest tracker wakes
 ```
 
+Guest doorbells are not trapped, so the `gsp-verbatim` thread finds new
+work by polling. Its cadence follows the lanes' last activity: it spins
+for 40-150 us after pumped work, sleeps 40-80 us between checks while a
+lane worked within 3 ms, checks every 250 us while a lane worked within
+`gsp_phys_verb_warm_ms` (default 250 ms) or a host client is active, and
+waits 4 ms (woken at once by doorbell pokes) otherwise. Before the warm
+tier, a video frame paid the 4 ms wait at each stage after a gap of more
+than 3 ms: one-session NVDEC decode in a Linux guest ran at about 100 fps
+and rose to about 180 fps when another job kept the vGPU busy
+(`logs/vexp1/`).
+
 | Stage | What happens | State (2026-10-08) |
 |---|---|---|
 | 1 | Guest CUDA builds the launch (push methods, QMD, params, SASS refs) | `[live]` observed with the stock driver |

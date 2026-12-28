@@ -266,6 +266,11 @@ vgsp_dbg_param_named(gsp_phys_verb_gb10b_pte_mode, gsp_phys_verb_gb10b_pte_mode,
 vgsp_dbg_param_desc(gsp_phys_verb_gb10b_pte_mode,
 	"GB10B leaf PTE attribute mode: 0=force SYSMEM_COH (0x5), 1=preserve guest aperture+PCF [default], 2=preserve + clear UNCACHED on non-coh, 3=force NON_COH+CACHED on 2 MiB huge leaves");
 
+static uint gsp_phys_verb_warm_ms = 250u;
+module_param_named(gsp_phys_verb_warm_ms, gsp_phys_verb_warm_ms, uint, 0644);
+MODULE_PARM_DESC(gsp_phys_verb_warm_ms,
+		 "After a lane's last activity the polling thread checks for new guest work every 250 us for this many ms before it falls back to 4 ms (default 250; 0 = 4 ms once the 3 ms busy window ends)");
+
 static uint gsp_phys_verb_mirror_debounce_ms;
 module_param_named(gsp_phys_verb_mirror_debounce_ms,
 		   gsp_phys_verb_mirror_debounce_ms, uint, 0644);
@@ -17341,7 +17346,8 @@ static int verbatim_kthread_fn(void *data)
 	while (!atomic_read(&verbatim_kthread_stop) && !kthread_should_stop()) {
 		u32 i, g, n_vgpus = 0;
 		bool pumped = false, any_inflight = false, any_busy = false;
-		bool any_host = false;
+		bool any_host = false, any_warm = false;
+		u32 warm_ms = READ_ONCE(gsp_phys_verb_warm_ms);
 		u64 spin_ns;
 		s64 last_pokes;
 
@@ -17403,6 +17409,9 @@ static int verbatim_kthread_fn(void *data)
 				any_inflight = true;
 			if (gsp_phys_verbatim_busy_ms(v, 3u))
 				any_busy = true;
+			else if (warm_ms && !any_warm &&
+				 gsp_phys_verbatim_busy_ms(v, warm_ms))
+				any_warm = true;
 		}
 		if (n_vgpus > 1u)
 			rr_start++;
@@ -17445,8 +17454,11 @@ static int verbatim_kthread_fn(void *data)
 		 * pushes Reverse PRIME blits past VBlank (causing frame drops
 		 * and mid-scanout tearing). Use a 250 us hrtimeout when a host
 		 * client is active while still waking immediately on pokes.
+		 * Guest doorbells do not trap either: a guest that worked within
+		 * gsp_phys_verb_warm_ms (a video frame's next stage, the next
+		 * draw after a short gap) is checked every 250 us as well.
 		 */
-		if (any_host) {
+		if (any_host || any_warm) {
 			wait_event_interruptible_hrtimeout(verbatim_wq,
 							   verbatim_kthread_wake(last_pokes),
 							   ns_to_ktime(250000ULL));
