@@ -17,6 +17,7 @@
 #include <linux/kthread.h>
 #include <linux/sched.h>
 #include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/eventfd.h>
 #include <asm/io.h>
 
@@ -1261,6 +1262,46 @@ void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector)
  * ============================================================
  */
 
+static int gsp_phys_ptimer_phys = -1;
+module_param_named(gsp_phys_ptimer_phys, gsp_phys_ptimer_phys, int, 0444);
+MODULE_PARM_DESC(gsp_phys_ptimer_phys,
+		 "The guest's GPU timer (PTIMER) follows the physical one, which the GPU writes into the guest's time stamps, read again every ms; GA10x and AD10x guest identities only (-1 = auto: on for boards where this was verified, the RTX A4000; 0 = off: it starts from the register shadow; 1 = on). Fixed at load.");
+
+#define GSP_EMU_PTIMER_SYNC_NS	(1000ULL * 1000ULL)
+/*
+ * How far a later physical read may be behind or ahead of the shown time,
+ * plus GSP_EMU_PTIMER_PPM of the time since the last read that was taken
+ * without slew.
+ */
+#define GSP_EMU_PTIMER_BACK_NS	(1000ULL * 1000ULL)
+#define GSP_EMU_PTIMER_AHEAD_NS	(100ULL * 1000ULL * 1000ULL)
+#define GSP_EMU_PTIMER_PPM	1000U
+/*
+ * A read behind the shown time moves it back by at most this per read, one
+ * more than GSP_EMU_PTIMER_AHEAD_NS ahead moves it forward by this.
+ */
+#define GSP_EMU_PTIMER_SLEW_NS	(100ULL * 1000ULL)
+/* The same for a read in the first tick, against the wall-clock start. */
+#define GSP_EMU_PTIMER_FIRST_NS	(3600ULL * 1000ULL * 1000ULL * 1000ULL)
+/* A read that took longer (the thread was preempted) is not used. */
+#define GSP_EMU_PTIMER_READ_NS	(50ULL * 1000ULL)
+
+/*
+ * Whether the guest timer of @vgpu follows the physical PTIMER:
+ * gsp_phys_ptimer_phys, or in auto mode the board flag. GA10x and AD10x
+ * guest identities only; others answer timer reads elsewhere.
+ */
+static bool gsp_emu_ptimer_phys_wanted(const struct nv_vgpu_device *vgpu)
+{
+	int mode = READ_ONCE(gsp_phys_ptimer_phys);
+
+	if (!vgpu || !vgpu->ga10x)
+		return false;
+	if (mode >= 0)
+		return mode > 0;
+	return vgpu->ptimer_phys;
+}
+
 /*
  * Advance the emulated GPU PTIMER (NV_PTIMER_TIME_0/1 at BAR0 0x9400/0x9410).
  *
@@ -1269,8 +1310,29 @@ void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector)
  * host shadow mapped to the guest, so nothing advances these registers by
  * default: every RM deadline becomes unreachable and the DDX/GL client
  * spins forever inside the driver (observed as an Xorg hang at GDI/window
- * creation). Seed from the existing value to keep time continuous, then
- * advance by the host monotonic clock.
+ * creation). The timer starts from the value in the shadow (with
+ * gsp_phys_ptimer_phys from wall-clock time) and advances by the host
+ * monotonic clock.
+ *
+ * With gsp_phys_ptimer_phys it also follows the physical PTIMER. The GPU
+ * writes that one into the guest's semaphore releases and query time
+ * stamps, and the host set it to wall-clock time when it booted the board.
+ * A guest timer counting from the shadow's start value is decades away from
+ * those, and a guest that pairs the two (VK_EXT_calibrated_timestamps) gets
+ * nonsense. The physical timer is read at most every ms, and a read that
+ * took over 50 us is not used. In the first tick, before the guest can
+ * have seen the timer, a read within an hour of the wall-clock start is
+ * taken as it is (a board still booting reads a counter from power-on and
+ * is not followed). Later reads are taken when they are at most a ms
+ * behind and 100 ms ahead of the shown time, each plus 0.1% of the time
+ * since the last read that was taken without slew (so a drift or a start
+ * error is taken again after a while), so a lost or reset board cannot
+ * stop or throw the guest's timer. A read behind moves the timer back by at
+ * most 100 us per read (reads are a ms apart), so the timer runs on at 90%
+ * or more while it catches up instead of standing still; one more than
+ * 100 ms ahead moves it forward by 100 us per read. The computed value never goes
+ * back; the guest still reads the two 32-bit shadow registers, which are
+ * written one after the other, one at a time.
  */
 static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 {
@@ -1286,10 +1348,60 @@ static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 
 		ctx->ptimer_base = ((u64)hi << 32) | lo;
 		ctx->ptimer_t0 = now;
+		ctx->ptimer_phys = gsp_emu_ptimer_phys_wanted(ctx->vgpu);
+		if (ctx->ptimer_phys) {
+			/* Wall-clock time at the middle of two monotonic reads. */
+			u64 real = ktime_get_real_ns();
+			u64 after = ktime_get_ns();
+
+			ctx->ptimer_base = real;
+			ctx->ptimer_t0 = now + (after - now) / 2;
+			now = after;
+		}
+		ctx->ptimer_sync = now - GSP_EMU_PTIMER_SYNC_NS;
+		ctx->ptimer_last = 0;
+		ctx->ptimer_shown = false;
+		ctx->ptimer_ok = ctx->ptimer_t0;
 		ctx->ptimer_seeded = true;
+	}
+	if (ctx->ptimer_phys && now - ctx->ptimer_sync >= GSP_EMU_PTIMER_SYNC_NS) {
+		u64 before = ktime_get_ns();
+		u64 phys;
+
+		if (!gsp_phys_gpu_read_ptimer(&phys)) {
+			u64 after = ktime_get_ns();
+			u64 mid = before + (after - before) / 2;
+			u64 cur = ctx->ptimer_base + (mid - ctx->ptimer_t0);
+			u64 slack = div_u64(mid - ctx->ptimer_ok,
+					    1000000U / GSP_EMU_PTIMER_PPM);
+			u64 back = ctx->ptimer_shown ? GSP_EMU_PTIMER_BACK_NS + slack :
+						       GSP_EMU_PTIMER_FIRST_NS;
+			u64 ahead = ctx->ptimer_shown ? GSP_EMU_PTIMER_AHEAD_NS + slack :
+							GSP_EMU_PTIMER_FIRST_NS;
+
+			if (after - before <= GSP_EMU_PTIMER_READ_NS &&
+			    phys + back >= cur && phys <= cur + ahead) {
+				if (ctx->ptimer_shown &&
+				    phys + GSP_EMU_PTIMER_SLEW_NS < cur)
+					phys = cur - GSP_EMU_PTIMER_SLEW_NS;
+				else if (ctx->ptimer_shown &&
+					 phys > cur + GSP_EMU_PTIMER_AHEAD_NS)
+					phys = cur + GSP_EMU_PTIMER_SLEW_NS;
+				else
+					ctx->ptimer_ok = mid;
+				ctx->ptimer_base = phys;
+				ctx->ptimer_t0 = mid;
+			}
+			now = after;
+		}
+		ctx->ptimer_sync = now;
 	}
 
 	val = ctx->ptimer_base + (now - ctx->ptimer_t0);
+	if (ctx->ptimer_shown && val < ctx->ptimer_last)
+		val = ctx->ptimer_last;
+	ctx->ptimer_last = val;
+	ctx->ptimer_shown = true;
 	gsp_emu_shadow_write32(ctx, 0x9400, (u32)val & ~0x1fu);
 	gsp_emu_shadow_write32(ctx, 0x9410, (u32)(val >> 32));
 	/*
