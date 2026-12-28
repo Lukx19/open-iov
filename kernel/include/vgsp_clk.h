@@ -80,6 +80,44 @@ vgsp_clk_policy(const struct vgsp_clk_board *b, int floor_param,
 	return p;
 }
 
+/*
+ * How GSP-RM answered a clock request. The RM control call returns -EIO
+ * with the server status for a refusal; any other error means no answer,
+ * and the request may or may not have been applied.
+ */
+enum vgsp_clk_answer {
+	VGSP_CLK_ANS_OK,
+	VGSP_CLK_ANS_REFUSED,
+	VGSP_CLK_ANS_NONE,
+};
+
+static inline enum vgsp_clk_answer vgsp_clk_answer(int ret, u32 status)
+{
+	if (!ret)
+		return VGSP_CLK_ANS_OK;
+	if (ret == -EIO && status)
+		return VGSP_CLK_ANS_REFUSED;
+	return VGSP_CLK_ANS_NONE;
+}
+
+/*
+ * The boost APIs that may be held (bit @api: 2 = PERF_BOOST_SET_2X, 3 =
+ * PERF_BOOST_SET_3X): after a set of @api answered @a, a boost set or
+ * without an answer may be held; a refused one is not.
+ */
+static inline u32 vgsp_clk_boost_set_mask(u32 mask, u32 api,
+					  enum vgsp_clk_answer a)
+{
+	return a == VGSP_CLK_ANS_REFUSED ? mask : mask | (1u << api);
+}
+
+/* After a clear of @api answered @a: any answer ends it. */
+static inline u32 vgsp_clk_boost_clear_mask(u32 mask, u32 api,
+					    enum vgsp_clk_answer a)
+{
+	return a == VGSP_CLK_ANS_NONE ? mask : mask & ~(1u << api);
+}
+
 /* State of the load following, kept by the core's worker. */
 struct vgsp_clk_follow {
 	bool up;	/* boost and floor are meant to be held */

@@ -278,7 +278,9 @@ submission is seen; the submission path only queues the worker while
 released. A request that gets no answer from GSP-RM may or may not have
 been applied, so it is recorded as possibly held (per boost API and for
 the floor) and the clear, also the one at unload, sends its clear; a set or
-clear without a clean answer is sent again every second until it gets one.
+clear without an answer is sent again every second until it gets one. A
+refusal is an answer: a refused boost is not held, and a refused floor is
+not asked for again until the next boot.
 The released GPU reaches P8 at 210 MHz and stays there until the next
 submission (`logs/cdyn2/`, debug probe `gsp_phys_clk_probe_ms`). The
 guest's new work has GSP-RM leave P8 on its own (P5 at 0.8-1.1 GHz when the

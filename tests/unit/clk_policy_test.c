@@ -10,6 +10,7 @@
 //      -o clk_policy_test tests/unit/clk_policy_test.c
 // Exit 0 when every case passes, 1 otherwise.
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -141,9 +142,41 @@ static void check_steps(void) {
     }
 }
 
+// GSP-RM answers: the RM control call returns -EIO with the server status for
+// a refusal; anything else that is not 0 is no answer.
+static void check_answers(void) {
+    expect_u64("answer: ok", vgsp_clk_answer(0, 0), VGSP_CLK_ANS_OK);
+    expect_u64("answer: refused", vgsp_clk_answer(-EIO, 0x56), VGSP_CLK_ANS_REFUSED);
+    expect_u64("answer: -EIO without status", vgsp_clk_answer(-EIO, 0), VGSP_CLK_ANS_NONE);
+    expect_u64("answer: timeout", vgsp_clk_answer(-ETIMEDOUT, 0), VGSP_CLK_ANS_NONE);
+    expect_u64("answer: no memory", vgsp_clk_answer(-ENOMEM, 0), VGSP_CLK_ANS_NONE);
+}
+
+// The boost APIs that may be held through a set and clear sequence.
+static void check_boost_mask(void) {
+    u32 m = 0;
+
+    // 2X INF without an answer, 2X 3600 refused, 3X set: both may be held.
+    m = vgsp_clk_boost_set_mask(m, 2, VGSP_CLK_ANS_NONE);
+    m = vgsp_clk_boost_set_mask(m, 2, VGSP_CLK_ANS_REFUSED);
+    m = vgsp_clk_boost_set_mask(m, 3, VGSP_CLK_ANS_OK);
+    expect_u64("boost: unanswered 2X and set 3X", m, (1u << 2) | (1u << 3));
+    // A refused set alone records nothing.
+    expect_u64("boost: refused set", vgsp_clk_boost_set_mask(0, 3, VGSP_CLK_ANS_REFUSED), 0);
+    // The 3X clear answers, the 2X clear does not: 2X stays.
+    m = vgsp_clk_boost_clear_mask(m, 3, VGSP_CLK_ANS_OK);
+    m = vgsp_clk_boost_clear_mask(m, 2, VGSP_CLK_ANS_NONE);
+    expect_u64("boost: 2X clear unanswered", m, 1u << 2);
+    // A refused clear ends it too (a boost never applied may be refused).
+    m = vgsp_clk_boost_clear_mask(m, 2, VGSP_CLK_ANS_REFUSED);
+    expect_u64("boost: 2X clear refused", m, 0);
+}
+
 int main(void) {
     check_policy();
     check_steps();
+    check_answers();
+    check_boost_mask();
     printf("clk_policy_test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
