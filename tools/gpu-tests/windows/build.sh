@@ -24,7 +24,7 @@ CROSS="${CROSS:-x86_64-w64-mingw32-}"
 VULKAN_INCLUDE="${VULKAN_INCLUDE:-/usr/include}"
 
 # Portable Vulkan tests (no Linux file descriptors, fork or sockets).
-VK_PROGS="vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_churn vk_bigalloc vk_raster vk_game vk_compr"
+VK_PROGS="vk_lat vk_semlat vk_pairs vk_upload vk_mapbw vk_churn vk_bigalloc vk_raster vk_game vk_compr vk_alloc"
 
 CFLAGS=(-std=gnu11 -O2 -Wall -Wextra -pthread -D__USE_MINGW_ANSI_STDIO=1
     -D_POSIX_THREAD_SAFE_FUNCTIONS)
@@ -67,6 +67,7 @@ done
 compile "$HERE/d3d11_test.c" "$OUT/obj/d3d11_test.o"
 vk_objs+=("$OUT/obj/d3d11_test.o")
 compile "$SRC/nv_video.c" "$OUT/obj/nv_video.o"
+compile "$SRC/cu_alloc.c" "$OUT/obj/cu_alloc.o"
 
 # Import library for vulkan-1.dll with exactly the functions the programs use.
 {
@@ -82,6 +83,7 @@ done
 "${CROSS}gcc" "${LDFLAGS[@]}" -o "$OUT/d3d11_test.exe" "$OUT/obj/d3d11_test.o" \
     "$OUT/obj/libvulkan-1.a" -ld3d11 -ldxgi
 "${CROSS}gcc" "${LDFLAGS[@]}" -o "$OUT/nv_video.exe" "$OUT/obj/nv_video.o" -ld3d11
+"${CROSS}gcc" "${LDFLAGS[@]}" -o "$OUT/cu_alloc.exe" "$OUT/obj/cu_alloc.o"
 
 cp "$HERE/run.ps1" "$HERE/setup-guest.ps1" "$OUT/"
 echo "built: $(cd "$OUT" && echo ./*.exe)"
