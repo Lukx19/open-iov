@@ -284,7 +284,9 @@ not held, and a refused floor is not asked for again until the next boot
 (the GB10B lock, whose power-gating and STRICT steps run around the
 request, is still cleared). A refused clear ends a request that was only
 maybe applied; one that was set with a clean answer is cleared again, at
-most three times, then given up with a warning.
+most three times, then given up with a warning. For the GB10B lock a clean
+answer to any of its steps counts, even when the lock itself is refused,
+and its clear is done only when every step is.
 The released GPU reaches P8 at 210 MHz and stays there until the next
 submission (`logs/cdyn2/`, debug probe `gsp_phys_clk_probe_ms`). The
 guest's new work has GSP-RM leave P8 on its own (P5 at 0.8-1.1 GHz when the

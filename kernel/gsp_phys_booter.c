@@ -12812,12 +12812,14 @@ static u32 gsp_phys_measure_clk_khz_locked(void __iomem *bar0,
 }
 
 /*
- * Returns how GSP-RM answered the LOW_STRICT GPC limits request, the lock
- * or the clear itself; the steps around it are best effort.
+ * A lock returns how GSP-RM answered the LOW_STRICT GPC limits request and
+ * sets *@applied when it or a step around it (power gating, the STRICT
+ * fallback) was confirmed, so the clear is owed even when the lock itself
+ * was refused. A clear returns the worst answer of its parts.
  */
 static enum vgsp_clk_answer
 gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0, u32 min_mhz,
-				  u32 max_mhz)
+				  u32 max_mhz, bool *applied)
 {
 	const u32 params_sz = 80904u;
 	u32 clk_domain = 1u;	/* NV2080_CTRL_CLK_DOMAIN_GPCCLK */
@@ -12829,8 +12831,11 @@ gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0, u32 min_mhz,
 	/* The clear also restores power gating and clears the STRICT pair. */
 	enum vgsp_clk_answer ans, lpwr_ans = VGSP_CLK_ANS_NONE;
 	enum vgsp_clk_answer strict_ans = VGSP_CLK_ANS_OK;
+	bool strict_sent = false;
 	int ret;
 
+	if (applied)
+		*applied = false;
 	if (!bar0 || !boot_stage.is_gb10b || !boot_stage.rmcall_subdevice)
 		return VGSP_CLK_ANS_NONE;
 
@@ -12933,6 +12938,7 @@ gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0, u32 min_mhz,
 			 * and CLIENT_STRICT_GPC_MIN/MAX (0x4c / 0x4b).
 			 */
 			if (meas_after < (min_khz * 8u) / 10u) {
+				u32 cmd = GSP_PHYS_RMCALL_CTRL_PERF_LIMITS_SET_STATUS_V2;
 				u8 lcm[3] = { 1, 1, 1 };
 
 				gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
@@ -12943,11 +12949,13 @@ gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0, u32 min_mhz,
 				p[81] = cpu_to_le32(0x4bu);
 				rpc_result = 0;
 				status = 0;
-				gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
-							GSP_PHYS_RMCALL_CTRL_PERF_LIMITS_SET_STATUS_V2,
-							p, params_sz, 16, NULL, 0,
-							&rpc_result, &status,
-							"GB10B LOCK_GPC_CLOCKS(STRICT)");
+				ret = gsp_phys_rmcall_control(bar0,
+							      boot_stage.rmcall_subdevice,
+							      cmd, p, params_sz, 16, NULL, 0,
+							      &rpc_result, &status,
+							      "GB10B LOCK_GPC_CLOCKS(STRICT)");
+				strict_ans = vgsp_clk_answer(ret, status);
+				strict_sent = true;
 				msleep(50);
 				meas_strict = gsp_phys_measure_clk_khz_locked(bar0, clk_domain);
 			}
@@ -12984,15 +12992,23 @@ gsp_phys_gb10b_lock_clocks_locked(void __iomem *bar0, u32 min_mhz,
 		kvfree(cinfo);
 	}
 
-	pr_info("vgsp-gb10b: %s GPC clocks %u..%u MHz (dom=0x%x adj=%u) -> ret=%d status=0x%x meas=%u->%u/%u kHz info=%u/%u kHz\n",
-		min_mhz ? "locked" : "cleared", min_mhz, max_mhz,
-		clk_domain, freq_adj_pct, ret, status,
-		meas_before, meas_after, meas_strict,
-		info_actual, info_target);
-	/* A clear is done only when every part of it is. */
-	if (!(min_mhz && max_mhz))
+	if (min_mhz && max_mhz) {
+		if (applied)
+			*applied = ans == VGSP_CLK_ANS_OK ||
+				   lpwr_ans == VGSP_CLK_ANS_OK ||
+				   (strict_sent && strict_ans == VGSP_CLK_ANS_OK);
+	} else {
+		/* A clear is done only when every part of it is. */
 		ans = vgsp_clk_answer_worse(ans, vgsp_clk_answer_worse(lpwr_ans,
 								       strict_ans));
+	}
+	pr_info("vgsp-gb10b: %s GPC clocks %u..%u MHz (dom=0x%x adj=%u) -> %s meas=%u->%u/%u kHz info=%u/%u kHz\n",
+		min_mhz ? "lock" : "clear", min_mhz, max_mhz,
+		clk_domain, freq_adj_pct,
+		ans == VGSP_CLK_ANS_OK ? "ok" :
+		ans == VGSP_CLK_ANS_REFUSED ? "refused" : "no answer",
+		meas_before, meas_after, meas_strict,
+		info_actual, info_target);
 	return ans;
 }
 
@@ -13060,14 +13076,18 @@ struct gsp_phys_clk_adapter {
 	const char *name;
 	bool needs_boost;	/* the floor is only set with the boost held */
 	bool refusal_leaves_state; /* a refused set may still change state */
-	enum vgsp_clk_answer (*set)(void __iomem *bar0, u32 mhz);
+	/* *applied: some change of the set was confirmed and is owed a clear */
+	enum vgsp_clk_answer (*set)(void __iomem *bar0, u32 mhz, bool *applied);
 	enum vgsp_clk_answer (*clear)(void __iomem *bar0);
 };
 
 static enum vgsp_clk_answer
-gsp_phys_clk_locked_min_set(void __iomem *bar0, u32 mhz)
+gsp_phys_clk_locked_min_set(void __iomem *bar0, u32 mhz, bool *applied)
 {
-	return gsp_phys_rmcall_gpc_floor_locked(bar0, mhz);
+	enum vgsp_clk_answer ans = gsp_phys_rmcall_gpc_floor_locked(bar0, mhz);
+
+	*applied = ans == VGSP_CLK_ANS_OK;
+	return ans;
 }
 
 static enum vgsp_clk_answer gsp_phys_clk_locked_min_clear(void __iomem *bar0)
@@ -13076,15 +13096,15 @@ static enum vgsp_clk_answer gsp_phys_clk_locked_min_clear(void __iomem *bar0)
 }
 
 static enum vgsp_clk_answer gsp_phys_clk_range_lock_set(void __iomem *bar0,
-							u32 mhz)
+							u32 mhz, bool *applied)
 {
 	return gsp_phys_gb10b_lock_clocks_locked(bar0, mhz,
-			READ_ONCE(gsp_phys_gb10b_clk_max_mhz));
+			READ_ONCE(gsp_phys_gb10b_clk_max_mhz), applied);
 }
 
 static enum vgsp_clk_answer gsp_phys_clk_range_lock_clear(void __iomem *bar0)
 {
-	return gsp_phys_gb10b_lock_clocks_locked(bar0, 0, 0);
+	return gsp_phys_gb10b_lock_clocks_locked(bar0, 0, 0, NULL);
 }
 
 static const struct gsp_phys_clk_adapter gsp_phys_clk_adapters[] = {
@@ -13199,25 +13219,31 @@ static int gsp_phys_rmcall_floor_set_locked(void __iomem *bar0, bool log)
 	struct vgsp_clk_policy pol = gsp_phys_clk_policy();
 	const struct gsp_phys_clk_adapter *a = gsp_phys_clk_adapter(pol.kind);
 	enum vgsp_clk_answer ans;
+	bool applied = false;
 	u32 khz;
 
 	/* A floor that may still be held stays recorded for the clear. */
 	if (!a || !pol.floor_mhz || boot_stage.rmcall_gpc_floor_refused ||
 	    (a->needs_boost && !boot_stage.rmcall_perf_boosted))
 		return 0;
-	ans = a->set(bar0, pol.floor_mhz);
+	ans = a->set(bar0, pol.floor_mhz, &applied);
 	if (ans == VGSP_CLK_ANS_REFUSED) {
 		boot_stage.rmcall_gpc_floor_refused = true;
 		pr_warn("vgsp-boot: perf-boost: GSP-RM refused the GPC floor %u MHz (%s); not asked again this boot\n",
 			pol.floor_mhz, a->name);
 		/* What ran around the request is undone by the clear. */
-		if (a->refusal_leaves_state)
+		if (a->refusal_leaves_state || applied)
 			boot_stage.rmcall_gpc_min_mhz = pol.floor_mhz;
+		/* A confirmed step around it is kept until cleared. */
+		if (applied) {
+			boot_stage.rmcall_gpc_floor_sure = true;
+			boot_stage.rmcall_floor_clear_refusals = 0;
+		}
 		return 0;
 	}
 	boot_stage.rmcall_gpc_min_mhz = pol.floor_mhz;
 	/* Sticky: a later set without an answer does not undo a set one. */
-	if (ans == VGSP_CLK_ANS_OK) {
+	if (applied) {
 		boot_stage.rmcall_gpc_floor_sure = true;
 		boot_stage.rmcall_floor_clear_refusals = 0;
 	}
