@@ -40,12 +40,14 @@ typedef uint64_t u64;
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT | VGSP_CAP_SCRUB_EXEC |                        \
      VGSP_CAP_FB_ORIGIN_2M | VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | \
      VGSP_CAP_FROZEN_FAULT | VGSP_CAP_COMPR_INFO | VGSP_CAP_ZBC_TABLE | VGSP_CAP_RPC_SEQ_MATCH |   \
-     VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR | VGSP_CAP_LOW_FB_GDDR6)
+     VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR |                       \
+     VGSP_CAP_LOW_FB_GDDR6)
 #define GB202_CAPS                                                                                 \
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | VGSP_CAP_RUNLIST_TOKEN | VGSP_CAP_LANE_VA_EXT |  \
      VGSP_CAP_SCRUB_EXEC | VGSP_CAP_FB_ORIGIN_2M | VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK |    \
-     VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_ZBC_TABLE | VGSP_CAP_RPC_SEQ_MATCH |\
-     VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_LOW_FB_GDDR6)
+     VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_ZBC_TABLE |                         \
+     VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP |                     \
+     VGSP_CAP_LOW_FB_GDDR6)
 #define GB10B_CAPS (VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK)
 
 static int failures;
@@ -280,14 +282,14 @@ static void check_a4000_cap_bits(void) {
     expect_u64("VGSP_CAP_COMPR_INFO is bit 15", VGSP_CAP_COMPR_INFO, (u64)1 << 15);
     expect_u64("VGSP_CAP_ZBC_TABLE is bit 16", VGSP_CAP_ZBC_TABLE, (u64)1 << 16);
     expect_u64("VGSP_CAP_RPC_SEQ_MATCH is bit 17", VGSP_CAP_RPC_SEQ_MATCH, (u64)1 << 17);
-    expect_u64("consumer RTX 3090 == workstation RTX A4000 caps",
-               vgsp_ga10x_caps(0x2204), vgsp_ga10x_caps(0x24b0));
-    expect_u64("consumer RTX 4090 == workstation RTX 6000 Ada caps",
-               vgsp_ga10x_caps(0x2684), vgsp_ga10x_caps(0x26b1));
-    expect_u64("consumer RTX 4060 Ti (AD106) == RTX A4000 caps",
-               vgsp_ga10x_caps(0x2803), vgsp_ga10x_caps(0x24b0));
-    expect_u64("consumer RTX 4060 (AD107) == RTX A4000 caps",
-               vgsp_ga10x_caps(0x2882), vgsp_ga10x_caps(0x24b0));
+    expect_u64("consumer RTX 3090 == workstation RTX A4000 caps", vgsp_ga10x_caps(0x2204),
+               vgsp_ga10x_caps(0x24b0));
+    expect_u64("consumer RTX 4090 == workstation RTX 6000 Ada caps", vgsp_ga10x_caps(0x2684),
+               vgsp_ga10x_caps(0x26b1));
+    expect_u64("consumer RTX 4060 Ti (AD106) == RTX A4000 caps", vgsp_ga10x_caps(0x2803),
+               vgsp_ga10x_caps(0x24b0));
+    expect_u64("consumer RTX 4060 (AD107) == RTX A4000 caps", vgsp_ga10x_caps(0x2882),
+               vgsp_ga10x_caps(0x24b0));
 }
 
 // Every discrete non-Blackwell (GMMU v2) GPU gets runtime-checked guest
@@ -310,9 +312,8 @@ static void check_guest_compr(void) {
         enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
 
         snprintf(what, sizeof(what), "%s: low video memory in GDDR6", b->name);
-        expect_true(what,
-                    vgsp_guest_has_cap(arch, b->dev, VGSP_CAP_LOW_FB_GDDR6) ==
-                        !vgsp_arch_is_0fb(arch));
+        expect_true(what, vgsp_guest_has_cap(arch, b->dev, VGSP_CAP_LOW_FB_GDDR6) ==
+                              !vgsp_arch_is_0fb(arch));
     }
     expect_u64("guest compression has a bit of its own",
                VGSP_CAP_GUEST_COMPR & ((FULL_CAPS | BIT(14)) & ~VGSP_CAP_GUEST_COMPR), 0);
