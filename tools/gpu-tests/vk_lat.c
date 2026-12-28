@@ -16,13 +16,17 @@
 // fill, copy and sem leave the round number in word 0 of a host-visible buffer, which is
 // checked after every round. The first 0.5 s of each mode is warm-up and not sampled.
 //
-// Usage: vk_lat [-m wait|poll|both] [-j JOB] [-s SECONDS] [-c COUNT] [-v] [-B FILE] [-h]
+// Usage: vk_lat [-m wait|poll|both] [-j JOB] [-s SECONDS] [-c COUNT] [-S] [-v] [-B FILE] [-h]
 //   -m MODE     wait, poll or both (default both)
 //   -j JOB      fill, copy, disp, nop, sem or same (default fill)
 //   -s SECONDS  measured time per mode after the warm-up (default 1; the research tool used 5)
 //   -c COUNT    disp and same only: COUNT dispatches in one command buffer, with GPU time stamps
 //               from the start to the first dispatch done and to the end (default 0 = one
 //               dispatch, no time stamps)
+//   -S          stages: GPU time stamps at the start and end of every job (not sem), put on
+//               the CPU clock with VK_EXT_calibrated_timestamps (skips when the driver lacks it),
+//               to split each round trip into submit -> GPU start, GPU start -> end and
+//               GPU end -> the CPU sees the fence
 //   -v          the summary line of each mode on stderr
 //   -B FILE     benchmark lines "KEY value unit" to FILE ("-" = stdout)
 //
@@ -32,7 +36,11 @@
 //
 // -B keys, prefix vklat_JOB_M_: jobs (count), mean, median, p99, max (us per round trip),
 // over_1_5ms (round trips over 1.5 ms, warm-up included, as in the research tool), and with
-// -c: gpu_first, gpu_all (us of GPU time per command buffer).
+// -c: gpu_first, gpu_all (us of GPU time per command buffer), and with -S the medians
+// stage_submit, stage_gpu, stage_signal (us), stage_dev (mean maximum deviation of the
+// calibrations, us, with half the host reads around the call added where those were used),
+// stage_bracketed (calibrations that used those reads) and stage_stale (samples dropped as too
+// far from their calibration).
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -41,6 +49,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #include <vulkan/vulkan.h>
 
 #include "gpu_test.h"
@@ -58,6 +70,9 @@
 #define WAIT_NS (10ull * 1000 * 1000 * 1000)
 #define POLL_CLOCK_EVERY 4096u
 #define TIMESTAMPS 3
+#define STAGES 3
+#define CALIBRATE_EVERY 64u
+#define CALIBRATE_MS 100.0
 #define NAME_LEN 64
 
 #define DEFAULT_SECONDS 1.0
@@ -86,6 +101,7 @@ struct lat_opts {
     unsigned int modes;
     double seconds;
     uint32_t count;
+    int stages;
     int verbose;
 };
 
@@ -106,6 +122,15 @@ struct lat {
     VkSemaphore sem;
     VkQueryPool queries;
     uint32_t seq; // value of the round; keeps counting across modes
+    // -S: GPU time to host time, renewed every CALIBRATE_EVERY rounds or CALIBRATE_MS.
+    PFN_vkGetCalibratedTimestampsEXT calibrate;
+    double host_tick_ns; // ns per tick of the host time domain
+    uint64_t cal_gpu;    // GPU ticks at the calibration
+    uint64_t cal_host;   // host ticks at the calibration
+    double cal_dev_ns;   // its maximum deviation
+    uint64_t ts_mask;    // the valid bits of the queue's time stamps
+    uint32_t bracketed;  // calibrations whose host value was outside our own reads
+    double cal_ms;       // gt_now_ms() at the calibration
 };
 
 struct lat_result {
@@ -117,6 +142,11 @@ struct lat_result {
     double gpu_first_us;
     double gpu_all_us;
     uint32_t gpu_samples;
+    float *stage_us[STAGES]; // -S: MAX_SAMPLES each, taken with us[]
+    double cal_dev_us;       // -S: sum of the reported maximum deviations, one per sample
+    uint32_t bracketed;      // -S: calibrations that used the host reads around the call
+    uint32_t stage_samples;  // -S: samples in stage_us[]
+    uint32_t stage_stale;    // -S: samples dropped, too far from their calibration
     int error;
 };
 
@@ -127,6 +157,39 @@ static int job_is_dispatch(enum lat_job job) {
 static int job_writes_value(enum lat_job job) {
     return job == JOB_FILL || job == JOB_COPY || job == JOB_SEM;
 }
+
+// The host time domain that VK_EXT_calibrated_timestamps pairs with the GPU clock, read
+// directly so that the CPU times of a round are in the same ticks.
+#ifdef _WIN32
+#define HOST_DOMAIN VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT
+
+static uint64_t host_ticks(void) {
+    LARGE_INTEGER t;
+
+    QueryPerformanceCounter(&t);
+    return (uint64_t)t.QuadPart;
+}
+
+static double host_tick_ns(void) {
+    LARGE_INTEGER f;
+
+    QueryPerformanceFrequency(&f);
+    return 1e9 / (double)f.QuadPart;
+}
+#else
+#define HOST_DOMAIN VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT
+
+static uint64_t host_ticks(void) {
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static double host_tick_ns(void) {
+    return 1.0;
+}
+#endif
 
 // ---- setup ----
 
@@ -233,8 +296,59 @@ static int lat_create_sync(struct lat *l) {
     return 0;
 }
 
+// -S: the host domain must be calibrateable against the GPU clock. Returns 0, -1 on an error
+// or GT_EXIT_SKIP.
+static int lat_init_stages(struct lat *l) {
+    PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT domains =
+        (PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT)vkGetInstanceProcAddr(
+            l->vk.instance, "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT");
+    VkTimeDomainEXT have[16];
+    uint32_t n = 16;
+    int device = 0, host = 0;
+
+    l->calibrate = (PFN_vkGetCalibratedTimestampsEXT)vkGetDeviceProcAddr(
+        l->vk.device, "vkGetCalibratedTimestampsEXT");
+    if (domains == NULL || l->calibrate == NULL) {
+        gt_skip("vkGetCalibratedTimestampsEXT not available");
+        return GT_EXIT_SKIP;
+    }
+    VkResult r = domains(l->vk.physical, &n, have);
+
+    // VK_INCOMPLETE: more than 16 domains; the first 16 are enough.
+    if (r < 0) {
+        (void)gt_vk_ok(r, "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT");
+        return -1;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        device |= have[i] == VK_TIME_DOMAIN_DEVICE_EXT;
+        host |= have[i] == HOST_DOMAIN;
+    }
+    if (!device || !host) {
+        gt_skip("the GPU clock cannot be calibrated against the host clock");
+        return GT_EXIT_SKIP;
+    }
+    l->host_tick_ns = host_tick_ns();
+    return 0;
+}
+
+// -c and -S: the queue must write time stamps. Returns 0 or GT_EXIT_SKIP.
+static int lat_init_timestamps(struct lat *l) {
+    VkQueueFamilyProperties fam[32];
+    uint32_t n = 32;
+    uint32_t bits;
+
+    vkGetPhysicalDeviceQueueFamilyProperties(l->vk.physical, &n, fam);
+    bits = l->vk.queue_family < n ? fam[l->vk.queue_family].timestampValidBits : 0;
+    if (bits == 0) {
+        gt_skip("the queue does not write time stamps");
+        return GT_EXIT_SKIP;
+    }
+    l->ts_mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
+    return 0;
+}
+
 // Returns 0, -1 on an error or GT_EXIT_SKIP. On failure everything is released.
-static int lat_init(struct lat *l) {
+static int lat_init(struct lat *l, int stages, int timestamps) {
     VkPhysicalDeviceVulkan12Features f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         .bufferDeviceAddress = VK_TRUE,
@@ -244,9 +358,12 @@ static int lat_init(struct lat *l) {
         .pNext = &f12,
         .features = {.shaderInt64 = VK_TRUE},
     };
+    static const char *const stage_ext[] = {VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME};
     const struct gt_vk_config cfg = {
         .app_name = "vk_lat",
         .queue_count = 1,
+        .device_extensions = stages ? stage_ext : NULL,
+        .device_extension_count = stages ? 1 : 0,
         .features_next = &features,
     };
     const VkMemoryPropertyFlags host =
@@ -268,6 +385,14 @@ static int lat_init(struct lat *l) {
     }
     if (lat_create_sync(l) != 0) {
         goto fail;
+    }
+    rc = timestamps ? lat_init_timestamps(l) : 0;
+    if (rc == 0 && stages) {
+        rc = lat_init_stages(l);
+    }
+    if (rc != 0) {
+        lat_fini(l);
+        return rc;
     }
     return 0;
 fail:
@@ -342,8 +467,15 @@ static int record_round(struct lat *l, const struct lat_opts *o, uint32_t r) {
         .size = COPY_BYTES,
     };
 
+    // -c writes its own time stamps 0 and 2 around the dispatches.
+    int stamps = o->stages && o->count == 0;
+
     if (gt_vk_ok(vkBeginCommandBuffer(l->cb, &bi), "vkBeginCommandBuffer") != 0) {
         return -1;
+    }
+    if (stamps) {
+        vkCmdResetQueryPool(l->cb, l->queries, 0, TIMESTAMPS);
+        vkCmdWriteTimestamp(l->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, l->queries, 0);
     }
     switch (o->job) {
     case JOB_DISP:
@@ -369,6 +501,9 @@ static int record_round(struct lat *l, const struct lat_opts *o, uint32_t r) {
     }
     if (o->job != JOB_NOP) {
         barrier_to_host(l->cb);
+    }
+    if (stamps) {
+        vkCmdWriteTimestamp(l->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, l->queries, 2);
     }
     return gt_vk_ok(vkEndCommandBuffer(l->cb), "vkEndCommandBuffer");
 }
@@ -427,19 +562,80 @@ static int wait_round(struct lat *l, int poll) {
     return gt_vk_ok(r, "vkWaitForFences");
 }
 
-static int read_timestamps(struct lat *l, struct lat_result *res) {
-    uint64_t ts[TIMESTAMPS];
+// Reads time stamps 0 and 2 (and 1 with -c) into ts[]; adds the -c GPU times to res.
+static int read_timestamps(struct lat *l, const struct lat_opts *o, struct lat_result *res,
+                           uint64_t ts[TIMESTAMPS]) {
     double period_us = (double)l->vk.properties.limits.timestampPeriod / 1e3;
-    VkResult r = vkGetQueryPoolResults(l->vk.device, l->queries, 0, TIMESTAMPS, sizeof(ts), ts,
-                                       sizeof(ts[0]), VK_QUERY_RESULT_64_BIT);
+    VkResult r;
 
+    if (o->count == 0) {
+        // Only 0 and 2 were written: query 1 is unavailable and is not read.
+        r = vkGetQueryPoolResults(l->vk.device, l->queries, 0, 1, sizeof(ts[0]), &ts[0],
+                                  sizeof(ts[0]), VK_QUERY_RESULT_64_BIT);
+        if (r == VK_SUCCESS) {
+            r = vkGetQueryPoolResults(l->vk.device, l->queries, 2, 1, sizeof(ts[2]), &ts[2],
+                                      sizeof(ts[2]), VK_QUERY_RESULT_64_BIT);
+        }
+        return gt_vk_ok(r, "vkGetQueryPoolResults");
+    }
+    r = vkGetQueryPoolResults(l->vk.device, l->queries, 0, TIMESTAMPS,
+                              sizeof(uint64_t) * TIMESTAMPS, ts, sizeof(ts[0]),
+                              VK_QUERY_RESULT_64_BIT);
     if (gt_vk_ok(r, "vkGetQueryPoolResults") != 0) {
         return -1;
     }
-    res->gpu_first_us += (double)(ts[1] - ts[0]) * period_us;
-    res->gpu_all_us += (double)(ts[2] - ts[0]) * period_us;
+    res->gpu_first_us += (double)((ts[1] - ts[0]) & l->ts_mask) * period_us;
+    res->gpu_all_us += (double)((ts[2] - ts[0]) & l->ts_mask) * period_us;
     res->gpu_samples++;
     return 0;
+}
+
+// -S: pairs the GPU clock with the host clock. The host clock is also read just before and
+// after the call: a host value outside those reads is in another base (the Windows driver
+// returns one that is not this process's QueryPerformanceCounter), and then the middle of the
+// reads is used, with half their distance added to the deviation.
+static int calibrate(struct lat *l) {
+    const VkCalibratedTimestampInfoEXT info[2] = {
+        {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT,
+         .timeDomain = VK_TIME_DOMAIN_DEVICE_EXT},
+        {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, .timeDomain = HOST_DOMAIN},
+    };
+    uint64_t ts[2];
+    uint64_t dev = 0;
+    uint64_t before = host_ticks();
+
+    l->cal_ms = gt_now_ms();
+    VkResult r = l->calibrate(l->vk.device, 2, info, ts, &dev);
+    uint64_t after = host_ticks();
+
+    if (gt_vk_ok(r, "vkGetCalibratedTimestampsEXT") != 0) {
+        return -1;
+    }
+    l->cal_gpu = ts[0];
+    l->cal_host = ts[1];
+    l->cal_dev_ns = (double)dev;
+    if (ts[1] < before || ts[1] > after) {
+        uint64_t span = after - before;
+
+        l->cal_host = before + span / 2;
+        l->cal_dev_ns += (double)(span - span / 2) * l->host_tick_ns;
+        l->bracketed++;
+    }
+    return 0;
+}
+
+// -S: host time in us of a GPU time stamp, and of host ticks, both from the calibration. The
+// GPU difference is taken modulo the valid bits, as a signed value.
+static double gpu_us(const struct lat *l, uint64_t gpu) {
+    double period_ns = (double)l->vk.properties.limits.timestampPeriod;
+    uint64_t d = (gpu - l->cal_gpu) & l->ts_mask;
+    int64_t ticks = d > (l->ts_mask >> 1) ? (int64_t)(d - l->ts_mask - 1) : (int64_t)d;
+
+    return (double)ticks * period_ns / 1e3;
+}
+
+static double host_us(const struct lat *l, uint64_t host) {
+    return (double)(int64_t)(host - l->cal_host) * l->host_tick_ns / 1e3;
 }
 
 // Runs rounds for the warm-up plus o->seconds; one sample per round after the warm-up.
@@ -451,20 +647,38 @@ static void run_mode(struct lat *l, const struct lat_opts *o, int poll, struct l
     while (res->samples < MAX_SAMPLES) {
         uint32_t r = ++l->seq;
 
+        uint64_t ts[TIMESTAMPS] = {0};
+        uint64_t h_start = 0, h_done = 0;
+
         if ((o->job != JOB_SAME || res->rounds == 0) && record_round(l, o, r) != 0) {
             break;
         }
+        if (o->stages &&
+            (res->rounds % CALIBRATE_EVERY == 0 || gt_now_ms() - l->cal_ms > CALIBRATE_MS)) {
+            uint32_t b = l->bracketed;
+
+            if (calibrate(l) != 0) {
+                break;
+            }
+            res->bracketed += l->bracketed - b;
+        }
         double start = gt_now_ms();
 
+        if (o->stages) {
+            h_start = host_ticks();
+        }
         if (submit_round(l, o->job) != 0) {
             break;
         }
         if (wait_round(l, poll) != 0) {
             break;
         }
+        if (o->stages) {
+            h_done = host_ticks();
+        }
         double done = gt_now_ms();
 
-        if (o->count > 0 && read_timestamps(l, res) != 0) {
+        if ((o->count > 0 || o->stages) && read_timestamps(l, o, res, ts) != 0) {
             break;
         }
         if (gt_vk_ok(vkResetFences(l->vk.device, 1, &l->fence), "vkResetFences") != 0) {
@@ -478,6 +692,23 @@ static void run_mode(struct lat *l, const struct lat_opts *o, int poll, struct l
             res->wrong++;
         }
         if (done > warm) {
+            // GPU differences are signed modulo the valid bits: only good within half the
+            // counter's period of the calibration.
+            double half_ms =
+                (double)(l->ts_mask >> 1) * l->vk.properties.limits.timestampPeriod / 1e6;
+
+            if (o->stages && done - l->cal_ms >= half_ms) {
+                res->stage_stale++;
+            } else if (o->stages) {
+                double t_sub = host_us(l, h_start), t_done = host_us(l, h_done);
+                double g0 = gpu_us(l, ts[0]), g2 = gpu_us(l, ts[2]);
+                uint32_t i = res->stage_samples++;
+
+                res->stage_us[0][i] = (float)(g0 - t_sub);
+                res->stage_us[1][i] = (float)(g2 - g0);
+                res->stage_us[2][i] = (float)(t_done - g2);
+                res->cal_dev_us += l->cal_dev_ns / 1e3;
+            }
             res->us[res->samples] = (float)((done - start) * 1e3);
             res->samples++;
         }
@@ -539,10 +770,32 @@ static void report_mode(const struct lat_opts *o, int poll, struct lat_result *r
         bench_key(o, mode, "gpu_first", res->gpu_first_us / res->gpu_samples, "us");
         bench_key(o, mode, "gpu_all", res->gpu_all_us / res->gpu_samples, "us");
     }
+    uint32_t ks = res->stage_samples;
+
+    if (o->stages && ks > 0) {
+        static const char *const keys[STAGES] = {"stage_submit", "stage_gpu", "stage_signal"};
+
+        for (int s = 0; s < STAGES; s++) {
+            qsort(res->stage_us[s], ks, sizeof(res->stage_us[s][0]), cmp_float);
+            bench_key(o, mode, keys[s], res->stage_us[s][ks / 2], "us");
+        }
+        bench_key(o, mode, "stage_dev", res->cal_dev_us / ks, "us");
+    }
+    if (o->stages) {
+        bench_key(o, mode, "stage_bracketed", res->bracketed, "count");
+        bench_key(o, mode, "stage_stale", res->stage_stale, "count");
+    }
     if (o->verbose) {
         if (res->gpu_samples > 0) {
             fprintf(stderr, "%u dispatches, GPU time: first %.1f us, all %.1f us; ", o->count,
                     res->gpu_first_us / res->gpu_samples, res->gpu_all_us / res->gpu_samples);
+        }
+        if (o->stages && ks > 0) {
+            fprintf(stderr,
+                    "stage medians: submit->GPU start %.1f us, GPU %.1f us, "
+                    "GPU end->CPU %.1f us (deviation %.1f us, %u bracketed, %u stale); ",
+                    res->stage_us[0][ks / 2], res->stage_us[1][ks / 2], res->stage_us[2][ks / 2],
+                    res->cal_dev_us / ks, res->bracketed, res->stage_stale);
         }
         fprintf(stderr,
                 "%s %s: %u jobs, mean %.1f us, median %.1f, p99 %.1f, max %.0f, "
@@ -556,11 +809,12 @@ static void report_mode(const struct lat_opts *o, int poll, struct lat_result *r
 
 static void usage(FILE *out) {
     fprintf(out, "usage: vk_lat [-m wait|poll|both] [-j fill|copy|disp|nop|sem|same] [-s SECONDS]\n"
-                 "              [-c COUNT] [-v] [-B FILE] [-h]\n"
+                 "              [-c COUNT] [-S] [-v] [-B FILE] [-h]\n"
                  "  -m MODE     wait, poll or both (default both)\n"
                  "  -j JOB      job kind (default fill)\n"
                  "  -s SECONDS  measured time per mode after 0.5 s warm-up (default 1)\n"
                  "  -c COUNT    disp/same: dispatches per command buffer, GPU time stamps\n"
+                 "  -S          split each round trip into stages (calibrated time stamps)\n"
                  "  -v          summary lines on stderr\n"
                  "  -B FILE     benchmark lines to FILE (- = stdout)\n");
 }
@@ -624,8 +878,9 @@ static int parse_args(int argc, char **argv, struct lat_opts *o, const char **be
     o->modes = MODE_WAIT | MODE_POLL;
     o->seconds = DEFAULT_SECONDS;
     o->count = 0;
+    o->stages = 0;
     o->verbose = 0;
-    while ((opt = getopt(argc, argv, "m:j:s:c:vB:h")) != -1) {
+    while ((opt = getopt(argc, argv, "m:j:s:c:SvB:h")) != -1) {
         int rc = 0;
 
         switch (opt) {
@@ -640,6 +895,9 @@ static int parse_args(int argc, char **argv, struct lat_opts *o, const char **be
             break;
         case 'c':
             rc = parse_count(optarg, &o->count);
+            break;
+        case 'S':
+            o->stages = 1;
             break;
         case 'v':
             o->verbose = 1;
@@ -666,7 +924,18 @@ static int parse_args(int argc, char **argv, struct lat_opts *o, const char **be
         fprintf(stderr, "error: -c needs -j disp or -j same\n");
         return -1;
     }
+    if (o->stages && o->job == JOB_SEM) {
+        fprintf(stderr, "error: -S does not support -j sem\n");
+        return -1;
+    }
     return 0;
+}
+
+static void free_samples(float *us, float *stage_us[STAGES]) {
+    free(us);
+    for (int s = 0; s < STAGES; s++) {
+        free(stage_us[s]);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -676,6 +945,7 @@ int main(int argc, char **argv) {
     struct lat_result res;
     const char *bench = NULL;
     float *us;
+    float *stage_us[STAGES] = {NULL};
     int rc = parse_args(argc, argv, &o, &bench);
 
     if (rc != 0) {
@@ -685,13 +955,22 @@ int main(int argc, char **argv) {
         return GT_EXIT_ERROR;
     }
     us = malloc(MAX_SAMPLES * sizeof(*us));
-    if (us == NULL) {
+    int nomem = us == NULL;
+
+    for (int s = 0; o.stages && s < STAGES; s++) {
+        stage_us[s] = malloc(MAX_SAMPLES * sizeof(*stage_us[s]));
+        nomem |= stage_us[s] == NULL;
+    }
+    if (nomem) {
         perror("malloc");
+        free_samples(us, stage_us);
+        gt_bench_close();
         return GT_EXIT_ERROR;
     }
-    rc = lat_init(&l);
+    rc = lat_init(&l, o.stages, o.stages || o.count > 0);
     if (rc != 0) {
-        free(us);
+        free_samples(us, stage_us);
+        gt_bench_close();
         return rc == GT_EXIT_SKIP ? GT_EXIT_SKIP : GT_EXIT_ERROR;
     }
     for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
@@ -700,10 +979,13 @@ int main(int argc, char **argv) {
         }
         memset(&res, 0, sizeof(res));
         res.us = us;
+        for (int s = 0; s < STAGES; s++) {
+            res.stage_us[s] = stage_us[s];
+        }
         run_mode(&l, &o, modes[i] == MODE_POLL, &res);
         report_mode(&o, modes[i] == MODE_POLL, &res);
     }
     lat_fini(&l);
-    free(us);
+    free_samples(us, stage_us);
     return gt_exit_code();
 }
