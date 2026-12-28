@@ -475,6 +475,27 @@ static void check_poll_yield(void) {
     expect_true("no host board: no yield", !vgsp_poll_yield(VGSP_ARCH_GA102, 0));
 }
 
+// The interrupt view delays its second signal only on boards where that was
+// verified (only the RTX A4000), for GA10x and AD10x guest identities on that
+// board.
+static void check_intr_view_resend_defer(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: delayed second interrupt signal", b->name);
+        expect_true(what, vgsp_intr_view_resend_defer(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: delayed second signal",
+                vgsp_intr_view_resend_defer(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: second signal at once",
+                !vgsp_intr_view_resend_defer(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("no host board: second signal at once",
+                !vgsp_intr_view_resend_defer(VGSP_ARCH_GA102, 0));
+}
+
 // A capability without its prerequisite is dropped.
 struct complete_case {
     const char *name;
@@ -635,6 +656,7 @@ int main(void) {
     check_quick_free_reply();
     check_wddm_paging_ce_lanes();
     check_poll_yield();
+    check_intr_view_resend_defer();
     check_complete();
     check_va_slots();
     check_bounds();

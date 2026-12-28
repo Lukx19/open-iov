@@ -68,6 +68,8 @@ bool nv_vgpu_intr_view_active(const struct nv_vgpu_device *vgpu);
 int nv_vgpu_intr_view_mmap(struct nv_vgpu_device *vgpu,
 			   struct vm_area_struct *vma);
 void nv_vgpu_intr_view_sync_locked(struct nv_vgpu_bar_emul_ctx *ctx);
+void nv_vgpu_intr_view_leaf_cleared_locked(struct nv_vgpu_bar_emul_ctx *ctx,
+					   u32 idx, u32 bits);
 #else
 static inline void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu,
 					  struct vfio_device *vdev)
@@ -88,6 +90,11 @@ static inline int nv_vgpu_intr_view_mmap(struct nv_vgpu_device *vgpu,
 
 static inline void
 nv_vgpu_intr_view_sync_locked(struct nv_vgpu_bar_emul_ctx *ctx) { }
+static inline void
+nv_vgpu_intr_view_leaf_cleared_locked(struct nv_vgpu_bar_emul_ctx *ctx,
+				      u32 idx, u32 bits)
+{
+}
 #endif
 
 int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu);

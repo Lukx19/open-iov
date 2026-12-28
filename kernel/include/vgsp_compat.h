@@ -22,6 +22,18 @@
 #endif
 #endif
 
+/* hrtimer_setup() arrived in 6.13. */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
+#include <linux/hrtimer.h>
+static inline void hrtimer_setup(struct hrtimer *timer,
+				 enum hrtimer_restart (*function)(struct hrtimer *),
+				 clockid_t clock_id, enum hrtimer_mode mode)
+{
+	hrtimer_init(timer, clock_id, mode);
+	timer->function = function;
+}
+#endif
+
 /* KVM write tracking of guest pages: x86 with external users, 6.6+. */
 #if defined(CONFIG_X86) && defined(CONFIG_KVM_EXTERNAL_WRITE_TRACKING) && \
 	LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
