@@ -410,6 +410,28 @@ static void check_guests(void) {
     }
 }
 
+// Replying to guest FREE and DUP_OBJECT without the 2 ms delay is limited to
+// boards where it was verified (only the RTX A4000), for GA10x and AD10x
+// guest identities on that board.
+static void check_quick_free_reply(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: quick FREE reply", b->name);
+        expect_true(what, vgsp_quick_free_reply(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: quick FREE reply",
+                vgsp_quick_free_reply(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no quick FREE reply",
+                !vgsp_quick_free_reply(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no quick FREE reply",
+                !vgsp_quick_free_reply(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no quick FREE reply", !vgsp_quick_free_reply(VGSP_ARCH_GA102, 0));
+}
+
 // A capability without its prerequisite is dropped.
 struct complete_case {
     const char *name;
@@ -567,6 +589,7 @@ int main(void) {
     check_guest_compr();
     check_identity();
     check_guests();
+    check_quick_free_reply();
     check_complete();
     check_va_slots();
     check_bounds();

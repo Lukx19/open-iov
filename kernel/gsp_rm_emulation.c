@@ -11456,6 +11456,35 @@ rm_control_reply:
 }
 
 /*
+ * Busy wait before the FREE and DUP_OBJECT replies. The original emulation
+ * waited 2 ms there against "an intermittent driver-side reply-matching
+ * race in the cleanup path" that was never pinned down. Every freed object
+ * paid it: about 4 frees per vk_chain cycle made object churn 29 ms per
+ * cycle against 1.2 ms with kept objects. Boards where replying at once was
+ * verified (vgsp_quick_free_reply(), the RTX A4000 with Linux and Windows
+ * guests) skip it; elsewhere it stays until verified there.
+ * UNLOADING_GUEST_DRIVER keeps its 2 ms always.
+ */
+#define GSP_RM_FREE_REPLY_DELAY_MAX_US	2000
+static int gsp_rm_free_reply_delay_us = -1;
+module_param_named(free_reply_delay_us, gsp_rm_free_reply_delay_us, int, 0644);
+MODULE_PARM_DESC(free_reply_delay_us,
+		 "Busy wait in us before the guest FREE and DUP_OBJECT replies (-1 = auto: 0 on boards where that was verified, the RTX A4000; else 2000; at most 2000)");
+
+static void gsp_rm_free_reply_delay(const struct nv_vgpu_device *vgpu)
+{
+	int us = READ_ONCE(gsp_rm_free_reply_delay_us);
+
+	if (us < 0)
+		us = vgpu && vgsp_quick_free_reply(vgpu->arch,
+						   vgpu->pdev ?
+						   vgpu->pdev->device : 0) ?
+		     0 : GSP_RM_FREE_REPLY_DELAY_MAX_US;
+	if (us)
+		udelay(min(us, GSP_RM_FREE_REPLY_DELAY_MAX_US));
+}
+
+/*
  * r510gl: DUP_OBJECT (function 21) - NVOS55_PARAMETERS echo with status=NV_OK.
  *
  * The guest driver dups an object into a second client at EGL/GLX
@@ -11543,11 +11572,7 @@ static void gsp_rm_handle_dup_object(struct gsp_emu_context *ctx,
 			     "vgsp-rm: DUP_OBJECT mem-object alias h=0x%x (client 0x%x) -> src h=0x%x (client 0x%x)\n",
 			     hDstObject, hDstClient, hSrcObject, hSrcClient);
 
-	/*
-	 * Small delay before the reply: same reply-matching race mitigation as
-	 * FREE/UNLOADING.
-	 */
-	udelay(2000);
+	gsp_rm_free_reply_delay(ctx->vgpu);
 
 	if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_DUP_OBJECT, sequence, 0,
 			params, sizeof(params)))
@@ -11672,11 +11697,7 @@ static void gsp_rm_handle_free(struct gsp_emu_context *ctx, const u8 *elem,
 		nv_vgpu_info(ctx->vgpu, "vgsp-rm: FREE hObjOld=0x%x seq=%u cmd_read=%u stat_write=%u",
 			     hObjOld, sequence, rm->cmd_read, rm->stat_write);
 
-	/*
-	 * Small delay before FREE/UNLOADING replies: mitigates an intermittent
-	 * driver-side reply-matching race in the cleanup path.
-	 */
-	udelay(2000);
+	gsp_rm_free_reply_delay(ctx->vgpu);
 
 	if (gsp_rm_send(ctx, GSPRM_RPC_FUNC_FREE, sequence, 0,
 			params, sizeof(params)))

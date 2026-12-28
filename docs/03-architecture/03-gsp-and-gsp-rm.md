@@ -262,6 +262,26 @@ for the packets cut before. Without the capability, as on the other boards,
 it cuts only `SET_OBJECT` on subchannels 5 and 6 and subchannel 5 method
 `0x200`, and stops scanning a user channel after its first four batches.
 
+### 3.4 Replies to a guest's FREE and DUP_OBJECT (RTX A4000)
+
+The emulated GSP-RM answers a guest's `FREE` (10) and `DUP_OBJECT` (21)
+from the request. The original emulation waited 2 ms (a busy `udelay`)
+before each of these replies, against "an intermittent driver-side
+reply-matching race in the cleanup path" that was never pinned down. Every
+freed object paid for it. On the RTX A4000 a Vulkan fence destroy took
+2.2 ms (native 0.22 ms), and `vk_chain`, which creates and frees its
+fences and command buffers every cycle, took 29 ms per cycle (with kept
+objects, 1.2 ms).
+
+`free_reply_delay_us` sets the wait (-1 = auto, at most 2000). Auto is 0
+for a GA10x or AD10x guest identity on a board whose table entry has
+`quick_free_reply` (`vgsp_quick_free_reply()` in `vgsp_board.h`, only the
+RTX A4000, verified with Linux R570 and Windows 572.83 guests), and 2000
+everywhere else until it has been verified there. `UNLOADING_GUEST_DRIVER`
+keeps its 2 ms. Without the wait on the A4000: fence destroy 0.20 ms,
+`vk_chain` 4.2-5.6 ms per cycle (native 7-8 ms), `vk_pairs` producer
+cycle 16.2 -> 6.1 ms; the Linux suite passes and there is no host fault.
+
 ## 4. RMCore, RM API and the resource server
 
 Three concepts from the RM show up constantly in traces and in the guest's

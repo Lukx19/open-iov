@@ -221,6 +221,11 @@ struct vgsp_ga10x_variant {
 	u32 caps;		/* VGSP_CAP_* */
 	u32 ce_fault_buf_size;	/* copy engine fault/method buffer, 0 = default */
 	u16 gpc_min_mhz;	/* GPC clock floor with the boot boost, 0 = none */
+	/*
+	 * Verified on this board: guest FREE and DUP_OBJECT replies need no
+	 * 2 ms delay (gsp_rm_free_reply_delay_us).
+	 */
+	bool quick_free_reply;
 };
 
 /*
@@ -343,6 +348,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.ce_fault_buf_size = 0x5000,
 			/* The stock driver's GPC clock under sustained load. */
 			.gpc_min_mhz = 1920,
+			.quick_free_reply = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -654,6 +660,22 @@ static inline u32 vgsp_ga10x_caps(u16 dev_id)
 	if (v->pci_device != dev_id)
 		return 0;
 	return vgsp_caps_complete(v->caps);
+}
+
+/*
+ * Whether a vGPU with a GA10x or AD10x guest identity (@arch) on the
+ * physical board @host_dev may reply to guest FREE and DUP_OBJECT without
+ * the 2 ms delay: only on a board where that was verified.
+ */
+static inline bool vgsp_quick_free_reply(enum vgsp_gpu_arch arch,
+					 u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->quick_free_reply;
 }
 
 static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
