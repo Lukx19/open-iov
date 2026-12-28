@@ -251,9 +251,30 @@ therefore also sets the locked-clocks minimum (limit `0x79` of
 boost and clears it before the boost. GSP-RM still lowers the clock for its
 power and thermal limits (1790-1925 MHz seen under load). With the floor,
 `vk_raster` fill goes from 147.8 to 180.5 Gpixel/s (native 182.0) and MSAA
-from 101 to 119 (native 127). The GPU then also idles at the floor, which
-costs idle power. `gsp_phys_gpc_min_mhz` overrides the board value (0 = no
-floor); GB10B keeps its own GPC lock.
+from 101 to 119 (native 127). `gsp_phys_gpc_min_mhz` overrides the board
+value (0 = no floor); GB10B keeps its own GPC lock.
+
+Held for good, the boost and the floor would also hold an idle GPU at the
+floor clock. The stock driver on the RTX A4000 idles in P8 at 210 MHz and
+7.2 W; with `nvidia-smi -lgc 1920` the idle GPU stays at 1905 MHz and
+17.9 W (`logs/clk-native3/`). So on a board with a floor the clocks follow
+the load (`gsp_phys_clk_idle_ms`, default 3000 ms there, 0 elsewhere and
+0 = hold them until unload; a value set on a board without a floor lets the
+boost alone follow the load, never on GB10B). The submission path stores the time of the
+last guest submission. A worker clears the floor and the boost once no
+guest work was submitted for that time, and sets both again when the next
+submission is seen; the submission path only queues the worker while
+released. A set or clear that gets no clean answer from GSP-RM may or may
+not have been applied: it is sent again every second until it gets one,
+and the next clear and the next set send both parts whatever is recorded. The released GPU reaches P8 at 210 MHz and stays there until the
+next submission (`logs/cdyn2/`, debug probe `gsp_phys_clk_probe_ms`). The
+guest's new work has GSP-RM leave P8 on its own (P5 at 0.8-1.1 GHz when the
+worker runs), and the worker brings the boost and the floor back. The
+`vk_raster` and latency numbers match the always-held build
+(`logs/cdyn1/`). The worker is stopped before unload, before the GPU is
+released or detached from nova-core and before a PCI remove unmaps BAR0
+(after the device is marked unclaimed, so it is not armed again),
+and the unload clears what is still held.
 
 ### 4.5 Guest mediation
 

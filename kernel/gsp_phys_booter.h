@@ -96,6 +96,8 @@ void gsp_phys_boot_rmwait(struct gsp_phys_boot *boot, void __iomem *bar0,
  *      both falcons have been reset so no ucode can still DMA from it.
  */
 void gsp_phys_boot_quiesce(void __iomem *bar0);
+void gsp_phys_clk_note_work(void);
+void gsp_phys_clk_dyn_stop(void);
 void gsp_phys_boot_staging_free(struct pci_dev *pdev);
 
 /* Blackwell SoC GB10B (10de:2e12) SEC2-EMEM COT boot & quiesce path. */

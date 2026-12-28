@@ -146,6 +146,17 @@ module_param_named(gsp_phys_gpc_min_mhz, gsp_phys_gpc_min_mhz_param, int,
 MODULE_PARM_DESC(gsp_phys_gpc_min_mhz,
 		 "GA10x/AD10x GPC clock floor in MHz, held with the boot boost through the LOCKED_CLOCKS_MIN perf limit and cleared before unload; set at load (default -1 = the board's value: 1920 on the RTX A4000, none elsewhere; 0 = no floor)");
 
+static int gsp_phys_clk_idle_ms_param = -1;
+module_param_named(gsp_phys_clk_idle_ms, gsp_phys_clk_idle_ms_param, int,
+		   0444);
+MODULE_PARM_DESC(gsp_phys_clk_idle_ms,
+		 "Release the boost and the GPC clock floor after this many ms without guest GPU work and take them again at the next guest submission, so an idle GPU drops to P8; set at load (default -1 = 3000 on a board with a GPC floor, else 0; 0 = hold them from bring-up to unload)");
+
+static uint gsp_phys_clk_probe_ms;
+vgsp_dbg_param_named(gsp_phys_clk_probe_ms, gsp_phys_clk_probe_ms, uint, 0644);
+vgsp_dbg_param_desc(gsp_phys_clk_probe_ms,
+		    "While the clocks are released, log the P-state and the GPC clock every this many ms, 16 times per release (default 0 = off)");
+
 static uint gsp_phys_gb10b_clk_min_mhz = 2418u;
 vgsp_dbg_param_named(gsp_phys_gb10b_clk_min_mhz, gsp_phys_gb10b_clk_min_mhz,
 		   uint, 0644);
@@ -10048,7 +10059,8 @@ static int gsp_phys_preinit_rpcs(void __iomem *bar0, struct pci_dev *pdev)
 }
 
 static DEFINE_MUTEX(gsp_phys_rm_lock);
-static void gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0);
+static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0, bool all);
+static bool gsp_phys_clk_dyn_take_unsettled(void);
 static int gsp_phys_rmcall_free_locked(void __iomem *bar0, u32 h_parent,
 				       u32 h_object, const char *what);
 static void gsp_phys_gddr6_state_show(struct seq_file *m);
@@ -10061,7 +10073,7 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 	struct gsp_phys_scratch14 s14;
 	unsigned long start, deadline;
 	u32 mailbox, unload_seq;
-	bool all_done, held;
+	bool all_done, held, unsettled;
 	int ret;
 
 	if (!bar0)
@@ -10069,6 +10081,7 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 
 	/* Free any host GDDR6 pool + migration CE/VAS while GSP-RM is live. */
 	gsp_phys_gddr6_pool_teardown();
+	gsp_phys_clk_dyn_stop();
 
 	mutex_lock(&gsp_phys_rm_lock);
 	/*
@@ -10101,8 +10114,10 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 		goto out;
 	}
 
-	if (boot_stage.rmcall_perf_boosted)
-		gsp_phys_rmcall_perf_clear_locked(bar0);
+	unsettled = gsp_phys_clk_dyn_take_unsettled();
+	if (boot_stage.rmcall_perf_boosted || boot_stage.rmcall_gpc_min_mhz ||
+	    unsettled)
+		gsp_phys_rmcall_perf_clear_locked(bar0, unsettled);
 
 	/*
 	 * On Blackwell (GB10B / GB202), destroy our host RM client (and all child
@@ -13001,42 +13016,18 @@ static int gsp_phys_rmcall_gpc_floor_locked(void __iomem *bar0, u32 mhz)
 	return ret ?: (status ? -EIO : 0);
 }
 
-static void gsp_phys_rmcall_perf_boost_locked(void __iomem *bar0)
+/*
+ * Boost to the highest P-state: PERF_BOOST_SET_2X MAX/INF, else MAX/3600,
+ * else PERF_BOOST_SET_3X MAX/3600. Sets rmcall_perf_boosted and the API
+ * that worked and returns 0; when none got a clean answer, returns -EIO and
+ * leaves a boost already recorded as held, else records the last API tried
+ * for the clear.
+ */
+static int gsp_phys_rmcall_boost_set_locked(void __iomem *bar0)
 {
 	u32 rpc_result = 0, status = 0;
-	__le32 ac_pwr = cpu_to_le32(0);
-	__le32 aux_p0 = cpu_to_le32(0);
 	u32 pb2[2];
 	int ret;
-
-	if (!bar0 || !boot_stage.rmcall_subdevice)
-		return;
-
-	boot_stage.rmcall_pstate_before =
-		gsp_phys_rmcall_query_pstate_locked(bar0);
-	boot_stage.rmcall_lnksta_before = gsp_phys_read_lnksta();
-
-	if (!READ_ONCE(gsp_phys_perf_boost_param)) {
-		boot_stage.rmcall_pstate_after = boot_stage.rmcall_pstate_before;
-		boot_stage.rmcall_lnksta_after = boot_stage.rmcall_lnksta_before;
-		pr_info("vgsp-boot: perf-boost disabled (gsp_phys_perf_boost=0): pstate=0x%x lnk=%s x%u\n",
-			boot_stage.rmcall_pstate_before,
-			gsp_phys_lnk_speed_str(boot_stage.rmcall_lnksta_before),
-			(boot_stage.rmcall_lnksta_before & PCI_EXP_LNKSTA_NLW) >>
-				PCI_EXP_LNKSTA_NLW_SHIFT);
-		return;
-	}
-
-	/* Declare AC power source + P0 auxiliary power state (laptop/Max-Q). */
-	gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
-				GSP_PHYS_RMCALL_CTRL_PERF_SET_POWERSTATE,
-				&ac_pwr, sizeof(ac_pwr), 16, NULL, 0,
-				&rpc_result, &status, "PERF_SET_POWERSTATE AC");
-	gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
-				GSP_PHYS_RMCALL_CTRL_PERF_SET_AUX_POWER_STATE,
-				&aux_p0, sizeof(aux_p0), 16, NULL, 0,
-				&rpc_result, &status,
-				"PERF_SET_AUX_POWER_STATE P0");
 
 	/*
 	 * Boost to highest P-state (P0) without the CUDA_YES cap bit so GDDR6
@@ -13093,28 +13084,86 @@ static void gsp_phys_rmcall_perf_boost_locked(void __iomem *bar0)
 			if (!ret && !status) {
 				boot_stage.rmcall_perf_boosted = true;
 				boot_stage.rmcall_perf_boost_api = 3u;
+			} else {
+				if (!boot_stage.rmcall_perf_boosted)
+					boot_stage.rmcall_perf_boost_api = 3u;
+				return -EIO;
 			}
 		}
 	}
+	return 0;
+}
+
+/*
+ * Hold the board's GPC floor with the boost (none on GB10B). Returns 0 when
+ * the floor got a clean answer or the board has none.
+ */
+static int gsp_phys_rmcall_floor_set_locked(void __iomem *bar0, bool log)
+{
+	u32 mhz, khz;
+	int ret;
 
 	boot_stage.rmcall_gpc_min_mhz = 0;
-	if (boot_stage.rmcall_perf_boosted && !boot_stage.is_gb10b) {
-		u32 mhz = gsp_phys_gpc_min_mhz(), khz;
+	if (!boot_stage.rmcall_perf_boosted || boot_stage.is_gb10b)
+		return 0;
+	mhz = gsp_phys_gpc_min_mhz();
+	if (!mhz)
+		return 0;
+	ret = gsp_phys_rmcall_gpc_floor_locked(bar0, mhz);
+	/*
+	 * A request that got no clear answer may still have been applied:
+	 * clear it all the same.
+	 */
+	if (ret != -ENOMEM)
+		boot_stage.rmcall_gpc_min_mhz = mhz;
+	if (!log && !ret)
+		return 0;
+	khz = gsp_phys_measure_clk_khz_locked(bar0, GSP_PHYS_CLK_DOMAIN_GPCCLK);
+	pr_info("vgsp-boot: perf-boost: GPC floor %u MHz: %d, GPC now %u kHz\n",
+		mhz, ret, khz);
+	return ret;
+}
 
-		if (mhz) {
-			ret = gsp_phys_rmcall_gpc_floor_locked(bar0, mhz);
-			/*
-			 * A request that got no clear answer may still have
-			 * been applied: clear it on unload all the same.
-			 */
-			if (ret != -ENOMEM)
-				boot_stage.rmcall_gpc_min_mhz = mhz;
-			khz = gsp_phys_measure_clk_khz_locked(bar0,
-							      GSP_PHYS_CLK_DOMAIN_GPCCLK);
-			pr_info("vgsp-boot: perf-boost: GPC floor %u MHz: %d, GPC now %u kHz\n",
-				mhz, ret, khz);
-		}
+static void gsp_phys_clk_dyn_arm_locked(bool settled);
+
+static void gsp_phys_rmcall_perf_boost_locked(void __iomem *bar0)
+{
+	u32 rpc_result = 0, status = 0;
+	__le32 ac_pwr = cpu_to_le32(0);
+	__le32 aux_p0 = cpu_to_le32(0);
+	int floor_ret;
+
+	if (!bar0 || !boot_stage.rmcall_subdevice)
+		return;
+
+	boot_stage.rmcall_pstate_before =
+		gsp_phys_rmcall_query_pstate_locked(bar0);
+	boot_stage.rmcall_lnksta_before = gsp_phys_read_lnksta();
+
+	if (!READ_ONCE(gsp_phys_perf_boost_param)) {
+		boot_stage.rmcall_pstate_after = boot_stage.rmcall_pstate_before;
+		boot_stage.rmcall_lnksta_after = boot_stage.rmcall_lnksta_before;
+		pr_info("vgsp-boot: perf-boost disabled (gsp_phys_perf_boost=0): pstate=0x%x lnk=%s x%u\n",
+			boot_stage.rmcall_pstate_before,
+			gsp_phys_lnk_speed_str(boot_stage.rmcall_lnksta_before),
+			(boot_stage.rmcall_lnksta_before & PCI_EXP_LNKSTA_NLW) >>
+				PCI_EXP_LNKSTA_NLW_SHIFT);
+		return;
 	}
+
+	/* Declare AC power source + P0 auxiliary power state (laptop/Max-Q). */
+	gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				GSP_PHYS_RMCALL_CTRL_PERF_SET_POWERSTATE,
+				&ac_pwr, sizeof(ac_pwr), 16, NULL, 0,
+				&rpc_result, &status, "PERF_SET_POWERSTATE AC");
+	gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+				GSP_PHYS_RMCALL_CTRL_PERF_SET_AUX_POWER_STATE,
+				&aux_p0, sizeof(aux_p0), 16, NULL, 0,
+				&rpc_result, &status,
+				"PERF_SET_AUX_POWER_STATE P0");
+
+	gsp_phys_rmcall_boost_set_locked(bar0);
+	floor_ret = gsp_phys_rmcall_floor_set_locked(bar0, true);
 
 	if (boot_stage.is_gb10b) {
 		u32 cmin = READ_ONCE(gsp_phys_gb10b_clk_min_mhz);
@@ -13139,26 +13188,41 @@ static void gsp_phys_rmcall_perf_boost_locked(void __iomem *bar0)
 		gsp_phys_lnk_speed_str(boot_stage.rmcall_lnksta_after),
 		(boot_stage.rmcall_lnksta_after & PCI_EXP_LNKSTA_NLW) >>
 			PCI_EXP_LNKSTA_NLW_SHIFT);
+	gsp_phys_clk_dyn_arm_locked(!floor_ret);
 }
 
-static void gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0)
+/*
+ * Clear the GPC floor and the boost; with @all also a part not marked as
+ * held, whose set got no clean answer. A part whose clear got no clean
+ * answer stays marked as held, so a later call clears it again; returns 0
+ * when every clear got a clean answer.
+ */
+static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0, bool all)
 {
+	u32 floor = all && !boot_stage.is_gb10b ? gsp_phys_gpc_min_mhz() : 0;
 	u32 rpc_result = 0, status = 0;
+	int ret;
 
-	if (!bar0 || !boot_stage.rmcall_subdevice ||
-	    !boot_stage.rmcall_perf_boosted)
-		return;
+	if (!bar0 || !boot_stage.rmcall_subdevice)
+		return -ENODEV;
 
-	if (boot_stage.is_gb10b && READ_ONCE(gsp_phys_gb10b_clk_min_mhz))
+	if (boot_stage.rmcall_perf_boosted && boot_stage.is_gb10b &&
+	    READ_ONCE(gsp_phys_gb10b_clk_min_mhz))
 		gsp_phys_gb10b_lock_clocks_locked(bar0, 0, 0);
-	if (boot_stage.rmcall_gpc_min_mhz) {
-		int ret = gsp_phys_rmcall_gpc_floor_locked(bar0, 0);
-
-		if (ret)
-			pr_warn("vgsp-boot: GPC floor %u MHz not cleared before unload: %d\n",
-				boot_stage.rmcall_gpc_min_mhz, ret);
-		boot_stage.rmcall_gpc_min_mhz = 0;
+	if (boot_stage.rmcall_gpc_min_mhz || floor) {
+		ret = gsp_phys_rmcall_gpc_floor_locked(bar0, 0);
+		if (ret) {
+			pr_warn_ratelimited("vgsp-boot: GPC floor %u MHz not cleared: %d\n",
+					    boot_stage.rmcall_gpc_min_mhz ?: floor,
+					    ret);
+			boot_stage.rmcall_gpc_min_mhz =
+				boot_stage.rmcall_gpc_min_mhz ?: floor;
+		} else {
+			boot_stage.rmcall_gpc_min_mhz = 0;
+		}
 	}
+	if (!boot_stage.rmcall_perf_boosted && !all)
+		return boot_stage.rmcall_gpc_min_mhz ? -EIO : 0;
 
 	if (boot_stage.rmcall_perf_boost_api == 3u) {
 		struct {
@@ -13168,21 +13232,231 @@ static void gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0)
 		} clr3;
 
 		memset(&clr3, 0, sizeof(clr3));
-		gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
-					GSP_PHYS_RMCALL_CTRL_PERF_BOOST_CLEAR_3X,
-					&clr3, sizeof(clr3), 16, NULL, 0,
-					&rpc_result, &status,
-					"PERF_BOOST_CLEAR_3X (pre-unload)");
+		ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+					      GSP_PHYS_RMCALL_CTRL_PERF_BOOST_CLEAR_3X,
+					      &clr3, sizeof(clr3), 16, NULL, 0,
+					      &rpc_result, &status,
+					      "PERF_BOOST_CLEAR_3X");
 	} else {
 		u32 pb2[2] = { GSP_PHYS_RMCALL_PERF_BOOST_CMD_CLEAR, 0u };
 
-		gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
-					GSP_PHYS_RMCALL_CTRL_PERF_BOOST_SET_2X,
-					pb2, sizeof(pb2), 16, NULL, 0,
-					&rpc_result, &status,
-					"PERF_BOOST_SET_2X CLEAR (pre-unload)");
+		ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+					      GSP_PHYS_RMCALL_CTRL_PERF_BOOST_SET_2X,
+					      pb2, sizeof(pb2), 16, NULL, 0,
+					      &rpc_result, &status,
+					      "PERF_BOOST_SET_2X CLEAR");
 	}
-	boot_stage.rmcall_perf_boosted = false;
+	if (!ret && !status) {
+		boot_stage.rmcall_perf_boosted = false;
+	} else {
+		pr_warn_ratelimited("vgsp-boot: boost not cleared: %d status 0x%x\n",
+				    ret, status);
+		boot_stage.rmcall_perf_boosted = true;
+	}
+	return boot_stage.rmcall_perf_boosted || boot_stage.rmcall_gpc_min_mhz ?
+	       -EIO : 0;
+}
+
+/*
+ * Clocks follow the load (gsp_phys_clk_idle_ms): with the boost and a GPC
+ * floor held for good, an idle GPU stays in P2 at the floor clock. The
+ * stock driver lets an idle GPU drop to P8 and takes it up within about
+ * 0.5 s of new work. Here the boost and the floor are released once no
+ * guest work was submitted for the idle time, and a worker takes them
+ * again as soon as the next guest submission is seen. The submission path
+ * only stores a time stamp and, while released, queues the worker.
+ */
+static void gsp_phys_clk_dyn_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(gsp_phys_clk_dyn_work, gsp_phys_clk_dyn_fn);
+
+static struct {
+	unsigned long last;	/* jiffies of the last guest submission */
+	unsigned long idle;	/* release after this long without one */
+	bool on;		/* clocks follow the load this session */
+	bool up;		/* boost and floor are held */
+	bool settled;		/* every set or clear since got a clean answer */
+	bool armed;		/* followed the load since the last boot boost */
+	u64 ups, downs;
+	u32 probes;		/* idle probes logged since the release */
+} gsp_phys_clk_dyn;
+
+/* The idle time in ms before the release, 0 = hold them for good. */
+static u32 gsp_phys_clk_idle_ms(void)
+{
+	int ms = READ_ONCE(gsp_phys_clk_idle_ms_param);
+
+	if (ms < 0)
+		return gsp_phys_gpc_min_mhz() ? 3000u : 0u;
+	return min_t(u32, ms, 600000u);
+}
+
+/* After the boot boost: start following the load (boards that opt in). */
+static void gsp_phys_clk_dyn_arm_locked(bool settled)
+{
+	u32 ms = gsp_phys_clk_idle_ms();
+
+	/* A device that is going away (PCI remove) is not armed again. */
+	if (!ms || !boot_stage.rmcall_perf_boosted || boot_stage.is_gb10b ||
+	    !gsp_phys_gpu_claimed())
+		return;
+	gsp_phys_clk_dyn.settled = settled;
+	gsp_phys_clk_dyn.armed = true;
+	gsp_phys_clk_dyn.idle = msecs_to_jiffies(ms);
+	gsp_phys_clk_dyn.ups = 0;
+	gsp_phys_clk_dyn.downs = 0;
+	WRITE_ONCE(gsp_phys_clk_dyn.last, jiffies);
+	WRITE_ONCE(gsp_phys_clk_dyn.up, true);
+	WRITE_ONCE(gsp_phys_clk_dyn.on, true);
+	queue_delayed_work(system_wq, &gsp_phys_clk_dyn_work,
+			   gsp_phys_clk_dyn.idle);
+	pr_info("vgsp-boot: perf-boost: boost and GPC floor follow the load (released after %u ms idle)\n",
+		ms);
+}
+
+/* A guest submission reached the hardware. Called on the submission path. */
+void gsp_phys_clk_note_work(void)
+{
+	unsigned long now = jiffies;
+
+	if (!READ_ONCE(gsp_phys_clk_dyn.on))
+		return;
+	if (READ_ONCE(gsp_phys_clk_dyn.last) != now)
+		WRITE_ONCE(gsp_phys_clk_dyn.last, now);
+	/* The stamp before the state; pairs with the worker's smp_mb(). */
+	smp_mb();
+	/* Released: run the worker now, also ahead of a pending probe. */
+	if (!READ_ONCE(gsp_phys_clk_dyn.up))
+		mod_delayed_work(system_wq, &gsp_phys_clk_dyn_work, 0);
+}
+
+/*
+ * For the unload, after gsp_phys_clk_dyn_stop(): true when a set or clear
+ * of the clocks following the load got no clean answer, so both clears are
+ * sent. Ends the session's following.
+ */
+static bool gsp_phys_clk_dyn_take_unsettled(void)
+{
+	bool unsettled = gsp_phys_clk_dyn.armed && !gsp_phys_clk_dyn.settled;
+
+	gsp_phys_clk_dyn.armed = false;
+	return unsettled;
+}
+
+/* Boost and floor are both held (the floor only where the board has one). */
+static bool gsp_phys_clk_dyn_full_locked(void)
+{
+	return boot_stage.rmcall_perf_boosted &&
+	       (!gsp_phys_gpc_min_mhz() || boot_stage.rmcall_gpc_min_mhz);
+}
+
+static void gsp_phys_clk_dyn_fn(struct work_struct *work)
+{
+	unsigned long last, now, idle = gsp_phys_clk_dyn.idle;
+	u32 probe_ms = READ_ONCE(gsp_phys_clk_probe_ms);
+	bool retry = false, up;
+	void __iomem *bar0;
+	int ret;
+
+	mutex_lock(&gsp_phys_rm_lock);
+	bar0 = gsp_phys_gpu_bar0();
+	if (!READ_ONCE(gsp_phys_clk_dyn.on) || !bar0 ||
+	    !gsp_phys_gpu_claimed() || !gsp_phys_boot_rm_ready()) {
+		mutex_unlock(&gsp_phys_rm_lock);
+		return;
+	}
+	last = READ_ONCE(gsp_phys_clk_dyn.last);
+	if (time_before(jiffies, last + idle)) {
+		if (!gsp_phys_clk_dyn.settled ||
+		    !gsp_phys_clk_dyn_full_locked()) {
+			bool log = gsp_phys_clk_dyn.ups < 32;
+			u32 dom = GSP_PHYS_CLK_DOMAIN_GPCCLK;
+			u32 ps = 0, khz = 0;
+
+			/* Where the work has taken the clocks before the boost. */
+			if (log) {
+				ps = gsp_phys_rmcall_query_pstate_locked(bar0);
+				khz = gsp_phys_measure_clk_khz_locked(bar0, dom);
+			}
+			ret = gsp_phys_rmcall_boost_set_locked(bar0);
+			ret = gsp_phys_rmcall_floor_set_locked(bar0, false) ?: ret;
+			gsp_phys_clk_dyn.ups++;
+			retry = ret || !gsp_phys_clk_dyn_full_locked();
+			gsp_phys_clk_dyn.settled = !retry;
+			if (log)
+				pr_info("vgsp-boot: perf-boost: guest work after idle (%llu): pstate 0x%x GPC %u kHz as it starts; boosted=%u floor %u MHz\n",
+					gsp_phys_clk_dyn.ups, ps, khz,
+					boot_stage.rmcall_perf_boosted,
+					boot_stage.rmcall_gpc_min_mhz);
+			if (retry)
+				pr_warn_ratelimited("vgsp-boot: perf-boost: boost or GPC floor not taken (boosted=%u floor %u MHz); again in 1 s\n",
+						    boot_stage.rmcall_perf_boosted,
+						    boot_stage.rmcall_gpc_min_mhz);
+		}
+		WRITE_ONCE(gsp_phys_clk_dyn.up, true);
+	} else if (gsp_phys_clk_dyn.up) {
+		bool all = !gsp_phys_clk_dyn.settled;
+
+		ret = gsp_phys_rmcall_perf_clear_locked(bar0, all);
+		gsp_phys_clk_dyn.settled = !ret;
+		if (ret) {
+			/* Something may still be held: clear it again in 1 s. */
+			retry = true;
+		} else {
+			gsp_phys_clk_dyn.downs++;
+			gsp_phys_clk_dyn.probes = 0;
+			WRITE_ONCE(gsp_phys_clk_dyn.up, false);
+			if (gsp_phys_clk_dyn.downs <= 32)
+				pr_info("vgsp-boot: perf-boost: released after %u ms idle (%llu)\n",
+					jiffies_to_msecs(jiffies - last),
+					gsp_phys_clk_dyn.downs);
+		}
+	} else if (probe_ms && gsp_phys_clk_dyn.probes < 16) {
+		u32 ps = gsp_phys_rmcall_query_pstate_locked(bar0);
+		u32 khz = gsp_phys_measure_clk_khz_locked(bar0,
+						GSP_PHYS_CLK_DOMAIN_GPCCLK);
+
+		gsp_phys_clk_dyn.probes++;
+		pr_info("vgsp-boot: perf-boost: idle probe %u: %u ms idle, pstate 0x%x GPC %u kHz\n",
+			gsp_phys_clk_dyn.probes,
+			jiffies_to_msecs(jiffies - last), ps, khz);
+	}
+	up = gsp_phys_clk_dyn.up;
+	mutex_unlock(&gsp_phys_rm_lock);
+
+	if (retry) {
+		queue_delayed_work(system_wq, &gsp_phys_clk_dyn_work, HZ);
+	} else if (up) {
+		/* The RPCs above may have run past the deadline. */
+		now = jiffies;
+		queue_delayed_work(system_wq, &gsp_phys_clk_dyn_work,
+				   time_before(now, last + idle) ?
+				   last + idle - now + 1 : 0);
+	} else {
+		if (probe_ms && gsp_phys_clk_dyn.probes < 16)
+			queue_delayed_work(system_wq, &gsp_phys_clk_dyn_work,
+					   msecs_to_jiffies(probe_ms));
+		/*
+		 * The state before the stamp; pairs with the submission
+		 * path's smp_mb(): work that saw the boost still held is
+		 * seen here.
+		 */
+		smp_mb();
+		if (READ_ONCE(gsp_phys_clk_dyn.last) != last)
+			mod_delayed_work(system_wq, &gsp_phys_clk_dyn_work, 0);
+	}
+}
+
+/*
+ * Stop following the load before unload or release; the unload clears
+ * what is still held. The submission path is quiet by then.
+ */
+void gsp_phys_clk_dyn_stop(void)
+{
+	/* Under the lock: a worker or an arm in progress has finished. */
+	mutex_lock(&gsp_phys_rm_lock);
+	WRITE_ONCE(gsp_phys_clk_dyn.on, false);
+	mutex_unlock(&gsp_phys_rm_lock);
+	cancel_delayed_work_sync(&gsp_phys_clk_dyn_work);
 }
 
 /*

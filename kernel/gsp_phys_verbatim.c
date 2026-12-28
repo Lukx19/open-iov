@@ -16713,6 +16713,8 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 							      submit_n,
 							      &lane->host_put,
 							      seq, append_tail);
+			if (!ret && submit_n)
+				gsp_phys_clk_note_work();
 			perf_last_ns = ktime_get_ns();
 			kvfree(patched);
 			kvfree(wddm_stripped);
