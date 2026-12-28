@@ -321,6 +321,16 @@ the RTX A4000; the board flag `poll_yield`) the `gsp-verbatim` and
 item runs within a few microseconds. Other boards keep the old behaviour
 until it is verified there.
 
+The Windows guest's vectors fail the atomic path because of their
+destination: Windows sends the MSI to all processors, which on the 8-vCPU
+guest is address 0xfeeff00c, logical destination 0xff with lowest-priority
+delivery, and KVM treats destination 0xff as a broadcast. The Linux guest
+uses a physical destination. With the guest's interrupt affinity policy set
+to processors 1-7 (`tools/gpu-tests/windows/setup-guest.ps1` does this on
+an 8-processor guest) the
+destination is 0xfe and 64,844 of 64,844 deliveries took the atomic path; the
+Windows small-job round trip fell by 2-7 us (`logs/p10/aff/`).
+
 The guest's submission doorbell (BAR0 + 0x88704) lies in the PCI config
 mirror page, which QEMU traps for NVIDIA devices. After ten identical
 writes QEMU turns the doorbell into a KVM ioeventfd and asks the VFIO
