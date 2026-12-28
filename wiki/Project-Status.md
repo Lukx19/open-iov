@@ -1,8 +1,8 @@
 # Project Status
 
-**Current release: [Open-IOV vGSP 1.0.11](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.11), 27 December 2026.**
+**Current release: [Open-IOV vGSP 1.0.12](https://github.com/arthurrasmusson/open-iov/releases/tag/1.0.12), 27 December 2026.**
 Status reviewed 27 December 2026. Use this release for KVM guests across
-**Turing (TU104)**, **Ampere (GA102/GA104)**, **Ada Lovelace (AD102/AD10x)**,
+**Turing (TU104)**, **Ampere (GA102/GA104)**, **Ada Lovelace (AD102/AD103/AD104/AD106/AD107)**,
 **Blackwell PCIe (GB202)**, and **Blackwell SoC (DGX Spark GB10)** on Linux
 `6.6` through unmodified Linux `7.5` - see the
 [tested combinations](Hardware-Software-Matrix.md) - or enable
@@ -14,10 +14,30 @@ Status reviewed 27 December 2026. Use this release for KVM guests across
 
 | Goal | Start here | What to expect |
 | --- | --- | --- |
-| Give a guest a GPU | [Install and First Run](Install-and-First-Run.md) | Linux host module from source or the `vgsp-dkms_1.0.11_all.deb` / EL10 `.rpm` DKMS packages (`VGSP_HOST_VIDEO=1` built in, `vgsp_host_video=0` runtime default). The VM uses its normal Linux or Windows NVIDIA driver. |
+| Give a guest a GPU | [Install and First Run](Install-and-First-Run.md) | Linux host module from source or the `vgsp-dkms_1.0.12_all.deb` / EL10 `.rpm` DKMS packages (`VGSP_HOST_VIDEO=1` built in, `vgsp_host_video=0` runtime default). The VM uses its normal Linux or Windows NVIDIA driver. |
 | Run a small guest per job | [GPU Deployment Models](GPU-Deployment-Models.md) | One mdev and one memory budget per VM. The machine model must expose PCIe and VFIO. |
-| Run the host and guests together | [Host Video Output](Host-Video-Output.md) | Built in by default in `1.0.11`; opt in at load time with `vgsp_host_video=1`. The driver on the host binds to a software PCIe function (`8000:00:00.0`). |
+| Run the host and guests together | [Host Video Output](Host-Video-Output.md) | Built in by default in `1.0.12`; opt in at load time with `vgsp_host_video=1`. The driver on the host binds to a software PCIe function (`8000:00:00.0`). |
 | Try a different board or firmware | [Porting vGSP](Porting-vGSP.md) | Compare with a working combination first. Discovery of a PCI ID alone does not establish support. |
+
+## What changed in 1.0.12
+
+* **Merged and generalized PR #20 (credit: Lukas Jelinek / `@Lukx19`) across all supported consumer and workstation GPUs (`TU104`, `GA10x`, `AD10x`, `GB202`, `GB10B`):**
+  * Generalized all 10 `VGSP_CAP_*` capabilities (`VGSP_CAP_EMU_KICK`, `VGSP_CAP_L2_INVAL_FAST`, `VGSP_CAP_FROZEN_FAULT`, `VGSP_CAP_COMPR_INFO`, `VGSP_CAP_ZBC_TABLE`, `VGSP_CAP_RPC_SEQ_MATCH`, `VGSP_CAP_CHAN_CONTAIN`, `VGSP_CAP_WDDM_SW_STRIP`, `VGSP_CAP_GUEST_COMPR`, `VGSP_CAP_LOW_FB_GDDR6`) with zero enterprise-only gating.
+  * Added lifetime safety and reference counting across verbatim VAS/lanes, reconcile TLB invalidation batching with held-page retry (extended with translated-IOMMU DMA unmapping and `<1024 B` 32-entry stack batches), 64 GiB GDDR6 promotion, raw-mode guest GDDR6 compression with compbit-backing overlap verification, page-table/USERD block reclaim, WDDM dynamic channel moves and SW method stripping, strict RM reply sequence correlation (`rpc_corr: state=strict`), single-lane channel containment, 64 KiB low-FB GDDR6 promotion for R570 guests, userspace board-capability and kernel-VAS unit tests (`tests/unit/`), and `vk_raster`/`vk_compr`/`vk_bigalloc`/`vk_game` guest suites (`tools/gpu-tests/`).
+* **Ada Lovelace `AD103`/`AD104`/`AD106`/`AD107` & GB202 PRO board support:**
+  * Added PCI IDs and die descriptors for `AD103`/`AD104`/`AD106`/`AD107` (including RTX 4060 Ti 8G/16G `0x2803`/`0x2805`, RTX 4070 Laptop `0x2820`/`0x2860`, RTX 3000 Ada Laptop `0x2838`, RTX 4060 `0x2808`/`0x2882`, RTX 4060/4050 Laptop `0x28a0`/`0x28a1`/`0x28e0`/`0x28e1`, RTX 2000 Ada `0x28b0`) and GB202 PRO variants.
+  * Extended AD10x low context page-table pages in `gsp_phys_rmcall_ad102_layout()` for `<2 MiB` MAIN contexts, fixing the `AD106` `GOLDEN 0xc997` bring-up hang.
+* **Blackwell CE fast-scrub, multi-instance `NVENC`/`NVDEC`, and dynamic multi-VRAM scaling:**
+  * Emulated Hopper/Blackwell `NVC8B5_LAUNCH_DMA` bit 23 (`MEMORY_SCRUB_ENABLE_TRUE`) fast scrub in `svc_scrub_ce_data()` so R580 PMA scrubber pushes complete cleanly on `GB202`.
+  * Wired `NVENC0..2` and `NVDEC0..2` engine descriptors, runlist tokens, allocation instance IDs, Blackwell video classes (`0xcfb0`/`0xcfb7`), and per-instance nonstall interrupt vectors, fixing hardware video encode/decode on floor-swept dual-NVENC `AD102` (RTX 4090, which exposes `NVENC1`/`NVENC2` without `NVENC0`).
+  * Added dynamic multi-VRAM pool discovery with consistent per-type `max_instances` scaling so cards with larger physical GDDR pools than their conservative PCI-ID defaults (such as 16 GiB RTX 4060 Ti on `0x2803` and 48 GiB RTX 4090 on `0x2684`) expose and enforce their full budget (`22x2G` = `44 GiB` on 48 GiB RTX 4090).
+* **6-GPU live silicon verification on `1.0.12` (`0` GPU faults across all 6 boards, `rpc_corr: state=strict` `stale_dropped=0`):**
+  * **RTX 4060 Ti 16GB (`AD106`, `10de:2803`):** sysfs `6/6`, MT 1-VM `19.1 TFLOP/s` (`252.2 GB/s` D2D), 2-VM `37.9 TFLOP/s` (`486.3 GB/s`, Jain `0.99996`), zero-scrub `leaked_words=0`, `run.sh 14/14` (incl. `nv_video` H.264 `47.5 dB` / HEVC `48.3 dB`), `vk_compr`, `vk_raster x3`, `vk_game`, `vram_scan 15s`, `vgsp_host_video=1`, clean bare-metal rebind, `faults: seen=0`.
+  * **RTX A4000 (`GA104`, `10de:24b0`):** MT 1-VM `15.5 TFLOP/s` (`397.3 GB/s` D2D), 2-VM `31.0 TFLOP/s` (`783.4 GB/s`, Jain `1.000`), zero-scrub `leaked_words=0`, `run.sh 14/14`, `vk_compr`, `vk_raster x3`, `vk_game`, `vram_scan 15s`, clean rebind, `faults: seen=0`.
+  * **RTX 3090 (`GA102`, `10de:2204`):** sysfs `6/6`, MT 1-VM `24.7 TFLOP/s` (`796.8 GB/s` D2D), 2-VM `49.2 TFLOP/s` (`1,528.8 GB/s`, Jain `0.99997`), zero-scrub `leaked_words=0`, `run.sh 14/14` (`nv_video` `47.5/48.3 dB`), `vk_compr`, `vk_raster x3`, `vk_game`, `vram_scan 15s`, `vgsp_host_video=1` Host+Guest CUDA (`25.2 TFLOP/s`), clean rebind (`23.5 TFLOP/s`, `805.6 GB/s`), `faults: seen=0`.
+  * **RTX 4090 48GB (`AD102`, `10de:2684`):** sysfs `6/6` (`22x2G` dynamic `44 GiB` budget), MT 1-VM `73.2 TFLOP/s` (`874.8 GB/s` D2D), 2-VM `146.8 TFLOP/s` (`1,676.4 GB/s`, Jain `1.000`), zero-scrub `leaked_words=0`, `run.sh 14/14` (incl. `nv_video` on floor-swept `NVENC1/NVENC2` `47.5/48.3 dB`), `vk_compr` (`0` wrong), `vk_raster x3`, `vk_game`, `vram_scan 15s`, `vgsp_host_video=1` guest CUDA (`61.3 TFLOP/s`, `907.3 GB/s`), clean rebind (`73.2 TFLOP/s`, `961.6 GB/s`), `faults: seen=0`.
+  * **RTX 5090 32GB (`GB202`, `10de:2b85`):** sysfs `6/6` (`7x4G`), MT 1-VM `83.7 TFLOP/s` (`1,983.8 GB/s` GDDR7 D2D), 2-VM `168.8 TFLOP/s` (`2,849.0 GB/s`, Jain `0.99994`), zero-scrub `leaked_words=0`, `run.sh 13/13` non-video PASS (Blackwell CE fast-scrub verified), `vk_raster x3` (`488.9 Gpix/s` fill, `1,675.8 Gtex/s`, `1,727.3 GB/s` clear), `vk_game 7/7` (`433.3 fps`, `1,055.8 GB/s`), `vram_scan 15s` (`656` rounds, `0` wrong), `vgsp_host_video=1` simultaneous Host (`79.0-81.5 TFLOP/s`) + Guest (`81.3 TFLOP/s`, `1,830.1 GB/s`), clean rebind (`81.7 TFLOP/s`, `2,247.0 GB/s`), `faults: seen=0`.
+  * **RTX 2080 SUPER (`TU104`, `10de:1ed3`) on unmodified Linux `7.5` (`7.4.0-linux75`):** `driver_override=open-iov-gsp-phys` PASS (`denied=0`), `DMAR_FAULTS=0`, `tainted=12288`, `rpc_corr: state=strict`, `test_multi_tenant.py` (`1,2` VMs: sysfs `6/6`, 1-VM `5,036.0`/`6,165.0 GFLOP/s` / `296.4-298.3 GB/s`, 2-VM `6,085.8 GFLOP/s` Jain `0.997`, `leaked_words=0`, 32-stream containment PASS), KVM `intr-view` `5/5`, `08-host-video.sh` `8/8` + Host CUDA/VK/EGL-GL PASS, steady 60 Hz EGL jitter mean `0.282 ms` / p50 `0.243 ms` / p99 `0.479 ms` (`over_16ms=0`, idle kthread CPU `5.39%`, steady60 `9.98%`), churn 60 Hz EGL jitter mean `1.335 ms` / p50 `0.337 ms` / p95 `5.835 ms` / max `23.136 ms` (`over_25ms=0`), simultaneous Linux guest (`gl_tri`, `gl_rate` `3,292 / 71,557` fps, `vram_scan` `0/67M` + 15s soak `162` rounds `0` wrong) + Win10 guest (`D3D11 17/17`, D3D12, OpenGL, CUDA, Vulkan + concurrent Host CUDA) PASS, `guest_ram: active=0`, `faults: seen=0`, clean bare-metal `nvidia` rebind PASS.
 
 ## What changed in 1.0.11
 

@@ -12,7 +12,7 @@
 %{!?_modprobedir:%global _modprobedir %{_prefix}/lib/modprobe.d}
 
 Name:           vgsp-dkms
-Version:        1.0.11
+Version:        1.0.12
 Release:        1%{?dist}
 Summary:        Open-IOV vGSP VFIO mediated virtual GPU kernel module (DKMS)
 
@@ -138,6 +138,14 @@ dkms remove -m %{dkms_name} -v %{version} -q --all --rpm_safe_upgrade || :
 %{_modprobedir}/vgsp-dkms.conf
 
 %changelog
+* Sun Dec 27 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.12-1
+- Merge and generalize PR #20 (credit: Lukas Jelinek / @Lukx19) across all supported consumer and workstation architectures (TU104, GA10x, AD10x, GB202, GB10B): lifetime safety, reconcile TLB batching, 64 GiB GDDR6 promotion, raw-mode guest GDDR6 compression, page-table/USERD block reclaim, WDDM dynamic channel moves and SW method strip, strict RM reply sequence matching, single-lane channel containment, 64 KiB low-FB GDDR6 promotion, board capability and kern-VAS unit tests, and vk_raster/vk_compr/vk_bigalloc/vk_game guest tests
+- Add Ada Lovelace AD103/AD104/AD106/AD107 PCI IDs (including RTX 4060 Ti 8G/16G, RTX 4070 Laptop, RTX 4060, RTX 2000 Ada) and GB202 PRO IDs, plus <2 MiB AD10x MAIN context PT extension (fixing AD106 GOLDEN 0xc997 hang)
+- Emulate Hopper/Blackwell NVC8B5_LAUNCH_DMA bit 23 fast-scrub in svc_scrub_ce_data() (fixing R580 PMA scrubber on GB202)
+- Wire multi-instance NVENC0..2 and NVDEC0..2 descriptors, runlist tokens, allocation instance IDs, Blackwell video classes (0xcfb0/0xcfb7), and per-instance nonstall vectors (fixing floor-swept NVENC1/NVENC2 on RTX 4090)
+- Add dynamic multi-VRAM pool discovery with consistent per-type max_instances scaling (verified on 16 GiB RTX 4060 Ti and 48 GiB RTX 4090 22x2G)
+- Live-verified across 6 GPUs (TU104 Linux 7.5, RTX A4000 GA104, RTX 3090 GA102, RTX 4060 Ti 16GB AD106, RTX 4090 48GB AD102, RTX 5090 32GB GB202) with 0 GPU faults
+
 * Sun Dec 27 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.11-1
 - Move host NV_PDISP vblank/flip-notifier polling onto a dedicated vgsp-disp kthread (eliminating >15 ms display poll gaps during process churn: 42 -> 0, max gap 63.1 ms -> 1.0 ms)
 - Lower host display GDDR6 promotion floor to 2 MiB with lockless BAR2 VIDMEM pinning, O(1) scanout skip, raster-beam fallback, and Blackwell EN1 head-timing IRQ support

@@ -28,6 +28,7 @@ modules.order
 *.symvers
 kernel/rust/target/
 kernel/rust/Cargo.lock
+.checkpatch-camelcase.*
 
 # Built release packages
 /dist/

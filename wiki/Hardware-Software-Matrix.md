@@ -1,6 +1,6 @@
 # Hardware and Software Matrix
 
-**1.0.11 release track, reviewed 27 December 2026.** Match the board, host
+**1.0.12 release track, reviewed 27 December 2026.** Match the board, host
 kernel, physical GSP firmware and guest driver. A matching marketing name
 alone is insufficient. Check the host with `lspci -Dnn` and `uname -r`.
 
@@ -8,11 +8,11 @@ alone is insufficient. Check the host with `lspci -Dnn` and `uname -r`.
 
 | Hardware and example PCI ID | Status | Memory path and host |
 | --- | --- | --- |
-| Turing TU104, RTX 2080 SUPER, `10de:1ed3` | Reference | x86-64 Linux 6.8 and stock unmodified Linux 7.5 (`DMAR_FAULTS=0`, zero `TAINT_DRIVER_OVERRIDE`). GMMUv2, discrete GDDR6, demand-paged BAR1. Linux and Windows 10 guests + promoted `vgsp_host_video=1` Reverse PRIME. |
+| Turing TU104, RTX 2080 SUPER, `10de:1ed3` | Reference | x86-64 Linux 6.8 and stock unmodified Linux 7.5 (`DMAR_FAULTS=0`, zero `TAINT_DRIVER_OVERRIDE`, `rpc_corr: strict`). GMMUv2, discrete GDDR6, demand-paged BAR1. Linux and Windows 10 guests + promoted `vgsp_host_video=1` Reverse PRIME. |
 | Blackwell GB10, DGX Spark, `10de:2e12` | Supported | Arm64 Linux `7.0.0-1019-nvidia`. GMMUv3, coherent unified LPDDR5X and Arm SMMUv3. Linux guests, 2-VM multi-tenant (`25.9k` 1-VM / `50.0k` 2-VM, Jain `1.000`), and `TP=2` DeepSeek. |
-| Ampere GA102, RTX 3090, `10de:2204` (+ GA104 RTX A4000 `10de:24b0`) | Supported | x86-64 Linux 6.8-7.5. GMMUv2, discrete GDDR6X Host PMA. Live-validated on RTX 3090 (`27.1k GFLOP/s` 1-VM, `46.0k` 2-VM Jain `0.980`, `tools/gpu-tests` 11/11, zero-scrub, `vgsp_host_video=1` host+guest, clean zero-reboot rebind, `0` faults) and RTX A4000 (Linux + Win10 WDDM). |
-| Ada Lovelace AD102, RTX 4090, `10de:2684` (+ AD10x family) | Supported | x86-64 Linux 6.8-7.5. GMMUv2, discrete GDDR6X Host PMA + 512 MiB PMA ctx arena. Live-validated on RTX 4090 (`75.5k GFLOP/s` 1-VM, `155.1k` 2-VM Jain `0.999`, `tools/gpu-tests` 11/11, zero-scrub, `vgsp_host_video=1` host+guest, clean zero-reboot rebind, `0` faults). |
-| Blackwell GB202, RTX 5090, `10de:2b85` | Supported | x86-64 Linux 6.8-7.5. 5-level GMMUv3 (`PCF UNCACHED` SYSMEM), discrete GDDR7 Host PMA (`31.7 GiB`, `1.93-2.40 TB/s` D2D) + FSP-COT v2 + post-quiesce PCIe FLR. Live-validated on RTX 5090: Linux 1/2-VM MT (`83.6k` / `161.0k` Jain `0.999`), `tools/gpu-tests` 11/11, 16-GiB ReBAR `vgsp_host_video=1` Host+Guest (`164.6k GFLOP/s`), Windows 11 25H2 stock `572.83` & `621.47` (D3D11/D3D12/GL/Vulkan/CUDA PASS, 0 TDRs, no PCI ID spoof), clean rebind, `0` faults. |
+| Ampere GA102/GA104: RTX 3090 `10de:2204`, RTX A4000 `10de:24b0` (+ GA10x consumer/workstation parity) | Supported | x86-64 Linux 6.8-7.5. GMMUv2, discrete GDDR6/GDDR6X Host PMA, raw-mode guest GDDR6 compression, HW `NVENC`/`NVDEC`. Live-validated on RTX 3090 (`24.7k` 1-VM / `49.2k` 2-VM Jain `1.000`, `run.sh 14/14` incl. `nv_video`, `vk_compr`/`vk_raster`/`vk_game`, `vgsp_host_video=1` host+guest, clean rebind, `0` faults) and RTX A4000 (`15.5k` 1-VM / `31.0k` 2-VM Jain `1.000`, `run.sh 14/14`, `vk_compr`/`vk_raster`/`vk_game`, Linux + Win10 WDDM, `0` faults). |
+| Ada Lovelace AD102/AD106: RTX 4090 `10de:2684`, RTX 4060 Ti 16GB `10de:2803` (+ AD103/AD104/AD106/AD107 family) | Supported | x86-64 Linux 6.8-7.5. GMMUv2, discrete GDDR6/GDDR6X Host PMA + 512 MiB PMA ctx arena + `<2 MiB` AD10x ctx PT extension + dynamic multi-VRAM scaling + multi-instance `NVENC0..2`/`NVDEC0..2` + raw-mode guest compression. Live-validated on RTX 4090 48GB (`22x2G` dynamic `44 GiB`, `73.2k` 1-VM / `146.8k` 2-VM Jain `1.000`, `run.sh 14/14` incl. floor-swept `NVENC1/NVENC2`, `vk_compr`/`vk_raster`/`vk_game`, `vgsp_host_video=1`, clean rebind, `0` faults) and RTX 4060 Ti 16GB `0x2803` (`19.1k` 1-VM / `37.9k` 2-VM Jain `1.000`, `run.sh 14/14` incl. `nv_video`, `vk_compr`/`vk_raster`/`vk_game`, `vgsp_host_video=1`, clean rebind, `0` faults). PCI IDs also added for RTX 4070M (`0x2820`/`0x2860`), RTX 4060 (`0x2808`/`0x2882`), RTX 4060/4050M, and RTX 2000/3000 Ada. |
+| Blackwell GB202, RTX 5090, `10de:2b85` (+ PRO 5000/6000 IDs) | Supported | x86-64 Linux 6.8-7.5. 5-level GMMUv3 (`PCF UNCACHED` SYSMEM), discrete GDDR7 Host PMA (`31.7 GiB`, `1.98-2.40 TB/s` D2D) + FSP-COT v2 + R580 CE fast-scrub + post-quiesce PCIe FLR. Live-validated on RTX 5090: Linux 1/2-VM MT (`83.7k` / `168.8k` Jain `1.000`), `run.sh 13/13` non-video, `vk_raster x3`, `vk_game 7/7`, `vram_scan 15s`, `vgsp_host_video=1` Host+Guest (`79.0-81.5k` + `81.3k GFLOP/s`), Windows 11 25H2 stock `572.83` & `621.47` (D3D11/D3D12/GL/Vulkan/CUDA PASS, 0 TDRs, no PCI ID spoof), clean rebind, `0` faults. |
 | Other boards, including Hopper and Grace-Hopper/Blackwell datacenter systems | Targets | Require a board-specific boot path, memory and engine checks, and measured compatibility. |
 
 **Reference** is the primary regression platform. **Supported** means
@@ -32,7 +32,7 @@ records the workloads and separate Rust-driver experiments.
 | --- | --- | --- |
 | TU104, `570.144` | Linux x86-64 | `570.144`, `620.85.02` |
 | TU104, `570.144` | Windows 10 x86-64 | `572.83`, `621.47` |
-| GA102 / AD102, `570.144` | Linux x86-64 | `580.196.11` |
+| GA102 / GA104 / AD102 / AD106, `570.144` | Linux x86-64 | `570.144`, `580.196.11` |
 | GB202, `570.144` | Linux x86-64 | `580.196.11` |
 | GB202, `570.144` | Windows 11 25H2 x86-64 | `572.83`, `621.47` |
 | GB10, `580.178.04` | Linux Arm64 | `580.196.07`, `620.85.02` |
