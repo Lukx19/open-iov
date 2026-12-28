@@ -61,13 +61,17 @@
 // for a few ms of GPU time per submit at 3840x2160 on an RTX A4000 class GPU, so the default
 // run of all tests stays within a few seconds including device and texture setup.
 //
-// Usage: vk_raster [-t TEST[,TEST...]] [-s WIDTHxHEIGHT] [-n COUNT] [-d DRAWS] [-T TEXSIZE]
-//                  [-k REPS] [-v] [-B FILE] [-h]
+// Usage: vk_raster [-t TEST[,TEST...]] [-s WIDTHxHEIGHT] [-n COUNT] [-d DRAWS] [-S SLICES]
+//                  [-T TEXSIZE] [-k REPS] [-v] [-B FILE] [-h]
 //   -t TESTS    comma-separated tests or "all" (default all); may be repeated
 //   -s WxH      target size (default 3840x2160, at least 64x64)
 //   -n COUNT    layers (tris: grid draws, clear: clears) per command buffer for every test but
 //               draws (default per test, see above)
 //   -d DRAWS    draw calls per command buffer of the draws test (default 20000)
+//   -S SLICES   draws only: a bottom-of-pipe time stamp after each of SLICES - 1 equal slices
+//               of the draws (2-16 and at most DRAWS, default off), to see whether the GPU
+//               time per draw is even along the stream. Each time stamp waits for the draws
+//               before it, so the draws GPU time and rate of such a run include those waits
 //   -T TEXSIZE  texture side of the tex test (default 4096)
 //   -k REPS     measured submits per test after the 2 warm-up submits (default 9)
 //   -v          device, sizes and the GPU and wall time of each test on stderr
@@ -86,7 +90,9 @@
 // per submit, ms) and the rate: raster_fill_gpix_s, raster_blend_gpix_s, raster_fill16f_gpix_s,
 // raster_depth_gpix_s, raster_msaa_gpix_s (Gpixel/s), raster_tex_gtex_s (Gtexel/s),
 // raster_tris_mtri_s (Mtriangles/s), raster_clear_gb_s (GB/s), raster_draws_mdraws_s
-// (Mdraws/s).
+// (Mdraws/s). With -S also raster_draws_slice_first_ns, raster_draws_slice_min_ns and
+// raster_draws_slice_max_ns: GPU ns per draw of the first, the fastest and the slowest slice
+// (median over the submits; the first slice also holds the start of the render pass).
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -127,8 +133,12 @@
 #define MAX_MARKS 4u // checkpoint layers or clears, see probes_marks()
 #define PROBE_STRIDE 16u
 #define READBACK_BYTES (MAX_PROBES * PROBE_STRIDE)
-// Start and end of the work, then the start and end of each early clear probe copy.
-#define TIMESTAMPS (2u + 2u * (MAX_MARKS - 1u))
+#define MAX_SLICES 16u // draws -S: time stamps across the draw stream
+// Start and end of the work, then the start and end of each early clear probe copy, or for draws
+// with -S the end of every slice but the last.
+#define TIMESTAMPS_MARKS (2u + 2u * (MAX_MARKS - 1u))
+#define TIMESTAMPS_SLICES (2u + MAX_SLICES - 1u)
+#define TIMESTAMPS (TIMESTAMPS_MARKS > TIMESTAMPS_SLICES ? TIMESTAMPS_MARKS : TIMESTAMPS_SLICES)
 #define MAX_DEVICES 16u
 #define MAX_FAMILIES 16u
 #define WAIT_NS (10ull * 1000 * 1000 * 1000)
@@ -213,6 +223,7 @@ struct raster_opts {
     uint32_t draws;
     uint32_t tex_size;
     uint32_t reps;
+    uint32_t slices; // draws: 0 or 2..MAX_SLICES slices timed apart
     int verbose;
 };
 
@@ -288,6 +299,7 @@ struct test_ctx {
     uint32_t early_probes; // clear: probes 0 to early_probes - 1 are read right after their clear
     uint32_t probe_count;
     struct probe probes[MAX_PROBES];
+    uint32_t slices; // draws: slices timed apart (0: none), the last one takes the remainder
     float tolerance;
     double work; // pixels, texels, triangles, bytes or draws per command buffer
 };
@@ -295,6 +307,10 @@ struct test_ctx {
 struct test_result {
     double *gpu_ms;  // reps
     double *wall_ms; // reps
+    // Draws with -S, per submit: GPU ns per draw of the first, fastest and slowest slice.
+    double *slice_first_ns;
+    double *slice_min_ns;
+    double *slice_max_ns;
     uint32_t samples;
     uint32_t submits; // all submits, warm-up included
     uint32_t wrong;   // submits with a wrong probe
@@ -1688,6 +1704,8 @@ static void record_draws(const struct raster *r, const struct test_ctx *t, uint3
     const float sy = 2.0f * DRAW_CELL / (float)t->height;
     struct raster_push p = {.xform = {sx, sy, 0.0f, 0.0f}};
 
+    const uint32_t per_slice = t->slices ? t->count / t->slices : 0;
+
     begin_pass(t, cb);
     bind_quad(r, cb);
     for (uint32_t i = 0; i < t->count; i++) {
@@ -1698,6 +1716,11 @@ static void record_draws(const struct raster *r, const struct test_ctx *t, uint3
         p.xform[3] = (float)(c / t->draw_cols) * sy - 1.0f;
         push(r, cb, &p);
         vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+        // End of slice k (all but the last): time stamp 2 + k.
+        if (per_slice && (i + 1) % per_slice == 0 && (i + 1) / per_slice < t->slices) {
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->queries,
+                                2 + (i + 1) / per_slice - 1);
+        }
     }
     vkCmdEndRenderPass(cb);
 }
@@ -1919,16 +1942,37 @@ static double gpu_time_ms(const struct raster *r, const struct test_ctx *t, cons
     return (double)ticks * r->ts_period_ns / 1e6;
 }
 
-// One submit and wait; the GPU time from the time stamps.
-static int submit_once(struct raster *r, const struct test_ctx *t, double *gpu_ms,
-                       double *wall_ms) {
+// GPU ns per draw of the first, fastest and slowest slice of a draws submit with -S.
+static void slice_times(const struct raster *r, const struct test_ctx *t, const uint64_t *ts,
+                        double out[3]) {
+    const uint32_t per = t->count / t->slices;
+    uint64_t prev = ts[0];
+
+    for (uint32_t k = 0; k < t->slices; k++) {
+        uint64_t end = k + 1 < t->slices ? ts[2 + k] : ts[1];
+        uint32_t draws = k + 1 < t->slices ? per : t->count - per * (t->slices - 1);
+        double ns = (double)((end - prev) & r->ts_mask) * r->ts_period_ns / draws;
+
+        if (k == 0) {
+            out[0] = out[1] = out[2] = ns;
+        }
+        out[1] = ns < out[1] ? ns : out[1];
+        out[2] = ns > out[2] ? ns : out[2];
+        prev = end;
+    }
+}
+
+// One submit and wait; the GPU time from the time stamps, and for draws with -S the slice times
+// (slice may be NULL otherwise).
+static int submit_once(struct raster *r, const struct test_ctx *t, double *gpu_ms, double *wall_ms,
+                       double slice[3]) {
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
         .pCommandBuffers = &r->cb,
     };
     uint64_t ts[TIMESTAMPS];
-    const uint32_t n_ts = 2 + 2 * t->early_probes;
+    const uint32_t n_ts = 2 + 2 * t->early_probes + (t->slices ? t->slices - 1 : 0);
     double start = gt_now_ms();
     VkResult res;
 
@@ -1949,6 +1993,9 @@ static int submit_once(struct raster *r, const struct test_ctx *t, double *gpu_m
         return -1;
     }
     *gpu_ms = gpu_time_ms(r, t, ts);
+    if (t->slices && slice) {
+        slice_times(r, t, ts, slice);
+    }
     return 0;
 }
 
@@ -1958,8 +2005,9 @@ static void run_test(struct raster *r, const struct raster_opts *o, struct test_
     for (uint32_t i = 0; i < WARMUP_SUBMITS + o->reps; i++) {
         double gpu_ms;
         double wall_ms;
+        double slice[3] = {0, 0, 0};
 
-        if (record_test(r, t, i) != 0 || submit_once(r, t, &gpu_ms, &wall_ms) != 0) {
+        if (record_test(r, t, i) != 0 || submit_once(r, t, &gpu_ms, &wall_ms, slice) != 0) {
             res->error = 1;
             return;
         }
@@ -1971,6 +2019,9 @@ static void run_test(struct raster *r, const struct raster_opts *o, struct test_
         if (i >= WARMUP_SUBMITS) {
             res->gpu_ms[res->samples] = gpu_ms;
             res->wall_ms[res->samples] = wall_ms;
+            res->slice_first_ns[res->samples] = slice[0];
+            res->slice_min_ns[res->samples] = slice[1];
+            res->slice_max_ns[res->samples] = slice[2];
             res->samples++;
         }
     }
@@ -2045,6 +2096,20 @@ static void report_test(const struct raster_opts *o, const struct test_ctx *t,
     if (gpu > 0) {
         bench_key(d, d->metric, rate, d->unit);
     }
+    if (t->slices) {
+        double first = median(res->slice_first_ns, res->samples);
+        double fast = median(res->slice_min_ns, res->samples);
+        double slow = median(res->slice_max_ns, res->samples);
+
+        if (o->verbose) {
+            fprintf(stderr,
+                    "%s: %u slices, GPU ns per draw: first %.1f, fastest %.1f, slowest %.1f\n",
+                    d->name, t->slices, first, fast, slow);
+        }
+        bench_key(d, "slice_first_ns", first, "ns");
+        bench_key(d, "slice_min_ns", fast, "ns");
+        bench_key(d, "slice_max_ns", slow, "ns");
+    }
 }
 
 // ---- options ----
@@ -2052,12 +2117,13 @@ static void report_test(const struct raster_opts *o, const struct test_ctx *t,
 static void usage(FILE *out) {
     fprintf(out,
             "usage: vk_raster [-t TEST[,TEST...]] [-s WIDTHxHEIGHT] [-n COUNT] [-d DRAWS]\n"
-            "                 [-T TEXSIZE] [-k REPS] [-v] [-B FILE] [-h]\n"
+            "                 [-S SLICES] [-T TEXSIZE] [-k REPS] [-v] [-B FILE] [-h]\n"
             "  -t TESTS    fill, blend, fill16f, depth, tex, tris, clear, msaa, draws or all\n"
             "              (default all; comma-separated, may be repeated)\n"
             "  -s WxH      target size (default %ux%u)\n"
             "  -n COUNT    layers, grid draws or clears per command buffer (default per test)\n"
             "  -d DRAWS    draw calls per command buffer of the draws test (default %u)\n"
+            "  -S SLICES   draws: time 2-%u (at most DRAWS) slices apart (default off)\n"
             "  -T TEXSIZE  texture side of the tex test (default %u)\n"
             "  -k REPS     measured submits per test after %u warm-up submits (default %u)\n"
             "  -v          device and per-test times on stderr\n"
@@ -2065,8 +2131,8 @@ static void usage(FILE *out) {
             "Rates count the work submitted. The probes of fill, fill16f, depth, tex, msaa and\n"
             "clear check the first, about 1/3, about 2/3 and the last layer or clear only, so\n"
             "work dropped between two of them is not seen.\n",
-            DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_DRAWS, DEFAULT_TEX_SIZE, WARMUP_SUBMITS,
-            DEFAULT_REPS);
+            DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_DRAWS, MAX_SLICES, DEFAULT_TEX_SIZE,
+            WARMUP_SUBMITS, DEFAULT_REPS);
 }
 
 static int parse_u32(const char *arg, uint32_t min, uint32_t max, const char *what, uint32_t *out) {
@@ -2144,7 +2210,7 @@ static int parse_args(int argc, char **argv, struct raster_opts *o, const char *
     o->draws = DEFAULT_DRAWS;
     o->tex_size = DEFAULT_TEX_SIZE;
     o->reps = DEFAULT_REPS;
-    while ((opt = getopt(argc, argv, "t:s:n:d:T:k:vB:h")) != -1) {
+    while ((opt = getopt(argc, argv, "t:s:n:d:S:T:k:vB:h")) != -1) {
         int rc = 0;
 
         switch (opt) {
@@ -2159,6 +2225,9 @@ static int parse_args(int argc, char **argv, struct raster_opts *o, const char *
             break;
         case 'd':
             rc = parse_u32(optarg, 1, MAX_DRAWS, "DRAWS", &o->draws);
+            break;
+        case 'S':
+            rc = parse_u32(optarg, 2, MAX_SLICES, "SLICES", &o->slices);
             break;
         case 'T':
             rc = parse_u32(optarg, MIN_TEX_SIZE, MAX_SIZE, "TEXSIZE", &o->tex_size);
@@ -2189,6 +2258,11 @@ static int parse_args(int argc, char **argv, struct raster_opts *o, const char *
     }
     if (o->tests == 0) {
         o->tests = (1u << TEST_KINDS) - 1;
+    }
+    if (o->slices > o->draws && (o->tests & (1u << TEST_DRAWS)) != 0) {
+        fprintf(stderr, "error: -S %u needs at least %u draws (-d %u)\n", o->slices, o->slices,
+                o->draws);
+        return -1;
     }
     return 0;
 }
@@ -2230,7 +2304,7 @@ int main(int argc, char **argv) {
     if (gt_bench_open(bench) != 0) {
         return GT_EXIT_ERROR;
     }
-    samples = malloc(2 * (size_t)o.reps * sizeof(*samples));
+    samples = malloc(5 * (size_t)o.reps * sizeof(*samples));
     if (samples == NULL) {
         perror("malloc");
         gt_bench_close();
@@ -2259,6 +2333,9 @@ int main(int argc, char **argv) {
         t.height = o.height;
         t.tex_size = o.tex_size;
         t.count = k == TEST_DRAWS ? o.draws : (o.count > 0 ? o.count : d->count);
+        if (k == TEST_DRAWS) {
+            t.slices = o.slices; // 0 or 2..MAX_SLICES, at most o.draws (parse_args)
+        }
         rc = test_setup(&r, &t);
         if (rc > 0) {
             fprintf(stderr, "%s: not supported by this device, skipped\n", d->name);
@@ -2269,6 +2346,9 @@ int main(int argc, char **argv) {
         memset(&res, 0, sizeof(res));
         res.gpu_ms = samples;
         res.wall_ms = samples + o.reps;
+        res.slice_first_ns = samples + 2 * (size_t)o.reps;
+        res.slice_min_ns = samples + 3 * (size_t)o.reps;
+        res.slice_max_ns = samples + 4 * (size_t)o.reps;
         res.error = rc != 0;
         if (rc == 0) {
             run_test(&r, &o, &t, &res);
