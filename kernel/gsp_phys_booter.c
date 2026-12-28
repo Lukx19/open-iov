@@ -3233,6 +3233,7 @@ static struct gsp_phys_boot_stage {
 	bool rmcall_ce_lane_valid;	/* alloc + BIND/schedules + token done */
 	bool rmcall_perf_boosted;	/* P0 boost active on physical subdevice */
 	u32 rmcall_perf_boost_api;	/* 2 = BOOST_SET_2X, 3 = BOOST_SET_3X */
+	u8 rmcall_perf_boost_maybe;	/* BIT(2)/BIT(3): 2X/3X boost may be held */
 	u32 rmcall_gpc_min_mhz;		/* GPC floor held with the boost, 0 = none */
 	u32 rmcall_pstate_before;	/* PERF_GET_CURRENT_PSTATE before boost */
 	u32 rmcall_pstate_after;	/* PERF_GET_CURRENT_PSTATE after boost */
@@ -4298,6 +4299,7 @@ static void gsp_phys_rmcall_reset(void)
 	boot_stage.rmcall_ce_lane_valid = false;
 	boot_stage.rmcall_perf_boosted = false;
 	boot_stage.rmcall_perf_boost_api = 0;
+	boot_stage.rmcall_perf_boost_maybe = 0;
 	boot_stage.rmcall_gpc_min_mhz = 0;
 	boot_stage.rmcall_pstate_before = 0;
 	boot_stage.rmcall_pstate_after = 0;
@@ -10060,8 +10062,7 @@ static int gsp_phys_preinit_rpcs(void __iomem *bar0, struct pci_dev *pdev)
 }
 
 static DEFINE_MUTEX(gsp_phys_rm_lock);
-static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0, bool all);
-static bool gsp_phys_clk_dyn_take_unsettled(void);
+static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0);
 static int gsp_phys_rmcall_free_locked(void __iomem *bar0, u32 h_parent,
 				       u32 h_object, const char *what);
 static void gsp_phys_gddr6_state_show(struct seq_file *m);
@@ -10074,7 +10075,7 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 	struct gsp_phys_scratch14 s14;
 	unsigned long start, deadline;
 	u32 mailbox, unload_seq;
-	bool all_done, held, unsettled;
+	bool all_done, held;
 	int ret;
 
 	if (!bar0)
@@ -10115,10 +10116,8 @@ int gsp_phys_boot_rm_unload(void __iomem *bar0)
 		goto out;
 	}
 
-	unsettled = gsp_phys_clk_dyn_take_unsettled();
-	if (boot_stage.rmcall_perf_boosted || boot_stage.rmcall_gpc_min_mhz ||
-	    unsettled)
-		gsp_phys_rmcall_perf_clear_locked(bar0, unsettled);
+	if (boot_stage.rmcall_perf_boost_maybe || boot_stage.rmcall_gpc_min_mhz)
+		gsp_phys_rmcall_perf_clear_locked(bar0);
 
 	/*
 	 * On Blackwell (GB10B / GB202), destroy our host RM client (and all child
@@ -13082,17 +13081,45 @@ gsp_phys_clk_adapter(enum vgsp_clk_floor_kind kind)
 }
 
 /*
+ * One boost request. A clean answer that the boost is set records it as
+ * held; a request that got no answer may have been applied, so its API is
+ * recorded as maybe held for the clear. Returns 0 when the boost is set.
+ */
+static int gsp_phys_rmcall_boost_try_locked(void __iomem *bar0, u32 api,
+					    u32 cmd, void *params, u32 size,
+					    const char *what)
+{
+	u32 rpc_result = 0, status = 0;
+	int ret;
+
+	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice, cmd,
+				      params, size, 16, NULL, 0, &rpc_result,
+				      &status, what);
+	if (ret)
+		boot_stage.rmcall_perf_boost_maybe |= BIT(api);
+	if (ret || status)
+		return -EIO;
+	boot_stage.rmcall_perf_boost_maybe |= BIT(api);
+	boot_stage.rmcall_perf_boosted = true;
+	boot_stage.rmcall_perf_boost_api = api;
+	return 0;
+}
+
+/*
  * Boost to the highest P-state: PERF_BOOST_SET_2X MAX/INF, else MAX/3600,
- * else PERF_BOOST_SET_3X MAX/3600. Sets rmcall_perf_boosted and the API
- * that worked and returns 0; when none got a clean answer, returns -EIO and
- * leaves a boost already recorded as held, else records the last API tried
- * for the clear.
+ * else PERF_BOOST_SET_3X MAX/3600. Returns 0 when one got a clean answer,
+ * -EIO when none did.
  */
 static int gsp_phys_rmcall_boost_set_locked(void __iomem *bar0)
 {
-	u32 rpc_result = 0, status = 0;
+	struct {
+		__le32 flags;
+		__le32 duration;
+		__le32 gf_id;
+		u8 b_override_inf;
+		u8 pad[3];
+	} pb3;
 	u32 pb2[2];
-	int ret;
 
 	/*
 	 * Boost to highest P-state (P0) without the CUDA_YES cap bit so GDDR6
@@ -13102,61 +13129,25 @@ static int gsp_phys_rmcall_boost_set_locked(void __iomem *bar0)
 	 */
 	pb2[0] = GSP_PHYS_RMCALL_PERF_BOOST_CMD_MAX;
 	pb2[1] = GSP_PHYS_RMCALL_PERF_BOOST_INF;
-	rpc_result = 0;
-	status = 0;
-	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
-				      GSP_PHYS_RMCALL_CTRL_PERF_BOOST_SET_2X,
-				      pb2, sizeof(pb2), 16, NULL, 0,
-				      &rpc_result, &status,
-				      "PERF_BOOST_SET_2X MAX/INF");
-	if (!ret && !status) {
-		boot_stage.rmcall_perf_boosted = true;
-		boot_stage.rmcall_perf_boost_api = 2u;
-	} else {
-		pb2[0] = GSP_PHYS_RMCALL_PERF_BOOST_CMD_MAX;
-		pb2[1] = 3600u;
-		rpc_result = 0;
-		status = 0;
-		ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
+	if (!gsp_phys_rmcall_boost_try_locked(bar0, 2u,
 					      GSP_PHYS_RMCALL_CTRL_PERF_BOOST_SET_2X,
-					      pb2, sizeof(pb2), 16, NULL, 0,
-					      &rpc_result, &status,
-					      "PERF_BOOST_SET_2X MAX/3600");
-		if (!ret && !status) {
-			boot_stage.rmcall_perf_boosted = true;
-			boot_stage.rmcall_perf_boost_api = 2u;
-		} else {
-			struct {
-				__le32 flags;
-				__le32 duration;
-				__le32 gf_id;
-				u8 b_override_inf;
-				u8 pad[3];
-			} pb3;
-
-			memset(&pb3, 0, sizeof(pb3));
-			pb3.flags = cpu_to_le32(GSP_PHYS_RMCALL_PERF_BOOST_CMD_MAX);
-			pb3.duration = cpu_to_le32(3600u);
-			pb3.gf_id = cpu_to_le32(0);
-			rpc_result = 0;
-			status = 0;
-			ret = gsp_phys_rmcall_control(
-					bar0, boot_stage.rmcall_subdevice,
-					GSP_PHYS_RMCALL_CTRL_PERF_BOOST_SET_3X,
-					&pb3, sizeof(pb3), 16, NULL, 0,
-					&rpc_result, &status,
-					"PERF_BOOST_SET_3X MAX/3600");
-			if (!ret && !status) {
-				boot_stage.rmcall_perf_boosted = true;
-				boot_stage.rmcall_perf_boost_api = 3u;
-			} else {
-				if (!boot_stage.rmcall_perf_boosted)
-					boot_stage.rmcall_perf_boost_api = 3u;
-				return -EIO;
-			}
-		}
-	}
-	return 0;
+					      pb2, sizeof(pb2),
+					      "PERF_BOOST_SET_2X MAX/INF"))
+		return 0;
+	pb2[1] = 3600u;
+	if (!gsp_phys_rmcall_boost_try_locked(bar0, 2u,
+					      GSP_PHYS_RMCALL_CTRL_PERF_BOOST_SET_2X,
+					      pb2, sizeof(pb2),
+					      "PERF_BOOST_SET_2X MAX/3600"))
+		return 0;
+	memset(&pb3, 0, sizeof(pb3));
+	pb3.flags = cpu_to_le32(GSP_PHYS_RMCALL_PERF_BOOST_CMD_MAX);
+	pb3.duration = cpu_to_le32(3600u);
+	pb3.gf_id = cpu_to_le32(0);
+	return gsp_phys_rmcall_boost_try_locked(bar0, 3u,
+						GSP_PHYS_RMCALL_CTRL_PERF_BOOST_SET_3X,
+						&pb3, sizeof(pb3),
+						"PERF_BOOST_SET_3X MAX/3600");
 }
 
 /*
@@ -13170,7 +13161,7 @@ static int gsp_phys_rmcall_floor_set_locked(void __iomem *bar0, bool log)
 	u32 khz;
 	int ret;
 
-	boot_stage.rmcall_gpc_min_mhz = 0;
+	/* A floor that may still be held stays recorded for the clear. */
 	if (!a || !pol.floor_mhz ||
 	    (a->needs_boost && !boot_stage.rmcall_perf_boosted))
 		return 0;
@@ -13197,7 +13188,7 @@ static void gsp_phys_rmcall_perf_boost_locked(void __iomem *bar0)
 	u32 rpc_result = 0, status = 0;
 	__le32 ac_pwr = cpu_to_le32(0);
 	__le32 aux_p0 = cpu_to_le32(0);
-	int floor_ret;
+	int set_ret;
 
 	if (!bar0 || !boot_stage.rmcall_subdevice)
 		return;
@@ -13228,8 +13219,8 @@ static void gsp_phys_rmcall_perf_boost_locked(void __iomem *bar0)
 				&rpc_result, &status,
 				"PERF_SET_AUX_POWER_STATE P0");
 
-	gsp_phys_rmcall_boost_set_locked(bar0);
-	floor_ret = gsp_phys_rmcall_floor_set_locked(bar0, true);
+	set_ret = gsp_phys_rmcall_boost_set_locked(bar0);
+	set_ret = gsp_phys_rmcall_floor_set_locked(bar0, true) ?: set_ret;
 
 	msleep(100);
 	boot_stage.rmcall_pstate_after =
@@ -13246,20 +13237,37 @@ static void gsp_phys_rmcall_perf_boost_locked(void __iomem *bar0)
 		gsp_phys_lnk_speed_str(boot_stage.rmcall_lnksta_after),
 		(boot_stage.rmcall_lnksta_after & PCI_EXP_LNKSTA_NLW) >>
 			PCI_EXP_LNKSTA_NLW_SHIFT);
-	gsp_phys_clk_dyn_arm_locked(!floor_ret);
+	gsp_phys_clk_dyn_arm_locked(!set_ret);
 }
 
 /*
- * Clear the GPC floor and the boost; with @all also a part not marked as
- * held, whose set got no clean answer. A part whose clear got no clean
- * answer stays marked as held, so a later call clears it again; returns 0
- * when every clear got a clean answer.
+ * The clear of boost @api got @ret and @status. Any answer ends it: a boost
+ * that was never applied may be refused. No answer leaves it recorded.
  */
-static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0, bool all)
+static void gsp_phys_rmcall_boost_cleared(u32 api, int ret, u32 status)
+{
+	if (ret) {
+		pr_warn_ratelimited("vgsp-boot: boost %uX not cleared: %d\n",
+				    api, ret);
+		return;
+	}
+	if (status)
+		pr_info_ratelimited("vgsp-boot: boost %uX clear: status 0x%x\n",
+				    api, status);
+	boot_stage.rmcall_perf_boost_maybe &= ~BIT(api);
+	if (boot_stage.rmcall_perf_boost_api == api)
+		boot_stage.rmcall_perf_boosted = false;
+}
+
+/*
+ * Clear the GPC floor and every boost that may be held. A clear that got
+ * no answer leaves its part recorded, so a later call sends it again;
+ * returns 0 when nothing is left recorded.
+ */
+static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0)
 {
 	struct vgsp_clk_policy pol = gsp_phys_clk_policy();
 	const struct gsp_phys_clk_adapter *a = gsp_phys_clk_adapter(pol.kind);
-	u32 floor = all && a ? pol.floor_mhz : 0;
 	u32 rpc_result = 0, status = 0;
 	int ret;
 
@@ -13268,22 +13276,16 @@ static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0, bool all)
 
 	if (!a)
 		boot_stage.rmcall_gpc_min_mhz = 0;
-	if (boot_stage.rmcall_gpc_min_mhz || floor) {
+	if (boot_stage.rmcall_gpc_min_mhz) {
 		ret = a->clear(bar0);
-		if (ret) {
+		if (ret)
 			pr_warn_ratelimited("vgsp-boot: GPC floor %u MHz not cleared: %d\n",
-					    boot_stage.rmcall_gpc_min_mhz ?: floor,
-					    ret);
-			boot_stage.rmcall_gpc_min_mhz =
-				boot_stage.rmcall_gpc_min_mhz ?: floor;
-		} else {
+					    boot_stage.rmcall_gpc_min_mhz, ret);
+		else
 			boot_stage.rmcall_gpc_min_mhz = 0;
-		}
 	}
-	if (!boot_stage.rmcall_perf_boosted && !all)
-		return boot_stage.rmcall_gpc_min_mhz ? -EIO : 0;
 
-	if (boot_stage.rmcall_perf_boost_api == 3u) {
+	if (boot_stage.rmcall_perf_boost_maybe & BIT(3)) {
 		struct {
 			u8 b_is_cuda;
 			u8 pad[3];
@@ -13296,7 +13298,9 @@ static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0, bool all)
 					      &clr3, sizeof(clr3), 16, NULL, 0,
 					      &rpc_result, &status,
 					      "PERF_BOOST_CLEAR_3X");
-	} else {
+		gsp_phys_rmcall_boost_cleared(3u, ret, status);
+	}
+	if (boot_stage.rmcall_perf_boost_maybe & BIT(2)) {
 		u32 pb2[2] = { GSP_PHYS_RMCALL_PERF_BOOST_CMD_CLEAR, 0u };
 
 		ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice,
@@ -13304,16 +13308,10 @@ static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0, bool all)
 					      pb2, sizeof(pb2), 16, NULL, 0,
 					      &rpc_result, &status,
 					      "PERF_BOOST_SET_2X CLEAR");
+		gsp_phys_rmcall_boost_cleared(2u, ret, status);
 	}
-	if (!ret && !status) {
-		boot_stage.rmcall_perf_boosted = false;
-	} else {
-		pr_warn_ratelimited("vgsp-boot: boost not cleared: %d status 0x%x\n",
-				    ret, status);
-		boot_stage.rmcall_perf_boosted = true;
-	}
-	return boot_stage.rmcall_perf_boosted || boot_stage.rmcall_gpc_min_mhz ?
-	       -EIO : 0;
+	return boot_stage.rmcall_perf_boost_maybe ||
+	       boot_stage.rmcall_gpc_min_mhz ? -EIO : 0;
 }
 
 /*
@@ -13332,7 +13330,6 @@ static struct {
 	unsigned long last;	/* jiffies of the last guest submission */
 	unsigned long idle;	/* release after this long without one */
 	bool on;		/* clocks follow the load this session */
-	bool armed;		/* followed the load since the last boot boost */
 	struct vgsp_clk_follow f;
 	struct vgsp_clk_policy pol;
 	u64 ups, downs;
@@ -13351,7 +13348,6 @@ static void gsp_phys_clk_dyn_arm_locked(bool settled)
 		return;
 	gsp_phys_clk_dyn.pol = pol;
 	gsp_phys_clk_dyn.f.settled = settled;
-	gsp_phys_clk_dyn.armed = true;
 	gsp_phys_clk_dyn.idle = msecs_to_jiffies(pol.idle_ms);
 	gsp_phys_clk_dyn.ups = 0;
 	gsp_phys_clk_dyn.downs = 0;
@@ -13379,20 +13375,6 @@ void gsp_phys_clk_note_work(void)
 	/* Released: run the worker now, also ahead of a pending probe. */
 	if (!READ_ONCE(gsp_phys_clk_dyn.f.up))
 		mod_delayed_work(system_wq, &gsp_phys_clk_dyn_work, 0);
-}
-
-/*
- * For the unload, after gsp_phys_clk_dyn_stop(): true when a set or clear
- * of the clocks following the load got no clean answer, so both clears are
- * sent. Ends the session's following.
- */
-static bool gsp_phys_clk_dyn_take_unsettled(void)
-{
-	bool unsettled = gsp_phys_clk_dyn.armed &&
-			 !gsp_phys_clk_dyn.f.settled;
-
-	gsp_phys_clk_dyn.armed = false;
-	return unsettled;
 }
 
 /* Boost and floor (where the policy has one) are recorded as held. */
@@ -13464,7 +13446,7 @@ static void gsp_phys_clk_dyn_fn(struct work_struct *work)
 	if (step == VGSP_CLK_STEP_HOLD)
 		ret = gsp_phys_clk_dyn_hold_locked(bar0);
 	else if (step == VGSP_CLK_STEP_RELEASE)
-		ret = gsp_phys_rmcall_perf_clear_locked(bar0, !f.settled);
+		ret = gsp_phys_rmcall_perf_clear_locked(bar0);
 	else if (step == VGSP_CLK_STEP_IDLE && probe_ms &&
 		 gsp_phys_clk_dyn.probes < 16)
 		gsp_phys_clk_dyn_probe_locked(bar0, last);
