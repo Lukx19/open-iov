@@ -303,6 +303,24 @@ than 3 ms: one-session NVDEC decode in a Linux guest ran at about 100 fps
 and rose to about 180 fps when another job kept the vGPU busy
 (`logs/vexp1/`).
 
+When the thread finds a completed job it signals the guest interrupt
+through the guest's eventfd. KVM delivered almost none of a Windows
+guest's vectors (572.83) from that context: in a 4 s host-wide probe,
+`kvm_arch_set_irq_inatomic()` returned `-EWOULDBLOCK` 30,709 times and
+succeeded 18 times, so irqfd queued its inject work on the signalling
+CPU. With a Linux guest it succeeded 118,551 times and deferred 12. The
+host kernel preempts lazily (`full (lazy)`), so the work item's wake-up
+normally only sets `TIF_NEED_RESCHED_LAZY`, which `cond_resched()`
+ignores. The thread then went on spinning for its 150 us window, and
+the largest group of injections ran 128-256 us after the signal. On
+the RTX A4000 a Windows guest's small job took about 255 us, of which
+about 165 us were this wait (`logs/p10/prof4/`, `logs/p10/prof5/`).
+With `gsp_phys_poll_yield` (auto: on for boards where it was verified,
+the RTX A4000; the board flag `poll_yield`) the `gsp-verbatim` and
+`gsp-sema-svc` threads call `schedule()` on such a request, and the work
+item runs within a few microseconds. Other boards keep the old behaviour
+until it is verified there.
+
 | Stage | What happens | State (2026-10-08) |
 |---|---|---|
 | 1 | Guest CUDA builds the launch (push methods, QMD, params, SASS refs) | `[live]` observed with the stock driver |

@@ -168,6 +168,8 @@ struct nv_vgpu_device {
 	const struct vgsp_ga10x_variant *ga10x;
 	bool is_gb10b;
 	bool is_wddm_guest;
+	/* Board flag poll_yield of the host board, fixed at creation. */
+	bool poll_yield;
 #ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
 	bool is_host_client;
 	void *host_priv;

@@ -21,6 +21,8 @@ extern bool gsp_sema_verbatim_fast_poll;
 bool gsp_phys_verbatim_active(void);
 bool gsp_phys_verbatim_thread_running(void);
 bool gsp_phys_verbatim_has_inflight(struct nv_vgpu_device *vgpu);
+bool gsp_phys_poll_yield_wanted(const struct nv_vgpu_device *vgpu);
+void gsp_phys_poll_resched(bool wanted);
 bool gsp_phys_verbatim_busy_ms(struct nv_vgpu_device *vgpu, u32 window_ms);
 bool gsp_phys_verbatim_busy(struct nv_vgpu_device *vgpu);
 int gsp_phys_verbatim_read_chan_va(struct nv_vgpu_device *vgpu, u32 h_channel,

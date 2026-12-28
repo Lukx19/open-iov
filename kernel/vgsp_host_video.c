@@ -5860,6 +5860,7 @@ static int vgsp_host_init_vgpu_client(struct vgsp_host_video_dev *hdev,
 	vgpu->ga10x = vgsp_arch_is_ga10x_or_ada(vgpu->arch) ?
 		      vgsp_ga10x_variant(phys_pdev->device) : NULL;
 	vgpu->is_gb10b = (vgpu->arch == VGSP_ARCH_GB10B);
+	vgpu->poll_yield = vgsp_poll_yield(vgpu->arch, phys_pdev->device);
 	vgpu->fb_emul_size = (u64)clamp_t(unsigned int,
 					  vgsp_host_vram_mb_effective(),
 					  512U, 8192U) << 20;

@@ -233,6 +233,12 @@ struct vgsp_ga10x_variant {
 	 * guest resets its driver (572.83 on the RTX A4000).
 	 */
 	bool wddm_paging_ce_lanes;
+	/*
+	 * Verified on this board with Windows guests: the polling threads
+	 * give the CPU away when the scheduler asks, so KVM's deferred
+	 * guest interrupt injection runs at once (gsp_phys_poll_yield).
+	 */
+	bool poll_yield;
 };
 
 /*
@@ -357,6 +363,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.gpc_min_mhz = 1920,
 			.quick_free_reply = true,
 			.wddm_paging_ce_lanes = true,
+			.poll_yield = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -702,6 +709,21 @@ static inline bool vgsp_wddm_paging_ce_lanes(enum vgsp_gpu_arch arch,
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->wddm_paging_ce_lanes;
+}
+
+/*
+ * Whether the polling threads serving a vGPU with a GA10x or AD10x guest
+ * identity (@arch) on the physical board @host_dev yield the CPU when the
+ * scheduler asks: only on a board where that was verified.
+ */
+static inline bool vgsp_poll_yield(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->poll_yield;
 }
 
 static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
