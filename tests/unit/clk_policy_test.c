@@ -154,22 +154,43 @@ static void check_answers(void) {
 
 // The boost APIs that may be held through a set and clear sequence.
 static void check_boost_mask(void) {
-    u32 m = 0;
+    u32 m = 0, sure = 0, refusals = 0;
 
-    // 2X INF without an answer, 2X 3600 refused, 3X set: both may be held.
+    // 2X INF without an answer, 2X 3600 refused, 3X set: both may be held,
+    // only 3X is confirmed.
     m = vgsp_clk_boost_set_mask(m, 2, VGSP_CLK_ANS_NONE);
     m = vgsp_clk_boost_set_mask(m, 2, VGSP_CLK_ANS_REFUSED);
     m = vgsp_clk_boost_set_mask(m, 3, VGSP_CLK_ANS_OK);
+    sure = 1u << 3;
     expect_u64("boost: unanswered 2X and set 3X", m, (1u << 2) | (1u << 3));
     // A refused set alone records nothing.
     expect_u64("boost: refused set", vgsp_clk_boost_set_mask(0, 3, VGSP_CLK_ANS_REFUSED), 0);
     // The 3X clear answers, the 2X clear does not: 2X stays.
-    m = vgsp_clk_boost_clear_mask(m, 3, VGSP_CLK_ANS_OK);
-    m = vgsp_clk_boost_clear_mask(m, 2, VGSP_CLK_ANS_NONE);
+    m = vgsp_clk_boost_clear_mask(m, sure, 3, VGSP_CLK_ANS_OK, &refusals);
+    m = vgsp_clk_boost_clear_mask(m, sure, 2, VGSP_CLK_ANS_NONE, &refusals);
     expect_u64("boost: 2X clear unanswered", m, 1u << 2);
-    // A refused clear ends it too (a boost never applied may be refused).
-    m = vgsp_clk_boost_clear_mask(m, 2, VGSP_CLK_ANS_REFUSED);
-    expect_u64("boost: 2X clear refused", m, 0);
+    // A refused clear ends a boost that was only maybe applied.
+    m = vgsp_clk_boost_clear_mask(m, sure, 2, VGSP_CLK_ANS_REFUSED, &refusals);
+    expect_u64("boost: unconfirmed 2X clear refused", m, 0);
+    expect_u64("boost: no refusal counted", refusals, 0);
+}
+
+// A refused clear of a confirmed request is sent again, a bounded number of
+// times.
+static void check_clear_refusals(void) {
+    u32 refusals = 0;
+    unsigned int kept = 0;
+
+    while (vgsp_clk_clear_keeps(VGSP_CLK_ANS_REFUSED, true, &refusals) && kept < 10)
+        kept++;
+    expect_u64("clear: confirmed, refused clears kept", kept, VGSP_CLK_CLEAR_REFUSALS_MAX - 1);
+    expect_u64("clear: refusals counted", refusals, VGSP_CLK_CLEAR_REFUSALS_MAX);
+    refusals = 0;
+    expect_u64("clear: no answer keeps", vgsp_clk_clear_keeps(VGSP_CLK_ANS_NONE, true, &refusals),
+               1);
+    expect_u64("clear: answered ends", vgsp_clk_clear_keeps(VGSP_CLK_ANS_OK, true, &refusals), 0);
+    expect_u64("clear: unconfirmed refused ends",
+               vgsp_clk_clear_keeps(VGSP_CLK_ANS_REFUSED, false, &refusals), 0);
 }
 
 int main(void) {
@@ -177,6 +198,7 @@ int main(void) {
     check_steps();
     check_answers();
     check_boost_mask();
+    check_clear_refusals();
     printf("clk_policy_test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

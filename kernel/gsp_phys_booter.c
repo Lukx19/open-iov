@@ -3234,7 +3234,10 @@ static struct gsp_phys_boot_stage {
 	bool rmcall_perf_boosted;	/* P0 boost active on physical subdevice */
 	u32 rmcall_perf_boost_api;	/* 2 = BOOST_SET_2X, 3 = BOOST_SET_3X */
 	u32 rmcall_perf_boost_maybe;	/* BIT(2)/BIT(3): 2X/3X boost may be held */
+	u32 rmcall_perf_boost_sure;	/* of those, set with a clean answer */
 	bool rmcall_gpc_floor_refused;	/* GSP-RM refused the floor this boot */
+	bool rmcall_gpc_floor_sure;	/* the floor was set with a clean answer */
+	u32 rmcall_clk_clear_refusals;	/* refused clears of confirmed requests */
 	u32 rmcall_gpc_min_mhz;		/* GPC floor held with the boost, 0 = none */
 	u32 rmcall_pstate_before;	/* PERF_GET_CURRENT_PSTATE before boost */
 	u32 rmcall_pstate_after;	/* PERF_GET_CURRENT_PSTATE after boost */
@@ -4302,6 +4305,9 @@ static void gsp_phys_rmcall_reset(void)
 	boot_stage.rmcall_perf_boost_api = 0;
 	boot_stage.rmcall_perf_boost_maybe = 0;
 	boot_stage.rmcall_gpc_floor_refused = false;
+	boot_stage.rmcall_perf_boost_sure = 0;
+	boot_stage.rmcall_gpc_floor_sure = false;
+	boot_stage.rmcall_clk_clear_refusals = 0;
 	boot_stage.rmcall_gpc_min_mhz = 0;
 	boot_stage.rmcall_pstate_before = 0;
 	boot_stage.rmcall_pstate_after = 0;
@@ -13039,6 +13045,7 @@ gsp_phys_rmcall_gpc_floor_locked(void __iomem *bar0, u32 mhz)
 struct gsp_phys_clk_adapter {
 	const char *name;
 	bool needs_boost;	/* the floor is only set with the boost held */
+	bool refusal_leaves_state; /* a refused set may still change state */
 	enum vgsp_clk_answer (*set)(void __iomem *bar0, u32 mhz);
 	enum vgsp_clk_answer (*clear)(void __iomem *bar0);
 };
@@ -13075,6 +13082,8 @@ static const struct gsp_phys_clk_adapter gsp_phys_clk_adapters[] = {
 	},
 	[VGSP_CLK_FLOOR_RANGE_LOCK] = {
 		.name = "GB10B clock lock",
+		/* Power gating and the STRICT fallback run around the request. */
+		.refusal_leaves_state = true,
 		.set = gsp_phys_clk_range_lock_set,
 		.clear = gsp_phys_clk_range_lock_clear,
 	},
@@ -13101,9 +13110,8 @@ static int gsp_phys_rmcall_boost_try_locked(void __iomem *bar0, u32 api,
 					    const char *what)
 {
 	u32 rpc_result = 0, status = 0;
-	int ret;
-
 	enum vgsp_clk_answer ans;
+	int ret;
 
 	ret = gsp_phys_rmcall_control(bar0, boot_stage.rmcall_subdevice, cmd,
 				      params, size, 16, NULL, 0, &rpc_result,
@@ -13114,6 +13122,7 @@ static int gsp_phys_rmcall_boost_try_locked(void __iomem *bar0, u32 api,
 					api, ans);
 	if (ans != VGSP_CLK_ANS_OK)
 		return -EIO;
+	boot_stage.rmcall_perf_boost_sure |= BIT(api);
 	boot_stage.rmcall_perf_boosted = true;
 	boot_stage.rmcall_perf_boost_api = api;
 	return 0;
@@ -13186,9 +13195,15 @@ static int gsp_phys_rmcall_floor_set_locked(void __iomem *bar0, bool log)
 		boot_stage.rmcall_gpc_floor_refused = true;
 		pr_warn("vgsp-boot: perf-boost: GSP-RM refused the GPC floor %u MHz (%s); not asked again this boot\n",
 			pol.floor_mhz, a->name);
+		/* What ran around the request is undone by the clear. */
+		if (a->refusal_leaves_state)
+			boot_stage.rmcall_gpc_min_mhz = pol.floor_mhz;
 		return 0;
 	}
 	boot_stage.rmcall_gpc_min_mhz = pol.floor_mhz;
+	/* Sticky: a later set without an answer does not undo a set one. */
+	if (ans == VGSP_CLK_ANS_OK)
+		boot_stage.rmcall_gpc_floor_sure = true;
 	/* The GB10B lock logs its own result. */
 	if (log && pol.kind == VGSP_CLK_FLOOR_LOCKED_MIN) {
 		khz = gsp_phys_measure_clk_khz_locked(bar0,
@@ -13260,21 +13275,30 @@ static void gsp_phys_rmcall_perf_boost_locked(void __iomem *bar0)
 }
 
 /*
- * The clear of boost @api got @ret and @status. Any answer ends it: a boost
- * that was never applied may be refused. No answer leaves it recorded.
+ * The clear of boost @api got @ret and @status (vgsp_clk_clear_keeps()): no
+ * answer, or a bounded number of refusals of a confirmed boost, leave it
+ * recorded for the next clear.
  */
 static void gsp_phys_rmcall_boost_cleared(u32 api, int ret, u32 status)
 {
 	enum vgsp_clk_answer ans = vgsp_clk_answer(ret, status);
 
-	if (ans == VGSP_CLK_ANS_NONE)
-		pr_warn_ratelimited("vgsp-boot: boost %uX not cleared: %d\n",
-				    api, ret);
+	if (ans != VGSP_CLK_ANS_OK)
+		pr_warn_ratelimited("vgsp-boot: boost %uX not cleared: %d status 0x%x\n",
+				    api, ret, status);
 	boot_stage.rmcall_perf_boost_maybe =
 		vgsp_clk_boost_clear_mask(boot_stage.rmcall_perf_boost_maybe,
-					  api, ans);
-	if (!(boot_stage.rmcall_perf_boost_maybe & BIT(api)) &&
-	    boot_stage.rmcall_perf_boost_api == api)
+					  boot_stage.rmcall_perf_boost_sure,
+					  api, ans,
+					  &boot_stage.rmcall_clk_clear_refusals);
+	if (boot_stage.rmcall_perf_boost_maybe & BIT(api))
+		return;
+	if (ans == VGSP_CLK_ANS_REFUSED &&
+	    (boot_stage.rmcall_perf_boost_sure & BIT(api)))
+		pr_warn("vgsp-boot: boost %uX: clear refused %u times, given up\n",
+			api, boot_stage.rmcall_clk_clear_refusals);
+	boot_stage.rmcall_perf_boost_sure &= ~BIT(api);
+	if (boot_stage.rmcall_perf_boost_api == api)
 		boot_stage.rmcall_perf_boosted = false;
 }
 
@@ -13296,14 +13320,22 @@ static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0)
 
 	if (!a)
 		boot_stage.rmcall_gpc_min_mhz = 0;
-	/* Any answer ends the floor; a refusal means it is not held. */
 	if (boot_stage.rmcall_gpc_min_mhz) {
 		ans = a->clear(bar0);
-		if (ans == VGSP_CLK_ANS_NONE)
-			pr_warn_ratelimited("vgsp-boot: GPC floor %u MHz not cleared: no answer\n",
-					    boot_stage.rmcall_gpc_min_mhz);
-		else
+		if (ans != VGSP_CLK_ANS_OK)
+			pr_warn_ratelimited("vgsp-boot: GPC floor %u MHz not cleared (%s)\n",
+					    boot_stage.rmcall_gpc_min_mhz,
+					    ans == VGSP_CLK_ANS_NONE ?
+					    "no answer" : "refused");
+		if (!vgsp_clk_clear_keeps(ans, boot_stage.rmcall_gpc_floor_sure,
+					  &boot_stage.rmcall_clk_clear_refusals)) {
+			if (ans == VGSP_CLK_ANS_REFUSED &&
+			    boot_stage.rmcall_gpc_floor_sure)
+				pr_warn("vgsp-boot: GPC floor: clear refused %u times, given up\n",
+					boot_stage.rmcall_clk_clear_refusals);
 			boot_stage.rmcall_gpc_min_mhz = 0;
+			boot_stage.rmcall_gpc_floor_sure = false;
+		}
 	}
 
 	if (boot_stage.rmcall_perf_boost_maybe & BIT(3)) {
@@ -13331,8 +13363,12 @@ static int gsp_phys_rmcall_perf_clear_locked(void __iomem *bar0)
 					      "PERF_BOOST_SET_2X CLEAR");
 		gsp_phys_rmcall_boost_cleared(2u, ret, status);
 	}
-	return boot_stage.rmcall_perf_boost_maybe ||
-	       boot_stage.rmcall_gpc_min_mhz ? -EIO : 0;
+	if (!boot_stage.rmcall_perf_boost_maybe &&
+	    !boot_stage.rmcall_gpc_min_mhz) {
+		boot_stage.rmcall_clk_clear_refusals = 0;
+		return 0;
+	}
+	return -EIO;
 }
 
 /*
@@ -13363,9 +13399,11 @@ static void gsp_phys_clk_dyn_arm_locked(bool settled)
 	struct vgsp_clk_policy pol = gsp_phys_clk_policy();
 	const struct gsp_phys_clk_adapter *a = gsp_phys_clk_adapter(pol.kind);
 
-	/* A device that is going away (PCI remove) is not armed again. */
-	if (!pol.idle_ms || !boot_stage.rmcall_perf_boosted ||
-	    !gsp_phys_gpu_claimed())
+	/*
+	 * A device that is going away (PCI remove) is not armed again. A boot
+	 * boost or floor without a clean answer is sent again in a second.
+	 */
+	if (!pol.idle_ms || !gsp_phys_gpu_claimed())
 		return;
 	gsp_phys_clk_dyn.pol = pol;
 	gsp_phys_clk_dyn.f.settled = settled;
@@ -13376,7 +13414,7 @@ static void gsp_phys_clk_dyn_arm_locked(bool settled)
 	WRITE_ONCE(gsp_phys_clk_dyn.f.up, true);
 	WRITE_ONCE(gsp_phys_clk_dyn.on, true);
 	queue_delayed_work(system_wq, &gsp_phys_clk_dyn_work,
-			   gsp_phys_clk_dyn.idle);
+			   settled ? gsp_phys_clk_dyn.idle : HZ);
 	pr_info("vgsp-boot: perf-boost: clocks follow the load: boost, GPC floor %u MHz (%s); released after %u ms idle\n",
 		pol.floor_mhz, a && pol.floor_mhz ? a->name : "none",
 		pol.idle_ms);

@@ -111,11 +111,34 @@ static inline u32 vgsp_clk_boost_set_mask(u32 mask, u32 api,
 	return a == VGSP_CLK_ANS_REFUSED ? mask : mask | (1u << api);
 }
 
-/* After a clear of @api answered @a: any answer ends it. */
-static inline u32 vgsp_clk_boost_clear_mask(u32 mask, u32 api,
-					    enum vgsp_clk_answer a)
+#define VGSP_CLK_CLEAR_REFUSALS_MAX 3u
+
+/*
+ * Whether a record survives a clear answered @a. No answer keeps it. A
+ * refusal ends a request that was only maybe applied, but does not show
+ * that a confirmed one is inactive: that one is sent again, until
+ * *@refusals counts VGSP_CLK_CLEAR_REFUSALS_MAX refusals, then given up.
+ */
+static inline bool vgsp_clk_clear_keeps(enum vgsp_clk_answer a,
+					bool confirmed, u32 *refusals)
 {
-	return a == VGSP_CLK_ANS_NONE ? mask : mask & ~(1u << api);
+	if (a == VGSP_CLK_ANS_OK)
+		return false;
+	if (a == VGSP_CLK_ANS_NONE)
+		return true;
+	if (!confirmed)
+		return false;
+	return ++*refusals < VGSP_CLK_CLEAR_REFUSALS_MAX;
+}
+
+/* After a clear of @api answered @a; @sure: the APIs set with a clean answer. */
+static inline u32 vgsp_clk_boost_clear_mask(u32 mask, u32 sure, u32 api,
+					    enum vgsp_clk_answer a,
+					    u32 *refusals)
+{
+	if (vgsp_clk_clear_keeps(a, sure & (1u << api), refusals))
+		return mask;
+	return mask & ~(1u << api);
 }
 
 /* State of the load following, kept by the core's worker. */
