@@ -76440,6 +76440,18 @@ void gsp_sema_service_sess_flush_force(void)
 	pr_info("sema-svc: forced session flush requested\n");
 }
 
+/*
+ * After a pass that did work the thread goes straight on. @yield_cpu: also
+ * give the CPU away on a lazy preemption request (gsp_phys_poll_resched()).
+ */
+static void svc_resched(bool yield_cpu)
+{
+	if (yield_cpu)
+		gsp_phys_poll_resched(true);
+	else
+		cond_resched();
+}
+
 static int svc_thread(void *arg)
 {
 	struct nv_vgpu_device *vgpus[SVC_MAX_GUESTS];
@@ -76451,6 +76463,7 @@ static int svc_thread(void *arg)
 	while (!kthread_should_stop() && !READ_ONCE(svc.stop)) {
 		bool pumped = false;
 		bool any_verb_busy = false;
+		bool yield_cpu = false;
 
 		/* No gsp-verbatim thread: retry its promotions here. */
 		if (!gsp_phys_verbatim_thread_running())
@@ -76520,6 +76533,10 @@ static int svc_thread(void *arg)
 			msleep(500);
 			continue;
 		}
+		/* See gsp_phys_poll_resched(): KVM's deferred MSI injection. */
+		for (g = 0; g < n_vgpus; g++)
+			if (gsp_phys_poll_yield_wanted(vgpus[g]))
+				yield_cpu = true;
 
 		/* Host-injection queue drain: once per pass, not per guest. */
 		svc_handle_map_add();
@@ -76754,7 +76771,7 @@ static int svc_thread(void *arg)
 
 			if (pumped) {
 				exact_last_pumped_ns = now_ns;
-				cond_resched();
+				svc_resched(yield_cpu);
 				goto pass_put;
 			}
 			if (now_ns - exact_last_pumped_ns < 50000000ULL) {
@@ -76798,7 +76815,7 @@ static int svc_thread(void *arg)
 
 				if (pumped) {
 					svc_last_pumped_ns = ktime_get_ns();
-					cond_resched();
+					svc_resched(yield_cpu);
 					goto pass_put;
 				}
 				if (svc.wddm_acq_held_any) {
@@ -76836,10 +76853,12 @@ static int svc_thread(void *arg)
 					bool still_inflight = false;
 					bool completed = false;
 
-					if (ktime_get_ns() < spin_until)
+					if (ktime_get_ns() < spin_until) {
+						gsp_phys_poll_resched(yield_cpu);
 						cpu_relax();
-					else
+					} else {
 						usleep_range(20, 60);
+					}
 					for (g = 0; g < n_vgpus; g++) {
 						if (!gsp_phys_verbatim_has_inflight(vgpus[g]))
 							continue;
@@ -76874,7 +76893,7 @@ static int svc_thread(void *arg)
 				for (g = 0; g < n_vgpus; g++)
 					svc_bar0_pcfg_scan(vgpus[g]);
 				if (pumped)
-					cond_resched();
+					svc_resched(yield_cpu);
 				else
 					usleep_range(20, 60);
 				goto pass_put;
@@ -76884,7 +76903,7 @@ static int svc_thread(void *arg)
 		if (pumped) {
 			if (n_vgpus &&
 			    (vgpus[0]->is_gb10b || vgpus[0]->is_wddm_guest))
-				cond_resched();
+				svc_resched(yield_cpu);
 			else
 				usleep_range(1000, 1500);
 			goto pass_put;

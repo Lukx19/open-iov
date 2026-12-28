@@ -479,6 +479,26 @@ static void check_wddm_paging_ce_lanes(void) {
                 !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GA102, 0));
 }
 
+// The polling threads yield on a lazy preemption request only on boards where
+// that was verified (only the RTX A4000), for GA10x and AD10x guest identities
+// on that board.
+static void check_poll_yield(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: polling threads yield", b->name);
+        expect_true(what, vgsp_poll_yield(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: polling threads yield",
+                vgsp_poll_yield(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no yield", !vgsp_poll_yield(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no yield", !vgsp_poll_yield(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no yield", !vgsp_poll_yield(VGSP_ARCH_GA102, 0));
+}
+
 // A capability without its prerequisite is dropped.
 struct complete_case {
     const char *name;
@@ -640,6 +660,7 @@ int main(void) {
     check_guests();
     check_quick_free_reply();
     check_wddm_paging_ce_lanes();
+    check_poll_yield();
     check_complete();
     check_va_slots();
     check_bounds();

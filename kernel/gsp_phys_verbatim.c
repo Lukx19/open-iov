@@ -271,6 +271,11 @@ module_param_named(gsp_phys_verb_warm_ms, gsp_phys_verb_warm_ms, uint, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_warm_ms,
 		 "After a lane's last activity the polling thread checks for new guest work every 250 us for this many ms before it falls back to 4 ms (default 250; 0 = 4 ms once the 3 ms busy window ends)");
 
+static int gsp_phys_poll_yield = -1;
+module_param_named(gsp_phys_poll_yield, gsp_phys_poll_yield, int, 0644);
+MODULE_PARM_DESC(gsp_phys_poll_yield,
+		 "Polling threads give the CPU away when the scheduler asks, also for a lazy preemption request (-1 = auto: on for boards where this was verified, the RTX A4000; 0 = off; 1 = on)");
+
 static uint gsp_phys_verb_mirror_debounce_ms;
 module_param_named(gsp_phys_verb_mirror_debounce_ms,
 		   gsp_phys_verb_mirror_debounce_ms, uint, 0644);
@@ -17358,11 +17363,51 @@ void gsp_phys_verbatim_service_pending(void)
 	}
 }
 
+/*
+ * Whether the polling threads should yield for @vgpu: gsp_phys_poll_yield,
+ * or in auto mode the board flag noted when @vgpu was created (no pdev
+ * access here: removal clears it while a polling thread may still hold
+ * @vgpu).
+ */
+bool gsp_phys_poll_yield_wanted(const struct nv_vgpu_device *vgpu)
+{
+	int mode = READ_ONCE(gsp_phys_poll_yield);
+
+	if (mode >= 0)
+		return mode > 0;
+	return vgpu && vgpu->poll_yield;
+}
+
+/*
+ * Run a task that the scheduler wants on this CPU now, then go on spinning.
+ *
+ * KVM injects a guest MSI that it cannot deliver from the signalling context
+ * (a Windows guest's vectors) from a work item queued on the signalling
+ * CPU. With lazy preemption that wake-up only sets TIF_NEED_RESCHED_LAZY,
+ * which cond_resched() ignores, so a polling thread that signalled a
+ * completion and then spun held the injection back for up to its 150 us
+ * spin window: most of a Windows guest's small-job time.
+ */
+void gsp_phys_poll_resched(bool wanted)
+{
+	if (!wanted)
+		return;
+#ifdef TIF_NEED_RESCHED_LAZY
+	if (test_thread_flag(TIF_NEED_RESCHED_LAZY)) {
+		schedule();
+		return;
+	}
+#endif
+	if (need_resched())
+		schedule();
+}
+
 static int verbatim_kthread_fn(void *data)
 {
 	struct nv_vgpu_device *vgpus[32];
 	u64 spin_until_ns = 0;
 	u32 rr_start = 0;
+	bool yield_cpu = false;
 
 	(void)data;
 	pr_info("vgsp-verbatim: dedicated polling kthread started\n");
@@ -17370,11 +17415,13 @@ static int verbatim_kthread_fn(void *data)
 	while (!atomic_read(&verbatim_kthread_stop) && !kthread_should_stop()) {
 		u32 i, g, n_vgpus = 0;
 		bool pumped = false, any_inflight = false, any_busy = false;
-		bool any_host = false, any_warm = false;
+		bool any_host = false, any_warm = false, any_yield = false;
 		u32 warm_ms = READ_ONCE(gsp_phys_verb_warm_ms);
 		u64 spin_ns;
 		s64 last_pokes;
 
+		/* Every spin below comes back here: yield before the next pass. */
+		gsp_phys_poll_resched(yield_cpu);
 		gsp_phys_verbatim_service_pending();
 
 		if (!atomic_read(&verbatim_active_lanes)) {
@@ -17420,9 +17467,12 @@ static int verbatim_kthread_fn(void *data)
 				vgpus[n_vgpus++] = v;
 				if (vgsp_is_host_client(v))
 					any_host = true;
+				if (gsp_phys_poll_yield_wanted(v))
+					any_yield = true;
 			}
 		}
 		mutex_unlock(&verbatim_lock);
+		yield_cpu = any_yield;
 
 		for (g = 0; g < n_vgpus; g++) {
 			struct nv_vgpu_device *v = vgpus[(rr_start + g) % n_vgpus];
