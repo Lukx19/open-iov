@@ -261,28 +261,30 @@ every board and may hold a floor and let both follow the load. Adapters:
 none (boost only), the locked-clocks minimum above (GA10x and AD10x boards
 of the board table) and the GB10B GPC clock lock (min 2418, max 3003 MHz),
 which GB10B sets with the boost as before. By default only the RTX A4000
-holds a floor and follows the load; `gsp_phys_gpc_min_mhz` gives another
-GA10x/AD10x board a floor (it then follows the load too) and
-`gsp_phys_clk_idle_ms` lets any board's boost, and its floor, follow it.
-Those settings are untested on other boards.
+holds a floor, and no board follows the load; `gsp_phys_gpc_min_mhz` gives
+another GA10x/AD10x board a floor and `gsp_phys_clk_idle_ms` lets any
+board's boost, and its floor, follow the load. Those settings are untested
+on other boards.
 
 Held for good, the boost and the floor would also hold an idle GPU at the
 floor clock. The stock driver on the RTX A4000 idles in P8 at 210 MHz and
 7.2 W; with `nvidia-smi -lgc 1920` the idle GPU stays at 1905 MHz and
-17.9 W (`logs/clk-native3/`). So on a board with a floor the clocks follow
-the load (`gsp_phys_clk_idle_ms`, default 3000 ms there, 0 elsewhere and
-0 = hold them until unload). The GPU has work while the host submits to
-any channel (`gsp_phys_hw_ring_submit()`: guest lanes, migration and scrub
-copies) and while the polling thread sees any lane busy or in flight; the
-latter also covers the work a Windows guest runs on a wired lane without a
-host submission. Both store the time of the last work. A worker clears the
-floor and the boost once the GPU had no work for that time, and only if no
-lane was active within it, and sets both again when new work is seen; the
-work paths only queue the worker while released. The first version counted
-only host submissions on guest lanes. In its first Windows run it released
-the clocks during an NVENC test about 1 s before the guest driver reset;
-the migration copy engine then hung during the scrub and the GPU was lost
-(`logs/r112g/qual/win/`, 28 December 2026; the likely cause, not proven). A request that gets no answer from GSP-RM may or may not have
+17.9 W (`logs/clk-native3/`). So the clocks can follow the load
+(`gsp_phys_clk_idle_ms`; 3000 ms is the value measured on the RTX A4000).
+This is opt-in on every board (default 0: hold them until unload) until it
+has passed the Windows qualification: in the first Windows run with it on,
+the guest stalled at the end of an NVENC test, the clocks were released
+3 s later as designed, and after the guest's driver reset the migration
+copy engine hung during the scrub and the GPU was lost
+(`logs/r112g/qual/win/`, 28 December 2026). The cause is not established;
+quick FREE replies were also new in that run. The GPU has work while the
+host submits to any channel (`gsp_phys_hw_ring_submit()`: guest lanes,
+migration and scrub copies) and while the polling thread sees any lane
+busy or in flight, which also covers work a guest runs on a wired lane
+without a host submission. Both store the time of the last work. A
+worker clears the floor and the boost once the GPU had no work for that
+time and no lane was active within it, and sets both again when new work
+is seen; the work paths only queue the worker while released. A request that gets no answer from GSP-RM may or may not have
 been applied, so it is recorded as possibly held (per boost API and for
 the floor) and the clear, also the one at unload, sends its clear; a set or
 clear without an answer is sent again every second until it gets one,

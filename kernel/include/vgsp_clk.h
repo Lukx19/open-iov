@@ -15,15 +15,15 @@
  *               board table, GSP-RM 570).
  *   RANGE_LOCK  the GB10B GPC clock lock (min and max).
  *
- * Only the RTX A4000 has a board floor, so only it holds a floor and
- * follows the load by default. Module parameters turn either on for any
- * board with an adapter. Kept free of kernel headers so the userspace unit
+ * Only the RTX A4000 has a board floor, so only it holds a floor by
+ * default. Following the load is opt-in (gsp_phys_clk_idle_ms) on every
+ * board until it has passed the Windows qualification. Module parameters
+ * turn either on for any board with an adapter. Kept free of kernel headers so the userspace unit
  * test (tests/unit/clk_policy_test.c) checks the same code.
  */
 #ifndef VGSP_CLK_H
 #define VGSP_CLK_H
 
-#define VGSP_CLK_IDLE_MS_DEFAULT 3000u
 #define VGSP_CLK_IDLE_MS_MAX 600000u
 #define VGSP_CLK_FLOOR_MHZ_MAX 5000u
 
@@ -50,8 +50,8 @@ struct vgsp_clk_policy {
 
 /*
  * @floor_param: gsp_phys_gpc_min_mhz (LOCKED_MIN boards; -1 = the board's
- * value). @idle_param: gsp_phys_clk_idle_ms (-1 = the default: follow the
- * load where a locked-clocks floor is held, else hold).
+ * value). @idle_param: gsp_phys_clk_idle_ms (-1 = the default: hold; 3000
+ * is the measured value to follow the load with on the RTX A4000).
  */
 static inline struct vgsp_clk_policy
 vgsp_clk_policy(const struct vgsp_clk_board *b, int floor_param,
@@ -75,8 +75,6 @@ vgsp_clk_policy(const struct vgsp_clk_board *b, int floor_param,
 	if (idle_param >= 0)
 		p.idle_ms = (u32)idle_param > VGSP_CLK_IDLE_MS_MAX ?
 			    VGSP_CLK_IDLE_MS_MAX : (u32)idle_param;
-	else if (p.kind == VGSP_CLK_FLOOR_LOCKED_MIN && p.floor_mhz)
-		p.idle_ms = VGSP_CLK_IDLE_MS_DEFAULT;
 	return p;
 }
 

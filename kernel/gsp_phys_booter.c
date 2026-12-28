@@ -151,7 +151,7 @@ static int gsp_phys_clk_idle_ms_param = -1;
 module_param_named(gsp_phys_clk_idle_ms, gsp_phys_clk_idle_ms_param, int,
 		   0444);
 MODULE_PARM_DESC(gsp_phys_clk_idle_ms,
-		 "Release the boost and the GPC clock floor after this many ms without guest GPU work and take them again at the next guest submission, so an idle GPU drops to P8; set at load (default -1 = 3000 on a board holding a locked-clocks floor, the RTX A4000 unless gsp_phys_gpc_min_mhz says otherwise, else 0; 0 = hold them from bring-up to unload; a value on another board lets its boost, and the GB10B clock lock, follow the load)");
+		 "Release the boost and the GPC clock floor after this many ms without GPU work and take them again at the next work, so an idle GPU drops to P8; set at load (default -1 = 0: hold them from bring-up to unload, until following the load has passed the Windows qualification; 3000 is the value measured on the RTX A4000; on another board a value lets its boost, and the GB10B clock lock, follow the load)");
 
 static uint gsp_phys_clk_probe_ms;
 vgsp_dbg_param_named(gsp_phys_clk_probe_ms, gsp_phys_clk_probe_ms, uint, 0644);

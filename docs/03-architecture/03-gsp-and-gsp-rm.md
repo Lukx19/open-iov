@@ -274,13 +274,17 @@ fences and command buffers every cycle, took 29 ms per cycle (with kept
 objects, 1.2 ms).
 
 `free_reply_delay_us` sets the wait (-1 = auto, at most 2000). Auto is 0
-for a GA10x or AD10x guest identity on a board whose table entry has
-`quick_free_reply` (`vgsp_quick_free_reply()` in `vgsp_board.h`, only the
-RTX A4000, verified with Linux R570 and Windows 572.83 guests), and 2000
-everywhere else until it has been verified there. `UNLOADING_GUEST_DRIVER`
-keeps its 2 ms. Without the wait on the A4000: fence destroy 0.20 ms,
-`vk_chain` 4.2-5.6 ms per cycle (native 7-8 ms), `vk_pairs` producer
-cycle 16.2 -> 6.1 ms; the Linux suite passes and there is no host fault.
+for a Linux guest with a GA10x or AD10x identity on a board whose table
+entry has `quick_free_reply` (`vgsp_quick_free_reply()` in `vgsp_board.h`,
+only the RTX A4000, verified with R570 guests), and 2000 everywhere else,
+Windows guests included. In the first Windows 572.83 run without the
+wait, the guest stalled during an NVENC session's teardown and reset
+its driver (28 December 2026; cause not established),
+so Windows keeps it until a qualification without it passes.
+`UNLOADING_GUEST_DRIVER` keeps its 2 ms. Without the wait on the A4000 with
+Linux guests: fence destroy 0.20 ms, `vk_chain` 4.2-5.6 ms per cycle
+(native 7-8 ms), `vk_pairs` producer cycle 16.2 -> 6.1 ms; the Linux suite
+passes and there is no host fault.
 
 ## 4. RMCore, RM API and the resource server
 

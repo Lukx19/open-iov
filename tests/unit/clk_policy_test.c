@@ -54,17 +54,18 @@ struct policy_case {
 };
 
 static const struct policy_case policies[] = {
-    // Defaults: only the RTX A4000 holds a floor and follows the load.
-    {"A4000 default", &a4000, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 1920, 3000},
+    // Defaults: only the RTX A4000 holds a floor; following the load is opt-in.
+    {"A4000 default", &a4000, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 1920, 0},
     {"RTX 3090 default", &rtx3090, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 0, 0},
     {"GB10B default", &gb10b, -1, -1, VGSP_CLK_FLOOR_RANGE_LOCK, 2418, 0},
     {"TU104 default", &tu104, -1, -1, VGSP_CLK_FLOOR_NONE, 0, 0},
     // Parameters.
     {"A4000 no floor", &a4000, 0, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 0, 0},
     {"A4000 held for good", &a4000, -1, 0, VGSP_CLK_FLOOR_LOCKED_MIN, 1920, 0},
-    {"A4000 floor capped", &a4000, 9000, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 5000, 3000},
+    {"A4000 follow opt-in", &a4000, -1, 3000, VGSP_CLK_FLOOR_LOCKED_MIN, 1920, 3000},
+    {"A4000 floor capped", &a4000, 9000, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 5000, 0},
     {"A4000 idle capped", &a4000, -1, 900000, VGSP_CLK_FLOOR_LOCKED_MIN, 1920, 600000},
-    {"RTX 3090 floor opt-in follows", &rtx3090, 1800, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 1800, 3000},
+    {"RTX 3090 floor opt-in holds", &rtx3090, 1800, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 1800, 0},
     {"GB10B follow opt-in", &gb10b, -1, 2000, VGSP_CLK_FLOOR_RANGE_LOCK, 2418, 2000},
     {"GB10B floor param ignored", &gb10b, 1000, -1, VGSP_CLK_FLOOR_RANGE_LOCK, 2418, 0},
     {"GB10B max below min", &gb10b_bad, -1, -1, VGSP_CLK_FLOOR_RANGE_LOCK, 0, 0},

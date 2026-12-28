@@ -222,8 +222,8 @@ struct vgsp_ga10x_variant {
 	u32 ce_fault_buf_size;	/* copy engine fault/method buffer, 0 = default */
 	u16 gpc_min_mhz;	/* GPC clock floor with the boot boost, 0 = none */
 	/*
-	 * Verified on this board: guest FREE and DUP_OBJECT replies need no
-	 * 2 ms delay (gsp_rm_free_reply_delay_us).
+	 * Verified on this board with Linux guests: guest FREE and
+	 * DUP_OBJECT replies need no 2 ms delay (gsp_rm_free_reply_delay_us).
 	 */
 	bool quick_free_reply;
 };
