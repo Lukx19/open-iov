@@ -149,6 +149,19 @@ static u64 nv_vgpu_total_vram_budget_mb(struct pci_dev *pdev)
 	return base;
 }
 
+static unsigned int nv_vgpu_type_max_instances(const struct nv_vgpu_type_info *info,
+					       u64 budget_mb)
+{
+	unsigned int max = (info && info->max_instances) ? info->max_instances : 1u;
+	u64 req_mb = (info && info->vram_mb) ? info->vram_mb : 512ULL;
+	unsigned int budget_max = (unsigned int)min_t(u64, 32ULL,
+						      budget_mb / max_t(u64, req_mb, 1ULL));
+
+	if (budget_max > max)
+		max = budget_max;
+	return min_t(unsigned int, max, 32u);
+}
+
 /*
  * get_available - report available instances for an mdev type.
  *
@@ -172,15 +185,12 @@ static unsigned int nv_vgpu_get_available(struct mdev_type *mtype)
 	 * it does not touch sysfs_name. Match it directly.
 	 */
 	info = name ? nv_vgpu_find_type_info(name) : NULL;
-	if (info) {
-		if (info->max_instances)
-			max = info->max_instances;
-		if (info->vram_mb)
-			req_mb = info->vram_mb;
-	}
+	if (info && info->vram_mb)
+		req_mb = info->vram_mb;
 	if (mtype->parent && mtype->parent->dev)
 		pdev = to_pci_dev(mtype->parent->dev);
 	budget_mb = nv_vgpu_total_vram_budget_mb(pdev);
+	max = nv_vgpu_type_max_instances(info, budget_mb);
 
 	mutex_lock(&nv_vgpu_driver.lock);
 	list_for_each_entry(vgpu, &nv_vgpu_driver.devices, list) {
@@ -927,19 +937,27 @@ vgpu->pdev = pci_dev_get(pdev);
 
 	mutex_lock(&nv_vgpu_driver.lock);
 	{
+		const struct nv_vgpu_type_info *info = mdev->type && mdev->type->sysfs_name ?
+			nv_vgpu_find_type_info(mdev->type->sysfs_name) : NULL;
 		struct nv_vgpu_device *cur;
 		u64 used_mb = 0, req_mb = vgpu->fb_emul_size >> 20;
 		u64 budget_mb = nv_vgpu_total_vram_budget_mb(pdev);
+		unsigned int type_active = 0;
+		unsigned int type_max = nv_vgpu_type_max_instances(info, budget_mb);
 
-		list_for_each_entry(cur, &nv_vgpu_driver.devices, list)
+		list_for_each_entry(cur, &nv_vgpu_driver.devices, list) {
 			used_mb += cur->fb_emul_size >> 20;
+			if (cur->mdev && cur->mdev->type == mdev->type)
+				type_active++;
+		}
 		if (nv_vgpu_driver.device_count >= 32u ||
+		    type_active >= type_max ||
 		    used_mb + req_mb > budget_mb) {
 			mutex_unlock(&nv_vgpu_driver.lock);
 			nv_vgpu_err(vgpu,
-				    "mdev create refused: VRAM budget exceeded (used=%llu MiB + req=%llu MiB > budget=%llu MiB, count=%u)",
-				    used_mb, req_mb, budget_mb,
-				    nv_vgpu_driver.device_count);
+				    "mdev create refused: VRAM/type budget exceeded (used=%llu MiB + req=%llu MiB > budget=%llu MiB, type=%u/%u, count=%u)",
+				    used_mb, req_mb, budget_mb, type_active,
+				    type_max, nv_vgpu_driver.device_count);
 			ret = -ENOSPC;
 			goto err_put;
 		}
