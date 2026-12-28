@@ -244,6 +244,12 @@ struct vgsp_ga10x_variant {
 	 */
 	bool poll_yield;
 	/*
+	 * Verified on this board: the guest's GPU timer (PTIMER, and the
+	 * Windows user-mode copy of it) follows the physical PTIMER, which
+	 * the GPU writes into the guest's time stamps (gsp_phys_ptimer_phys).
+	 */
+	bool ptimer_phys;
+	/*
 	 * Verified on this board with Windows guests: an interrupt still
 	 * pending after a guest write to the interrupt view is signalled
 	 * again only if it is still pending 200 us later
@@ -394,6 +400,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.quick_free_reply = true,
 			.wddm_paging_ce_lanes = true,
 			.poll_yield = true,
+			.ptimer_phys = true,
 			.intr_view_resend_defer = true,
 			.doorbell_eventfd = true,
 			.l2_skip_peermem = true,
@@ -758,6 +765,21 @@ static inline bool vgsp_poll_yield(enum vgsp_gpu_arch arch, u16 host_dev)
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->poll_yield;
+}
+
+/*
+ * Whether the guest's GPU timer of a vGPU with a GA10x or AD10x guest
+ * identity (@arch) on the physical board @host_dev follows the physical
+ * PTIMER: only on a board where that was verified.
+ */
+static inline bool vgsp_ptimer_phys(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->ptimer_phys;
 }
 
 /*

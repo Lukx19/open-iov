@@ -1963,6 +1963,56 @@ static int gsp_phys_l2_poll(void __iomem *reg, ktime_t start, u32 timeout_us,
 	return v & GSP_PHYS_L2_INVAL_BUSY ? -ETIMEDOUT : 0;
 }
 
+static bool gsp_phys_ptimer_word_bad(u32 v)
+{
+	return v == ~0u || (v & 0xffff0000u) == 0xbadf0000u;
+}
+
+#define GSP_PHYS_PTIMER_TIME_0		0x00009400u
+#define GSP_PHYS_PTIMER_TIME_1		0x00009410u
+#define GSP_PHYS_PTIMER_TRIES		3
+
+/*
+ * Reads the physical PTIMER for a guest's timer: TIME_1, TIME_0 and TIME_1
+ * again, up to GSP_PHYS_PTIMER_TRIES times for a carry. The board's BAR0
+ * stays mapped while gsp_phys_l2_lock is held and the board is claimed
+ * (unclaim takes the lock before the unmap). Never waits for the lock:
+ * -EBUSY, and the caller reads again later. -ENODEV when no board is
+ * claimed, -EIO when a word reads all ones or as a PRI error (0xbadf....)
+ * or the high word kept changing.
+ */
+int gsp_phys_gpu_read_ptimer(u64 *ns)
+{
+	int ret = -EIO;
+	int i;
+
+	if (!mutex_trylock(&gsp_phys_l2_lock))
+		return -EBUSY;
+	if (!READ_ONCE(phys.claimed) || !phys.bar0 ||
+	    phys.bar0_len < GSP_PHYS_PTIMER_TIME_1 + 4) {
+		ret = -ENODEV;
+		goto out;
+	}
+	for (i = 0; i < GSP_PHYS_PTIMER_TRIES; i++) {
+		u32 hi = readl(phys.bar0 + GSP_PHYS_PTIMER_TIME_1);
+		u32 lo = readl(phys.bar0 + GSP_PHYS_PTIMER_TIME_0);
+		u32 hi2 = readl(phys.bar0 + GSP_PHYS_PTIMER_TIME_1);
+
+		if (gsp_phys_ptimer_word_bad(hi) ||
+		    gsp_phys_ptimer_word_bad(lo) ||
+		    gsp_phys_ptimer_word_bad(hi2))
+			break;
+		if (hi == hi2) {
+			*ns = ((u64)hi << 32) | lo;
+			ret = 0;
+			break;
+		}
+	}
+out:
+	mutex_unlock(&gsp_phys_l2_lock);
+	return ret;
+}
+
 int gsp_phys_gpu_l2_invalidate(enum gsp_phys_l2_inval what, bool may_back_off)
 {
 	unsigned int d = what == GSP_PHYS_L2_INVAL_PEERMEM ? 1 : 0;
