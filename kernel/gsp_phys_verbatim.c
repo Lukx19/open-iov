@@ -371,6 +371,19 @@ enum gsp_gddr6_blk_state {
 	GDDR6_BLK_PT_PIN = 3,	/* guest PT / ring / USERD -> pinned SYSMEM */
 };
 
+/* VGSP_CAP_COMPR_INFO: why a host PTE for video memory is on the shadow. */
+enum verbatim_diag_why {
+	VERBATIM_DIAG_WHY_LOW,		/* below gsp_phys_gddr6_min_off() */
+	VERBATIM_DIAG_WHY_NO_SLICE,	/* no GDDR6 slice or block table */
+	VERBATIM_DIAG_WHY_SYSMEM,	/* block in GDDR6_BLK_SYSMEM */
+	VERBATIM_DIAG_WHY_BAR1,		/* block in GDDR6_BLK_BAR1_PIN */
+	VERBATIM_DIAG_WHY_PT,		/* block in GDDR6_BLK_PT_PIN */
+	VERBATIM_DIAG_WHY_OTHER,	/* block in GDDR6 (raced) */
+	VERBATIM_DIAG_WHY_N
+};
+
+#define VERBATIM_DIAG_256M_N		24u	/* 6 GiB; the last takes the rest */
+
 #define GSP_VERBATIM_USERD_GPGET_OFF	0x88u
 #define GSP_VERBATIM_USERD_SIZE		0x200u
 #define GSP_VERBATIM_USERD_GPPUT_OFF	0x8cu
@@ -579,6 +592,9 @@ struct gsp_verbatim_vas {
 	u64 diag_pte_compr;	/* the guest PTE had a compressible kind */
 	u64 diag_pte_promoted;	/* rewritten from the shadow into GDDR6 */
 	u64 diag_pte_demoted;	/* rewritten from GDDR6 onto the shadow */
+	/* Shadow writes by reason (enum verbatim_diag_why) and by 256 MiB. */
+	u64 diag_why[VERBATIM_DIAG_WHY_N];
+	u64 diag_shadow_256m[VERBATIM_DIAG_256M_N];
 	bool promote_pending;
 	bool promote_busy;	/* scratch: its lanes may use the blocks (L1) */
 	u64 promote_retry_ns;	/* GA10x: no promotion attempt before this */
@@ -6443,7 +6459,31 @@ verbatim_host_vas_demote_unshared_gddr6(struct nv_vgpu_device *vgpu,
 	(void)vgpu;
 	(void)r;
 }
+
 #endif
+
+/* Logs the shadow writes of @vas by reason and by 256 MiB of guest memory. */
+static void verbatim_diag_shadow_log(const struct gsp_verbatim_vas *vas)
+{
+	/* " 23:" and 20 digits for each range */
+	char buf[VERBATIM_DIAG_256M_N * 24 + 1];
+	int n = 0;
+	u32 i;
+
+	buf[0] = '\0';
+	for (i = 0; i < VERBATIM_DIAG_256M_N; i++)
+		if (vas->diag_shadow_256m[i])
+			n += scnprintf(buf + n, sizeof(buf) - n, " %u:%llu", i,
+				       vas->diag_shadow_256m[i]);
+	pr_info("vgsp-compr: VAS hc=0x%x hVas=0x%x shadow writes: %llu below the GDDR6 minimum offset, %llu without a slice, %llu in SYSMEM blocks, %llu in BAR1-pinned blocks, %llu in page-table-pinned blocks, %llu other; by 256 MiB:%s\n",
+		vas->h_client, vas->h_vaspace,
+		vas->diag_why[VERBATIM_DIAG_WHY_LOW],
+		vas->diag_why[VERBATIM_DIAG_WHY_NO_SLICE],
+		vas->diag_why[VERBATIM_DIAG_WHY_SYSMEM],
+		vas->diag_why[VERBATIM_DIAG_WHY_BAR1],
+		vas->diag_why[VERBATIM_DIAG_WHY_PT],
+		vas->diag_why[VERBATIM_DIAG_WHY_OTHER], buf);
+}
 
 /*
  * Tear down heavy host VAS state and unpin every mirrored SYS/VID page.
@@ -6543,6 +6583,10 @@ verbatim_vas_mirror_teardown_nol1(struct gsp_verbatim_vas *vas,
 			vas->h_client, vas->h_vaspace, vas->diag_pte_gddr6,
 			vas->diag_pte_shadow, vas->diag_pte_compr,
 			vas->diag_pte_promoted, vas->diag_pte_demoted);
+	if (verbatim_diag_on(vas) && vas->diag_pte_shadow)
+		verbatim_diag_shadow_log(vas);
+	memset(vas->diag_why, 0, sizeof(vas->diag_why));
+	memset(vas->diag_shadow_256m, 0, sizeof(vas->diag_shadow_256m));
 	vas->diag_pte_gddr6 = 0;
 	vas->diag_pte_shadow = 0;
 	vas->diag_pte_compr = 0;
@@ -6576,14 +6620,47 @@ static void verbatim_diag_gddr6(struct gsp_verbatim_vas *vas, u64 e)
 		vas->diag_pte_compr++;
 }
 
-/* As verbatim_diag_gddr6(); @gap is the guest aperture (0 = video memory). */
+/*
+ * As verbatim_diag_gddr6(); @gap is the guest aperture (0 = video memory).
+ * Also counts why the page is not in GDDR6 and where it lies.
+ */
 static void verbatim_diag_shadow(struct gsp_verbatim_vas *vas, u64 e, u32 gap)
 {
+	struct nv_vgpu_device *vgpu = vas->vgpu;
+	u64 g_pa = verbatim_entry_addr_ex(e, true, false);
+	u32 blk = (u32)(g_pa >> GSP_GDDR6_BLK_SHIFT);
+	u8 *gblk;
+	u32 why, b;
+
 	if (gap || !verbatim_diag_on(vas))
 		return;
 	vas->diag_pte_shadow++;
 	if (verbatim_kind_compressible((u32)((e >> 56) & 0xffu)))
 		vas->diag_pte_compr++;
+	gblk = READ_ONCE(vgpu->gddr6_blk);
+	if (g_pa < gsp_phys_gddr6_min_off(vgpu))
+		why = VERBATIM_DIAG_WHY_LOW;
+	else if (!gblk || blk >= READ_ONCE(vgpu->gddr6_blk_count) ||
+		 !READ_ONCE(vgpu->gddr6_slice_valid))
+		why = VERBATIM_DIAG_WHY_NO_SLICE;
+	else
+		switch (READ_ONCE(gblk[blk])) {
+		case GDDR6_BLK_SYSMEM:
+			why = VERBATIM_DIAG_WHY_SYSMEM;
+			break;
+		case GDDR6_BLK_BAR1_PIN:
+			why = VERBATIM_DIAG_WHY_BAR1;
+			break;
+		case GDDR6_BLK_PT_PIN:
+			why = VERBATIM_DIAG_WHY_PT;
+			break;
+		default:
+			why = VERBATIM_DIAG_WHY_OTHER;
+			break;
+		}
+	vas->diag_why[why]++;
+	b = min_t(u64, g_pa >> 28, VERBATIM_DIAG_256M_N - 1);
+	vas->diag_shadow_256m[b]++;
 }
 
 /*
