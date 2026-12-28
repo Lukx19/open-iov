@@ -563,6 +563,89 @@ static void check_l2_skip_peermem(void) {
     expect_true("no host board: both L2 invalidates", !vgsp_l2_skip_peermem(VGSP_ARCH_GA102, 0));
 }
 
+// Windows guests' video memory moves into GDDR6 from 64 KiB by default only on
+// boards where that was verified (only the RTX A4000), for GA10x and AD10x
+// guest identities on that board.
+static void check_wddm_low_fb_gddr6(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: Windows GDDR6 from 64 KiB", b->name);
+        expect_true(what, vgsp_wddm_low_fb_gddr6(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: Windows GDDR6 from 64 KiB",
+                vgsp_wddm_low_fb_gddr6(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, AD102 identity: Windows GDDR6 from 64 KiB",
+                vgsp_wddm_low_fb_gddr6(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: Windows GDDR6 from 2 MiB",
+                !vgsp_wddm_low_fb_gddr6(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("no host board: Windows GDDR6 from 2 MiB",
+                !vgsp_wddm_low_fb_gddr6(VGSP_ARCH_GA102, 0));
+}
+
+// The lowest guest video memory offset that may move into GDDR6.
+static void check_gddr6_min_off(void) {
+    const u64 k64 = 0x10000, m2 = 0x200000, m32 = 0x2000000;
+    struct vgsp_gddr6_floor_in in;
+    struct vgsp_gddr6_floor_in a4000 = {
+        .perf_cap = true, .low_cap = true, .wddm_low_board = true, .wddm_low_mode = -1};
+
+    in = a4000;
+    in.exact_channels = true;
+    expect_u64("Linux exact, LOW_FB_GDDR6: 64 KiB", vgsp_gddr6_min_off_pick(&in), k64);
+    in.low_cap = false;
+    expect_u64("Linux exact, no LOW_FB_GDDR6: 2 MiB", vgsp_gddr6_min_off_pick(&in), m2);
+    in.perf_cap = false;
+    expect_u64("Linux exact, no PERF_DEFAULTS: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in = a4000;
+    expect_u64("Linux, no exact channels: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in.host_client = true;
+    expect_u64("host client: 2 MiB", vgsp_gddr6_min_off_pick(&in), m2);
+
+    in = a4000;
+    in.wddm = true;
+    expect_u64("Windows, auto, board flag: 64 KiB", vgsp_gddr6_min_off_pick(&in), k64);
+    in.wddm_low_board = false;
+    expect_u64("Windows, auto, no board flag: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in.wddm_low_mode = 1;
+    expect_u64("Windows, 1, no board flag: 64 KiB", vgsp_gddr6_min_off_pick(&in), k64);
+    in.low_cap = false;
+    expect_u64("Windows, 1, no LOW_FB_GDDR6: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in = a4000;
+    in.wddm = true;
+    in.perf_cap = false;
+    expect_u64("Windows, auto, no PERF_DEFAULTS: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in = a4000;
+    in.wddm = true;
+    in.wddm_low_mode = 0;
+    expect_u64("Windows, 0, board flag: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in.wddm_low_mode = 7;
+    expect_u64("Windows, other value: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in.wddm_low_mode = -1;
+    in.host_client = true;
+    expect_u64("Windows host client: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+
+    in = a4000;
+    in.wddm = true;
+    in.param = 0x123456;
+    expect_u64("set offset: block aligned", vgsp_gddr6_min_off_pick(&in), 0x130000);
+    in.param = 0x1000;
+    expect_u64("set offset below 64 KiB: 64 KiB", vgsp_gddr6_min_off_pick(&in), k64);
+    in.wddm_low_mode = 0;
+    expect_u64("set offset below 2 MiB without 64 KiB: 2 MiB", vgsp_gddr6_min_off_pick(&in), m2);
+    in.param = ~0ULL;
+    expect_u64("largest set offset: no wrap", vgsp_gddr6_min_off_pick(&in), ~0xffffULL);
+    in.param = ~0xffffULL + 1;
+    expect_u64("set offset past the last block: no wrap", vgsp_gddr6_min_off_pick(&in), ~0xffffULL);
+    in.param = ~0xffffULL;
+    expect_u64("last block boundary kept", vgsp_gddr6_min_off_pick(&in), ~0xffffULL);
+    in.param = ~0xffffULL - 1;
+    expect_u64("just below the last block", vgsp_gddr6_min_off_pick(&in), ~0xffffULL);
+}
+
 // A capability without its prerequisite is dropped.
 struct complete_case {
     const char *name;
@@ -728,6 +811,8 @@ int main(void) {
     check_intr_view_resend_defer();
     check_doorbell_eventfd();
     check_l2_skip_peermem();
+    check_wddm_low_fb_gddr6();
+    check_gddr6_min_off();
     check_complete();
     check_va_slots();
     check_bounds();
