@@ -13,6 +13,7 @@ Codec SDK. In the guest it needs only the NVIDIA driver.
 | `nv_video_d3d11` | `../nv_video.c -i d3d11` | the same with D3D11 NV12 textures as encoder input |
 | `vk_raster` | `../vk_raster.c`, unchanged | rasterization benchmark, as on Linux; not in the default run, only with `-Only vk_raster` (`run.sh --windows --guest USER@HOST --only vk_raster`) |
 | `vk_game` | `../vk_game.c`, unchanged | submission, frame pacing, object create/destroy, VRAM region and queue overlap costs, as on Linux; not in the default run, only with `-Only vk_game` |
+| `vk_alloc`, `cu_alloc` | `../vk_alloc.c`, `../cu_alloc.c`, unchanged | small Vulkan and CUDA allocation, map and command pool costs, as on Linux; not in the default run, only with `-Only vk_alloc` or `-Only cu_alloc` |
 
 ## Host: what the cross build needs
 
