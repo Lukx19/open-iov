@@ -136,6 +136,7 @@ struct vgsp_gddr6_ck {
 };
 
 struct nv_vgpu_db_efd;
+struct verbatim_fb_own;
 
 struct nv_vgpu_device {
 	/* VFIO device for VFIO group - must be first for vfio_alloc_device */
@@ -191,6 +192,12 @@ struct nv_vgpu_device {
 	bool emu_wddm_poll;
 	/* Board flag wddm_release_idle_skip, fixed at creation. */
 	bool wddm_release_idle_skip;
+	/* Board flag fb_own_array, fixed at creation. */
+	bool fb_own_array;
+	/* The FB page-ownership array could not be allocated: use the hash. */
+	bool fb_own_off;
+	/* FB page-ownership counts (gsp_phys_verbatim.c), or NULL. */
+	struct verbatim_fb_own __rcu *fb_own;
 	/* Doorbell eventfds handled in the kernel (doorbell_eventfd.c) */
 	struct mutex db_efd_lock;
 	struct nv_vgpu_db_efd *db_efd;

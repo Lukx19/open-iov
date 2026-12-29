@@ -303,6 +303,12 @@ struct vgsp_ga10x_variant {
 	 * (gsp_phys_verb_release_idle_skip).
 	 */
 	bool wddm_release_idle_skip;
+	/*
+	 * Verified on this board: the video memory pages that mirrored VA
+	 * spaces map are counted in a per-vGPU array instead of the shared
+	 * page-ownership hash (gsp_phys_verb_fb_own_array).
+	 */
+	bool fb_own_array;
 };
 
 /*
@@ -437,6 +443,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.wddm_low_fb_gddr6 = true,
 			.emu_wddm_poll = true,
 			.wddm_release_idle_skip = true,
+			.fb_own_array = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -938,6 +945,21 @@ static inline bool vgsp_wddm_release_idle_skip(enum vgsp_gpu_arch arch,
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->wddm_release_idle_skip;
+}
+
+/*
+ * Whether the video memory page ownership of a vGPU with a GA10x or AD10x
+ * guest identity (@arch) on the physical board @host_dev is counted in a
+ * per-vGPU array: only on a board where that was verified.
+ */
+static inline bool vgsp_fb_own_array(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->fb_own_array;
 }
 
 /* What gsp_phys_gddr6_min_off() decides from, for one vGPU. */
