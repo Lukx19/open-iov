@@ -240,31 +240,33 @@ RM" with "be the RM client".
 **Clocks.** After bring-up the client asks for boost clocks
 (`PERF_BOOST_SET_2X`, `BOOST_TO_MAX`, `gsp_phys_perf_boost`), so a guest's
 first work does not wait for the GPU to leave P8, and clears the request
-before unload. The boost keeps the GPU in P2 but holds the GPC clock at the
-rated boost clock: 1558-1592 MHz on the RTX A4000 under load, where the
-stock driver reaches 1920-1935 MHz under sustained load (`logs/clk4/`,
-`logs/clk-native2/`). Without the boost the guest's bursty work lets the
-GPU fall back to P8 between submissions (500-1667 MHz). A board with a
-measured floor (`gpc_min_mhz` in `vgsp_board.h`, 1920 MHz on the RTX A4000)
-therefore also sets the locked-clocks minimum (limit `0x79` of
+before unload. The boost keeps the GPU in P0/P2 but holds the GPC clock at
+the rated boost clock (`VPSTATES_IDX_BOOST`): 1558-1592 MHz on the RTX A4000
+under load, where the stock driver reaches 1920-1935 MHz under sustained
+load. Without the boost the guest's bursty work lets the GPU fall back to P8
+between submissions. Every discrete GPU (`TU104`, `GA10x`, `AD10x`, `GB202`)
+therefore also sets the low-strict locked-clocks minimum (limit `0x79` of
 `PERF_LIMITS_SET_STATUS_V2`, as `nvidia-smi -lgc` does) together with the
-boost and clears it before the boost. GSP-RM still lowers the clock for its
-power and thermal limits (1790-1925 MHz seen under load). With the floor,
-`vk_raster` fill goes from 147.8 to 180.5 Gpixel/s (native 182.0) and MSAA
-from 101 to 119 (native 127). `gsp_phys_gpc_min_mhz` overrides the board
-value (0 = no floor).
+boost and clears it before the boost: either an explicit board override
+(`gpc_min_mhz` in `vgsp_board.h`, 1920 MHz on the RTX A4000) or automatic
+VBIOS P0 maximum VF frequency (`VGSP_CLK_FLOOR_AUTO`, using
+`PERF_LIMIT_INPUT_PSTATE` P0 `POINT_MAX`). GSP-RM still enforces all power
+and thermal caps above this low-priority floor (1790-1925 MHz seen under
+load on the RTX A4000). With the floor on the RTX A4000, `vk_raster` fill
+goes from 147.8 to 180.5 Gpixel/s (native 182.0) and MSAA from 101 to 119
+(native 127). `gsp_phys_gpc_min_mhz` overrides the default (-1 = auto,
+0 = no floor, >0 = explicit MHz scaled through the queried public GRAPHICS
+clock domain).
 
 The clock code is one generic core with a floor adapter per platform; the
 policy and the load-following steps sit in `kernel/include/vgsp_clk.h`,
 which `tests/unit/clk_policy_test.c` checks. The core sets the boost on
 every board and may hold a floor and let both follow the load. Adapters:
-none (boost only), the locked-clocks minimum above (GA10x and AD10x boards
-of the board table) and the GB10B GPC clock lock (min 2418, max 3003 MHz),
-which GB10B sets with the boost as before. By default only the RTX A4000
-holds a floor, and no board follows the load; `gsp_phys_gpc_min_mhz` gives
-another GA10x/AD10x board a floor and `gsp_phys_clk_idle_ms` lets any
-board's boost, and its floor, follow the load. Those settings are untested
-on other boards.
+none (boost only), the locked-clocks minimum above (all discrete GPUs),
+and the GB10B GPC clock lock (min 2418, max 3003 MHz), which GB10B sets
+with the boost as before. By default every discrete GPU holds its GPC floor
+and GB10B holds its range lock, while load following (`gsp_phys_clk_idle_ms`)
+stays opt-in (default 0) until qualified across Windows workloads.
 
 Held for good, the boost and the floor would also hold an idle GPU at the
 floor clock. The stock driver on the RTX A4000 idles in P8 at 210 MHz and
@@ -321,19 +323,20 @@ Decoded guest pushes are rebuilt into real push streams on real channels
 to the same physical pages in the real MMU; the real doorbell is rung and the
 GSP firmware schedules the work.
 
-Since 1.0.10, copy and video channels of a Windows guest in a VAS marked as
-WDDM paging stay on the emulated copy path. The marking covers paging PDEs
-at VA 0x40000000 and aliases of the kernel-mode VAS `0xff000870`. The move
-was made for Blackwell. A board whose table entry has
-`wddm_paging_ce_lanes` (`vgsp_wddm_paging_ce_lanes()` in `vgsp_board.h`)
-gives those channels hardware CE lanes, as before 1.0.10. Only the RTX
-A4000 has the flag. Channels in `0xff000870` itself and those of process 4
-never get a lane on any board. Without it,
-the first D3D NVENC session of a 572.83 boot stalls after its submissions
-(`venc h264 d3d`: 5 fps, then `cuvidCreateDecoder` fails), and the guest
-resets its driver. With it, that session runs at 57 fps encode and 174 fps
-decode (28 December 2026). Other boards keep the emulated path until
-someone verifies them.
+Since 1.0.10, Blackwell (`GB202`, `GB10B`) copy and video channels of a
+Windows guest in a VAS marked as WDDM paging stay on the emulated copy path.
+The marking covers paging PDEs at VA 0x40000000 and aliases of the
+kernel-mode VAS `0xff000870`. All non-Blackwell discrete GPUs (`TU104`,
+`GA10x`, `AD10x`, carrying `VGSP_CAP_WDDM_PAGING_CE` /
+`vgsp_wddm_paging_ce_lanes()` in `vgsp_board.h`) keep hardware CE and video
+lanes for those channels, as before 1.0.10. Channels in `0xff000870` itself
+and those of process 4 never get a lane on any board. Without hardware lanes
+on non-Blackwell GPUs (reproduced on RTX A4000 `GA104` and RTX 4060 `AD107`),
+the first D3D11 NVENC session of a 572.83 boot stalls after its submissions
+(`venc h264 d3d`: 5 fps or 0/30 frames, then `cuvidCreateDecoder` fails) and
+the guest resets its driver. With `VGSP_CAP_WDDM_PAGING_CE`, D3D11 NVENC
+passes cleanly (57 fps encode / 174 fps decode on RTX A4000; 47.5 dB H.264 /
+48.3 dB HEVC on RTX 4060).
 
 ### 4.7 Completion relay
 

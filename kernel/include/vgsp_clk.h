@@ -9,23 +9,26 @@
  * submissions and take them again at the next submission.
  *
  * Adapters:
- *   NONE        boost only (every board without one below).
+ *   NONE        boost only (boards without a floor adapter).
  *   LOCKED_MIN  the locked-clocks minimum of PERF_LIMITS_SET_STATUS_V2, as
- *               `nvidia-smi -lgc` sends it (GA10x and AD10x boards of the
- *               board table, GSP-RM 570).
+ *               `nvidia-smi -lgc` sends it (all discrete GPUs: TU104,
+ *               GA10x, AD10x, GB202).
  *   RANGE_LOCK  the GB10B GPC clock lock (min and max).
  *
- * Only the RTX A4000 has a board floor, so only it holds a floor by
- * default. Following the load is opt-in (gsp_phys_clk_idle_ms) on every
- * board until it has passed the Windows qualification. Module parameters
- * turn either on for any board with an adapter. Kept free of kernel headers so the userspace unit
- * test (tests/unit/clk_policy_test.c) checks the same code.
+ * By default every discrete GPU holds a GPC clock floor with the boot boost:
+ * either a board's explicit table value (1920 MHz on the RTX A4000) or
+ * VGSP_CLK_FLOOR_AUTO (the physical card's own VBIOS P0 maximum VF frequency
+ * via PERF_LIMIT_INPUT_PSTATE P0 POINT_MAX), while GSP-RM still enforces all
+ * power and thermal caps. Following the load is opt-in (gsp_phys_clk_idle_ms)
+ * on every board until it has passed the Windows qualification. Kept free of
+ * kernel headers so tests/unit/clk_policy_test.c checks the same code.
  */
 #ifndef VGSP_CLK_H
 #define VGSP_CLK_H
 
 #define VGSP_CLK_IDLE_MS_MAX 600000u
 #define VGSP_CLK_FLOOR_MHZ_MAX 5000u
+#define VGSP_CLK_FLOOR_AUTO 0xffffffffu
 
 enum vgsp_clk_floor_kind {
 	VGSP_CLK_FLOOR_NONE = 0,
@@ -36,22 +39,23 @@ enum vgsp_clk_floor_kind {
 /* What the policy needs to know about the board. */
 struct vgsp_clk_board {
 	bool gb10b;
-	bool locked_min_ok;	/* a GA10x/AD10x board of the board table */
-	u32 board_floor_mhz;	/* gpc_min_mhz of the board table, 0 = none */
+	bool locked_min_ok;	/* discrete GPU (non-GB10B) */
+	u32 board_floor_mhz;	/* explicit board override MHz, 0 = auto P0 max */
 	u32 range_min_mhz;	/* GB10B lock, 0 = none */
 	u32 range_max_mhz;
 };
 
 struct vgsp_clk_policy {
 	enum vgsp_clk_floor_kind kind;
-	u32 floor_mhz;		/* 0 = no floor */
+	u32 floor_mhz;		/* 0 = none, VGSP_CLK_FLOOR_AUTO = P0 max */
 	u32 idle_ms;		/* follow the load after this idle time, 0 = hold */
 };
 
 /*
- * @floor_param: gsp_phys_gpc_min_mhz (LOCKED_MIN boards; -1 = the board's
- * value). @idle_param: gsp_phys_clk_idle_ms (-1 = the default: hold; 3000
- * is the measured value to follow the load with on the RTX A4000).
+ * @floor_param: gsp_phys_gpc_min_mhz (LOCKED_MIN boards; -1 = board value or
+ * VGSP_CLK_FLOOR_AUTO; 0 = disabled; >0 = explicit MHz).
+ * @idle_param: gsp_phys_clk_idle_ms (-1 = default: hold; 3000 is the measured
+ * value to follow the load with on the RTX A4000).
  */
 static inline struct vgsp_clk_policy
 vgsp_clk_policy(const struct vgsp_clk_board *b, int floor_param,
@@ -66,7 +70,8 @@ vgsp_clk_policy(const struct vgsp_clk_board *b, int floor_param,
 	} else if (b->locked_min_ok) {
 		p.kind = VGSP_CLK_FLOOR_LOCKED_MIN;
 		if (floor_param < 0)
-			p.floor_mhz = b->board_floor_mhz;
+			p.floor_mhz = b->board_floor_mhz ?
+				      b->board_floor_mhz : VGSP_CLK_FLOOR_AUTO;
 		else if ((u32)floor_param > VGSP_CLK_FLOOR_MHZ_MAX)
 			p.floor_mhz = VGSP_CLK_FLOOR_MHZ_MAX;
 		else

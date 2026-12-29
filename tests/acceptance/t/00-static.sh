@@ -364,5 +364,16 @@ grep -q 'VGSP_PCI_DEVICE_AD106_RTX4060TI' "$REPO/kernel/include/vgsp_board.h" &&
     t_ok "Consumer/workstation capability parity and AD106/AD107 board registration present" || \
     t_not_ok "Consumer/workstation capability parity and AD106/AD107 board registration present" "missing"
 
+# PR #27 generalized across all discrete GPUs: quick FREE reply, non-Blackwell WDDM paging CE,
+# discrete auto P0-max GPC clock floor, warm polling tier, live GDDR6 reads, and USERD pin checks.
+grep -q 'VGSP_CAP_QUICK_FREE_REPLY' "$REPO/kernel/include/vgsp_board.h" && \
+    grep -q 'VGSP_CAP_WDDM_PAGING_CE' "$REPO/kernel/include/vgsp_board.h" && \
+    grep -q 'VGSP_CLK_FLOOR_AUTO' "$REPO/kernel/include/vgsp_clk.h" && \
+    grep -q '\.locked_min_ok = !boot_stage\.is_gb10b' "$REPO/kernel/gsp_phys_booter.c" && \
+    grep -q 'gsp_phys_verb_warm_ms' "$REPO/kernel/gsp_phys_verbatim.c" && \
+    grep -q 'gsp_phys_verbatim_fb_read_live' "$REPO/kernel/gsp_phys_verbatim.c" && \
+    t_ok "PR #27 perf/correctness improvements generalized across TU104/GA10x/AD10x/GB202/GB10B" || \
+    t_not_ok "PR #27 perf/correctness improvements generalized across TU104/GA10x/AD10x/GB202/GB10B" "missing"
+
 rm -rf "$REPO/scripts/__pycache__" "$REPO/tools/guest-diag/__pycache__" 2>/dev/null || true
 t_finish

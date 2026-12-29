@@ -172,6 +172,16 @@ enum vgsp_gpu_arch {
  *	(block 0 stays in the shadow) instead of from 2 MiB: an R570 guest
  *	keeps its FB region at 0 and places render targets there once its boot
  *	session frees the memory. Enabled on all discrete GPUs.
+ * VGSP_CAP_QUICK_FREE_REPLY: Linux guests (and host-video clients) receive
+ *	emulated FREE and DUP_OBJECT replies immediately without the legacy
+ *	2 ms busy-wait (free_reply_delay_us=-1 auto). Windows guests keep 2 ms
+ *	by default until qualified without it. Enabled across all boards.
+ * VGSP_CAP_WDDM_PAGING_CE: Windows WDDM copy and video channels in a VAS
+ *	marked as WDDM paging (va_lo == 0x40000000 or an alias of 0xff000870)
+ *	keep hardware CE/video lanes, as before 1.0.10. Channels in 0xff000870
+ *	itself and process 4 still stay on the emulated path. Enabled on all
+ *	non-Blackwell discrete GPUs (TU104, GA10x, AD10x); Blackwell keeps the
+ *	1.0.10 exclusion.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -194,6 +204,8 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_WDDM_SW_STRIP		BIT(19)
 #define VGSP_CAP_GUEST_COMPR		BIT(20)
 #define VGSP_CAP_LOW_FB_GDDR6		BIT(21)
+#define VGSP_CAP_QUICK_FREE_REPLY	BIT(22)
+#define VGSP_CAP_WDDM_PAGING_CE		BIT(23)
 
 #define VGSP_GA10X_FULL_CAPS ( \
 	VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | \
@@ -206,7 +218,8 @@ enum vgsp_gpu_arch {
 	VGSP_CAP_COMPR_INFO | VGSP_CAP_ZBC_TABLE | \
 	VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | \
 	VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR | \
-	VGSP_CAP_LOW_FB_GDDR6)
+	VGSP_CAP_LOW_FB_GDDR6 | VGSP_CAP_QUICK_FREE_REPLY | \
+	VGSP_CAP_WDDM_PAGING_CE)
 
 struct vgsp_ga10x_variant {
 	u16 pci_device;
@@ -220,19 +233,7 @@ struct vgsp_ga10x_variant {
 	const char *vbios_fw;	/* optional /lib/firmware override */
 	u32 caps;		/* VGSP_CAP_* */
 	u32 ce_fault_buf_size;	/* copy engine fault/method buffer, 0 = default */
-	u16 gpc_min_mhz;	/* GPC clock floor with the boot boost, 0 = none */
-	/*
-	 * Verified on this board with Linux guests: guest FREE and
-	 * DUP_OBJECT replies need no 2 ms delay (gsp_rm_free_reply_delay_us).
-	 */
-	bool quick_free_reply;
-	/*
-	 * Verified on this board with Windows guests: the WDDM kernel-mode
-	 * paging copy channels keep a hardware CE lane, as before 1.0.10.
-	 * Without it, the first D3D NVENC session of a boot stalls and the
-	 * guest resets its driver (572.83 on the RTX A4000).
-	 */
-	bool wddm_paging_ce_lanes;
+	u16 gpc_min_mhz;	/* optional explicit GPC floor MHz, 0 = auto P0 max */
 };
 
 /*
@@ -353,10 +354,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.caps = VGSP_GA10X_FULL_CAPS,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
-			/* The stock driver's GPC clock under sustained load. */
+			/* Measured sustained GPC floor on the RTX A4000. */
 			.gpc_min_mhz = 1920,
-			.quick_free_reply = true,
-			.wddm_paging_ce_lanes = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -670,40 +669,6 @@ static inline u32 vgsp_ga10x_caps(u16 dev_id)
 	return vgsp_caps_complete(v->caps);
 }
 
-/*
- * Whether a vGPU with a GA10x or AD10x guest identity (@arch) on the
- * physical board @host_dev may reply to guest FREE and DUP_OBJECT without
- * the 2 ms delay: only on a board where that was verified.
- */
-static inline bool vgsp_quick_free_reply(enum vgsp_gpu_arch arch,
-					 u16 host_dev)
-{
-	const struct vgsp_ga10x_variant *v;
-
-	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
-		return false;
-	v = vgsp_ga10x_variant(host_dev);
-	return v->pci_device == host_dev && v->quick_free_reply;
-}
-
-/*
- * Whether a vGPU with a GA10x or AD10x guest identity (@arch) on the
- * physical board @host_dev keeps hardware CE lanes for the WDDM
- * kernel-mode paging channels: only on a board where that was verified.
- * Elsewhere those channels stay on the emulated copy path (added for
- * Blackwell in 1.0.10).
- */
-static inline bool vgsp_wddm_paging_ce_lanes(enum vgsp_gpu_arch arch,
-					     u16 host_dev)
-{
-	const struct vgsp_ga10x_variant *v;
-
-	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
-		return false;
-	v = vgsp_ga10x_variant(host_dev);
-	return v->pci_device == host_dev && v->wddm_paging_ce_lanes;
-}
-
 static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
 {
 	switch (arch) {
@@ -718,7 +683,8 @@ static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
 		       VGSP_CAP_COMPR_INFO | VGSP_CAP_ZBC_TABLE |
 		       VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN |
 		       VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR |
-		       VGSP_CAP_LOW_FB_GDDR6;
+		       VGSP_CAP_LOW_FB_GDDR6 | VGSP_CAP_QUICK_FREE_REPLY |
+		       VGSP_CAP_WDDM_PAGING_CE;
 	case VGSP_ARCH_GB202:
 		return VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS |
 		       VGSP_CAP_RUNLIST_TOKEN | VGSP_CAP_LANE_VA_EXT |
@@ -727,9 +693,10 @@ static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)
 		       VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT |
 		       VGSP_CAP_ZBC_TABLE | VGSP_CAP_RPC_SEQ_MATCH |
 		       VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP |
-		       VGSP_CAP_LOW_FB_GDDR6;
+		       VGSP_CAP_LOW_FB_GDDR6 | VGSP_CAP_QUICK_FREE_REPLY;
 	case VGSP_ARCH_GB10B:
-		return VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK;
+		return VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK |
+		       VGSP_CAP_QUICK_FREE_REPLY;
 	default:
 		return 0;
 	}
@@ -743,6 +710,27 @@ static inline bool vgsp_guest_has_cap(enum vgsp_gpu_arch arch, u16 host_dev,
 				      u32 cap)
 {
 	return !!(vgsp_arch_caps(arch, host_dev) & cap);
+}
+
+/*
+ * Whether a vGPU with guest identity @arch on physical board @host_dev may
+ * reply to Linux-guest FREE and DUP_OBJECT without the legacy 2 ms delay.
+ */
+static inline bool vgsp_quick_free_reply(enum vgsp_gpu_arch arch,
+					 u16 host_dev)
+{
+	return vgsp_guest_has_cap(arch, host_dev, VGSP_CAP_QUICK_FREE_REPLY);
+}
+
+/*
+ * Whether a vGPU with guest identity @arch on physical board @host_dev keeps
+ * hardware CE/video lanes for WDDM paging-marked VASes (all non-Blackwell
+ * discrete GPUs; Blackwell keeps the 1.0.10 exclusion).
+ */
+static inline bool vgsp_wddm_paging_ce_lanes(enum vgsp_gpu_arch arch,
+					     u16 host_dev)
+{
+	return vgsp_guest_has_cap(arch, host_dev, VGSP_CAP_WDDM_PAGING_CE);
 }
 
 /* NV_PMC_BOOT_0 / NV_PMC_BOOT_42 for revision A1 of a GA10x or AD10x die. */

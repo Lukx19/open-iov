@@ -34,21 +34,22 @@ typedef uint64_t u64;
      VGSP_CAP_SHARED_NOTIF | VGSP_CAP_FB_ORIGIN_2M | VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK |  \
      VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_COMPR_INFO | VGSP_CAP_ZBC_TABLE |   \
      VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP |                     \
-     VGSP_CAP_GUEST_COMPR | VGSP_CAP_LOW_FB_GDDR6)
+     VGSP_CAP_GUEST_COMPR | VGSP_CAP_LOW_FB_GDDR6 | VGSP_CAP_QUICK_FREE_REPLY |                    \
+     VGSP_CAP_WDDM_PAGING_CE)
 // Boards outside the GA10x/AD10x table (vgsp_arch_caps()).
 #define TU104_CAPS                                                                                 \
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT | VGSP_CAP_SCRUB_EXEC |                        \
      VGSP_CAP_FB_ORIGIN_2M | VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | \
      VGSP_CAP_FROZEN_FAULT | VGSP_CAP_COMPR_INFO | VGSP_CAP_ZBC_TABLE | VGSP_CAP_RPC_SEQ_MATCH |   \
      VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR |                       \
-     VGSP_CAP_LOW_FB_GDDR6)
+     VGSP_CAP_LOW_FB_GDDR6 | VGSP_CAP_QUICK_FREE_REPLY | VGSP_CAP_WDDM_PAGING_CE)
 #define GB202_CAPS                                                                                 \
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | VGSP_CAP_RUNLIST_TOKEN | VGSP_CAP_LANE_VA_EXT |  \
      VGSP_CAP_SCRUB_EXEC | VGSP_CAP_FB_ORIGIN_2M | VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK |    \
      VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_ZBC_TABLE |                         \
      VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP |                     \
-     VGSP_CAP_LOW_FB_GDDR6)
-#define GB10B_CAPS (VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK)
+     VGSP_CAP_LOW_FB_GDDR6 | VGSP_CAP_QUICK_FREE_REPLY)
+#define GB10B_CAPS (VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK | VGSP_CAP_QUICK_FREE_REPLY)
 
 static int failures;
 static int checks;
@@ -388,13 +389,14 @@ static const struct guest_case guests[] = {
 
 static void check_guests(void) {
     static const u32 bits[] = {
-        VGSP_CAP_EXACT_CHANNELS, VGSP_CAP_WINDOWS,       VGSP_CAP_HW_VIDEO,
-        VGSP_CAP_RUNLIST_TOKEN,  VGSP_CAP_LANE_VA_EXT,   VGSP_CAP_COHERENT_LADDER,
-        VGSP_CAP_SCRUB_EXEC,     VGSP_CAP_DIE_GR,        VGSP_CAP_SHARED_NOTIF,
-        VGSP_CAP_FB_ORIGIN_2M,   VGSP_CAP_PERF_DEFAULTS, VGSP_CAP_EMU_KICK,
-        VGSP_CAP_L2_INVAL_FAST,  VGSP_CAP_FROZEN_FAULT,  VGSP_CAP_COMPR_INFO,
-        VGSP_CAP_ZBC_TABLE,      VGSP_CAP_RPC_SEQ_MATCH, VGSP_CAP_CHAN_CONTAIN,
-        VGSP_CAP_WDDM_SW_STRIP,  VGSP_CAP_GUEST_COMPR,   VGSP_CAP_LOW_FB_GDDR6,
+        VGSP_CAP_EXACT_CHANNELS,  VGSP_CAP_WINDOWS,          VGSP_CAP_HW_VIDEO,
+        VGSP_CAP_RUNLIST_TOKEN,   VGSP_CAP_LANE_VA_EXT,      VGSP_CAP_COHERENT_LADDER,
+        VGSP_CAP_SCRUB_EXEC,      VGSP_CAP_DIE_GR,           VGSP_CAP_SHARED_NOTIF,
+        VGSP_CAP_FB_ORIGIN_2M,    VGSP_CAP_PERF_DEFAULTS,    VGSP_CAP_EMU_KICK,
+        VGSP_CAP_L2_INVAL_FAST,   VGSP_CAP_FROZEN_FAULT,     VGSP_CAP_COMPR_INFO,
+        VGSP_CAP_ZBC_TABLE,       VGSP_CAP_RPC_SEQ_MATCH,    VGSP_CAP_CHAN_CONTAIN,
+        VGSP_CAP_WDDM_SW_STRIP,   VGSP_CAP_GUEST_COMPR,      VGSP_CAP_LOW_FB_GDDR6,
+        VGSP_CAP_QUICK_FREE_REPLY, VGSP_CAP_WDDM_PAGING_CE,
     };
     char what[128];
 
@@ -410,9 +412,8 @@ static void check_guests(void) {
     }
 }
 
-// Replying to guest FREE and DUP_OBJECT without the 2 ms delay is limited to
-// boards where it was verified (only the RTX A4000), for GA10x and AD10x
-// guest identities on that board.
+// Every supported board replies to Linux-guest FREE and DUP_OBJECT without
+// the legacy 2 ms delay (VGSP_CAP_QUICK_FREE_REPLY).
 static void check_quick_free_reply(void) {
     char what[128];
 
@@ -421,20 +422,32 @@ static void check_quick_free_reply(void) {
         enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
 
         snprintf(what, sizeof(what), "%s: quick FREE reply", b->name);
-        expect_true(what, vgsp_quick_free_reply(arch, b->dev) == (b->dev == 0x24b0));
+        expect_true(what, vgsp_quick_free_reply(arch, b->dev));
     }
+    expect_u64("quick FREE reply is bit 22", VGSP_CAP_QUICK_FREE_REPLY, BIT(22));
+    expect_u64("quick FREE reply has a bit of its own",
+               VGSP_CAP_QUICK_FREE_REPLY & ((FULL_CAPS | BIT(14)) & ~VGSP_CAP_QUICK_FREE_REPLY), 0);
     expect_true("A4000 host, 3090 identity: quick FREE reply",
                 vgsp_quick_free_reply(VGSP_ARCH_GA102, 0x24b0));
-    expect_true("A4000 host, TU104 identity: no quick FREE reply",
-                !vgsp_quick_free_reply(VGSP_ARCH_TU104, 0x24b0));
-    expect_true("A4000 host, GB202 identity: no quick FREE reply",
-                !vgsp_quick_free_reply(VGSP_ARCH_GB202, 0x24b0));
-    expect_true("no host board: no quick FREE reply", !vgsp_quick_free_reply(VGSP_ARCH_GA102, 0));
+    expect_true("3090 host, 3090 identity: quick FREE reply",
+                vgsp_quick_free_reply(VGSP_ARCH_GA102, 0x2204));
+    expect_true("4090 host, 4090 identity: quick FREE reply",
+                vgsp_quick_free_reply(VGSP_ARCH_AD102, 0x2684));
+    expect_true("4060 host, 4060 identity: quick FREE reply",
+                vgsp_quick_free_reply(VGSP_ARCH_AD102, 0x2882));
+    expect_true("TU104 host, TU104 identity: quick FREE reply",
+                vgsp_quick_free_reply(VGSP_ARCH_TU104, 0x1ed3));
+    expect_true("GB202 host, GB202 identity: quick FREE reply",
+                vgsp_quick_free_reply(VGSP_ARCH_GB202, 0x2b85));
+    expect_true("GB10B host, GB10B identity: quick FREE reply",
+                vgsp_quick_free_reply(VGSP_ARCH_GB10B, 0x2e12));
+    expect_true("no host board (GA102 identity): no quick FREE reply",
+                !vgsp_quick_free_reply(VGSP_ARCH_GA102, 0));
 }
 
-// Hardware CE lanes for the WDDM kernel-mode paging channels are limited to
-// boards where they were verified (only the RTX A4000), for GA10x and AD10x
-// guest identities on that board.
+// Every non-Blackwell discrete GPU (TU104, GA10x, AD10x) keeps hardware CE and
+// video lanes for WDDM paging-marked VASes (VGSP_CAP_WDDM_PAGING_CE);
+// Blackwell (GB202, GB10B) keeps the 1.0.10 exclusion.
 static void check_wddm_paging_ce_lanes(void) {
     char what[128];
 
@@ -443,15 +456,26 @@ static void check_wddm_paging_ce_lanes(void) {
         enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
 
         snprintf(what, sizeof(what), "%s: WDDM paging CE lanes", b->name);
-        expect_true(what, vgsp_wddm_paging_ce_lanes(arch, b->dev) == (b->dev == 0x24b0));
+        expect_true(what, vgsp_wddm_paging_ce_lanes(arch, b->dev) == !vgsp_arch_is_blackwell(arch));
     }
+    expect_u64("WDDM paging CE is bit 23", VGSP_CAP_WDDM_PAGING_CE, BIT(23));
+    expect_u64("WDDM paging CE has a bit of its own",
+               VGSP_CAP_WDDM_PAGING_CE & ((FULL_CAPS | BIT(14)) & ~VGSP_CAP_WDDM_PAGING_CE), 0);
     expect_true("A4000 host, 3090 identity: WDDM paging CE lanes",
                 vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GA102, 0x24b0));
-    expect_true("A4000 host, TU104 identity: no WDDM paging CE lanes",
-                !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_TU104, 0x24b0));
-    expect_true("A4000 host, GB202 identity: no WDDM paging CE lanes",
-                !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GB202, 0x24b0));
-    expect_true("no host board: no WDDM paging CE lanes",
+    expect_true("3090 host, 3090 identity: WDDM paging CE lanes",
+                vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GA102, 0x2204));
+    expect_true("4090 host, 4090 identity: WDDM paging CE lanes",
+                vgsp_wddm_paging_ce_lanes(VGSP_ARCH_AD102, 0x2684));
+    expect_true("4060 host, 4060 identity: WDDM paging CE lanes",
+                vgsp_wddm_paging_ce_lanes(VGSP_ARCH_AD102, 0x2882));
+    expect_true("TU104 host, TU104 identity: WDDM paging CE lanes",
+                vgsp_wddm_paging_ce_lanes(VGSP_ARCH_TU104, 0x1ed3));
+    expect_true("GB202 host, GB202 identity: no WDDM paging CE lanes",
+                !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GB202, 0x2b85));
+    expect_true("GB10B host, GB10B identity: no WDDM paging CE lanes",
+                !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GB10B, 0x2e12));
+    expect_true("no host board (GA102 identity): no WDDM paging CE lanes",
                 !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GA102, 0));
 }
 
@@ -478,11 +502,13 @@ static const struct complete_case completes[] = {
      VGSP_CAP_WINDOWS | VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR | VGSP_CAP_PERF_DEFAULTS |
          VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_COMPR_INFO |
          VGSP_CAP_ZBC_TABLE | VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN |
-         VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR,
+         VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR | VGSP_CAP_QUICK_FREE_REPLY |
+         VGSP_CAP_WDDM_PAGING_CE,
      VGSP_CAP_WINDOWS | VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR | VGSP_CAP_PERF_DEFAULTS |
          VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_COMPR_INFO |
          VGSP_CAP_ZBC_TABLE | VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN |
-         VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR},
+         VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR | VGSP_CAP_QUICK_FREE_REPLY |
+         VGSP_CAP_WDDM_PAGING_CE},
     {"full set", FULL_CAPS, FULL_CAPS},
 };
 

@@ -11474,18 +11474,16 @@ rm_control_reply:
  * waited 2 ms there against "an intermittent driver-side reply-matching
  * race in the cleanup path" that was never pinned down. Every freed object
  * paid it: about 4 frees per vk_chain cycle made object churn 29 ms per
- * cycle against 1.2 ms with kept objects. Linux guests on boards where
- * replying at once was verified (vgsp_quick_free_reply(), the RTX A4000
- * with R570) skip it. Windows guests keep it: in the first Windows run
- * without it, the 572.83 guest stalled during an NVENC session's teardown
- * and reset its driver (cause not established).
+ * cycle against 1.2 ms with kept objects. Linux guests (and host-video
+ * clients) on all supported boards (VGSP_CAP_QUICK_FREE_REPLY) skip it.
+ * Windows guests keep it by default until qualified without it.
  * UNLOADING_GUEST_DRIVER keeps its 2 ms always.
  */
 #define GSP_RM_FREE_REPLY_DELAY_MAX_US	2000
 static int gsp_rm_free_reply_delay_us = -1;
 module_param_named(free_reply_delay_us, gsp_rm_free_reply_delay_us, int, 0644);
 MODULE_PARM_DESC(free_reply_delay_us,
-		 "Busy wait in us before the guest FREE and DUP_OBJECT replies (-1 = auto: 0 for Linux guests on boards where that was verified, the RTX A4000; else 2000, Windows guests included; at most 2000)");
+		 "Busy wait in us before the guest FREE and DUP_OBJECT replies (-1 = auto: 0 for Linux guests and host-video on all supported boards; 2000 for Windows guests; at most 2000)");
 
 static void gsp_rm_free_reply_delay(const struct nv_vgpu_device *vgpu)
 {

@@ -37,11 +37,14 @@ static void expect_u64(const char *what, u64 got, u64 want) {
 // Boards as gsp_phys_clk_policy() describes them.
 static const struct vgsp_clk_board a4000 = {.locked_min_ok = true, .board_floor_mhz = 1920};
 static const struct vgsp_clk_board rtx3090 = {.locked_min_ok = true};
+static const struct vgsp_clk_board rtx4090 = {.locked_min_ok = true};
+static const struct vgsp_clk_board tu104 = {.locked_min_ok = true};
+static const struct vgsp_clk_board gb202 = {.locked_min_ok = true};
 static const struct vgsp_clk_board gb10b = {
     .gb10b = true, .range_min_mhz = 2418, .range_max_mhz = 3003};
 static const struct vgsp_clk_board gb10b_bad = {
     .gb10b = true, .range_min_mhz = 2418, .range_max_mhz = 2000};
-static const struct vgsp_clk_board tu104 = {0};
+static const struct vgsp_clk_board none_board = {0};
 
 struct policy_case {
     const char *name;
@@ -54,23 +57,36 @@ struct policy_case {
 };
 
 static const struct policy_case policies[] = {
-    // Defaults: only the RTX A4000 holds a floor; following the load is opt-in.
+    // Defaults: A4000 holds its measured 1920 MHz; every other discrete GPU
+    // holds VGSP_CLK_FLOOR_AUTO (VBIOS P0 max); GB10B holds its range lock;
+    // load following stays opt-in everywhere.
     {"A4000 default", &a4000, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 1920, 0},
-    {"RTX 3090 default", &rtx3090, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 0, 0},
+    {"RTX 3090 default (auto P0 max)", &rtx3090, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN,
+     VGSP_CLK_FLOOR_AUTO, 0},
+    {"RTX 4090 default (auto P0 max)", &rtx4090, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN,
+     VGSP_CLK_FLOOR_AUTO, 0},
+    {"TU104 default (auto P0 max)", &tu104, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN, VGSP_CLK_FLOOR_AUTO,
+     0},
+    {"GB202 default (auto P0 max)", &gb202, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN, VGSP_CLK_FLOOR_AUTO,
+     0},
     {"GB10B default", &gb10b, -1, -1, VGSP_CLK_FLOOR_RANGE_LOCK, 2418, 0},
-    {"TU104 default", &tu104, -1, -1, VGSP_CLK_FLOOR_NONE, 0, 0},
+    {"no-adapter board default", &none_board, -1, -1, VGSP_CLK_FLOOR_NONE, 0, 0},
     // Parameters.
     {"A4000 no floor", &a4000, 0, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 0, 0},
     {"A4000 held for good", &a4000, -1, 0, VGSP_CLK_FLOOR_LOCKED_MIN, 1920, 0},
     {"A4000 follow opt-in", &a4000, -1, 3000, VGSP_CLK_FLOOR_LOCKED_MIN, 1920, 3000},
     {"A4000 floor capped", &a4000, 9000, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 5000, 0},
     {"A4000 idle capped", &a4000, -1, 900000, VGSP_CLK_FLOOR_LOCKED_MIN, 1920, 600000},
-    {"RTX 3090 floor opt-in holds", &rtx3090, 1800, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 1800, 0},
+    {"RTX 3090 no floor", &rtx3090, 0, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 0, 0},
+    {"RTX 3090 explicit floor", &rtx3090, 1800, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 1800, 0},
+    {"TU104 explicit floor", &tu104, 1800, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 1800, 0},
+    {"TU104 follow opt-in", &tu104, -1, 3000, VGSP_CLK_FLOOR_LOCKED_MIN, VGSP_CLK_FLOOR_AUTO, 3000},
+    {"GB202 explicit floor", &gb202, 2600, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 2600, 0},
     {"GB10B follow opt-in", &gb10b, -1, 2000, VGSP_CLK_FLOOR_RANGE_LOCK, 2418, 2000},
     {"GB10B floor param ignored", &gb10b, 1000, -1, VGSP_CLK_FLOOR_RANGE_LOCK, 2418, 0},
     {"GB10B max below min", &gb10b_bad, -1, -1, VGSP_CLK_FLOOR_RANGE_LOCK, 0, 0},
-    {"TU104 boost follows opt-in", &tu104, -1, 3000, VGSP_CLK_FLOOR_NONE, 0, 3000},
-    {"TU104 floor param ignored", &tu104, 1800, -1, VGSP_CLK_FLOOR_NONE, 0, 0},
+    {"no-adapter boost follows opt-in", &none_board, -1, 3000, VGSP_CLK_FLOOR_NONE, 0, 3000},
+    {"no-adapter floor param ignored", &none_board, 1800, -1, VGSP_CLK_FLOOR_NONE, 0, 0},
 };
 
 static void check_policy(void) {
