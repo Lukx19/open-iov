@@ -1039,6 +1039,7 @@ struct gsp_phys_hw_lane {
 	bool is_ce;
 	bool shared_tsg;	/* joined another lane's h_tsg */
 	bool own_ctxshare;	/* h_ctxshare is ours although h_tsg is not */
+	bool grp_joined;	/* counted as a user of h_tsg / h_ctxshare */
 	/* The group context this channel runs on: 0 = none bound */
 	u64 grp_va_base;	/* slice of the lane that made it */
 	u64 grp_main_pa;

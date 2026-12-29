@@ -4249,6 +4249,7 @@ static void gsp_phys_scratch14_log(void __iomem *bar0, const char *where)
 }
 
 static void gsp_phys_hw_notif_pool_reset(void);
+static void gsp_phys_hw_grp_reset(void);
 
 /*
  * Clear every piece of host-RM-client ladder state (stage progress, handles,
@@ -4411,6 +4412,7 @@ static void gsp_phys_rmcall_reset(void)
 		memset(&boot_stage.rmcall_ctx_pt_hi[i], 0,
 		       sizeof(boot_stage.rmcall_ctx_pt_hi[i]));
 	gsp_phys_hw_notif_pool_reset();
+	gsp_phys_hw_grp_reset();
 }
 
 int gsp_phys_boot_prime(struct gsp_phys_boot *boot, struct pci_dev *pdev,
@@ -71232,6 +71234,29 @@ vgsp_dbg_param_named(hw_chan_alloc_noreply, gsp_phys_hw_chan_alloc_noreply,
 vgsp_dbg_param_desc(hw_chan_alloc_noreply,
 		    "report the next N verbatim channel ALLOCs as unanswered");
 
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N channels of lanes that
+ * joined another lane's group are not freed at all, and their FREE is
+ * reported as failed, so they stay live in GSP-RM as a stuck one may.
+ */
+static unsigned int gsp_phys_hw_chan_keep_joined;
+vgsp_dbg_param_named(hw_chan_keep_joined, gsp_phys_hw_chan_keep_joined,
+		     uint, 0644);
+vgsp_dbg_param_desc(hw_chan_keep_joined,
+		    "leave the next N channels of joined verbatim lanes allocated, as if their FREE failed");
+
+static bool gsp_phys_hw_chan_keep_inject(const struct gsp_phys_hw_lane *hw)
+{
+	unsigned int left = READ_ONCE(gsp_phys_hw_chan_keep_joined);
+
+	if (!left || !hw->shared_tsg)
+		return false;
+	WRITE_ONCE(gsp_phys_hw_chan_keep_joined, left - 1);
+	pr_info("vgsp-verbatim: injected stuck joined channel h=0x%x, left allocated (%u left)\n",
+		hw->h_channel, left - 1);
+	return true;
+}
+
 static int gsp_phys_hw_chan_alloc_inject(int ret, u32 h_channel)
 {
 	unsigned int left = READ_ONCE(gsp_phys_hw_chan_alloc_noreply);
@@ -71245,6 +71270,12 @@ static int gsp_phys_hw_chan_alloc_inject(int ret, u32 h_channel)
 }
 #else
 static inline bool gsp_phys_hw_chan_free_inject(u32 h_channel)
+{
+	return false;
+}
+
+static inline bool
+gsp_phys_hw_chan_keep_inject(const struct gsp_phys_hw_lane *hw)
 {
 	return false;
 }
@@ -71280,6 +71311,159 @@ static int gsp_phys_hw_chan_alloc(void __iomem *bar0,
 	if (!ret || (boot_stage.rmcall_rpcs != sent && !*rpc && !*status))
 		out->h_channel = h;
 	return ret;
+}
+
+/*
+ * Joined groups. A lane that joins another lane's group (shared_tsg) runs in
+ * that lane's TSG and, unless it made its own, on its context share, with
+ * the context memory that lane promoted. The lane that owns a TSG or a
+ * context share frees it, and that memory, only when no joined lane uses
+ * it: it waits for joined lanes still being torn down, and keeps all of it
+ * once one of them could not be freed, since that channel may still run.
+ * Entries are keyed by RM handle. Under gsp_phys_rm_lock; the wait reads
+ * them without it.
+ */
+#define GSP_PHYS_HW_GRP_MAX	256u
+#define GSP_PHYS_HW_GRP_WAIT_MS	5000u
+
+static struct {
+	u32 h;		/* TSG or context share; 0 = free entry */
+	u16 users;	/* joined lanes that use it */
+	bool quarantined;
+} gsp_phys_hw_grp[GSP_PHYS_HW_GRP_MAX];
+static DECLARE_WAIT_QUEUE_HEAD(gsp_phys_hw_grp_waitq);
+
+static int gsp_phys_hw_grp_find(u32 h, bool add)
+{
+	int i, free = -1;
+
+	if (!h)
+		return -1;
+	for (i = 0; i < GSP_PHYS_HW_GRP_MAX; i++) {
+		if (READ_ONCE(gsp_phys_hw_grp[i].h) == h)
+			return i;
+		if (free < 0 && !READ_ONCE(gsp_phys_hw_grp[i].h))
+			free = i;
+	}
+	if (!add || free < 0)
+		return -1;
+	WRITE_ONCE(gsp_phys_hw_grp[free].users, 0);
+	WRITE_ONCE(gsp_phys_hw_grp[free].quarantined, false);
+	WRITE_ONCE(gsp_phys_hw_grp[free].h, h);
+	return free;
+}
+
+/* A new RM session: the handles of the old one mean nothing. */
+static void gsp_phys_hw_grp_reset(void)
+{
+	memset(gsp_phys_hw_grp, 0, sizeof(gsp_phys_hw_grp));
+	wake_up_all(&gsp_phys_hw_grp_waitq);
+}
+
+static void gsp_phys_hw_grp_put(int i, bool stuck)
+{
+	if (i < 0)
+		return;
+	if (stuck)
+		WRITE_ONCE(gsp_phys_hw_grp[i].quarantined, true);
+	else if (gsp_phys_hw_grp[i].users)
+		WRITE_ONCE(gsp_phys_hw_grp[i].users,
+			   gsp_phys_hw_grp[i].users - 1);
+	if (!gsp_phys_hw_grp[i].users && !gsp_phys_hw_grp[i].quarantined)
+		WRITE_ONCE(gsp_phys_hw_grp[i].h, 0);
+}
+
+static bool gsp_phys_hw_grp_quarantined(u32 h)
+{
+	int i = gsp_phys_hw_grp_find(h, false);
+
+	return i >= 0 && gsp_phys_hw_grp[i].quarantined;
+}
+
+/* A joined lane starts to use the group's TSG and context share. */
+static int gsp_phys_hw_grp_join_locked(struct gsp_phys_hw_lane *hw)
+{
+	int t, c = -1;
+
+	t = gsp_phys_hw_grp_find(hw->h_tsg, true);
+	if (t < 0)
+		return -ENOSPC;
+	if (!hw->own_ctxshare && hw->h_ctxshare) {
+		c = gsp_phys_hw_grp_find(hw->h_ctxshare, true);
+		if (c < 0) {
+			if (!gsp_phys_hw_grp[t].users &&
+			    !gsp_phys_hw_grp[t].quarantined)
+				WRITE_ONCE(gsp_phys_hw_grp[t].h, 0);
+			return -ENOSPC;
+		}
+		WRITE_ONCE(gsp_phys_hw_grp[c].users,
+			   gsp_phys_hw_grp[c].users + 1);
+	}
+	WRITE_ONCE(gsp_phys_hw_grp[t].users, gsp_phys_hw_grp[t].users + 1);
+	hw->grp_joined = true;
+	return 0;
+}
+
+/* A joined lane is gone; a stuck one quarantines what it used. */
+static void gsp_phys_hw_grp_leave_locked(struct gsp_phys_hw_lane *hw)
+{
+	if (!hw->grp_joined)
+		return;
+	hw->grp_joined = false;
+	gsp_phys_hw_grp_put(gsp_phys_hw_grp_find(hw->h_tsg, false), hw->stuck);
+	if (!hw->own_ctxshare)
+		gsp_phys_hw_grp_put(gsp_phys_hw_grp_find(hw->h_ctxshare, false),
+				    hw->stuck);
+	wake_up_all(&gsp_phys_hw_grp_waitq);
+}
+
+/* The group handle a lane owns and frees: its TSG or its context share. */
+static u32 gsp_phys_hw_grp_owned(const struct gsp_phys_hw_lane *hw)
+{
+	if (hw->is_ce || !hw->h_tsg)
+		return 0;
+	if (!hw->shared_tsg)
+		return hw->h_tsg;
+	return hw->own_ctxshare ? hw->h_ctxshare : 0;
+}
+
+static bool gsp_phys_hw_grp_settled(u32 key)
+{
+	int k = gsp_phys_hw_grp_find(key, false);
+
+	return k < 0 || !READ_ONCE(gsp_phys_hw_grp[k].users) ||
+	       READ_ONCE(gsp_phys_hw_grp[k].quarantined);
+}
+
+/*
+ * Whether the lane must keep the group it owns: a joined lane that could
+ * not be freed uses it, or one still uses it after GSP_PHYS_HW_GRP_WAIT_MS
+ * (@wait) or at once (!@wait). Drops gsp_phys_rm_lock while it waits.
+ */
+static bool gsp_phys_hw_grp_keep_locked(struct gsp_phys_hw_lane *hw,
+					bool wait)
+{
+	unsigned long left = wait ? msecs_to_jiffies(GSP_PHYS_HW_GRP_WAIT_MS) : 0;
+	u32 key = gsp_phys_hw_grp_owned(hw);
+
+	if (!key)
+		return false;
+	for (;;) {
+		int k = gsp_phys_hw_grp_find(key, false);
+		int t = gsp_phys_hw_grp_find(hw->h_tsg, false);
+
+		if ((k >= 0 && gsp_phys_hw_grp[k].quarantined) ||
+		    (t >= 0 && gsp_phys_hw_grp[t].quarantined))
+			return true;
+		if (k < 0 || !gsp_phys_hw_grp[k].users)
+			return false;
+		if (!left)
+			return true;
+		mutex_unlock(&gsp_phys_rm_lock);
+		left = wait_event_timeout(gsp_phys_hw_grp_waitq,
+					  gsp_phys_hw_grp_settled(key), left);
+		mutex_lock(&gsp_phys_rm_lock);
+	}
 }
 
 /*
@@ -71339,6 +71523,7 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 				"RM not ready");
 		}
 		gsp_phys_hw_lane_unmap_windows_locked(bar0, hw);
+		gsp_phys_hw_grp_leave_locked(hw);
 		return;
 	}
 
@@ -71385,10 +71570,21 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 	 * DMA can hit.
 	 */
 	if (hw->h_channel &&
-	    (gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
+	    (gsp_phys_hw_chan_keep_inject(hw) ||
+	     gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
 					 "channel") ||
 	     gsp_phys_hw_chan_free_inject(hw->h_channel)))
 		hw->stuck = true;
+	if (hw->stuck) {
+		/*
+		 * The channel may still run on its context share, TSG,
+		 * instance block and context memory: keep every RM object it
+		 * depends on, and quarantine the group it joined.
+		 */
+		gsp_phys_hw_grp_leave_locked(hw);
+		gsp_phys_status_drain_quiet_locked();
+		return;
+	}
 	if ((!hw->shared_tsg || hw->own_ctxshare) && hw->h_ctxshare)
 		gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_ctxshare,
 					    "ctxshare");
@@ -71422,6 +71618,7 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 						    gsp_phys_hw_chunk_names[i]);
 	}
 	gsp_phys_hw_lane_unmap_windows_locked(bar0, hw);
+	gsp_phys_hw_grp_leave_locked(hw);
 	gsp_phys_status_drain_quiet_locked();
 }
 
@@ -71438,6 +71635,16 @@ int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
 		return 0;
 
 	mutex_lock(&gsp_phys_rm_lock);
+	if (gsp_phys_hw_grp_keep_locked(hw, true)) {
+		pr_err("vgsp-verbatim: slot %u: a joined channel of group 0x%x was not freed, the group and its memory are kept\n",
+		       hw->lane_slot, gsp_phys_hw_grp_owned(hw));
+		gsp_phys_hw_lane_unregister(hw);
+		hw->stuck = true;
+		gsp_phys_hw_grp_leave_locked(hw);
+		mutex_unlock(&gsp_phys_rm_lock);
+		memset(hw, 0, sizeof(*hw));
+		return -EIO;
+	}
 	bar0 = gsp_phys_gpu_bar0();
 	/*
 	 * VGSP_CAP_CHAN_CONTAIN: consume the status records already queued,
@@ -71649,6 +71856,12 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	}
 
 	if (shared_tsg) {
+		/* A stuck channel may still run in it: join no new one. */
+		if (gsp_phys_hw_grp_quarantined(cfg->shared_h_tsg) ||
+		    gsp_phys_hw_grp_quarantined(cfg->shared_h_ctxshare)) {
+			ret = -EBUSY;
+			goto err_rm;
+		}
 		out->h_tsg = cfg->shared_h_tsg;
 		out->h_ctxshare = cfg->shared_h_ctxshare;
 		if (!out->h_ctxshare) {
@@ -71669,6 +71882,9 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			out->h_ctxshare = hb + 0x08u;
 			out->own_ctxshare = true;
 		}
+		ret = gsp_phys_hw_grp_join_locked(out);
+		if (ret)
+			goto err_rm;
 	} else {
 		/* (2) TSG (GR0) bound to cfg->h_vas */
 		memset(&tsg, 0, sizeof(tsg));
@@ -72270,7 +72486,14 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	return 0;
 
 err_rm:
-	gsp_phys_hw_lane_destroy_rm_locked(bar0, out);
+	if (gsp_phys_hw_grp_keep_locked(out, false)) {
+		pr_err("vgsp-verbatim: slot %u: group 0x%x has a joined channel, its objects and memory are kept\n",
+		       cfg->lane_slot, gsp_phys_hw_grp_owned(out));
+		out->stuck = true;
+		gsp_phys_hw_grp_leave_locked(out);
+	} else {
+		gsp_phys_hw_lane_destroy_rm_locked(bar0, out);
+	}
 	mutex_unlock(&gsp_phys_rm_lock);
 	kvfree(p);
 	if (out->stuck) {

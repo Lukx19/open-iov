@@ -149,6 +149,21 @@ on silicon; not vendor-guaranteed stable across future architectures):
   Vulkan allocation from about 345 to about 65 ms, with multi-queue
   semaphore latency unchanged. The choice is read when an address space
   is created.
+* **Joined groups (`kernel/gsp_phys_booter.c`):** A host lane that joins
+  another lane's group runs in that lane's TSG and, unless it made its
+  own, on its context share, with the context memory that lane promoted.
+  vgsp counts the joined lanes of each TSG and context share. The lane
+  that owns one frees it, with that memory, only when no joined lane uses
+  it: it waits up to 5 s for joined lanes that are still being torn down.
+  If a joined channel could not be freed, it may still run on that
+  context, so the owner keeps its group, memory and slot (`a joined
+  channel of group ... was not freed, the group and its memory are
+  kept`), and so does a context-share owner's own TSG owner. No new lane
+  joins a group in that state. A lane whose channel FREE failed frees
+  none of the RM objects the channel depends on: its context share, TSG,
+  instance block, context memory and registered pages stay allocated.
+  Debug builds can leave the next joined channels allocated, as if their
+  FREE failed, with `hw_chan_keep_joined`.
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
   pages at or above `gsp_phys_gddr6_min_off` (`32 MiB`; `2 MiB` for Linux
   guests with exact channels on boards with `VGSP_CAP_PERF_DEFAULTS`,
