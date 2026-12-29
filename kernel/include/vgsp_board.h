@@ -257,6 +257,13 @@ struct vgsp_ga10x_variant {
 	 */
 	bool bar2_mmap;
 	/*
+	 * Verified on this board: the host's TLB invalidates of the guests'
+	 * mirrored address spaces are written to the MMU_INVALIDATE register
+	 * directly, as kernel RM does, instead of asking GSP-RM for each
+	 * (gsp_phys_tlb_direct).
+	 */
+	bool tlb_inval_direct;
+	/*
 	 * Verified on this board with Windows guests: an interrupt still
 	 * pending after a guest write to the interrupt view is signalled
 	 * again only if it is still pending 200 us later
@@ -407,6 +414,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.poll_yield = true,
 			.ptimer_phys = true,
 			.bar2_mmap = true,
+			.tlb_inval_direct = true,
 			.intr_view_resend_defer = true,
 			.doorbell_eventfd = true,
 			.l2_skip_peermem = true,
@@ -767,6 +775,22 @@ static inline bool vgsp_bar2_mmap(enum vgsp_gpu_arch arch, u16 host_dev)
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->bar2_mmap;
+}
+
+/*
+ * Whether the host GPU @host_dev, of architecture @arch (GA10x or AD10x),
+ * takes its TLB invalidates on the MMU_INVALIDATE register instead of
+ * through GSP-RM: only on a board where that was verified.
+ */
+static inline bool vgsp_tlb_inval_direct(enum vgsp_gpu_arch arch,
+					 u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->tlb_inval_direct;
 }
 
 /*

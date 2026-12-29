@@ -544,6 +544,28 @@ static void check_bar2_mmap(void) {
     expect_true("no host board: BAR2 not mapped", !vgsp_bar2_mmap(VGSP_ARCH_GA102, 0));
 }
 
+// Host TLB invalidates go to the register directly only on boards where that
+// was verified (only the RTX A4000), for a GA10x or AD10x host architecture.
+static void check_tlb_inval_direct(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: direct TLB invalidates", b->name);
+        expect_true(what, vgsp_tlb_inval_direct(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000, AD102 arch: direct TLB invalidates",
+                vgsp_tlb_inval_direct(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000, TU104 arch: TLB invalidates through GSP-RM",
+                !vgsp_tlb_inval_direct(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000, GB202 arch: TLB invalidates through GSP-RM",
+                !vgsp_tlb_inval_direct(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: TLB invalidates through GSP-RM",
+                !vgsp_tlb_inval_direct(VGSP_ARCH_GA102, 0));
+}
+
 // The interrupt view delays its second signal only on boards where that was
 // verified (only the RTX A4000), for GA10x and AD10x guest identities on that
 // board.
@@ -855,6 +877,7 @@ int main(void) {
     check_poll_yield();
     check_ptimer_phys();
     check_bar2_mmap();
+    check_tlb_inval_direct();
     check_intr_view_resend_defer();
     check_doorbell_eventfd();
     check_l2_skip_peermem();

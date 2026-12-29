@@ -2042,7 +2042,8 @@ static void verbatim_fb_flip_one_vas_locked(struct gsp_verbatim_vas *vas,
  * flushed whenever it is full (every 64 pages if the first growth fails).
  * The batch size changes only how often the whole VAS is invalidated, not
  * what is invalidated, so it holds for every board: an RPC before
- * Blackwell, a BAR0 MMU invalidate on Blackwell.
+ * Blackwell unless gsp_phys_tlb_direct writes the register, a BAR0 MMU
+ * invalidate on Blackwell.
  */
 #define VERBATIM_PUT_BATCH_STACK	32u
 #define VERBATIM_PUT_BATCH_MAX		BIT(18)	/* 1 GiB of 4 KiB pages */

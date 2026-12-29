@@ -80,6 +80,30 @@ on silicon; not vendor-guaranteed stable across future architectures):
   file (plain anonymous memory) needs `bar2_mmap=0`. The mapping must be
   shared and is not inherited by a fork. Other boards keep the trapped
   path.
+* **Host TLB invalidates (`gsp_phys_tlb_direct`, `kernel/gsp_phys_booter.c`):**
+  After vgsp changes the host page tables that mirror a guest address
+  space, it invalidates the host TLB before a guest `MMU_INVALIDATE`
+  completes and before a replaced page is released. On GA10x/AD10x hosts
+  this was a `DMA_INVALIDATE_TLB` control answered by GSP-RM in about
+  250 µs, about 130 times per 256 MiB a Linux guest allocates and frees.
+  Where `gsp_phys_tlb_direct` selects it (auto: the RTX A4000, board flag
+  `tlb_inval_direct`; 1 on any GA10x/AD10x host; 0 keeps the control),
+  vgsp writes the `MMU_INVALIDATE` register itself, as kernel RM issues its
+  own invalidates: every address space, all VAs, with `SYS_MEMBAR` and a
+  global ack, the value the Blackwell path writes. It first waits for an
+  invalidate GSP-RM may have pending and leaves the PDB registers alone.
+  Every host request to GSP-RM holds the same lock, so GSP-RM issues none
+  for vgsp meanwhile. If the register stays busy for 100 ms or reads all
+  ones, vgsp logs `MMU_INVALIDATE[...] busy` (or `not answering`) and the
+  invalidate fails: the caller keeps the replaced pages pinned, and a lane
+  being built is torn down. It does not ask GSP-RM instead, whose control
+  reports success even when its own invalidate failed. After a wait for a
+  host request's reply fails (no reply in time, or a queue error), GSP-RM
+  may still be working on it, so invalidates go through GSP-RM again,
+  queued after it (ratelimited: `a GSP-RM reply is outstanding`), until a
+  later reply matched by its sequence shows GSP-RM is past it; on hosts
+  whose replies are matched by function alone that lasts until the next
+  GSP-RM session.
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
   pages at or above `gsp_phys_gddr6_min_off` (`32 MiB`; `2 MiB` for Linux
   guests with exact channels on boards with `VGSP_CAP_PERF_DEFAULTS`,
