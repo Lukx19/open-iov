@@ -40,12 +40,14 @@ typedef uint64_t u64;
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT | VGSP_CAP_SCRUB_EXEC |                        \
      VGSP_CAP_FB_ORIGIN_2M | VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | \
      VGSP_CAP_FROZEN_FAULT | VGSP_CAP_COMPR_INFO | VGSP_CAP_ZBC_TABLE | VGSP_CAP_RPC_SEQ_MATCH |   \
-     VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR | VGSP_CAP_LOW_FB_GDDR6)
+     VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR |                       \
+     VGSP_CAP_LOW_FB_GDDR6)
 #define GB202_CAPS                                                                                 \
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | VGSP_CAP_RUNLIST_TOKEN | VGSP_CAP_LANE_VA_EXT |  \
      VGSP_CAP_SCRUB_EXEC | VGSP_CAP_FB_ORIGIN_2M | VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK |    \
-     VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_ZBC_TABLE | VGSP_CAP_RPC_SEQ_MATCH |\
-     VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_LOW_FB_GDDR6)
+     VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_ZBC_TABLE |                         \
+     VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP |                     \
+     VGSP_CAP_LOW_FB_GDDR6)
 #define GB10B_CAPS (VGSP_CAP_PERF_DEFAULTS | VGSP_CAP_EMU_KICK)
 
 static int failures;
@@ -280,14 +282,14 @@ static void check_a4000_cap_bits(void) {
     expect_u64("VGSP_CAP_COMPR_INFO is bit 15", VGSP_CAP_COMPR_INFO, (u64)1 << 15);
     expect_u64("VGSP_CAP_ZBC_TABLE is bit 16", VGSP_CAP_ZBC_TABLE, (u64)1 << 16);
     expect_u64("VGSP_CAP_RPC_SEQ_MATCH is bit 17", VGSP_CAP_RPC_SEQ_MATCH, (u64)1 << 17);
-    expect_u64("consumer RTX 3090 == workstation RTX A4000 caps",
-               vgsp_ga10x_caps(0x2204), vgsp_ga10x_caps(0x24b0));
-    expect_u64("consumer RTX 4090 == workstation RTX 6000 Ada caps",
-               vgsp_ga10x_caps(0x2684), vgsp_ga10x_caps(0x26b1));
-    expect_u64("consumer RTX 4060 Ti (AD106) == RTX A4000 caps",
-               vgsp_ga10x_caps(0x2803), vgsp_ga10x_caps(0x24b0));
-    expect_u64("consumer RTX 4060 (AD107) == RTX A4000 caps",
-               vgsp_ga10x_caps(0x2882), vgsp_ga10x_caps(0x24b0));
+    expect_u64("consumer RTX 3090 == workstation RTX A4000 caps", vgsp_ga10x_caps(0x2204),
+               vgsp_ga10x_caps(0x24b0));
+    expect_u64("consumer RTX 4090 == workstation RTX 6000 Ada caps", vgsp_ga10x_caps(0x2684),
+               vgsp_ga10x_caps(0x26b1));
+    expect_u64("consumer RTX 4060 Ti (AD106) == RTX A4000 caps", vgsp_ga10x_caps(0x2803),
+               vgsp_ga10x_caps(0x24b0));
+    expect_u64("consumer RTX 4060 (AD107) == RTX A4000 caps", vgsp_ga10x_caps(0x2882),
+               vgsp_ga10x_caps(0x24b0));
 }
 
 // Every discrete non-Blackwell (GMMU v2) GPU gets runtime-checked guest
@@ -310,9 +312,8 @@ static void check_guest_compr(void) {
         enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
 
         snprintf(what, sizeof(what), "%s: low video memory in GDDR6", b->name);
-        expect_true(what,
-                    vgsp_guest_has_cap(arch, b->dev, VGSP_CAP_LOW_FB_GDDR6) ==
-                        !vgsp_arch_is_0fb(arch));
+        expect_true(what, vgsp_guest_has_cap(arch, b->dev, VGSP_CAP_LOW_FB_GDDR6) ==
+                              !vgsp_arch_is_0fb(arch));
     }
     expect_u64("guest compression has a bit of its own",
                VGSP_CAP_GUEST_COMPR & ((FULL_CAPS | BIT(14)) & ~VGSP_CAP_GUEST_COMPR), 0);
@@ -350,6 +351,9 @@ static void check_identity(void) {
         expect_u64(what, vgsp_ga10x_boot42(v), c->boot42);
         snprintf(what, sizeof(what), "0x%04x: SMs", c->dev);
         expect_u64(what, (u64)v->n_gpc * v->tpc_per_gpc * v->sm_per_tpc, c->sms);
+        // Only the RTX A4000 has a measured GPC clock floor.
+        snprintf(what, sizeof(what), "0x%04x: GPC floor", c->dev);
+        expect_u64(what, v->gpc_min_mhz, c->dev == 0x24b0 ? 1920 : 0);
     }
     // An unlisted ID gets the first entry's die data and no capabilities.
     expect_u64("unlisted ID falls back to the RTX 3090 die", vgsp_ga10x_variant(0x24b1)->pci_device,
@@ -404,6 +408,51 @@ static void check_guests(void) {
                         vgsp_guest_has_cap(arch, g->host_dev, bits[j]) == !!(g->caps & bits[j]));
         }
     }
+}
+
+// Replying to guest FREE and DUP_OBJECT without the 2 ms delay is limited to
+// boards where it was verified (only the RTX A4000), for GA10x and AD10x
+// guest identities on that board.
+static void check_quick_free_reply(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: quick FREE reply", b->name);
+        expect_true(what, vgsp_quick_free_reply(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: quick FREE reply",
+                vgsp_quick_free_reply(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no quick FREE reply",
+                !vgsp_quick_free_reply(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no quick FREE reply",
+                !vgsp_quick_free_reply(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no quick FREE reply", !vgsp_quick_free_reply(VGSP_ARCH_GA102, 0));
+}
+
+// Hardware CE lanes for the WDDM kernel-mode paging channels are limited to
+// boards where they were verified (only the RTX A4000), for GA10x and AD10x
+// guest identities on that board.
+static void check_wddm_paging_ce_lanes(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: WDDM paging CE lanes", b->name);
+        expect_true(what, vgsp_wddm_paging_ce_lanes(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: WDDM paging CE lanes",
+                vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no WDDM paging CE lanes",
+                !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no WDDM paging CE lanes",
+                !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no WDDM paging CE lanes",
+                !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GA102, 0));
 }
 
 // A capability without its prerequisite is dropped.
@@ -563,6 +612,8 @@ int main(void) {
     check_guest_compr();
     check_identity();
     check_guests();
+    check_quick_free_reply();
+    check_wddm_paging_ce_lanes();
     check_complete();
     check_va_slots();
     check_bounds();

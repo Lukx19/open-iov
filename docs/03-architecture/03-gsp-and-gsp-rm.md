@@ -161,8 +161,15 @@ Each host request waits on the status queue for a reply with the same RPC
     fails; the session leaves `strict` for `no-echo` (logged) and later
     requests are matched by function, as on every other board. From then
     on a reply that still carries a sequence answers a request sent while
-    the session was strict and is dropped. A continuation frame of a
-    strict reply must carry N + i, or the reply fails as incomplete.
+    the session was strict and is dropped. A request takes the head and
+    every continuation frame of its reply only with a sequence of its
+    range N .. N + frames - 1; a frame with another sequence is dropped
+    as above and the wait goes on, and the reply fails as incomplete
+    only when no frame of the range comes in time. R620 answers with N,
+    N + 1, ...; 570.144 GSP-RM stamps
+    the head and the continuation frames of the reply to a request of
+    several frames with the sequence of its last frame (seen with the
+    80,904-byte `PERF_LIMITS_SET_STATUS_V2`).
   * If not, the session becomes `no-echo`. Requests carry 0 again and
     replies are matched by function, as before. A late reply to the probe
     is dropped for the rest of the session: one that echoes the probe's
@@ -254,6 +261,30 @@ and subchannel 7 is left alone: cutting its host methods (seen: `0x24`,
 for the packets cut before. Without the capability, as on the other boards,
 it cuts only `SET_OBJECT` on subchannels 5 and 6 and subchannel 5 method
 `0x200`, and stops scanning a user channel after its first four batches.
+
+### 3.4 Replies to a guest's FREE and DUP_OBJECT (RTX A4000)
+
+The emulated GSP-RM answers a guest's `FREE` (10) and `DUP_OBJECT` (21)
+from the request. The original emulation waited 2 ms (a busy `udelay`)
+before each of these replies, against "an intermittent driver-side
+reply-matching race in the cleanup path" that was never pinned down. Every
+freed object paid for it. On the RTX A4000 a Vulkan fence destroy took
+2.2 ms (native 0.22 ms), and `vk_chain`, which creates and frees its
+fences and command buffers every cycle, took 29 ms per cycle (with kept
+objects, 1.2 ms).
+
+`free_reply_delay_us` sets the wait (-1 = auto, at most 2000). Auto is 0
+for a Linux guest with a GA10x or AD10x identity on a board whose table
+entry has `quick_free_reply` (`vgsp_quick_free_reply()` in `vgsp_board.h`,
+only the RTX A4000, verified with R570 guests), and 2000 everywhere else,
+Windows guests included. In the first Windows 572.83 run without the
+wait, the guest stalled during an NVENC session's teardown and reset
+its driver (28 December 2026; cause not established),
+so Windows keeps it until a qualification without it passes.
+`UNLOADING_GUEST_DRIVER` keeps its 2 ms. Without the wait on the A4000 with
+Linux guests: fence destroy 0.20 ms, `vk_chain` 4.2-5.6 ms per cycle
+(native 7-8 ms), `vk_pairs` producer cycle 16.2 -> 6.1 ms; the Linux suite
+passes and there is no host fault.
 
 ## 4. RMCore, RM API and the resource server
 

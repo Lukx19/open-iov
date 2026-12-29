@@ -1192,14 +1192,25 @@ static int gpu_init(struct gpu *g) {
     };
     VkPhysicalDeviceProperties props;
     VkQueueFamilyProperties fams[16];
-    uint32_t n = 1;
+    VkPhysicalDevice list[16];
+    uint32_t n = 16;
     uint32_t nf = 16;
 
     if (check(vkCreateInstance(&ici, NULL, &g->inst), "vkCreateInstance")) {
         return -1;
     }
-    if (vkEnumeratePhysicalDevices(g->inst, &n, &g->phys) < 0 || n == 0) {
+    if (vkEnumeratePhysicalDevices(g->inst, &n, list) < 0 || n == 0) {
         return GT_EXIT_SKIP;
+    }
+    // The NVIDIA GPU, as the other tests pick it: a host with an integrated
+    // GPU lists that one first.
+    g->phys = list[0];
+    for (uint32_t i = 0; i < n; i++) {
+        vkGetPhysicalDeviceProperties(list[i], &props);
+        if (props.vendorID == 0x10deu) {
+            g->phys = list[i];
+            break;
+        }
     }
     vkGetPhysicalDeviceProperties(g->phys, &props);
     vkGetPhysicalDeviceMemoryProperties(g->phys, &g->mp);

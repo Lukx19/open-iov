@@ -97,6 +97,14 @@ if cc -std=gnu11 -Wall -Wextra -Werror -I "$REPO/kernel" \
 else
     t_not_ok "unit: kernel VAS records (full table, collisions, FREE order, reuse)" "see $ut_log"
 fi
+ut_log=$(log_file unit-clk-policy)
+if cc -std=gnu11 -Wall -Wextra -Werror -I "$REPO/kernel/include" \
+        -o "$ut_out/clk_policy_test" "$REPO/tests/unit/clk_policy_test.c" >"$ut_log" 2>&1 &&
+        "$ut_out/clk_policy_test" >>"$ut_log" 2>&1; then
+    t_ok "unit: GPU clock policy and load-following steps"
+else
+    t_not_ok "unit: GPU clock policy and load-following steps" "see $ut_log"
+fi
 ut_log=$(log_file unit-board-caps)
 if "$REPO/tests/unit/lane-bounds.sh" "$REPO" >"$ut_out/lane_bounds.h" 2>"$ut_log" &&
         cc -std=gnu11 -Wall -Wextra -Werror -I "$REPO/kernel/include" -I "$ut_out" \

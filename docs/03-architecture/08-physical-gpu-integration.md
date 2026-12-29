@@ -237,6 +237,75 @@ family, the module allocates real objects: device/subdevice, virtual address
 spaces, channels, and memory mappings. This replaces "call the host driver's
 RM" with "be the RM client".
 
+**Clocks.** After bring-up the client asks for boost clocks
+(`PERF_BOOST_SET_2X`, `BOOST_TO_MAX`, `gsp_phys_perf_boost`), so a guest's
+first work does not wait for the GPU to leave P8, and clears the request
+before unload. The boost keeps the GPU in P2 but holds the GPC clock at the
+rated boost clock: 1558-1592 MHz on the RTX A4000 under load, where the
+stock driver reaches 1920-1935 MHz under sustained load (`logs/clk4/`,
+`logs/clk-native2/`). Without the boost the guest's bursty work lets the
+GPU fall back to P8 between submissions (500-1667 MHz). A board with a
+measured floor (`gpc_min_mhz` in `vgsp_board.h`, 1920 MHz on the RTX A4000)
+therefore also sets the locked-clocks minimum (limit `0x79` of
+`PERF_LIMITS_SET_STATUS_V2`, as `nvidia-smi -lgc` does) together with the
+boost and clears it before the boost. GSP-RM still lowers the clock for its
+power and thermal limits (1790-1925 MHz seen under load). With the floor,
+`vk_raster` fill goes from 147.8 to 180.5 Gpixel/s (native 182.0) and MSAA
+from 101 to 119 (native 127). `gsp_phys_gpc_min_mhz` overrides the board
+value (0 = no floor).
+
+The clock code is one generic core with a floor adapter per platform; the
+policy and the load-following steps sit in `kernel/include/vgsp_clk.h`,
+which `tests/unit/clk_policy_test.c` checks. The core sets the boost on
+every board and may hold a floor and let both follow the load. Adapters:
+none (boost only), the locked-clocks minimum above (GA10x and AD10x boards
+of the board table) and the GB10B GPC clock lock (min 2418, max 3003 MHz),
+which GB10B sets with the boost as before. By default only the RTX A4000
+holds a floor, and no board follows the load; `gsp_phys_gpc_min_mhz` gives
+another GA10x/AD10x board a floor and `gsp_phys_clk_idle_ms` lets any
+board's boost, and its floor, follow the load. Those settings are untested
+on other boards.
+
+Held for good, the boost and the floor would also hold an idle GPU at the
+floor clock. The stock driver on the RTX A4000 idles in P8 at 210 MHz and
+7.2 W; with `nvidia-smi -lgc 1920` the idle GPU stays at 1905 MHz and
+17.9 W (`logs/clk-native3/`). So the clocks can follow the load
+(`gsp_phys_clk_idle_ms`; 3000 ms is the value measured on the RTX A4000).
+This is opt-in on every board (default 0: hold them until unload) until it
+has passed the Windows qualification: in the first Windows run with it on,
+the guest stalled at the end of an NVENC test, the clocks were released
+3 s later as designed, and after the guest's driver reset the migration
+copy engine hung during the scrub and the GPU was lost
+(`logs/r112g/qual/win/`, 28 December 2026). The cause is not established;
+quick FREE replies were also new in that run. The GPU has work while the
+host submits to any channel (`gsp_phys_hw_ring_submit()`: guest lanes,
+migration and scrub copies) and while the polling thread sees any lane
+busy or in flight, which also covers work a guest runs on a wired lane
+without a host submission. Both store the time of the last work. A
+worker clears the floor and the boost once the GPU had no work for that
+time and no lane was active within it, and sets both again when new work
+is seen; the work paths only queue the worker while released. A request that gets no answer from GSP-RM may or may not have
+been applied, so it is recorded as possibly held (per boost API and for
+the floor) and the clear, also the one at unload, sends its clear; a set or
+clear without an answer is sent again every second until it gets one,
+also right after the boot boost. A refused set is an answer: the boost is
+not held, and a refused floor is not asked for again until the next boot
+(the GB10B lock, whose power-gating and STRICT steps run around the
+request, is still cleared). A refused clear ends a request that was only
+maybe applied; one that was set with a clean answer is cleared again, at
+most three times, then given up with a warning. For the GB10B lock a clean
+answer to any of its steps counts, even when the lock itself is refused,
+and its clear is done only when every step is.
+The released GPU reaches P8 at 210 MHz and stays there until the next
+submission (`logs/cdyn2/`, debug probe `gsp_phys_clk_probe_ms`). The
+guest's new work has GSP-RM leave P8 on its own (P5 at 0.8-1.1 GHz when the
+worker runs), and the worker brings the boost and the floor back. The
+`vk_raster` and latency numbers match the always-held build
+(`logs/cdyn1/`). The worker is stopped before unload, before the GPU is
+released or detached from nova-core and before a PCI remove unmaps BAR0
+(after the device is marked unclaimed, so it is not armed again),
+and the unload clears what is still held.
+
 ### 4.5 Guest mediation
 
 The guest-facing GSP-RM emulation stays as it is for everything the guest
@@ -251,6 +320,20 @@ Decoded guest pushes are rebuilt into real push streams on real channels
 (where shapes match, passed through); guest GPU virtual addresses are mapped
 to the same physical pages in the real MMU; the real doorbell is rung and the
 GSP firmware schedules the work.
+
+Since 1.0.10, copy and video channels of a Windows guest in a VAS marked as
+WDDM paging stay on the emulated copy path. The marking covers paging PDEs
+at VA 0x40000000 and aliases of the kernel-mode VAS `0xff000870`. The move
+was made for Blackwell. A board whose table entry has
+`wddm_paging_ce_lanes` (`vgsp_wddm_paging_ce_lanes()` in `vgsp_board.h`)
+gives those channels hardware CE lanes, as before 1.0.10. Only the RTX
+A4000 has the flag. Channels in `0xff000870` itself and those of process 4
+never get a lane on any board. Without it,
+the first D3D NVENC session of a 572.83 boot stalls after its submissions
+(`venc h264 d3d`: 5 fps, then `cuvidCreateDecoder` fails), and the guest
+resets its driver. With it, that session runs at 57 fps encode and 174 fps
+decode (28 December 2026). Other boards keep the emulated path until
+someone verifies them.
 
 ### 4.7 Completion relay
 

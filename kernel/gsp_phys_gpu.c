@@ -3862,8 +3862,17 @@ static void gsp_phys_remove(struct pci_dev *pdev)
 		return;
 	}
 	gsp_phys_set_unclaimed();
-	gsp_phys_unmap(pdev);
-	phys.pdev = NULL;
+	mutex_unlock(&phys_probe_lock);
+	/*
+	 * Unclaimed first, so the clock worker is not armed again; then no
+	 * clock worker may touch BAR0 once it is unmapped.
+	 */
+	gsp_phys_clk_dyn_stop();
+	mutex_lock(&phys_probe_lock);
+	if (!phys.pdev || phys.pdev == pdev) {
+		gsp_phys_unmap(pdev);
+		phys.pdev = NULL;
+	}
 	mutex_unlock(&phys_probe_lock);
 }
 
@@ -4202,10 +4211,13 @@ void gsp_phys_gpu_nova_detach(void)
 	vgsp_host_video_stop();
 	gsp_sema_service_work_quiesce();
 	gsp_phys_verbatim_quiesce_all();
+	gsp_phys_clk_dyn_stop();
 	gsp_phys_boot_release_nova_core();
 
 	vgsp_nova_core_set_active(false);
 	gsp_phys_set_unclaimed();
+	/* Not armed again once unclaimed; BAR0 goes away below. */
+	gsp_phys_clk_dyn_stop();
 	/* BAR0 and PCI device lifetime are owned by nova-core; do not unmap or disable. */
 	phys.bar0 = NULL;
 	phys.bar0_len = 0;
@@ -4728,6 +4740,7 @@ void gsp_phys_gpu_release(void)
 	 * below refuse the hand-back.
 	 */
 	if (phys.pdev) {
+		gsp_phys_clk_dyn_stop();
 		if (gsp_phys_board_check(phys.pdev, "before WPR2 teardown")) {
 			wpr2_ret = -EIO;
 			gsp_phys_boot_staging_free(phys.pdev);

@@ -67,8 +67,8 @@ void gsp_phys_verbatim_vas_mark_wddm_paging(struct nv_vgpu_device *vgpu,
 					    u32 h_client, u32 h_vaspace);
 /* Returns true when the channel has a lane or is tracked as a candidate. */
 bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc);
-void gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
-				 u32 userd_as, u32 h_client, u32 h_object);
+int gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
+				u32 userd_as, u32 h_client, u32 h_object);
 bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 				      u32 h_client, u32 h_parent,
 				      u32 h_object, u32 class_id,
@@ -151,6 +151,8 @@ int gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
 					      bool pin_bar1, u64 bar1_epoch);
 int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 				void *buf, size_t len, bool write);
+int gsp_phys_verbatim_fb_read_live(struct nv_vgpu_device *vgpu, u64 fb_off,
+				   void *buf, size_t len);
 int gsp_phys_verbatim_fb_read_shadow(struct nv_vgpu_device *vgpu, u64 fb_off,
 				     void *buf, size_t len);
 int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,
