@@ -363,15 +363,26 @@ void nv_vgpu_zap_vmas_locked_mm(struct nv_vgpu_device *vgpu,
 		unmap_mapping_range(mapping, file_off, size, 1);
 }
 
+static void bar2_zap(struct nv_vgpu_device *vgpu);
+static void bar2_sys_pins_drop(struct nv_vgpu_device *vgpu);
+
+/*
+ * Every caller releases BAR1 pins of older epochs next, and a mapped BAR3
+ * page of video memory is held by the same pins: zap BAR3 too.
+ */
 static void bar1_zap_vmas(struct nv_vgpu_device *vgpu)
 {
-	if (!vgpu || !vgpu->bars[1].size)
+	if (!vgpu)
 		return;
-	nv_vgpu_zap_vmas_locked_mm(vgpu, &vgpu->bar1_mapping_lock,
-		&vgpu->bar1_mm_track, &vgpu->bar1_mapping,
-		&vgpu->bar1_vma_count, &nv_vgpu_bar1_vm_ops,
-		VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR1_REGION_INDEX),
-		vgpu->bars[1].size);
+	if (vgpu->bars[1].size)
+		nv_vgpu_zap_vmas_locked_mm(vgpu, &vgpu->bar1_mapping_lock,
+					   &vgpu->bar1_mm_track,
+					   &vgpu->bar1_mapping,
+					   &vgpu->bar1_vma_count,
+					   &nv_vgpu_bar1_vm_ops,
+					   VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR1_REGION_INDEX),
+					   vgpu->bars[1].size);
+	bar2_zap(vgpu);
 }
 
 /*
@@ -1751,6 +1762,8 @@ void nv_vgpu_bar1_reset(struct nv_vgpu_device *vgpu)
 	vgpu->bar1_pd2_pa = 0;
 	vgpu->bar1_pd2_ap = 0;
 	vgpu->bar1_pdb_bar3_off = ~0ULL;
+	/* The next boot sets its own BAR2 root; the old tables are freed. */
+	WRITE_ONCE(vgpu->bar2_root_valid, false);
 	vgpu->bar1_log_count = 0;
 
 	old_snap = vgpu->bar1_snap;
@@ -1797,6 +1810,18 @@ int nv_vgpu_bar1_mmu_init(struct nv_vgpu_device *vgpu)
 	atomic64_set(&vgpu->bar1_faults, 0);
 	atomic64_set(&vgpu->bar1_invals, 0);
 	vgpu->bar1_log_count = 0;
+	mutex_init(&vgpu->bar2_mapping_lock);
+	mutex_init(&vgpu->bar2_sys_pin_lock);
+	mutex_init(&vgpu->bar2_zap_lock);
+	vgpu->bar2_mapping = NULL;
+	vgpu->bar2_vma_count = 0;
+	memset(&vgpu->bar2_mm_track, 0, sizeof(vgpu->bar2_mm_track));
+	vgpu->bar2_sys_pins = NULL;
+	vgpu->bar2_sys_pin_count = 0;
+	vgpu->bar2_sys_pin_cap = 0;
+	atomic_set(&vgpu->bar2_mapped, 0);
+	atomic64_set(&vgpu->bar2_faults, 0);
+	atomic64_set(&vgpu->bar2_zaps, 0);
 
 	vgpu->bar1_sparse_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
 	if (!vgpu->bar1_sparse_page)
@@ -1817,6 +1842,8 @@ void nv_vgpu_bar1_mmu_cleanup(struct nv_vgpu_device *vgpu)
 
 	nv_vgpu_bar1_reset(vgpu);
 	nv_vgpu_mm_track_drain(&vgpu->bar1_mm_track, &vgpu->bar1_mapping_lock);
+	nv_vgpu_mm_track_drain(&vgpu->bar2_mm_track, &vgpu->bar2_mapping_lock);
+	bar2_sys_pins_drop(vgpu);
 
 	__free_page(vgpu->bar1_sparse_page);
 	vgpu->bar1_sparse_page = NULL;
@@ -1847,6 +1874,8 @@ void nv_vgpu_bar2_set_root(struct nv_vgpu_device *vgpu, u64 pd3_entry)
 		WRITE_ONCE(vgpu->bar2_root_valid, false);
 		pr_info("vgsp-bar2: BAR2 root cleared (pd3e=0x%llx)\n",
 			pd3_entry);
+		/* Mapped BAR3 pages were translated through the old root. */
+		bar2_zap(vgpu);
 		return;
 	}
 	vgpu->bar2_pd2_ap = (u32)ap;
@@ -1854,17 +1883,23 @@ void nv_vgpu_bar2_set_root(struct nv_vgpu_device *vgpu, u64 pd3_entry)
 	/* Publish pd2_ap/pd2_pa before bar2_root_valid; pairs with nv_vgpu_bar2_rw(). */
 	smp_wmb();
 	WRITE_ONCE(vgpu->bar2_root_valid, true);
-	pr_info("vgsp-bar2: BAR2 root pd3e=0x%llx -> PD2 %s 0x%llx (BAR3 accesses now translated)\n",
+	pr_info("vgsp-bar2: BAR2 root pd3e=0x%llx -> PD2 %s 0x%llx (BAR3 accesses now translated%s)\n",
 		pd3_entry, ap == BAR1_AP_FB ? "FB" : "SYS",
-		vgpu->bar2_pd2_pa);
+		vgpu->bar2_pd2_pa,
+		nv_vgpu_bar2_mappable(vgpu) ? ", mapped on demand" : "");
+	bar2_zap(vgpu);
 }
 
-void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
-		     size_t len, bool write)
+/*
+ * Translate BAR3 offset @off through the guest's BAR2 page tables. SPARSE
+ * when there is no root yet or no mapping. @allow_vfio_rw as for
+ * bar1_read_mem(): false in a fault, where vfio_dma_rw() must not run.
+ */
+static void bar2_translate(struct nv_vgpu_device *vgpu, u64 off,
+			   bool allow_vfio_rw, struct bar1_translation *tr)
 {
-	u8 *shadow = vgpu->bars[3].vaddr;
-	struct bar1_translation tr = { .kind = BAR1_TGT_SPARSE };
-
+	tr->kind = BAR1_TGT_SPARSE;
+	tr->pa = 0;
 	if (READ_ONCE(vgpu->bar2_root_valid)) {
 		u64 pd2_pa;
 		u32 pd2_ap;
@@ -1882,7 +1917,7 @@ void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
 			int ap2 = -ENODEV;
 
 			if (!bar1_read_mem(vgpu, pd2_pa, pd2_ap, &e3,
-					   sizeof(e3), true) &&
+					   sizeof(e3), allow_vfio_rw) &&
 			    e3 && !(e3 & 1ULL))
 				ap2 = gmmu_v2_pde_ap(e3);
 			if (ap2 >= 0) {
@@ -1893,8 +1928,17 @@ void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
 				pd2_ap = BAR1_AP_SYS;
 			}
 		}
-		bar1_walk_pd2(vgpu, pd2_pa, pd2_ap, off, true, &tr);
+		bar1_walk_pd2(vgpu, pd2_pa, pd2_ap, off, allow_vfio_rw, tr);
 	}
+}
+
+void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
+		     size_t len, bool write)
+{
+	u8 *shadow = vgpu->bars[3].vaddr;
+	struct bar1_translation tr;
+
+	bar2_translate(vgpu, off, true, &tr);
 	if (tr.kind == BAR1_TGT_VIDMEM &&
 	    tr.pa + len <= nv_vgpu_fb_emul_size(vgpu) && vgpu->bars[1].vaddr) {
 		int ret = gsp_phys_verbatim_fb_access(vgpu, tr.pa, buf, len,
@@ -1935,4 +1979,278 @@ void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
 		memcpy(shadow + off, buf, len);
 	else
 		memcpy(buf, shadow + off, len);
+}
+
+/*
+ * ============================================================
+ * Demand-paged GA10x BAR3 (bar2_mmap)
+ * ============================================================
+ *
+ * With bar2_mmap, QEMU maps BAR3 and each guest access to a page that is not
+ * mapped yet faults here once: the page is translated through the guest's
+ * BAR2 page tables as nv_vgpu_bar2_rw() does and the backing page is mapped,
+ * so the guest's page-table writes no longer leave the guest one by one.
+ * Video memory is pinned out of GDDR6 at the BAR1 epoch, as a BAR1 fault
+ * does; a guest RAM page is pinned until the next zap. Without a root, or for
+ * a page that maps nothing, the flat BAR3 shadow page is mapped, as the
+ * trapped path falls back to.
+ *
+ * The mappings are dropped at every guest MMU invalidate (the guest
+ * invalidates the BAR2 TLB after changing BAR2 page tables, as the hardware
+ * needs) and whenever BAR1 pins are released, since the same pins hold
+ * BAR3's video memory. Faults and zaps use bar1_mmu_sem as BAR1 does.
+ */
+static int nv_vgpu_bar2_mmap_param = -1;
+module_param_named(bar2_mmap, nv_vgpu_bar2_mmap_param, int, 0444);
+MODULE_PARM_DESC(bar2_mmap,
+		 "Map the guest's BAR2 window (PCI BAR3) page by page instead of trapping every access, on GA10x, AD10x and GB202 guest identities; set at load (default -1 = the board's value: on for the RTX A4000; 0 = trap; 1 = map on any of them)");
+
+static DEFINE_RATELIMIT_STATE(bar2_fault_rs, 5 * HZ, 10);
+
+bool nv_vgpu_bar2_mmap_choose(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	int mode = READ_ONCE(nv_vgpu_bar2_mmap_param);
+
+	if (!vgsp_arch_is_ga10x_or_ada(arch) && !vgsp_arch_is_gb202(arch))
+		return false;
+	if (mode >= 0)
+		return mode > 0;
+	return vgsp_bar2_mmap(arch, host_dev);
+}
+
+static int bar2_sys_pin_record(struct nv_vgpu_device *vgpu, struct page *pg)
+{
+	int ret = 0;
+
+	mutex_lock(&vgpu->bar2_sys_pin_lock);
+	if (vgpu->bar2_sys_pin_count >= vgpu->bar2_sys_pin_cap) {
+		u32 new_cap = vgpu->bar2_sys_pin_cap ?
+			      vgpu->bar2_sys_pin_cap * 2u : 64u;
+		struct page **nlist;
+
+		nlist = kvmalloc_array(new_cap, sizeof(*nlist), GFP_KERNEL);
+		if (!nlist) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		if (vgpu->bar2_sys_pins && vgpu->bar2_sys_pin_count)
+			memcpy(nlist, vgpu->bar2_sys_pins,
+			       (size_t)vgpu->bar2_sys_pin_count *
+			       sizeof(*nlist));
+		kvfree(vgpu->bar2_sys_pins);
+		vgpu->bar2_sys_pins = nlist;
+		vgpu->bar2_sys_pin_cap = new_cap;
+	}
+	vgpu->bar2_sys_pins[vgpu->bar2_sys_pin_count++] = pg;
+out:
+	mutex_unlock(&vgpu->bar2_sys_pin_lock);
+	return ret;
+}
+
+static void bar2_sys_pins_steal(struct nv_vgpu_device *vgpu,
+				struct page ***pins_out, u32 *count_out)
+{
+	mutex_lock(&vgpu->bar2_sys_pin_lock);
+	*pins_out = vgpu->bar2_sys_pins;
+	*count_out = vgpu->bar2_sys_pin_count;
+	vgpu->bar2_sys_pins = NULL;
+	vgpu->bar2_sys_pin_count = 0;
+	vgpu->bar2_sys_pin_cap = 0;
+	mutex_unlock(&vgpu->bar2_sys_pin_lock);
+}
+
+/* At teardown, after the last zap: the pins no mapping needs any more. */
+static void bar2_sys_pins_drop(struct nv_vgpu_device *vgpu)
+{
+	struct page **pins = NULL;
+	u32 n = 0;
+
+	bar2_sys_pins_steal(vgpu, &pins, &n);
+	bar1_sys_pins_release(pins, n);
+}
+
+static void nv_vgpu_bar2_vma_open(struct vm_area_struct *vma)
+{
+	struct nv_vgpu_device *vgpu = vma->vm_private_data;
+
+	if (!vgpu)
+		return;
+	mutex_lock(&vgpu->bar2_mapping_lock);
+	if (vma->vm_file)
+		vgpu->bar2_mapping = vma->vm_file->f_mapping;
+	nv_vgpu_mm_track_add_locked(&vgpu->bar2_mm_track, vma->vm_mm);
+	WRITE_ONCE(vgpu->bar2_vma_count, vgpu->bar2_vma_count + 1);
+	mutex_unlock(&vgpu->bar2_mapping_lock);
+}
+
+static void nv_vgpu_bar2_vma_close(struct vm_area_struct *vma)
+{
+	struct nv_vgpu_device *vgpu = vma->vm_private_data;
+	struct mm_struct *drop_mm;
+
+	if (!vgpu)
+		return;
+	mutex_lock(&vgpu->bar2_mapping_lock);
+	drop_mm = nv_vgpu_mm_track_del_locked(&vgpu->bar2_mm_track, vma->vm_mm);
+	if (vgpu->bar2_vma_count > 0)
+		WRITE_ONCE(vgpu->bar2_vma_count, vgpu->bar2_vma_count - 1);
+	if (vgpu->bar2_vma_count == 0) {
+		vgpu->bar2_mapping = NULL;
+		vgpu->bar2_mm_track.overflow = false;
+	}
+	mutex_unlock(&vgpu->bar2_mapping_lock);
+	if (drop_mm)
+		mmdrop(drop_mm);
+}
+
+static vm_fault_t nv_vgpu_bar2_vma_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct nv_vgpu_device *vgpu = vma->vm_private_data;
+	u64 region_base = VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX);
+	u64 file_off = (u64)vmf->pgoff << PAGE_SHIFT;
+	struct bar1_fault_try demote = { 0 };
+	struct bar1_translation tr;
+	unsigned long pfn;
+	u64 off, fb_size, bar1_epoch;
+	vm_fault_t ret;
+	int busy;
+
+	if (!vgpu || !vgpu->bars[3].vaddr || !vgpu->bars[1].vaddr)
+		return VM_FAULT_SIGBUS;
+	if (file_off < region_base ||
+	    file_off - region_base >= vgpu->bars[3].size)
+		return VM_FAULT_SIGBUS;
+	off = file_off - region_base;
+	fb_size = nv_vgpu_fb_emul_size(vgpu);
+	atomic64_inc(&vgpu->bar2_faults);
+
+retry_fault:
+	down_read(&vgpu->bar1_mmu_sem);
+	bar1_epoch = (u64)atomic64_read(&vgpu->bar1_invals);
+	bar2_translate(vgpu, off & PAGE_MASK, false, &tr);
+	if (tr.kind == BAR1_TGT_VIDMEM && tr.pa + PAGE_SIZE >= tr.pa &&
+	    tr.pa + PAGE_SIZE <= fb_size) {
+		busy = bar1_fault_vidmem_ready(vgpu, tr.pa, bar1_epoch,
+					       &demote);
+		if (busy)
+			goto not_ready;
+		pfn = vmalloc_to_pfn((u8 *)vgpu->bars[1].vaddr + tr.pa);
+	} else if (tr.kind == BAR1_TGT_SYSMEM) {
+		u64 hpa = 0;
+		struct page *pg = NULL;
+
+		if (!gsp_phys_guest_ram_active_vgpu(vgpu) ||
+		    gsp_phys_gpa_pin_vgpu_direct(vgpu, tr.pa & PAGE_MASK,
+						 &hpa, &pg)) {
+			/* The trapped path would reach it through VFIO. */
+			if (__ratelimit(&bar2_fault_rs))
+				nv_vgpu_err(vgpu,
+					    "BAR2 page at 0x%llx maps guest memory 0x%llx that cannot be mapped directly; the BAR3 shadow is mapped instead\n",
+					    off, tr.pa);
+			pfn = vmalloc_to_pfn((u8 *)vgpu->bars[3].vaddr + off);
+		} else {
+			if (bar2_sys_pin_record(vgpu, pg)) {
+				put_page(pg);
+				up_read(&vgpu->bar1_mmu_sem);
+				return VM_FAULT_OOM;
+			}
+			pfn = (unsigned long)(hpa >> PAGE_SHIFT);
+		}
+	} else {
+		/*
+		 * No root yet or no mapping: the flat shadow, as trapped. A
+		 * table in guest RAM before its file is configured reads as
+		 * no mapping here, where the trapped path would use VFIO.
+		 */
+		if (READ_ONCE(vgpu->bar2_root_valid) &&
+		    !gsp_phys_guest_ram_active_vgpu(vgpu) &&
+		    __ratelimit(&bar2_fault_rs))
+			nv_vgpu_err(vgpu,
+				    "BAR2 page at 0x%llx faulted before guest RAM was configured; the BAR3 shadow is mapped\n",
+				    off);
+		pfn = vmalloc_to_pfn((u8 *)vgpu->bars[3].vaddr + off);
+	}
+	/* Under bar1_mmu_sem: the next zap sees it (bar2_zap()). */
+	atomic_set(&vgpu->bar2_mapped, 1);
+	ret = vmf_insert_pfn(vma, vmf->address & PAGE_MASK, pfn);
+	up_read(&vgpu->bar1_mmu_sem);
+	return nv_vgpu_fault_done(vgpu, vmf, ret);
+
+not_ready:
+	/* bar1_mmu_sem was dropped. */
+	if (busy == -EAGAIN)
+		goto retry_fault;
+	return VM_FAULT_SIGBUS;
+}
+
+static const struct vm_operations_struct nv_vgpu_bar2_vm_ops = {
+	.open  = nv_vgpu_bar2_vma_open,
+	.close = nv_vgpu_bar2_vma_close,
+	.fault = nv_vgpu_bar2_vma_fault,
+};
+
+int nv_vgpu_bar2_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma)
+{
+	if (!vgpu->bars[3].vaddr || !vgpu->bars[1].vaddr)
+		return -ENODEV;
+	/* vmf_insert_pfn() takes no copy-on-write mapping. */
+	if (!(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
+	/*
+	 * Default WB, as BAR1: vmalloc shadow and guest RAM pages. A forked
+	 * child would keep pages past the zap, which knows only this mm.
+	 */
+	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP |
+		     VM_DONTCOPY);
+	vma->vm_private_data = vgpu;
+	vma->vm_ops = &nv_vgpu_bar2_vm_ops;
+
+	mutex_lock(&vgpu->bar2_mapping_lock);
+	if (vma->vm_file)
+		vgpu->bar2_mapping = vma->vm_file->f_mapping;
+	nv_vgpu_mm_track_add_locked(&vgpu->bar2_mm_track, vma->vm_mm);
+	WRITE_ONCE(vgpu->bar2_vma_count, vgpu->bar2_vma_count + 1);
+	mutex_unlock(&vgpu->bar2_mapping_lock);
+	return 0;
+}
+
+/*
+ * Drop every BAR3 page mapped since the last zap, then the guest RAM pins of
+ * those mappings. The write side of bar1_mmu_sem waits for faults in flight:
+ * a fault before it is zapped here, one after it translates anew.
+ * bar2_zap_lock makes a second zap wait until the first has dropped the
+ * pages, so neither returns while a page mapped before it is still there.
+ */
+static void bar2_zap(struct nv_vgpu_device *vgpu)
+{
+	struct page **old_pins = NULL;
+	u32 old_pin_count = 0;
+	bool mapped;
+
+	if (!nv_vgpu_bar2_mappable(vgpu) || !vgpu->bars[3].size)
+		return;
+	mutex_lock(&vgpu->bar2_zap_lock);
+	down_write(&vgpu->bar1_mmu_sem);
+	mapped = atomic_xchg(&vgpu->bar2_mapped, 0);
+	if (mapped)
+		bar2_sys_pins_steal(vgpu, &old_pins, &old_pin_count);
+	up_write(&vgpu->bar1_mmu_sem);
+	if (mapped) {
+		atomic64_inc(&vgpu->bar2_zaps);
+		nv_vgpu_zap_vmas_locked_mm(vgpu, &vgpu->bar2_mapping_lock,
+					   &vgpu->bar2_mm_track,
+					   &vgpu->bar2_mapping,
+					   &vgpu->bar2_vma_count,
+					   &nv_vgpu_bar2_vm_ops,
+					   VFIO_PCI_INDEX_TO_OFFSET(VFIO_PCI_BAR3_REGION_INDEX),
+					   vgpu->bars[3].size);
+	}
+	mutex_unlock(&vgpu->bar2_zap_lock);
+	bar1_sys_pins_release(old_pins, old_pin_count);
+}
+
+void nv_vgpu_bar2_on_mmu_invalidate(struct nv_vgpu_device *vgpu)
+{
+	bar2_zap(vgpu);
 }

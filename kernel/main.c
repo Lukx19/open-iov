@@ -1502,7 +1502,7 @@ static int nv_vgpu_fill_region_info(struct nv_vgpu_device *vgpu,
 			(VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE |
 			 VFIO_REGION_INFO_FLAG_MMAP) : 0;
 		if (info->index == VFIO_PCI_BAR3_REGION_INDEX &&
-		    nv_vgpu_bar2_trapped(vgpu))
+		    nv_vgpu_bar2_trapped(vgpu) && !nv_vgpu_bar2_mappable(vgpu))
 			info->flags &= ~VFIO_REGION_INFO_FLAG_MMAP;
 		return 0;
 	case VFIO_PCI_ROM_REGION_INDEX:
@@ -1697,7 +1697,8 @@ static long nv_vgpu_vfio_dev_ioctl(struct vfio_device *vdev, unsigned int cmd,
 			info.size = vgpu->bars[3].size ? vgpu->bars[3].size : 0;
 			if (info.size) {
 				info.flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE | VFIO_REGION_INFO_FLAG_MMAP;
-				if (nv_vgpu_bar2_trapped(vgpu))
+				if (nv_vgpu_bar2_trapped(vgpu) &&
+				    !nv_vgpu_bar2_mappable(vgpu))
 					info.flags &= ~VFIO_REGION_INFO_FLAG_MMAP;
 			} else {
 				info.flags = 0;
@@ -2066,9 +2067,12 @@ static int nv_vgpu_vfio_dev_mmap(struct vfio_device *vdev, struct vm_area_struct
 
 		if (!vgpu->bars[3].vaddr || region_size == 0)
 			return -ENODEV;
-		if (nv_vgpu_bar2_trapped(vgpu))
-			return -EINVAL;	/* trapped: see nv_vgpu_bar2_rw() */
 		if (offset + size > region_base + region_size)
+			return -EINVAL;
+		/* Translated: demand-paged, or trapped (nv_vgpu_bar2_rw()). */
+		if (nv_vgpu_bar2_mappable(vgpu))
+			return nv_vgpu_bar2_mmap(vgpu, vma);
+		if (nv_vgpu_bar2_trapped(vgpu))
 			return -EINVAL;
 		/*
 		 * BAR3 shadow is vzalloc'd: per-page vmalloc_to_pfn like BAR0 shadow.
@@ -2620,6 +2624,7 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 	vgpu->is_gb10b = (vgpu->arch == VGSP_ARCH_GB10B);
 	vgpu->poll_yield = vgsp_poll_yield(vgpu->arch, pdev->device);
 	vgpu->ptimer_phys = vgsp_ptimer_phys(vgpu->arch, pdev->device);
+	vgpu->bar2_mmap = nv_vgpu_bar2_mmap_choose(vgpu->arch, pdev->device);
 	vgpu->intr_view_resend_defer =
 		vgsp_intr_view_resend_defer(vgpu->arch, pdev->device);
 	vgpu->doorbell_eventfd = vgsp_doorbell_eventfd(vgpu->arch, pdev->device);
