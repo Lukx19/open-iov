@@ -321,6 +321,19 @@ struct nv_vgpu_device {
 	u32 bar2_sys_pin_count;
 	u32 bar2_sys_pin_cap;
 	atomic_t bar2_mapped;
+	/*
+	 * BAR3 addresses mapped since the last zap, for a zap of that range
+	 * only (bar2_zap_range): the faults note them under bar2_range_lock.
+	 * A second mm, or a BAR3 VMA moved by mremap since the last zap
+	 * (bar2_vma_moves against bar2_moves_seen), zaps everything.
+	 */
+	spinlock_t bar2_range_lock;
+	struct mm_struct *bar2_range_mm;	/* compared, never dereferenced */
+	unsigned long bar2_range_lo;
+	unsigned long bar2_range_hi;		/* exclusive */
+	bool bar2_range_all;
+	atomic64_t bar2_vma_moves;		/* 64 bits: never wraps */
+	u64 bar2_moves_seen;			/* under bar2_zap_lock */
 	atomic64_t bar2_faults;
 	atomic64_t bar2_zaps;
 	u64 bar1_pdb_bar3_off;

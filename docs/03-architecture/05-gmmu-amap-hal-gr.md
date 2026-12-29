@@ -71,7 +71,15 @@ on silicon; not vendor-guaranteed stable across future architectures):
   `MMU_INVALIDATE`, a new BAR2 root and every BAR1 unpin drop the mapped
   pages (only when a page was mapped since the last zap): the guest
   invalidates the BAR2 TLB after it changes BAR2 page tables, so a page
-  mapped through an old entry is not used after that. A guest RAM target
+  mapped through an old entry is not used after that. With
+  `bar2_zap_range` (default 1) a zap drops only the range of BAR3
+  addresses faulted since the last one. Dropping the whole mapping looked
+  through every QEMU mapping and unmapped all of BAR3 from KVM, about
+  45 µs each time while the guest spun. A Linux guest remaps its BAR2
+  window and invalidates about 340 times per 256 MiB it allocates and
+  frees. A fault from a second process, or a BAR3 mapping moved by
+  `mremap` since the last zap, still drops everything, as
+  `bar2_zap_range=0` always does. A guest RAM target
   that cannot be pinned directly maps the shadow and logs `BAR2 page ...
   maps guest memory ...`, and so does a page faulted through a table in
   guest RAM before the guest RAM file is configured (`BAR2 page ...

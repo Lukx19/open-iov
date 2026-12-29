@@ -1819,6 +1819,7 @@ int nv_vgpu_bar1_mmu_init(struct nv_vgpu_device *vgpu)
 	mutex_init(&vgpu->bar2_mapping_lock);
 	mutex_init(&vgpu->bar2_sys_pin_lock);
 	mutex_init(&vgpu->bar2_zap_lock);
+	spin_lock_init(&vgpu->bar2_range_lock);
 	vgpu->bar2_mapping = NULL;
 	vgpu->bar2_vma_count = 0;
 	memset(&vgpu->bar2_mm_track, 0, sizeof(vgpu->bar2_mm_track));
@@ -2109,6 +2110,91 @@ static void nv_vgpu_bar2_vma_close(struct vm_area_struct *vma)
 		mmdrop(drop_mm);
 }
 
+static const struct vm_operations_struct nv_vgpu_bar2_vm_ops;
+
+static bool nv_vgpu_bar2_zap_range = true;
+module_param_named(bar2_zap_range, nv_vgpu_bar2_zap_range, bool, 0644);
+MODULE_PARM_DESC(bar2_zap_range,
+		 "With bar2_mmap, a guest MMU_INVALIDATE drops only the BAR3 range mapped since the last one (1, default) instead of the whole BAR3 mapping (0)");
+
+/* Under bar1_mmu_sem (read), before the page is inserted. */
+static void bar2_range_note(struct nv_vgpu_device *vgpu, struct mm_struct *mm,
+			    unsigned long addr)
+{
+	spin_lock(&vgpu->bar2_range_lock);
+	if (!vgpu->bar2_range_mm) {
+		vgpu->bar2_range_mm = mm;
+		vgpu->bar2_range_lo = addr;
+		vgpu->bar2_range_hi = addr + PAGE_SIZE;
+	} else if (vgpu->bar2_range_mm != mm) {
+		vgpu->bar2_range_all = true;
+	} else {
+		vgpu->bar2_range_lo = min(vgpu->bar2_range_lo, addr);
+		vgpu->bar2_range_hi = max(vgpu->bar2_range_hi,
+					  addr + PAGE_SIZE);
+	}
+	spin_unlock(&vgpu->bar2_range_lock);
+}
+
+static int nv_vgpu_bar2_vma_mremap(struct vm_area_struct *vma)
+{
+	struct nv_vgpu_device *vgpu = vma->vm_private_data;
+
+	/* Under mmap_write_lock: a moved page is not where it was noted. */
+	if (vgpu)
+		atomic64_inc(&vgpu->bar2_vma_moves);
+	return 0;
+}
+
+/*
+ * Zap [lo, hi) of @rmm's BAR3 VMAs, or all of them if one moved since the
+ * range was noted. False if @rmm is not tracked: the caller zaps all.
+ */
+static bool bar2_zap_range(struct nv_vgpu_device *vgpu, struct mm_struct *rmm,
+			   unsigned long lo, unsigned long hi, u64 moves)
+{
+	struct nv_vgpu_vma_mm_track *tr = &vgpu->bar2_mm_track;
+	struct vm_area_struct *vma;
+	bool found = false;
+	u32 i;
+
+	mutex_lock(&vgpu->bar2_mapping_lock);
+	for (i = 0; !tr->overflow && i < NV_VGPU_MAX_ZAP_MMS; i++) {
+		if (tr->mms[i] == rmm && mmget_not_zero(rmm)) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&vgpu->bar2_mapping_lock);
+	if (!found)
+		return false;
+
+	mmap_write_lock(rmm);
+	if ((u64)atomic64_read(&vgpu->bar2_vma_moves) != moves) {
+		lo = 0;
+		hi = ULONG_MAX;
+	}
+	{
+		VMA_ITERATOR(vmi, rmm, lo);
+
+		for_each_vma_range(vmi, vma, hi) {
+			unsigned long s, e;
+
+			if (vma->vm_ops != &nv_vgpu_bar2_vm_ops ||
+			    vma->vm_private_data != vgpu ||
+			    !(vma->vm_flags & VM_PFNMAP))
+				continue;
+			s = max(lo, vma->vm_start);
+			e = min(hi, vma->vm_end);
+			if (s < e)
+				vgsp_zap_vma_ptes(vma, s, e - s);
+		}
+	}
+	mmap_write_unlock(rmm);
+	mmput(rmm);
+	return true;
+}
+
 static vm_fault_t nv_vgpu_bar2_vma_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -2179,6 +2265,7 @@ retry_fault:
 	}
 	/* Under bar1_mmu_sem: the next zap sees it (bar2_zap()). */
 	atomic_set(&vgpu->bar2_mapped, 1);
+	bar2_range_note(vgpu, vma->vm_mm, vmf->address & PAGE_MASK);
 	ret = vmf_insert_pfn(vma, vmf->address & PAGE_MASK, pfn);
 	up_read(&vgpu->bar1_mmu_sem);
 	return nv_vgpu_fault_done(vgpu, vmf, ret);
@@ -2194,6 +2281,7 @@ static const struct vm_operations_struct nv_vgpu_bar2_vm_ops = {
 	.open  = nv_vgpu_bar2_vma_open,
 	.close = nv_vgpu_bar2_vma_close,
 	.fault = nv_vgpu_bar2_vma_fault,
+	.mremap = nv_vgpu_bar2_vma_mremap,
 };
 
 int nv_vgpu_bar2_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma)
@@ -2232,7 +2320,10 @@ static void bar2_zap(struct nv_vgpu_device *vgpu)
 {
 	struct page **old_pins = NULL;
 	u32 old_pin_count = 0;
-	bool mapped;
+	struct mm_struct *rmm;
+	unsigned long lo, hi;
+	bool mapped, all;
+	u64 moves;
 
 	if (!nv_vgpu_bar2_mappable(vgpu) || !vgpu->bars[3].size)
 		return;
@@ -2241,8 +2332,27 @@ static void bar2_zap(struct nv_vgpu_device *vgpu)
 	mapped = atomic_xchg(&vgpu->bar2_mapped, 0);
 	if (mapped)
 		bar2_sys_pins_steal(vgpu, &old_pins, &old_pin_count);
+	spin_lock(&vgpu->bar2_range_lock);
+	rmm = vgpu->bar2_range_mm;
+	lo = vgpu->bar2_range_lo;
+	hi = vgpu->bar2_range_hi;
+	all = vgpu->bar2_range_all;
+	vgpu->bar2_range_mm = NULL;
+	vgpu->bar2_range_lo = 0;
+	vgpu->bar2_range_hi = 0;
+	vgpu->bar2_range_all = false;
+	spin_unlock(&vgpu->bar2_range_lock);
+	/* A VMA moved since the last zap: its pages are not where noted. */
+	moves = (u64)atomic64_read(&vgpu->bar2_vma_moves);
+	if (moves != vgpu->bar2_moves_seen)
+		all = true;
+	vgpu->bar2_moves_seen = moves;
 	up_write(&vgpu->bar1_mmu_sem);
-	if (mapped) {
+	if (mapped && !all && rmm && lo < hi &&
+	    READ_ONCE(nv_vgpu_bar2_zap_range) &&
+	    bar2_zap_range(vgpu, rmm, lo, hi, moves)) {
+		atomic64_inc(&vgpu->bar2_zaps);
+	} else if (mapped) {
 		atomic64_inc(&vgpu->bar2_zaps);
 		nv_vgpu_zap_vmas_locked_mm(vgpu, &vgpu->bar2_mapping_lock,
 					   &vgpu->bar2_mm_track,
