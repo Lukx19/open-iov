@@ -69912,6 +69912,116 @@ static int gsp_phys_hw_v3_install_pt(struct gsp_phys_hw_vas *vas,
 	return 0;
 }
 
+/*
+ * GA10x and AD10x: whether a mirrored guest address space gets a page
+ * directory that the host writes itself (GMMU v2: PD3, PD2, PD1 and the PD0
+ * dual entries), as Blackwell's already does, instead of asking GSP-RM to
+ * install each 2 MiB window's page table with DMA_UPDATE_PDE_2, which it
+ * answers in about 250 us. Read when the address space is created. Needs
+ * the direct TLB invalidate (gsp_phys_tlb_direct): GSP-RM's control does
+ * not invalidate an address space whose directory it does not own.
+ */
+static int gsp_phys_hw_host_pd = -1;
+module_param_named(gsp_phys_hw_host_pd, gsp_phys_hw_host_pd, int, 0644);
+MODULE_PARM_DESC(gsp_phys_hw_host_pd,
+		 "GA10x/AD10x guest address spaces mirrored on the host: -1 = auto: the host writes the page directory on verified boards, else GSP-RM installs each page table [default]; 0 = GSP-RM (DMA_UPDATE_PDE_2); 1 = the host writes the page directory; other values = auto; needs direct TLB invalidates (gsp_phys_tlb_direct)");
+
+static bool gsp_phys_tlb_direct_cfg(void);
+
+static bool gsp_phys_hw_host_pd_on(void)
+{
+	int mode = READ_ONCE(gsp_phys_hw_host_pd);
+
+	if (!vgsp_arch_is_ga10x_or_ada(boot_stage.arch) || !mode ||
+	    !gsp_phys_tlb_direct_cfg())
+		return false;
+	if (mode == 1)
+		return true;
+	return boot_stage.pdev &&
+	       vgsp_host_page_dir(boot_stage.arch, boot_stage.pdev->device);
+}
+
+/* NV_MMU_VER2_PDE: ADDRESS_SYS (pa >> 12) at 53:8, SYS_COH aperture, VOL. */
+#define GSP_PHYS_HW_V2_PDE_SYS(dma) \
+	((((u64)(dma) >> 12) << 8) | (2ULL << 1) | BIT_ULL(3))
+#define GSP_PHYS_HW_V2_PDE_DMA(ent) \
+	((((u64)(ent) >> 8) & GENMASK_ULL(45, 0)) << 12)
+
+/*
+ * The host-written GMMU v2 counterpart of DMA_UPDATE_PDE_2: point the PD0
+ * entry of 2 MiB window @pde_index at the 4 KiB page table @pt_pa, or clear
+ * it when @pt_pa is 0, allocating the directory pages above it on the way.
+ * As with the control, the big-page half stays invalid. Directory pages
+ * live until the address space is destroyed. Caller holds
+ * gsp_phys_rm_lock and invalidates the TLB afterwards.
+ */
+static int gsp_phys_hw_v2_install_pt(struct gsp_phys_hw_vas *vas,
+				     u64 pde_index, u64 pt_pa)
+{
+	u64 va = pde_index << 21;
+	u32 idx[3] = {
+		(u32)((va >> 47) & 0x3u),   /* PD3 (root) */
+		(u32)((va >> 38) & 0x1ffu), /* PD2 */
+		(u32)((va >> 29) & 0x1ffu), /* PD1 */
+	};
+	u32 i0 = (u32)((va >> 21) & 0xffu); /* PD0 dual entry (16 B) */
+	u8 *tbl = vas->root.va;
+	void *slot;
+	u32 lvl;
+
+	/* Beyond the 128 TiB address space, as the control refuses it. */
+	if (!tbl || va >= GSP_PHYS_HW_VAS_SIZE_128T)
+		return -EINVAL;
+
+	for (lvl = 0; lvl < 3; lvl++) {
+		u64 ent = get_unaligned_le64(tbl + (size_t)idx[lvl] * 8);
+		u64 child_dma = GSP_PHYS_HW_V2_PDE_DMA(ent);
+		void *child_va;
+
+		if (ent) {
+			child_va = gsp_phys_hw_v3_lookup_va(vas, child_dma);
+			if (!child_va)
+				return -EFAULT;
+		} else {
+			struct gsp_phys_hw_v3_page *np;
+
+			if (!pt_pa)
+				return 0; /* unmapping an absent branch */
+			np = kzalloc_obj(*np, GFP_KERNEL);
+			if (!np)
+				return -ENOMEM;
+			if (gsp_phys_hw_pt_alloc(&np->pt)) {
+				kfree(np);
+				return -ENOMEM;
+			}
+			list_add(&np->list, &vas->v3_pages);
+			child_va = np->pt.va;
+			/* The zeroed child before the entry that points to it. */
+			dma_wmb();
+			put_unaligned_le64(GSP_PHYS_HW_V2_PDE_SYS(np->pt.dma),
+					   tbl + (size_t)idx[lvl] * 8);
+		}
+		tbl = child_va;
+	}
+
+	/* The page table's PTEs before the entry that points to it. */
+	slot = tbl + (size_t)i0 * 16;
+	dma_wmb();
+	put_unaligned_le64(pt_pa ? GSP_PHYS_HW_V2_PDE_SYS(pt_pa) : 0ULL,
+			   slot + 8);
+	put_unaligned_le64(0ULL, slot);
+	dma_wmb();
+	return 0;
+}
+
+/* Caller holds gsp_phys_rm_lock. */
+static bool gsp_phys_hw_vas_host_pd_locked(u32 h_vas)
+{
+	struct gsp_phys_hw_vas *vas = gsp_phys_hw_vas_find_locked(h_vas);
+
+	return vas && vas->host_pd;
+}
+
 static int gsp_phys_hw_pde2_locked(void __iomem *bar0, u32 h_vas,
 				   u32 pde_index, u64 pt_pa, u64 huge_pte,
 				   const char *what)
@@ -69919,6 +70029,14 @@ static int gsp_phys_hw_pde2_locked(void __iomem *bar0, u32 h_vas,
 	struct gsp_phys_rmcall_update_pde2_params p;
 	u32 rpc = 0, status = 0;
 
+	if (!vgsp_arch_is_blackwell(boot_stage.arch)) {
+		struct gsp_phys_hw_vas *vas = gsp_phys_hw_vas_find_locked(h_vas);
+
+		/* GA10x has no 2 MiB host leaves: @huge_pte is GB10B's. */
+		if (vas && vas->host_pd)
+			return gsp_phys_hw_v2_install_pt(vas, (u64)pde_index,
+							 pt_pa);
+	}
 	if (vgsp_arch_is_blackwell(boot_stage.arch)) {
 		struct gsp_phys_hw_vas *vas = gsp_phys_hw_vas_find_locked(h_vas);
 
@@ -69961,24 +70079,32 @@ MODULE_PARM_DESC(gsp_phys_tlb_direct,
 #define GSP_PHYS_VF_MMU_INVAL_ALL	0x800000c3u
 #define GSP_PHYS_VF_MMU_INVAL_POLL_NS	(100 * NSEC_PER_MSEC)
 
+/* Whether the parameter and the board select direct TLB invalidates. */
+static bool gsp_phys_tlb_direct_cfg(void)
+{
+	int mode = READ_ONCE(gsp_phys_tlb_direct);
+
+	if (!vgsp_arch_is_ga10x_or_ada(boot_stage.arch) || !mode)
+		return false;
+	if (mode == 1)
+		return true;
+	return boot_stage.pdev &&
+	       vgsp_tlb_inval_direct(boot_stage.arch, boot_stage.pdev->device);
+}
+
 /*
  * Read once per invalidate: the caller acts on a failure by the same
  * decision that issued it, even if the parameter changes meanwhile.
  */
 static bool gsp_phys_tlb_direct_on(void)
 {
-	int mode = READ_ONCE(gsp_phys_tlb_direct);
-
-	if (!vgsp_arch_is_ga10x_or_ada(boot_stage.arch) || !mode)
+	if (!gsp_phys_tlb_direct_cfg())
 		return false;
 	if (READ_ONCE(boot_stage.rpc_corr.reply_lost)) {
 		pr_info_ratelimited("vgsp-verbatim: a GSP-RM reply is outstanding; TLB invalidates go through GSP-RM until it answers\n");
 		return false;
 	}
-	if (mode == 1)
-		return true;
-	return boot_stage.pdev &&
-	       vgsp_tlb_inval_direct(boot_stage.arch, boot_stage.pdev->device);
+	return true;
 }
 
 /*
@@ -70047,6 +70173,19 @@ static int gsp_phys_hw_inval_tlb_locked(void __iomem *bar0, u32 h_vas,
 		*direct = on;
 	if (on)
 		return gsp_phys_vf_mmu_inval_all(bar0, what);
+	/*
+	 * GSP-RM keeps no root of an externally owned address space, so its
+	 * control returns success without invalidating anything. Fail, as a
+	 * failed direct invalidate does: the caller keeps the pages.
+	 */
+	if (!vgsp_arch_is_blackwell(boot_stage.arch) &&
+	    gsp_phys_hw_vas_host_pd_locked(h_vas)) {
+		if (direct)
+			*direct = true;
+		pr_err_ratelimited("vgsp-verbatim: no direct TLB invalidate for host page directory hVas=0x%x (%s)\n",
+				   h_vas, what);
+		return -EAGAIN;
+	}
 	if (vgsp_arch_is_blackwell(boot_stage.arch)) {
 		/*
 		 * On Blackwell (GB10B / GB202) EXTERNALLY_OWNED VASes,
@@ -70471,6 +70610,15 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 			 */
 			vas_p.flags = cpu_to_le32(BIT(3) | BIT(8));
 			vas_p.va_size = cpu_to_le64(0x0002000000000000ULL);
+		} else if (gsp_phys_hw_host_pd_on()) {
+			/*
+			 * The host writes the page directory: GSP-RM keeps
+			 * none of it, as for Blackwell.
+			 */
+			out->host_pd = true;
+			vas_p.flags = cpu_to_le32(GSP_PHYS_RMCALL_VAS_FLAG_IS_EXTERNALLY_OWNED |
+						  GSP_PHYS_RMCALL_VAS_FLAG_ALLOW_ZERO_ADDRESS);
+			vas_p.va_size = cpu_to_le64(GSP_PHYS_HW_VAS_SIZE_128T);
 		} else {
 			vas_p.flags = cpu_to_le32(GSP_PHYS_RMCALL_VAS_FLAG_SHARED_MANAGEMENT |
 						  GSP_PHYS_RMCALL_VAS_FLAG_ALLOW_ZERO_ADDRESS);
@@ -70520,8 +70668,9 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 	out->active = true;
 	hw_vas_slots[vas_slot] = out;
 	mutex_unlock(&gsp_phys_rm_lock);
-	pr_info("vgsp-verbatim: host VAS created slot=%u hVas=0x%x rootDma=0x%llx vaSize=0x%llx\n",
-		vas_slot, h_vas, (u64)out->root.dma, GSP_PHYS_HW_VAS_SIZE_128T);
+	pr_info("vgsp-verbatim: host VAS created slot=%u hVas=0x%x rootDma=0x%llx vaSize=0x%llx%s\n",
+		vas_slot, h_vas, (u64)out->root.dma, GSP_PHYS_HW_VAS_SIZE_128T,
+		out->host_pd ? " host page directory" : "");
 	return 0;
 
 err_free_vas:
@@ -70685,16 +70834,66 @@ static void gsp_phys_hw_lane_ctx_map(struct gsp_phys_hw_lane *hw,
 	}
 }
 
-static inline u64 gsp_phys_hw_lane_ctx_va(const struct gsp_phys_hw_lane *hw,
-					  u64 ctx_off)
+/* The VA of context buffer @ctx_off of the lane whose slice is at @va_base. */
+static inline u64 gsp_phys_hw_ctx_va_at(u64 va_base, u64 ctx_off)
 {
 	if (gsp_phys_rmcall_ad102_layout()) {
 		if (ctx_off == GSP_PHYS_RMCALL_AD102_VA_GOLDEN9_ATTRIBUTE_CB)
-			return hw->va_base + GSP_PHYS_HW_AD102_LANE_OFF_ATTR;
+			return va_base + GSP_PHYS_HW_AD102_LANE_OFF_ATTR;
 		if (ctx_off == GSP_PHYS_RMCALL_AD102_VA_GOLDEN9_RTV_CB_GLOBAL)
-			return hw->va_base + GSP_PHYS_HW_AD102_LANE_OFF_RTV;
+			return va_base + GSP_PHYS_HW_AD102_LANE_OFF_RTV;
 	}
-	return hw->va_base + (ctx_off - GSP_PHYS_HW_VA_CTX_SHIFT);
+	return va_base + (ctx_off - GSP_PHYS_HW_VA_CTX_SHIFT);
+}
+
+static inline u64 gsp_phys_hw_lane_ctx_va(const struct gsp_phys_hw_lane *hw,
+					  u64 ctx_off)
+{
+	return gsp_phys_hw_ctx_va_at(hw->va_base, ctx_off);
+}
+
+/*
+ * The VA-only PROMOTE_CTX entries (R1) of the context of the lane whose
+ * slice is at @va_base: the number filled in.
+ */
+static u32 gsp_phys_hw_lane_r1_fill(struct gsp_phys_rmcall_promote_params *p,
+				    u64 va_base)
+{
+	const struct {
+		u16 id;
+		u64 va;
+	} e[] = {
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_ATTRIBUTE_CB,
+		  gsp_phys_rmcall_va_attr() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_UNR_PRIV_MAP,
+		  gsp_phys_rmcall_va_unr() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_FECS_EVENT,
+		  gsp_phys_rmcall_va_fecs() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PRIV_MAP,
+		  gsp_phys_rmcall_va_priv() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PAGEPOOL,
+		  gsp_phys_rmcall_va_pagepool() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_RTV_CB_GLOBAL,
+		  gsp_phys_rmcall_va_rtv() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_MAIN,
+		  GSP_PHYS_RMCALL_VA_GR_CTX },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_BUNDLE_CB,
+		  gsp_phys_rmcall_va_bundle() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PM,
+		  gsp_phys_rmcall_va_pm() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PATCH,
+		  gsp_phys_rmcall_va_gr_patch() },
+	};
+	u32 k;
+
+	memset(p, 0, sizeof(*p));
+	for (k = 0; k < ARRAY_SIZE(e); k++) {
+		u64 va = gsp_phys_hw_ctx_va_at(va_base, e[k].va);
+
+		gsp_phys_rmcall_promote_entry_fill(p, k, e[k].id, 0, va, 0, 0,
+						   0, 0);
+	}
+	return ARRAY_SIZE(e);
 }
 
 static void gsp_phys_hw_lane_fill_ptes(struct gsp_phys_hw_lane *hw)
@@ -70787,6 +70986,9 @@ static int gsp_phys_hw_lane_install_windows_locked(void __iomem *bar0,
 	u32 i;
 	int ret;
 
+	/* A host-written PDE goes live at once: its PTEs come first. */
+	if (gsp_phys_hw_vas_host_pd_locked(hw->h_vas))
+		gsp_phys_hw_lane_fill_ptes(hw);
 	scnprintf(what, sizeof(what), "verbatim slot%u ctl PDE_2 (%s)",
 		  hw->lane_slot, pass);
 	ret = gsp_phys_hw_pde2_locked(bar0, hw->h_vas,
@@ -71080,6 +71282,40 @@ static int gsp_phys_hw_chan_alloc(void __iomem *bar0,
 	return ret;
 }
 
+/*
+ * Host page directory: the address space outlives the lane when other lanes
+ * share it, so take the lane's windows out of the directory before their
+ * page tables are freed. If the TLB cannot be invalidated, the lane's pages
+ * are kept, as for a channel that was not freed.
+ */
+static void gsp_phys_hw_lane_unmap_windows_locked(void __iomem *bar0,
+						  struct gsp_phys_hw_lane *hw)
+{
+	struct gsp_phys_hw_vas *vas;
+	int ret;
+	u32 i;
+
+	if (hw->stuck || !hw->c[GSP_PHYS_HW_C_CTLPT].va ||
+	    vgsp_arch_is_blackwell(boot_stage.arch))
+		return;
+	vas = gsp_phys_hw_vas_find_locked(hw->h_vas);
+	if (!vas || !vas->host_pd)
+		return;
+	ret = gsp_phys_hw_v2_install_pt(vas, hw->va_ring >> 21, 0ULL);
+	for (i = 0; !ret && i < hw->ctxpt_pages; i++)
+		ret = gsp_phys_hw_v2_install_pt(vas, (u64)hw->ctx_first_win + i,
+						0ULL);
+	if (!ret)
+		ret = bar0 ? gsp_phys_hw_inval_tlb_locked(bar0, hw->h_vas,
+							  "verbatim lane unmap TLB inval",
+							  NULL) : -ENODEV;
+	if (ret) {
+		pr_err("vgsp-verbatim: slot %u windows not cleared (%d), the lane's pages are kept\n",
+		       hw->lane_slot, ret);
+		hw->stuck = true;
+	}
+}
+
 static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 					       struct gsp_phys_hw_lane *hw)
 {
@@ -71102,6 +71338,7 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 				!boot_stage.rmcall_client ? "no host client" :
 				"RM not ready");
 		}
+		gsp_phys_hw_lane_unmap_windows_locked(bar0, hw);
 		return;
 	}
 
@@ -71184,6 +71421,7 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 						    hw->h_mem[i],
 						    gsp_phys_hw_chunk_names[i]);
 	}
+	gsp_phys_hw_lane_unmap_windows_locked(bar0, hw);
 	gsp_phys_status_drain_quiet_locked();
 }
 
@@ -71739,39 +71977,11 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 
 				memset(p, 0, sizeof(*p));
 				if (do_r1) {
-					const struct {
-						u16 id;
-						u64 va;
-					} e[] = {
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_ATTRIBUTE_CB,
-						  gsp_phys_rmcall_va_attr() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_UNR_PRIV_MAP,
-						  gsp_phys_rmcall_va_unr() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_FECS_EVENT,
-						  gsp_phys_rmcall_va_fecs() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PRIV_MAP,
-						  gsp_phys_rmcall_va_priv() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PAGEPOOL,
-						  gsp_phys_rmcall_va_pagepool() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_RTV_CB_GLOBAL,
-						  gsp_phys_rmcall_va_rtv() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_MAIN,
-						  GSP_PHYS_RMCALL_VA_GR_CTX },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_BUNDLE_CB,
-						  gsp_phys_rmcall_va_bundle() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PM,
-						  gsp_phys_rmcall_va_pm() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PATCH,
-						  gsp_phys_rmcall_va_gr_patch() },
-					};
-					u32 k;
+					u32 n = gsp_phys_hw_lane_r1_fill(p,
+							out->va_base);
 
-					for (k = 0; k < ARRAY_SIZE(e); k++)
-						gsp_phys_rmcall_promote_entry_fill(p, k, e[k].id,
-							0, gsp_phys_hw_lane_ctx_va(out, e[k].va), 0, 0, 0, 0);
 					ret = gsp_phys_hw_lane_promote_locked(bar0, out, p,
-							ARRAY_SIZE(e),
-							"verbatim PROMOTE_CTX R1");
+							n, "verbatim PROMOTE_CTX R1");
 				} else {
 					gsp_phys_rmcall_promote_entry_fill(p, 0,
 						GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_MAIN,
@@ -71786,6 +71996,45 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 					goto err_rm;
 			}
 		}
+	}
+
+	/*
+	 * A channel that joins a group in a host-written page directory binds
+	 * the group's context itself, VAs only and with no initialization, as
+	 * UVM binds each channel of an address space it owns: GSP-RM binds no
+	 * channel of an externally owned one, and one whose instance block
+	 * lacks the context faults on the first switch to it (Xid 44).
+	 */
+	if (shared_tsg && cfg->bind_va_base &&
+	    gsp_phys_hw_vas_host_pd_locked(cfg->h_vas)) {
+		u64 main_va = gsp_phys_hw_ctx_va_at(cfg->bind_va_base,
+						    GSP_PHYS_RMCALL_VA_GR_CTX);
+		u32 n = gsp_phys_hw_lane_r1_fill(p, cfg->bind_va_base);
+
+		ret = gsp_phys_hw_lane_promote_locked(bar0, out, p, n,
+						      "verbatim join PROMOTE_CTX R1");
+		if (ret)
+			goto err_rm;
+		memset(p, 0, sizeof(*p));
+		gsp_phys_rmcall_promote_entry_fill(p, 0,
+						   GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_MAIN,
+						   cfg->bind_main_pa, main_va,
+						   cfg->bind_main_size,
+						   GSP_PHYS_RMCALL_GR_CTX_PHYS_ATTR_FB,
+						   0, 0);
+		ret = gsp_phys_hw_lane_promote_locked(bar0, out, p, 1,
+						      "verbatim join PROMOTE_CTX F2");
+		if (ret)
+			goto err_rm;
+	}
+	if (shared_tsg) {
+		out->grp_va_base = cfg->bind_va_base;
+		out->grp_main_pa = cfg->bind_main_pa;
+		out->grp_main_size = cfg->bind_main_size;
+	} else {
+		out->grp_va_base = out->va_base;
+		out->grp_main_pa = out->main_pa;
+		out->grp_main_size = out->main_size;
 	}
 
 	/* (12) Child engine class objects on h_channel (3D before Compute on Blackwell) */
@@ -72062,6 +72311,9 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 		bool bw = vgsp_arch_is_blackwell(boot_stage.arch);
 
 		ops[i].done = false;
+		/* A host-written PDE goes after its PTEs, as on Blackwell. */
+		if (!bw && gsp_phys_hw_vas_host_pd_locked(h_vas))
+			bw = true;
 		if (bw && !ops[i].huge_pte &&
 		    ops[i].pt_va && ops[i].leaf_ptes) {
 			memcpy(ops[i].pt_va, ops[i].leaf_ptes,
@@ -72086,7 +72338,9 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 	}
 	dma_wmb();
 
-	if (!ret && (tlb_inval || (vgsp_arch_is_blackwell(boot_stage.arch) && n_ops > 0))) {
+	if (!ret && (tlb_inval || ((vgsp_arch_is_blackwell(boot_stage.arch) ||
+				    gsp_phys_hw_vas_host_pd_locked(h_vas)) &&
+				   n_ops > 0))) {
 		ret = gsp_phys_hw_inval_tlb_locked(bar0, h_vas,
 						   "verbatim DMA_INVALIDATE_TLB",
 						   NULL);

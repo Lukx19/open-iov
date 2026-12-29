@@ -112,6 +112,43 @@ on silicon; not vendor-guaranteed stable across future architectures):
   later reply matched by its sequence shows GSP-RM is past it; on hosts
   whose replies are matched by function alone that lasts until the next
   GSP-RM session.
+* **Host page directory (`gsp_phys_hw_host_pd`, `kernel/gsp_phys_booter.c`):**
+  Each new 2 MiB window of a mirrored guest address space needs its page
+  table installed in the host address space's page directory. On GA10x/AD10x
+  hosts that was a `DMA_UPDATE_PDE_2` control answered by GSP-RM in about
+  250 µs: one per window, about 128 per 256 MiB, all inside the walk that
+  maps the guest's new memory. Where `gsp_phys_hw_host_pd` selects it
+  (auto: the RTX A4000, board flag `host_page_dir`; 1 on any GA10x/AD10x
+  host; 0 keeps the control), the address space is allocated
+  `IS_EXTERNALLY_OWNED`, as on Blackwell, and vgsp writes the GMMU v2 page
+  directory itself: PD3 (the root it already gives GSP-RM), PD2, PD1 and
+  the small-page half of the PD0 dual entry, all in coherent system memory,
+  with the big-page half left invalid as the control leaves it. The page
+  table's PTEs are written before its PDE, host lanes' windows included,
+  and the TLB is invalidated after each batch. GSP-RM's `DMA_INVALIDATE_TLB`
+  does not invalidate an address space whose directory it does not own, so
+  the mode needs the direct invalidate (`gsp_phys_tlb_direct`): with it off
+  the mode is not selected, and while a GSP-RM reply is outstanding an
+  invalidate of such an address space fails (`no direct TLB invalidate for
+  host page directory`) and the caller keeps the pages. On GA10x/AD10x a
+  failed commit of a mirror pass, whatever failed in it, also holds new
+  bursts on the address space, as a failed reconcile invalidate does, until
+  an invalidate of it succeeds; while it keeps failing, the lane watchdog
+  faults the lane as for a failing reconcile invalidate. A host lane takes
+  its control and context windows out of the directory when it is
+  destroyed or its construction fails, since other lanes keep the address
+  space alive; if a clear or that invalidate fails, the lane's pages are
+  kept. Directory pages are kept until the address space is destroyed.
+  The GDDR6 migration copy engine's address space is created the same way.
+  GSP-RM binds no channel of an externally owned address space to its
+  group's context, so a host lane that joins another lane's group
+  (an async compute queue, or a stream sharing a context share) binds it
+  itself with a VA-only `PROMOTE_CTX` and a MAIN promote that does not
+  initialize, as UVM binds each channel; without that the first switch to
+  the channel faults (Xid 44). On the RTX A4000 this cut a 2 x 256 MiB
+  Vulkan allocation from about 345 to about 65 ms, with multi-queue
+  semaphore latency unchanged. The choice is read when an address space
+  is created.
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
   pages at or above `gsp_phys_gddr6_min_off` (`32 MiB`; `2 MiB` for Linux
   guests with exact channels on boards with `VGSP_CAP_PERF_DEFAULTS`,

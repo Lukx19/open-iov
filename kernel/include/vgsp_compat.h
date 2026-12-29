@@ -22,6 +22,12 @@
 #endif
 #endif
 
+/* kzalloc_obj() arrived in 7.0; vgsp always passes the GFP flags. */
+#include <linux/slab.h>
+#ifndef kzalloc_obj
+#define kzalloc_obj(P, gfp) kzalloc(sizeof(P), (gfp))
+#endif
+
 /* hrtimer_setup() arrived in 6.13. */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
 #include <linux/hrtimer.h>

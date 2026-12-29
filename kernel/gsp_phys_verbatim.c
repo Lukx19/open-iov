@@ -9247,6 +9247,15 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 			if (sc->new_ops[i].done)
 				sc->new_wins[i]->installed = true;
 		}
+		/*
+		 * GA10x/AD10x: the TLB may hold translations the failed
+		 * commit replaced. A later pass may find nothing to change,
+		 * so hold new bursts until an invalidate of the whole VAS
+		 * succeeds; the reconcile repeats it at its back-off.
+		 */
+		if (ret && vas->vgpu &&
+		    vgsp_arch_is_ga10x_or_ada(vas->vgpu->arch))
+			verbatim_fb_inval_note_locked(vas, false);
 	}
 
 	/* ---- Phase 3: Deferred unpin strictly AFTER 0x80180c returns ---- */
@@ -14786,6 +14795,19 @@ static bool verbatim_join_tsg(const struct gsp_verbatim_lane *lane)
 }
 
 /*
+ * The group context that a channel joining @owner's group or context share
+ * binds when the page directory is host-written, copied now: the build may
+ * run without verbatim_lock, while the owner can go away.
+ */
+static void verbatim_join_bind(struct gsp_phys_hw_lane_cfg *cfg,
+			       const struct gsp_phys_hw_lane *owner)
+{
+	cfg->bind_va_base = owner->grp_va_base;
+	cfg->bind_main_pa = owner->grp_main_pa;
+	cfg->bind_main_size = owner->grp_main_size;
+}
+
+/*
  * ============================================================
  * Lazy Host VAS + Host Lane Bring-Up (under L1 verbatim_lock)
  * ============================================================
@@ -15147,6 +15169,7 @@ static int verbatim_lane_ensure_hw_core(struct gsp_verbatim_lane *lane,
 			if (o->h_ctxshare == lane->h_ctxshare) {
 				cfg.shared_h_tsg = o->hw.h_tsg;
 				cfg.shared_h_ctxshare = o->hw.h_ctxshare;
+				verbatim_join_bind(&cfg, &o->hw);
 				cfg.join_subctx = 0;
 				cfg.join_ch_flags = o->hw.own_ctxshare ?
 					lane->ch_flags &
@@ -15165,6 +15188,7 @@ static int verbatim_lane_ensure_hw_core(struct gsp_verbatim_lane *lane,
 			    (o->guest_mask & GSP_PHYS_HW_CHILD_GR3D) &&
 			    verbatim_join_tsg(lane)) {
 				cfg.shared_h_tsg = o->hw.h_tsg;
+				verbatim_join_bind(&cfg, &o->hw);
 				cfg.join_subctx = lane->subctx_id;
 				cfg.join_ch_flags = lane->ch_flags &
 						    GSP_VERBATIM_CH_FLAGS_JOIN;
@@ -15199,6 +15223,7 @@ static int verbatim_lane_ensure_hw_core(struct gsp_verbatim_lane *lane,
 			pr_warn("vgsp-verbatim: slot=%u cannot join host group 0x%x (%d); using its own\n",
 				lane->slot, cfg.shared_h_tsg, ret);
 			cfg.shared_h_tsg = 0;
+			cfg.bind_va_base = 0;
 			cfg.join_subctx = 0;
 			cfg.join_ch_flags = 0;
 			cfg.child_mask = lane->child_mask;
@@ -16824,10 +16849,12 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			 * promoted memory: a new burst now could send its
 			 * writes to the BAR1 shadow. It waits, without any
 			 * burst state, for an invalidate to succeed; checked
-			 * under the lock the reconcile runs under.
+			 * under the lock the reconcile runs under. On GA10x and
+			 * AD10x a failed walk is held the same way, so the
+			 * watchdog also ends a commit that keeps failing.
 			 */
-			inval_hold = !ret &&
-				     READ_ONCE(lane->vas->fb_inval_pending);
+			inval_hold = READ_ONCE(lane->vas->fb_inval_pending) &&
+				     (!ret || vgsp_arch_is_ga10x_or_ada(vgpu->arch));
 			mutex_unlock(&lane->vas->mirror_lock);
 			if (!vgpu->is_gb10b &&
 			    (u64)atomic64_read(&vgpu->gddr6_state_gen) !=

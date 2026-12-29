@@ -566,6 +566,29 @@ static void check_tlb_inval_direct(void) {
                 !vgsp_tlb_inval_direct(VGSP_ARCH_GA102, 0));
 }
 
+// The host writes the page directory of mirrored guest address spaces only on
+// boards where that was verified (only the RTX A4000), for a GA10x or AD10x
+// host architecture.
+static void check_host_page_dir(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: host-written page directory", b->name);
+        expect_true(what, vgsp_host_page_dir(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000, AD102 arch: host-written page directory",
+                vgsp_host_page_dir(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000, TU104 arch: GSP-RM installs page tables",
+                !vgsp_host_page_dir(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000, GB202 arch: not this path (Blackwell has its own)",
+                !vgsp_host_page_dir(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: GSP-RM installs page tables",
+                !vgsp_host_page_dir(VGSP_ARCH_GA102, 0));
+}
+
 // The interrupt view delays its second signal only on boards where that was
 // verified (only the RTX A4000), for GA10x and AD10x guest identities on that
 // board.
@@ -1018,6 +1041,7 @@ int main(void) {
     check_ptimer_phys();
     check_bar2_mmap();
     check_tlb_inval_direct();
+    check_host_page_dir();
     check_intr_view_resend_defer();
     check_doorbell_eventfd();
     check_l2_skip_peermem();

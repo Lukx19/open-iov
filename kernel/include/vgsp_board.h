@@ -266,6 +266,13 @@ struct vgsp_ga10x_variant {
 	 */
 	bool tlb_inval_direct;
 	/*
+	 * Verified on this board with Windows and Linux guests: the host
+	 * writes the page directory of a mirrored guest address space
+	 * itself (gsp_phys_hw_host_pd), instead of asking GSP-RM for each
+	 * 2 MiB window's page table.
+	 */
+	bool host_page_dir;
+	/*
 	 * Verified on this board with Windows guests: an interrupt still
 	 * pending after a guest write to the interrupt view is signalled
 	 * again only if it is still pending 200 us later
@@ -460,6 +467,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.ptimer_phys = true,
 			.bar2_mmap = true,
 			.tlb_inval_direct = true,
+			.host_page_dir = true,
 			.intr_view_resend_defer = true,
 			.doorbell_eventfd = true,
 			.l2_skip_peermem = true,
@@ -843,6 +851,21 @@ static inline bool vgsp_tlb_inval_direct(enum vgsp_gpu_arch arch,
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->tlb_inval_direct;
+}
+
+/*
+ * Whether the host GPU @host_dev, of architecture @arch (GA10x or AD10x),
+ * gets mirrored guest address spaces whose page directory the host writes
+ * itself: only on a board where that was verified.
+ */
+static inline bool vgsp_host_page_dir(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->host_page_dir;
 }
 
 /*
