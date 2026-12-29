@@ -297,6 +297,13 @@ struct vgsp_ga10x_variant {
 	 * for Linux guests, instead of one jiffy (gsp_emu_wddm_poll).
 	 */
 	bool emu_wddm_poll;
+	/*
+	 * Verified on this board with Windows guests: a paging fence release
+	 * syncs only the VA spaces with work on the hardware or a burst under
+	 * way; an idle one is walked before its next submission
+	 * (gsp_phys_verb_release_idle_skip).
+	 */
+	bool wddm_release_idle_skip;
 };
 
 /*
@@ -428,6 +435,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.l2_skip_peermem = true,
 			.wddm_low_fb_gddr6 = true,
 			.emu_wddm_poll = true,
+			.wddm_release_idle_skip = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -878,6 +886,23 @@ static inline bool vgsp_emu_wddm_poll(enum vgsp_gpu_arch arch, u16 host_dev)
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->emu_wddm_poll;
+}
+
+/*
+ * Whether a Windows guest's paging fence release may leave idle VA spaces to
+ * their pre-submit sync, for a vGPU with a GA10x or AD10x guest identity
+ * (@arch) on the physical board @host_dev: only on a board where that was
+ * verified.
+ */
+static inline bool vgsp_wddm_release_idle_skip(enum vgsp_gpu_arch arch,
+					       u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->wddm_release_idle_skip;
 }
 
 /* What gsp_phys_gddr6_min_off() decides from, for one vGPU. */

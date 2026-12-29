@@ -2632,6 +2632,8 @@ static int nv_vgpu_config_space_init(struct nv_vgpu_device *vgpu, struct pci_dev
 	vgpu->wddm_low_fb_gddr6 = vgsp_wddm_low_fb_gddr6(vgpu->arch,
 							 pdev->device);
 	vgpu->emu_wddm_poll = vgsp_emu_wddm_poll(vgpu->arch, pdev->device);
+	vgpu->wddm_release_idle_skip =
+		vgsp_wddm_release_idle_skip(vgpu->arch, pdev->device);
 	if (vgpu->is_gb10b) {
 		/*
 		 * Expose NVIDIA's reference GB10 subsystem ID (10de:21ec) by
