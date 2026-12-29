@@ -2249,6 +2249,16 @@ static int gsp_phys_guest_ram_rec_configure(struct gsp_phys_guest_ram_rec *rec,
 
 	if (!rec || !path || !*path)
 		return -EINVAL;
+	/*
+	 * BAR1 and BAR2 map whole pages of the file: a range that starts or
+	 * ends inside a page would show other bytes, or bytes past it.
+	 */
+	if (!PAGE_ALIGNED(gpa_base) || !PAGE_ALIGNED(file_offset) ||
+	    !PAGE_ALIGNED(size)) {
+		pr_err("vgsp: guest RAM range (gpa=0x%llx off=0x%llx size=0x%llx) is not whole pages; refusing\n",
+		       gpa_base, file_offset, size);
+		return -EINVAL;
+	}
 
 	mutex_lock(&guest_ram_lock);
 

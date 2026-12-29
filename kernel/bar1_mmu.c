@@ -1502,12 +1502,18 @@ int nv_vgpu_bar1_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma)
 
 	if (!vgpu->bar1_sparse_page)
 		return -ENODEV;
+	/* vmf_insert_pfn() takes no copy-on-write mapping. */
+	if (!(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
 
 	/*
 	 * Demand-paged PFNMAP VMA: keep default WB vm_page_prot to match
-	 * vzalloc and guest shmem backing pages without PAT aliasing.
+	 * vzalloc and guest shmem backing pages without PAT aliasing. A
+	 * forked child would keep pages past the zap, which knows only the
+	 * mms that mapped BAR1.
 	 */
-	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP |
+		     VM_DONTCOPY);
 	vma->vm_private_data = vgpu;
 	vma->vm_ops = &nv_vgpu_bar1_vm_ops;
 
