@@ -713,6 +713,26 @@ static void check_fb_own_array(void) {
                 !vgsp_fb_own_array(VGSP_ARCH_GA102, 0));
 }
 
+static void check_inval_idle_defer(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: idle-VAS invalidate defer flag", b->name);
+        expect_true(what, vgsp_inval_idle_defer(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, AD102 identity: idle-VAS invalidate defer flag",
+                vgsp_inval_idle_defer(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no idle-VAS invalidate defer flag",
+                !vgsp_inval_idle_defer(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no idle-VAS invalidate defer flag",
+                !vgsp_inval_idle_defer(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no idle-VAS invalidate defer flag",
+                !vgsp_inval_idle_defer(VGSP_ARCH_GA102, 0));
+}
+
 // The lowest guest video memory offset that may move into GDDR6.
 static void check_gddr6_min_off(void) {
     const u64 k64 = 0x10000, m2 = 0x200000, m32 = 0x2000000;
@@ -945,6 +965,7 @@ int main(void) {
     check_emu_wddm_poll();
     check_wddm_release_idle_skip();
     check_fb_own_array();
+    check_inval_idle_defer();
     check_gddr6_min_off();
     check_complete();
     check_va_slots();

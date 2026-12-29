@@ -310,6 +310,12 @@ struct vgsp_ga10x_variant {
 	 * page-ownership hash (gsp_phys_verb_fb_own_array).
 	 */
 	bool fb_own_array;
+	/*
+	 * Verified on this board with Linux guests: a guest MMU invalidate
+	 * leaves a VA space with nothing on the hardware to the walk before
+	 * its next submission (gsp_phys_verb_inval_idle_defer).
+	 */
+	bool inval_idle_defer;
 };
 
 /*
@@ -443,6 +449,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.emu_wddm_poll = true,
 			.wddm_release_idle_skip = true,
 			.fb_own_array = true,
+			.inval_idle_defer = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -925,6 +932,22 @@ static inline bool vgsp_fb_own_array(enum vgsp_gpu_arch arch, u16 host_dev)
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->fb_own_array;
+}
+
+/*
+ * Whether a guest MMU invalidate may leave an idle VA space of a vGPU with a
+ * GA10x or AD10x guest identity (@arch) on the physical board @host_dev to
+ * its pre-submit walk: only on a board where that was verified.
+ */
+static inline bool vgsp_inval_idle_defer(enum vgsp_gpu_arch arch,
+					 u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->inval_idle_defer;
 }
 
 /* What gsp_phys_gddr6_min_off() decides from, for one vGPU. */

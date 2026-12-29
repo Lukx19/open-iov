@@ -98,6 +98,12 @@ module_param_named(gsp_phys_verb_release_idle_skip,
 MODULE_PARM_DESC(gsp_phys_verb_release_idle_skip,
 		 "Windows guests: a paging fence release syncs only the VA spaces with work on the hardware or a burst under way, and leaves an idle one to the sync before its next submission (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off, every VA space whose page tables may have changed; 1 = on)");
 
+static int gsp_phys_verb_inval_idle_defer = -1;
+module_param_named(gsp_phys_verb_inval_idle_defer,
+		   gsp_phys_verb_inval_idle_defer, int, 0644);
+MODULE_PARM_DESC(gsp_phys_verb_inval_idle_defer,
+		 "Linux guests: a guest MMU invalidate walks only the VA spaces with work on the hardware, and leaves an idle one to a later walk, which the semaphore service does before it trusts page ownership (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off, every matching VA space; 1 = on)");
+
 static int gsp_phys_verb_fb_own_array = -1;
 module_param_named(gsp_phys_verb_fb_own_array, gsp_phys_verb_fb_own_array,
 		   int, 0444);
@@ -591,6 +597,8 @@ struct gsp_verbatim_vas {
 	bool release_skipped;
 	bool unmap_deferred;
 	bool sync_incomplete;	/* the last sync left a guest table unread */
+	/* The settle (verbatim_walk_skipped) that walked it last; mirror_lock. */
+	u64 settle_seq;
 	bool unmap_force;	/* this sync applies unmaps with lanes in flight */
 	u64 unmap_hold_ns;	/* start of a submission hold for unmap_deferred */
 	bool hw_stuck;		/* a channel was not freed: keep all pages */
@@ -632,6 +640,8 @@ struct gsp_verbatim_vas {
 	u64 sync_count;
 	u64 last_sync_ns;
 	u64 last_sync_start_ns;
+	/* ktime_get_ns() of the last batch a lane of this VAS submitted. */
+	u64 last_submit_ns;
 	/*
 	 * Start of the last walk that read every leaf: no PTE-smart PD0
 	 * shortcut, no unread table, no failed pin. PTE-smart skips and
@@ -11378,6 +11388,34 @@ out_unlock:
  * ============================================================
  */
 
+static bool verbatim_vas_lanes_busy_locked(const struct gsp_verbatim_vas *vas);
+
+/*
+ * gsp_phys_verb_inval_idle_defer for @vgpu: Linux guests only, by default
+ * only with the board flag inval_idle_defer.
+ *
+ * A Linux guest's every submission walks its VA space first: the pre-submit
+ * skip (verbatim_can_skip_mirror_locked()) is for WDDM guests only, and its
+ * debounce is excluded here. So only what the host itself reads of the
+ * mirror can see it stale: the page ownership that keeps the semaphore
+ * service off pages a lane writes. Until gsp_phys_verbatim_settle_skipped(),
+ * a page the guest unmapped still counts as owned and one it mapped does
+ * not; the semaphore service settles before it trusts either answer, which
+ * needs a reliable preemptible() (CONFIG_PREEMPT_COUNT).
+ */
+static bool verbatim_inval_idle_defer(const struct nv_vgpu_device *vgpu)
+{
+	int mode = READ_ONCE(gsp_phys_verb_inval_idle_defer);
+
+	if (!IS_ENABLED(CONFIG_PREEMPT_COUNT) || vgpu->is_wddm_guest ||
+	    vgpu->is_gb10b || vgsp_is_host_client(vgpu) || mode == 0 ||
+	    READ_ONCE(vgpu->verb_defer_off))
+		return false;
+	if (READ_ONCE(gsp_phys_verb_mirror_debounce_ms))
+		return false;
+	return mode == 1 || vgpu->inval_idle_defer;
+}
+
 void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 					 u64 pdb_gpa, bool pdb_sys,
 					 bool all_pdb)
@@ -11385,10 +11423,12 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 	struct gsp_verbatim_vas *matched[GSP_VERBATIM_MAX_VAS];
 	struct gsp_verbatim_vas *vas;
 	u32 n = 0, i;
+	bool defer;
 
 	if (!vgpu || !atomic_read(&verbatim_active_lanes))
 		return;
 
+	defer = verbatim_inval_idle_defer(vgpu);
 	atomic64_inc(&verbatim_pte_gen);
 
 	/* Briefly take L1 to collect & refcount matching active VASes. */
@@ -11402,6 +11442,38 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 			if (vas->guest_pdb_pa != pdb_gpa)
 				continue;
 			if ((!vas->guest_pdb_vidmem) != pdb_sys)
+				continue;
+		}
+		/*
+		 * Nothing of this VAS is on the hardware: its next submission
+		 * walks it first, as synced_pte_gen is behind pte_gen, bumped
+		 * above. L1 then L2, as a pre-submit sync takes them; a walk
+		 * that held the lock may have left a table unread, which is
+		 * still read here. Until the walk, the semaphore service
+		 * walks the VAS before it trusts page ownership.
+		 */
+		if (defer && !READ_ONCE(vas->sync_incomplete) &&
+		    ktime_get_ns() - READ_ONCE(vas->last_submit_ns) >=
+		    GSP_VERB_DEFER_QUIET_NS &&
+		    !verbatim_vas_lanes_busy_locked(vas)) {
+			bool skip;
+
+			mutex_lock(&vas->mirror_lock);
+			skip = !vas->sync_incomplete && vas->hw_vas.active;
+			if (skip) {
+				vas->release_skipped = true;
+				WRITE_ONCE(vgpu->verb_skip_ns, ktime_get_ns());
+				atomic_inc(&vgpu->verb_skip_gen);
+				vas->inval_count++;
+				if (READ_ONCE(gsp_phys_verbatim_debug) >= 1u &&
+				    vas->inval_count <= GSP_VERBATIM_DBG1_CAP)
+					pr_info("vgsp-verbatim: MMU_INVALIDATE deferred hc=0x%x hVas=0x%x pdb=0x%llx all=%u inval#=%llu\n",
+						vas->h_client, vas->h_vaspace,
+						pdb_gpa, all_pdb,
+						vas->inval_count);
+			}
+			mutex_unlock(&vas->mirror_lock);
+			if (skip)
 				continue;
 		}
 		if (n < ARRAY_SIZE(matched)) {
@@ -11571,6 +11643,153 @@ int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 		kref_put(&vas->ref, verbatim_vas_release);
 	}
 	return ret;
+}
+
+/*
+ * Walk the VA spaces with a host VAS that a guest MMU invalidate left to a
+ * later walk, of @vgpu or (NULL) of every Linux guest, in batches of
+ * GSP_VERBATIM_MAX_VAS. With @tries > 1, a walk that left a table unread is
+ * tried again after a short sleep, so a table another invalidate made
+ * briefly unreadable does not keep the ownership the first one dropped.
+ * With @gen, stores the defer generation of @vgpu as read under L1 before
+ * the first batch. Returns true if a VA space is still behind. Must NOT be
+ * called with verbatim_lock or a mirror_lock held.
+ */
+static bool verbatim_walk_skipped(struct nv_vgpu_device *vgpu, u32 wait_us,
+				  int *gen)
+{
+	struct gsp_verbatim_vas *matched[GSP_VERBATIM_MAX_VAS];
+	struct gsp_verbatim_vas *vas;
+	const u32 batches = DIV_ROUND_UP(GSP_VERBATIM_MAX_VAS_RECORDS,
+					 GSP_VERBATIM_MAX_VAS);
+	static atomic64_t settle_seq_next;
+	u64 end = ktime_get_ns() + (u64)wait_us * NSEC_PER_USEC;
+	/* Odd and distinct per settle: a new VAS starts at 0. */
+	u64 seq = (u64)atomic64_add_return(2, &settle_seq_next) | 1ULL;
+	u32 rounds = 0, n, i;
+	bool more, left;
+
+	/*
+	 * A walk that read every table covers the invalidates counted before it
+	 * began, even when release_skipped stays set for the pre-submit walk (a
+	 * later invalidate moved the PTE generation, or a page could not be
+	 * pinned, as a walk at invalidate time would leave it): only a table
+	 * left unread keeps a VA space for another round.
+	 */
+	for (;;) {
+		more = false;
+		left = false;
+		n = 0;
+		mutex_lock(&verbatim_lock);
+		if (gen && !rounds)
+			*gen = atomic_read(&vgpu->verb_skip_gen);
+		list_for_each_entry(vas, &verbatim_vas_list, list) {
+			if (vas->dead || !vas->vgpu ||
+			    vas->vgpu->is_wddm_guest ||
+			    (vgpu && vas->vgpu != vgpu) ||
+			    !READ_ONCE(vas->release_skipped) ||
+			    !READ_ONCE(vas->hw_vas.active) ||
+			    (READ_ONCE(vas->settle_seq) == seq &&
+			     !READ_ONCE(vas->sync_incomplete)))
+				continue;
+			if (n == ARRAY_SIZE(matched)) {
+				more = true;
+				break;
+			}
+			kref_get(&vas->ref);
+			matched[n++] = vas;
+		}
+		mutex_unlock(&verbatim_lock);
+
+		for (i = 0; i < n; i++) {
+			vas = matched[i];
+			mutex_lock(&vas->mirror_lock);
+			if (!vas->dead && vas->hw_vas.active &&
+			    vas->release_skipped) {
+				(void)gsp_phys_verbatim_sync_vas_locked(vas, true,
+									false);
+				WRITE_ONCE(vas->settle_seq, seq);
+				if (!vas->dead && vas->hw_vas.active &&
+				    vas->sync_incomplete)
+					left = true;
+			}
+			mutex_unlock(&vas->mirror_lock);
+			kref_put(&vas->ref, verbatim_vas_release);
+		}
+		rounds++;
+		/* Walked ones carry seq now: the next batch holds the rest. */
+		if (more && !left && rounds < batches)
+			continue;
+		if (!(left || more) || ktime_get_ns() >= end)
+			break;
+		usleep_range(50, 100);
+	}
+	return left || more;
+}
+
+/* A guest MMU invalidate left a VA space of @vgpu to a later walk. */
+bool gsp_phys_verbatim_skip_pending(struct nv_vgpu_device *vgpu)
+{
+	return vgpu && atomic_read(&vgpu->verb_skip_gen) !=
+		       atomic_read(&vgpu->verb_settled_gen);
+}
+
+/*
+ * Walk the VA spaces of @vgpu that a guest MMU invalidate left to their next
+ * submission (gsp_phys_verb_inval_idle_defer), so that page ownership
+ * matches the guest's tables again: a page it unmapped no longer counts as
+ * owned, and one it mapped does. With @quiet_us (the service thread's own
+ * pass), only once no invalidate was left for that long or the last settle
+ * is GSP_VERB_SETTLE_MAX_NS old, so a burst of them costs one walk, and
+ * without a retry; without it (a caller about to use page ownership), a
+ * walk that left a table unread is tried again for up to
+ * GSP_VERB_SETTLE_WAIT_US, as in testing a guest table read failed only
+ * briefly (guest RAM not yet configured). True when nothing is left as of this walk: page
+ * ownership is then exact up to the invalidates it covered. A caller's walk
+ * that still leaves one turns the deferral off for @vgpu: from then on its
+ * invalidates walk at once, as without it.
+ *
+ * Settled up to the generation read under verbatim_lock, where every
+ * invalidate counted in it has set its VAS's release_skipped: the pending
+ * state stays visible to other callers until this walk is done, and a VA
+ * space still behind (a table left unread, or another invalidate during the
+ * walk) keeps it for the next call.
+ *
+ * Lock order as gsp_phys_verbatim_sync_all_vas(): must NOT be called with
+ * verbatim_lock or a mirror_lock held.
+ */
+bool gsp_phys_verbatim_settle_skipped(struct nv_vgpu_device *vgpu,
+				      u32 quiet_us)
+{
+	int gen = 0, done;
+	u64 now = ktime_get_ns();
+
+	if (!gsp_phys_verbatim_skip_pending(vgpu))
+		return true;
+	if (quiet_us &&
+	    now - READ_ONCE(vgpu->verb_skip_ns) < (u64)quiet_us * 1000ULL &&
+	    now - READ_ONCE(vgpu->verb_settled_ns) < GSP_VERB_SETTLE_MAX_NS)
+		return false;
+	if (verbatim_walk_skipped(vgpu, quiet_us || READ_ONCE(vgpu->verb_defer_off) ?
+				  0 : GSP_VERB_SETTLE_WAIT_US, &gen)) {
+		if (!quiet_us && !READ_ONCE(vgpu->verb_defer_off)) {
+			WRITE_ONCE(vgpu->verb_defer_off, true);
+			pr_warn("vgsp-verbatim: a guest table stayed unread for %u us; guest MMU invalidates walk at once from now on\n",
+				GSP_VERB_SETTLE_WAIT_US);
+		}
+		return false;
+	}
+	WRITE_ONCE(vgpu->verb_settled_ns, now);
+	/* Raise, never lower: another caller may have settled a later one. */
+	done = atomic_read(&vgpu->verb_settled_gen);
+	while ((int)((u32)gen - (u32)done) > 0) {
+		int old = atomic_cmpxchg(&vgpu->verb_settled_gen, done, gen);
+
+		if (old == done)
+			break;
+		done = old;
+	}
+	return true;
 }
 
 /*
@@ -17480,6 +17699,9 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				lane->inflight_since_ns = ktime_get_ns();
 			}
 			lane->batches_submitted++;
+			if (lane->vas)
+				WRITE_ONCE(lane->vas->last_submit_ns,
+					   ktime_get_ns());
 			/* In flight now; its completion covers the earlier parts. */
 			lane->untailed_hw = false;
 		} else {

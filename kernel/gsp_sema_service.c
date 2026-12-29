@@ -10527,6 +10527,48 @@ static void svc_wddm_release_irq(struct nv_vgpu_device *vgpu, u32 irq_h)
 
 
 /*
+ * Quiet time after the last guest MMU invalidate left to a later walk
+ * before the service thread walks those VA spaces itself.
+ */
+#define SVC_VERB_SETTLE_QUIET_US	2000u
+
+/*
+ * Walk the VA spaces a guest MMU invalidate left to their next submission
+ * (gsp_phys_verb_inval_idle_defer) before a page-ownership answer is used:
+ * until then a page the guest unmapped still counts as owned and one it
+ * mapped does not. Only where verbatim_lock and every mirror_lock may be
+ * taken; every caller runs in process context with no spinlock held, and
+ * the deferral needs CONFIG_PREEMPT_COUNT, so preemptible() is a reliable
+ * last check. False when a VA space is still behind (a table left unread
+ * for GSP_VERB_SETTLE_WAIT_US, after which the deferral is off for @vgpu):
+ * a caller that can try again later should, rather than act on page
+ * ownership once.
+ */
+static bool svc_verb_settle(struct nv_vgpu_device *vgpu)
+{
+	if (!gsp_phys_verbatim_skip_pending(vgpu))
+		return true;
+	if (!preemptible()) {
+		pr_warn_once("sema-svc: page ownership asked in atomic context with a guest invalidate left to a later walk\n");
+		return false;
+	}
+	if (gsp_phys_verbatim_settle_skipped(vgpu, 0))
+		return true;
+	pr_warn_ratelimited("sema-svc: a VA space a guest invalidate left behind still has a table left unread\n");
+	return false;
+}
+
+/*
+ * svc_verb_settle() once no invalidate was left for SVC_VERB_SETTLE_QUIET_US,
+ * or GSP_VERB_SETTLE_MAX_NS after the last settle while they keep coming.
+ */
+static void svc_verb_settle_quiet(struct nv_vgpu_device *vgpu)
+{
+	if (gsp_phys_verbatim_skip_pending(vgpu))
+		gsp_phys_verbatim_settle_skipped(vgpu, SVC_VERB_SETTLE_QUIET_US);
+}
+
+/*
  * irq_h names the channel whose non-stall vector a WDDM guest is sent after
  * the write; it can differ from h when a caller writes with h = 0.
  */
@@ -10547,6 +10589,10 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 
 	if (READ_ONCE(svc_ro_live))
 		svc_ro_host_write(vgpu, va, val);
+
+	/* Page ownership below and in svc_gl_shsurf_sync() is exact. */
+	if (sync_verbatim_vas)
+		svc_verb_settle(vgpu);
 
 	/*
 	 * V14 (CONT.430): the GLX shared-surface refCount word. The decoded
@@ -44148,6 +44194,9 @@ static void svc_client_slot_sweep(struct nv_vgpu_device *vgpu)
 	if (time_before(jiffies, svc_client_slot_at))
 		return;
 	svc_client_slot_at = jiffies + msecs_to_jiffies(2);
+	/* Page ownership below is exact; if not, the next sweep tries again. */
+	if (!svc_verb_settle(vgpu))
+		return;
 
 	spin_lock_irqsave(&svc.chan_lock, flags);
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
@@ -53679,6 +53728,8 @@ static int svc_ddx_notif_complete_armed(struct nv_vgpu_device *vgpu, u32 h,
 	 * Scan the RM-derived candidates (newest first) only until the armed
 	 * client slot is found and completed.
 	 */
+	if (!done && svc_fwd_req.gr_notify_cand_n && !svc_verb_settle(vgpu))
+		return 0;	/* a speculative scan: not against stale ownership */
 	for (ci = 0; !done && ci < svc_fwd_req.gr_notify_cand_n; ci++) {
 		u64 cpa = svc_fwd_req.gr_notify_cand_pa[ci];
 		u32 csz = svc_fwd_req.gr_notify_cand_size[ci];
@@ -53714,6 +53765,13 @@ static void svc_ddx_release_author(struct nv_vgpu_device *vgpu)
 		svc_fwd_req.gr_ddx_rel_done = true;
 		return;
 	}
+	/*
+	 * Page ownership below is exact, and settled before the forward-only
+	 * read so the walk cannot sleep between it and the write. A VA space
+	 * still behind leaves done unlatched for the next caller.
+	 */
+	if (!svc_verb_settle(vgpu))
+		return;
 	pay = svc_fwd_req.gr_rel_payload;
 	off = (u32)(svc_fwd_req.gr_rel_va & (SEMA_PAGE_SIZE - 1));
 	page = svc_fwd_req.gr_rel_va & ~(u64)(SEMA_PAGE_SIZE - 1);
@@ -68291,17 +68349,27 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 		u32 bh = READ_ONCE(svc_gl_bringup_h);
 		u64 sva = svc_gl.rel_va ? svc_gl.rel_va : SVC_GLSHSURF_VA;
 
+		bool watch_due = (gsp_sema_gl_shsurf_watch ||
+				  gsp_sema_gl_shsurf_kick) &&
+				 time_after(jiffies, watch_at);
+
+		/*
+		 * Page ownership in the shared-surface syncs below is exact;
+		 * if not, the edge and the watch wait for a later pass.
+		 */
+		bool exact = !(bh || watch_due) || svc_verb_settle(vgpu);
+
 		/*
 		 * r75c: consume the registration edge first; it re-applies the
 		 * held release and posts the event even when the periodic
 		 * shared-surface watch is disabled.
 		 */
-		if (bh) {
-			WRITE_ONCE(svc_gl_bringup_h, 0);
+		if (bh && exact) {
+			/* A registration since the read stays for the next pass. */
+			(void)cmpxchg(&svc_gl_bringup_h, bh, 0);
 			svc_gl_bringup_apply(vgpu, bh);
 		}
-		if ((gsp_sema_gl_shsurf_watch || gsp_sema_gl_shsurf_kick) &&
-		    time_after(jiffies, watch_at)) {
+		if (watch_due && exact) {
 			watch_at = jiffies + HZ;
 			gsp_sema_gl_shsurf_kick = false;
 			(void)svc_gl_shsurf_sync(vgpu, 0, sva, 0);
@@ -76616,6 +76684,14 @@ static int svc_thread(void *arg)
 				vgsp_host_sync_disp_inst_mem_periodic(vgpu);
 				ddx_before = svc_ddx_applied;
 				if (!vgsp_is_host_client(vgpu)) {
+					/*
+					 * Walk the VASes guest invalidates
+					 * left behind once they are quiet,
+					 * or 100 ms after the last such walk:
+					 * a cleanup, which a table left
+					 * unread still postpones.
+					 */
+					svc_verb_settle_quiet(vgpu);
 					svc_shared_hold(vgpu);	/* CONT.36: GL slot-word keeper */
 					svc_ro_tick(vgpu);
 					svc_pub_track_tick(vgpu);

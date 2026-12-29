@@ -194,6 +194,24 @@ struct nv_vgpu_device {
 	bool wddm_release_idle_skip;
 	/* Board flag fb_own_array, fixed at creation. */
 	bool fb_own_array;
+	/* Board flag inval_idle_defer, fixed at creation. */
+	bool inval_idle_defer;
+	/*
+	 * A guest MMU invalidate that left a VA space to its next pre-submit
+	 * walk (gsp_phys_verb_inval_idle_defer) bumps verb_skip_gen, under
+	 * verbatim_lock; gsp_phys_verbatim_settle_skipped() raises
+	 * verb_settled_gen to the generation it walked once none is left.
+	 * While they differ, a page the guest mapped or unmapped since may
+	 * still be counted wrong.
+	 */
+	atomic_t verb_skip_gen;
+	atomic_t verb_settled_gen;
+	/* ktime_get_ns() of the last such invalidate. */
+	u64 verb_skip_ns;
+	/* ktime_get_ns() of the last walk that left none of them. */
+	u64 verb_settled_ns;
+	/* A settle left a table unread: invalidates walk at once again. */
+	bool verb_defer_off;
 	/* The FB page-ownership array could not be allocated: use the hash. */
 	bool fb_own_off;
 	/* FB page-ownership counts (gsp_phys_verbatim.c), or NULL. */
