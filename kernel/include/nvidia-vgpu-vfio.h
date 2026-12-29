@@ -189,6 +189,8 @@ struct nv_vgpu_device {
 	bool wddm_low_fb_gddr6;
 	/* Board flag emu_wddm_poll, fixed at creation. */
 	bool emu_wddm_poll;
+	/* Board flag wddm_release_idle_skip, fixed at creation. */
+	bool wddm_release_idle_skip;
 	/* Doorbell eventfds handled in the kernel (doorbell_eventfd.c) */
 	struct mutex db_efd_lock;
 	struct nv_vgpu_db_efd *db_efd;

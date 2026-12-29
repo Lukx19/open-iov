@@ -92,6 +92,12 @@ module_param_named(gsp_phys_verb_pte_smart, gsp_phys_verb_pte_smart,
 MODULE_PARM_DESC(gsp_phys_verb_pte_smart,
 	"Event-driven pre-submit PDB mirror skip (0 = always walk with 2M/64K/4K fast-skip; 1 = skip when pte_gen unchanged past settle window; 2 = walk anyway and report each change that 1 would have missed; default -1 = 1 for Windows guests on boards with VGSP_CAP_PERF_DEFAULTS, else 0; any other value = 0. Linux guests stay at 0 by default: they can write page tables without any event, e.g. for NVDEC surfaces)");
 
+static int gsp_phys_verb_release_idle_skip = -1;
+module_param_named(gsp_phys_verb_release_idle_skip,
+		   gsp_phys_verb_release_idle_skip, int, 0644);
+MODULE_PARM_DESC(gsp_phys_verb_release_idle_skip,
+		 "Windows guests: a paging fence release syncs only the VA spaces with work on the hardware or a burst under way, and leaves an idle one to the sync before its next submission (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off, every VA space whose page tables may have changed; 1 = on)");
+
 static uint gsp_phys_verb_pte_settle_ms = 100u;
 module_param_named(gsp_phys_verb_pte_settle_ms, gsp_phys_verb_pte_settle_ms,
 		   uint, 0644);
@@ -296,6 +302,8 @@ MODULE_PARM_DESC(gsp_phys_verb_mirror_debounce_ms,
 #define GSP_VERBATIM_WIN_PER_FB_WIN	4u	/* windows per 2 MiB of guest FB */
 #define GSP_VERBATIM_WIN_MAX_GB10B	65536u	/* up to 128 GiB mapped VA/VAS (GB10B) */
 #define GSP_VERBATIM_PDB_MAX_ENTRIES	256u	/* bounded guest PDB walk */
+/* Longest hold of a new burst for a guest table left unread (ms). */
+#define GSP_VERBATIM_UNREAD_HOLD_MS	20u
 #define GSP_VERBATIM_MAX_VAS		63u	/* slots 0..62 (slot 63 = GDDR6 mig) */
 #define GSP_VERBATIM_MAX_VAS_RECORDS	255u	/* guest VASes; most never need a slot */
 #define GSP_VERBATIM_MAX_VAS_ALIASES	512u	/* DUP_OBJECT / WDDM VAS alias pairs */
@@ -564,6 +572,17 @@ struct gsp_verbatim_vas {
 	struct mutex mirror_lock;
 	u32 lane_refs;
 	atomic_t inflight_lanes;
+	/*
+	 * Lanes of this VAS between dropping their link and the end of their
+	 * channel's destruction; one whose destruction got stuck stays counted.
+	 */
+	atomic_t teardown_busy;
+	/*
+	 * A paging release left this VAS to its next pre-submit sync; cleared
+	 * by a walk that read every table at the current PTE generation. Set
+	 * and cleared under mirror_lock.
+	 */
+	bool release_skipped;
 	bool unmap_deferred;
 	bool sync_incomplete;	/* the last sync left a guest table unread */
 	bool unmap_force;	/* this sync applies unmaps with lanes in flight */
@@ -826,6 +845,13 @@ struct gsp_verbatim_lane {
 	u32 tail_seq;
 	bool burst_active;
 	bool burst_partial;	/* parts of the burst are on the hardware */
+	/*
+	 * A part of a burst without a tail went to the hardware and no tailed
+	 * submission has followed it: the lane may run work that is not
+	 * counted in flight (Windows guests, which do not use burst_partial).
+	 */
+	bool untailed_hw;
+	unsigned long unread_wait_since;	/* jiffies; new burst held for an unread table */
 	u32 burst_target_put;
 	u32 burst_cursor;
 	unsigned long burst_since;
@@ -8985,6 +9011,14 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 		vas->synced_pte_gen = pte_gen_start - 1;
 		verbatim_pd0_snap_inval_all_locked(vas);
 	}
+	/*
+	 * Synced at the current generation: a paging release no longer left
+	 * this VAS behind. The release sets the flag under mirror_lock, which
+	 * this walk holds, so it cannot come between the check and the store.
+	 */
+	if (!ret && !read_incomplete && vas->synced_pte_gen == pte_gen_start &&
+	    pte_gen_start == (u64)atomic64_read(&verbatim_pte_gen))
+		vas->release_skipped = false;
 	if (!ret) {
 		vas->last_sync_start_ns = sync_start_ns;
 		vas->last_sync_ns = ktime_get_ns();
@@ -9676,6 +9710,7 @@ verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane,
 
 	verbatim_lane_set_inflight(lane, false);
 	WRITE_ONCE(lane->burst_active, false);
+	lane->untailed_hw = false;
 	lane->ce_cov_pending = false;
 
 	pr_info("vgsp-verbatim: tearing down %s lane slot=%u eng=%u hc=0x%x hChan=0x%x state=%d batches=%llu entries=%llu\n",
@@ -9698,6 +9733,8 @@ verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane,
 	va_slot = lane->va_slot;
 	is_ce = lane->is_ce;
 	vas = lane->vas;
+	if (vas)
+		atomic_inc(&vas->teardown_busy);
 	lane->vas = NULL;
 	lane->hw_slot = GSP_VERBATIM_HW_SLOT_NONE;
 	lane->va_slot = GSP_VERBATIM_HW_SLOT_NONE;
@@ -9724,6 +9761,9 @@ verbatim_lane_teardown_locked(struct gsp_verbatim_lane *lane,
 	}
 
 	if (vas) {
+		/* A stuck channel may still run: its VAS stays busy. */
+		if (!stuck)
+			atomic_dec(&vas->teardown_busy);
 		mutex_lock(&vas->mirror_lock);
 		if (stuck)
 			verbatim_vas_mark_stuck_locked(vas);
@@ -11133,6 +11173,52 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 }
 
 /*
+ * gsp_phys_verb_release_idle_skip for @vgpu: Windows guests only, by default
+ * only with the board flag wddm_release_idle_skip, and never with a mirror
+ * debounce.
+ */
+static bool verbatim_release_idle_skip(const struct nv_vgpu_device *vgpu)
+{
+	int mode = READ_ONCE(gsp_phys_verb_release_idle_skip);
+
+	if (!vgpu->is_wddm_guest || vgpu->is_gb10b ||
+	    vgsp_is_host_client(vgpu) || mode == 0)
+		return false;
+	/* A debounced pre-submit skip does not check the generation. */
+	if (READ_ONCE(gsp_phys_verb_mirror_debounce_ms))
+		return false;
+	return mode == 1 || vgpu->wddm_release_idle_skip;
+}
+
+/*
+ * A lane of @vas may run on the hardware, or go on with a burst whose
+ * mappings it checked before, without another pre-submit sync. Windows
+ * guests do not count a partial burst in inflight_lanes, a burst can end
+ * without its tail (untailed_hw), a faulted lane's batch may still run, and
+ * a lane being torn down runs until its channel is destroyed
+ * (teardown_busy). Caller holds verbatim_lock, under which a lane goes from
+ * its pre-submit sync to its doorbell.
+ */
+static bool verbatim_vas_lanes_busy_locked(const struct gsp_verbatim_vas *vas)
+{
+	u32 i;
+
+	if (atomic_read(&vas->inflight_lanes) ||
+	    atomic_read(&vas->teardown_busy))
+		return true;
+	for (i = 0; i < GSP_VERBATIM_MAX_LANES; i++) {
+		const struct gsp_verbatim_lane *l = &verbatim_lanes[i];
+
+		/* A faulted lane may still run until its channel is freed. */
+		if (l->vas == vas &&
+		    (l->inflight || l->burst_partial || l->burst_active ||
+		     l->untailed_hw || l->state == VERBATIM_LANE_FAULTED))
+			return true;
+	}
+	return false;
+}
+
+/*
  * Synchronously mirror any guest page-table updates into all active host VASes
  * for @vgpu before a WDDM paging CE releases its monitored fence. WDDM VidMm
  * writes fresh valid PDEs/PTEs without issuing MMU_INVALIDATE (Turing does not
@@ -11141,6 +11227,10 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
  * the new PDE/PTE. Returns -EAGAIN when a guest table could not be read, so a
  * host mapping may still be stale; the release path logs that and still
  * writes the fence (holding it makes the guest reset the GPU).
+ *
+ * With gsp_phys_verb_release_idle_skip, a VAS with no lane busy on it
+ * (verbatim_vas_lanes_busy_locked()) and no table left unread is left to
+ * the pre-submit sync of its next burst.
  *
  * Lock order: briefly takes L1 (verbatim_lock) to collect & refcount VASes,
  * drops L1, then syncs each VAS under L2 (vas->mirror_lock). Must NOT be
@@ -11153,11 +11243,13 @@ int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 	u64 pte_gen, now_ns = 0;
 	u32 deb_ms = READ_ONCE(gsp_phys_verb_mirror_debounce_ms);
 	u32 n = 0, i;
+	bool idle_skip;
 	int ret = 0;
 
 	if (!vgpu || !atomic_read(&verbatim_active_lanes))
 		return 0;
 
+	idle_skip = verbatim_release_idle_skip(vgpu);
 	pte_gen = (u64)atomic64_read(&verbatim_pte_gen);
 	if (vgsp_is_host_client(vgpu))
 		deb_ms = 0;
@@ -11176,6 +11268,28 @@ int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu)
 		      now_ns >= vas->last_sync_ns &&
 		      now_ns - vas->last_sync_ns < (u64)deb_ms * 1000000ULL)))
 			continue;
+		/*
+		 * Nothing of this VAS is on the hardware: its next submission
+		 * syncs first, as synced_pte_gen is behind pte_gen, which was
+		 * bumped before this release. A table left unread is still
+		 * read here.
+		 */
+		if (idle_skip && !READ_ONCE(vas->sync_incomplete) &&
+		    !verbatim_vas_lanes_busy_locked(vas)) {
+			bool skip;
+
+			/*
+			 * L1 then L2, as a pre-submit sync takes them. A walk
+			 * that held the lock may have left a table unread.
+			 */
+			mutex_lock(&vas->mirror_lock);
+			skip = !vas->sync_incomplete;
+			if (skip)
+				vas->release_skipped = true;
+			mutex_unlock(&vas->mirror_lock);
+			if (skip)
+				continue;
+		}
 		if (n < ARRAY_SIZE(matched)) {
 			kref_get(&vas->ref);
 			matched[n++] = vas;
@@ -14855,7 +14969,9 @@ static bool verbatim_can_skip_mirror_locked(struct nv_vgpu_device *vgpu,
 	 */
 	now_ns = ktime_get_ns();
 	delta = now_ns >= vas->last_sync_ns ? (now_ns - vas->last_sync_ns) : 0;
-	if (deb_ms && delta < (u64)deb_ms * 1000000ULL)
+	/* Not over a paging release that left this VAS unsynced. */
+	if (deb_ms && delta < (u64)deb_ms * 1000000ULL &&
+	    !vas->release_skipped)
 		return true;
 
 	if (vgpu->is_gb10b || !vgpu->is_wddm_guest || !smart ||
@@ -16226,6 +16342,30 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				mutex_unlock(&verbatim_lock);
 				goto post_unlock;
 			}
+			/*
+			 * With the idle-VAS release skip, this sync may be the
+			 * first walk since a paging release: a guest table it
+			 * left unread holds the new burst for a while, walked
+			 * again on each pass, before it goes on as before.
+			 */
+			if (!skip_mirror && verbatim_release_idle_skip(vgpu) &&
+			    READ_ONCE(lane->vas->sync_incomplete)) {
+				if (!lane->unread_wait_since)
+					lane->unread_wait_since = jiffies;
+				if (time_before(jiffies,
+						lane->unread_wait_since +
+						msecs_to_jiffies(GSP_VERBATIM_UNREAD_HOLD_MS))) {
+					active_work = true;
+					mutex_unlock(&verbatim_lock);
+					usleep_range(100, 300);
+					goto post_unlock;
+				}
+				pr_warn_ratelimited("vgsp-verbatim: slot=%u hc=0x%x hChan=0x%x: a guest page table is still unread after %u ms; submitting\n",
+						    lane->slot, lane->h_client,
+						    lane->h_channel,
+						    GSP_VERBATIM_UNREAD_HOLD_MS);
+			}
+			lane->unread_wait_since = 0;
 			WRITE_ONCE(lane->burst_active, true);
 			lane->burst_target_put = guest_put;
 			lane->burst_cursor = cur_sub;
@@ -17081,9 +17221,12 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 				lane->inflight_since_ns = ktime_get_ns();
 			}
 			lane->batches_submitted++;
+			/* In flight now; its completion covers the earlier parts. */
+			lane->untailed_hw = false;
 		} else {
 			lane->burst_cursor = chunk_end;
 			lane->burst_since = jiffies;
+			lane->untailed_hw = true;
 		}
 
 		if (want_tail_log) {
