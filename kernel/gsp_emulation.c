@@ -264,6 +264,32 @@ static bool gsp_emu_kicks(const struct nv_vgpu_device *vgpu)
 	return vgsp_has_cap(vgpu, VGSP_CAP_EMU_KICK);
 }
 
+static int gsp_emu_reg_active = -1;
+module_param(gsp_emu_reg_active, int, 0644);
+MODULE_PARM_DESC(gsp_emu_reg_active,
+		 "A guest MMU invalidate or cache operation the emulation thread completed counts as guest RM activity, as an RPC does, so the guest's next one is seen by the short poll and not after the 0.5-1 ms idle sleep (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off; 1 = on)");
+
+/*
+ * The guest spins on an MMU invalidate or cache operation until the thread
+ * clears it, and issues several in a row for one mapping. Without this only
+ * an RPC kept the short poll going, so after 50 ms without one each of them
+ * waited for the 0.5-1 ms idle sleep. Restarting the busy poll gives the
+ * scheduler a chance first: a guest that keeps issuing them must not keep
+ * the thread in udelay() for good. Called from the thread's loop, no lock
+ * held.
+ */
+static void gsp_emu_note_reg_done(struct gsp_emu_context *ctx)
+{
+	int mode = READ_ONCE(gsp_emu_reg_active);
+
+	if (!ctx->vgpu || mode == 0 ||
+	    (mode != 1 && !ctx->vgpu->emu_reg_active))
+		return;
+	cond_resched();
+	WRITE_ONCE(ctx->poll_count, 0);
+	WRITE_ONCE(ctx->gb10b_last_rm_ns, ktime_get_ns());
+}
+
 static int gsp_emu_wddm_poll = -1;
 module_param(gsp_emu_wddm_poll, int, 0644);
 MODULE_PARM_DESC(gsp_emu_wddm_poll,
@@ -535,6 +561,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			}
 			gsp_emu_shadow_write32(ctx, tlb_inv_regs[i],
 					       val & ~GSP_EMU_MMU_INVALIDATE_TRIGGER);
+			gsp_emu_note_reg_done(ctx);
 			pr_info_ratelimited("vgsp-boot: MMU_INVALIDATE[0x%x] trigger auto-cleared (val=0x%x)\n",
 					    tlb_inv_regs[i], val);
 		}
@@ -594,6 +621,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			if (vgsp_perf_defaults(ctx->vgpu))
 				gsp_phys_verbatim_note_pte_flushed();
 			gsp_emu_shadow_write32(ctx, gsp_emu_uflush_regs[i], 0);
+			gsp_emu_note_reg_done(ctx);
 			if (!vgsp_perf_defaults(ctx->vgpu))
 				gsp_phys_verbatim_note_pte_dirty();
 			ctx->uflush_noted &= ~BIT(i);

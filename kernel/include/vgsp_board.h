@@ -316,6 +316,12 @@ struct vgsp_ga10x_variant {
 	 * its next submission (gsp_phys_verb_inval_idle_defer).
 	 */
 	bool inval_idle_defer;
+	/*
+	 * Verified on this board: a guest MMU invalidate or cache operation
+	 * the emulation thread completes counts as guest RM activity, as an
+	 * RPC does (gsp_emu_reg_active).
+	 */
+	bool emu_reg_active;
 };
 
 /*
@@ -450,6 +456,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.wddm_release_idle_skip = true,
 			.fb_own_array = true,
 			.inval_idle_defer = true,
+			.emu_reg_active = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -948,6 +955,22 @@ static inline bool vgsp_inval_idle_defer(enum vgsp_gpu_arch arch,
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->inval_idle_defer;
+}
+
+/*
+ * Whether the emulation thread of a vGPU with a GA10x or AD10x guest
+ * identity (@arch) on the physical board @host_dev counts a completed guest
+ * MMU invalidate or cache operation as activity: only on a board where that
+ * was verified.
+ */
+static inline bool vgsp_emu_reg_active(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->emu_reg_active;
 }
 
 /* What gsp_phys_gddr6_min_off() decides from, for one vGPU. */

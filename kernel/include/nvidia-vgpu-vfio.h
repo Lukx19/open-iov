@@ -196,6 +196,8 @@ struct nv_vgpu_device {
 	bool fb_own_array;
 	/* Board flag inval_idle_defer, fixed at creation. */
 	bool inval_idle_defer;
+	/* Board flag emu_reg_active, fixed at creation. */
+	bool emu_reg_active;
 	/*
 	 * A guest MMU invalidate that left a VA space to its next pre-submit
 	 * walk (gsp_phys_verb_inval_idle_defer) bumps verb_skip_gen, under
