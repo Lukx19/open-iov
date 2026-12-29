@@ -251,8 +251,8 @@ static void check_domain_scaling(void) {
     expect_u64("scale: 1x 1920 MHz -> kHz", vgsp_clk_mhz_to_raw_khz(1920, 100), 1920000);
     expect_u64("scale: 2x 1920 MHz -> raw kHz", vgsp_clk_mhz_to_raw_khz(1920, 50), 3840000);
     expect_u64("scale: adj=0 falls back to 1x", vgsp_clk_mhz_to_raw_khz(1920, 0), 1920000);
-    expect_u64("scale: 1x max 5000 MHz -> kHz", vgsp_clk_mhz_to_raw_khz(VGSP_CLK_FLOOR_MHZ_MAX, 100),
-               5000000);
+    expect_u64("scale: 1x max 5000 MHz -> kHz",
+               vgsp_clk_mhz_to_raw_khz(VGSP_CLK_FLOOR_MHZ_MAX, 100), 5000000);
     expect_u64("scale: 2x max 5000 MHz -> raw kHz",
                vgsp_clk_mhz_to_raw_khz(VGSP_CLK_FLOOR_MHZ_MAX, 50), 10000000);
     expect_u64("scale: 1x raw -> pub kHz", vgsp_clk_raw_khz_to_pub(2775000, 100), 2775000);
