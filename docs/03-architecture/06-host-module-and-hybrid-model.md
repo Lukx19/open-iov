@@ -167,6 +167,17 @@ and
 [`../../userspace/cuda/docs/05-570.144-decompilation.md`](../../userspace/cuda/docs/05-570.144-decompilation.md)
 section 3.7 for the analysis.
 
+**ZBC references.** The guest takes a ZBC reference
+(`INTERNAL_MEMSYS_SET_ZBC_REFERENCED`) for each allocation of a ZBC kind made
+while it holds none, and drops it when the last such allocation is freed. A
+reference is forwarded to GSP-RM; a release is answered locally and never
+forwarded, so GSP-RM keeps the first reference it took. Where
+`gsp_rm_zbc_ref_latch` selects it (auto: board flag `zbc_ref_latch`, the RTX
+A4000), the guest's later references are answered locally as well while the
+physical backend that took the reference is still the live one, saving a
+GSP-RM call (about 250 µs) on each allocation in an allocate/free loop
+(Linux allocprobe 1 MiB alloc `0.80 → 0.55-0.58 ms` with the 10 µs RPC poll).
+
 **Current work-execution bridge.** The module also decodes push buffers as
 method streams and executes the work it understands in software - memsets,
 copies and semaphore releases - and completes the corresponding semaphores.

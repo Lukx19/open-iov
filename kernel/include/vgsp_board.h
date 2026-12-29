@@ -328,6 +328,12 @@ struct vgsp_ga10x_variant {
 	 * of every 50-120 us (gsp_emu_active_poll_us).
 	 */
 	bool emu_fast_rpc_poll;
+	/*
+	 * Verified on this board: once GSP-RM took a guest's ZBC reference,
+	 * the guest's later references are answered without asking it again
+	 * (gsp_rm_zbc_ref_latch).
+	 */
+	bool zbc_ref_latch;
 };
 
 /*
@@ -464,6 +470,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.inval_idle_defer = true,
 			.emu_reg_active = true,
 			.emu_fast_rpc_poll = true,
+			.zbc_ref_latch = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -995,6 +1002,21 @@ static inline bool vgsp_emu_fast_rpc_poll(enum vgsp_gpu_arch arch,
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->emu_fast_rpc_poll;
+}
+
+/*
+ * Whether a vGPU with a GA10x or AD10x guest identity (@arch) on the
+ * physical board @host_dev answers the guest's ZBC references itself once
+ * GSP-RM took one: only on a board where that was verified.
+ */
+static inline bool vgsp_zbc_ref_latch(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->zbc_ref_latch;
 }
 
 /* What gsp_phys_gddr6_min_off() decides from, for one vGPU. */

@@ -200,6 +200,15 @@ struct nv_vgpu_device {
 	bool emu_reg_active;
 	/* Board flag emu_fast_rpc_poll, fixed at creation. */
 	bool emu_fast_rpc_poll;
+	/* Board flag zbc_ref_latch, fixed at creation. */
+	bool zbc_ref_latch;
+	/*
+	 * GSP-RM of backend generation zbc_ref_gen accepted a ZBC reference
+	 * forwarded for this guest. The guest's releases are never
+	 * forwarded, so that GSP-RM still holds it.
+	 */
+	bool zbc_ref_held;
+	u32 zbc_ref_gen;
 	/*
 	 * A guest MMU invalidate that left a VA space to its next pre-submit
 	 * walk (gsp_phys_verb_inval_idle_defer) bumps verb_skip_gen, under
