@@ -7867,6 +7867,15 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 	u32 win_errs = 0;	/* windows left out: cap or allocation */
 	/* Board-constant: read once, not for each PDE. */
 	const u32 rsvd_ext_pde_hi = GSP_VERBATIM_RSVD_EXT_PDE_HI;
+	/*
+	 * Read once per walk, not for each PTE (about 15% of a Linux walk):
+	 * the floor and the GDDR6 switch only gate promotion, and a block's
+	 * own state decides where it is mapped. A change during the walk is
+	 * treated as one just after it: windows this walk maps are not marked
+	 * for promotion until they change again.
+	 */
+	const u64 walk_min_off = gsp_phys_gddr6_min_off(vas->vgpu);
+	const bool walk_gddr6 = gsp_phys_gddr6_enabled();
 
 	/* Frozen: a channel that was not freed may use what is mapped. */
 	if (vas->hw_stuck)
@@ -8791,8 +8800,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							u64 host_fb_pa = 0;
 							u8 *gblk = READ_ONCE(vas->vgpu->gddr6_blk);
 							u32 gblk_cnt = READ_ONCE(vas->vgpu->gddr6_blk_count);
-							u64 min_off =
-								gsp_phys_gddr6_min_off(vas->vgpu);
+							u64 min_off = walk_min_off;
 							u32 blk;
 
 							g_pa = verbatim_entry_addr_ex(e, true, is_v3);
@@ -8986,8 +8994,7 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 							(u8)GSP_VERBATIM_AP_SYS;
 						if (promote_later &&
 						    gap == 0u &&
-						    gsp_phys_gddr6_enabled() &&
-						    g_pa >= gsp_phys_gddr6_min_off(vas->vgpu) &&
+						    walk_gddr6 && g_pa >= walk_min_off &&
 						    !(vas->vgpu->is_wddm_guest &&
 						      vas->h_vaspace == 0xff000870u)) {
 							w->promote_pending = true;
