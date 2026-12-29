@@ -3038,6 +3038,16 @@ struct gsp_phys_rpc_corr {
 	DECLARE_BITMAP(echoed, GSP_PHYS_RPC_CORR_FN_MAX);
 	/* A stage-3 diagnostic lost its reply (see gsp_phys_diag_control()). */
 	bool diag_stopped;
+	/*
+	 * A wait for a host request's reply failed, so GSP-RM may still be
+	 * working on it; cleared by the next reply matched by its sequence
+	 * (a STRICT session), which GSP-RM sends only after it handled every
+	 * earlier request of the queue. A reply matched by function alone may
+	 * be the late one itself, so on other sessions it stays set. While
+	 * set, host TLB invalidates go through GSP-RM, queued after that
+	 * request, not to the register (gsp_phys_tlb_direct).
+	 */
+	bool reply_lost;
 };
 
 static struct gsp_phys_boot_stage {
@@ -6148,7 +6158,7 @@ static int gsp_phys_status_queue_next(struct gsp_phys_status_queue *sq,
  * walk holds the status-walk mutex for its whole duration, so it can never
  * race the drains over the shared read pointer.
  */
-static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
+static int gsp_phys_status_walk_locked(struct gsp_phys_status_queue *sq,
 				       u32 function, u32 sequence, u32 seq_span,
 				       u32 timeout_ms,
 				       struct gsp_phys_rx_record *rec)
@@ -6261,6 +6271,27 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 		}
 		gsp_phys_rx_record_free(&one);
 	}
+}
+
+/*
+ * Every caller waits for the reply of a request it submitted, so a failed
+ * wait, whatever the cause, may leave that request with GSP-RM.
+ */
+static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
+				       u32 function, u32 sequence, u32 seq_span,
+				       u32 timeout_ms,
+				       struct gsp_phys_rx_record *rec)
+{
+	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+	int ret;
+
+	ret = gsp_phys_status_walk_locked(sq, function, sequence, seq_span,
+					  timeout_ms, rec);
+	if (ret)
+		WRITE_ONCE(c->reply_lost, true);
+	else if (seq_span && gsp_phys_rpc_corr_strict())
+		WRITE_ONCE(c->reply_lost, false);
+	return ret;
 }
 
 static int gsp_phys_status_wait(struct gsp_phys_status_queue *sq,
@@ -69812,12 +69843,109 @@ static int gsp_phys_hw_pde2_locked(void __iomem *bar0, u32 h_vas,
 				       &rpc, &status, what);
 }
 
+/*
+ * GA10x and AD10x: whether the host's TLB invalidates of the mirrored
+ * address spaces go to the MMU_INVALIDATE register directly, as kernel RM
+ * issues its own (kgmmuCommitTlbInvalidate_TU102), instead of as a
+ * DMA_INVALIDATE_TLB control that GSP-RM answers in about 250 us.
+ */
+static int gsp_phys_tlb_direct = -1;
+module_param_named(gsp_phys_tlb_direct, gsp_phys_tlb_direct, int, 0644);
+MODULE_PARM_DESC(gsp_phys_tlb_direct,
+		 "GA10x/AD10x host TLB invalidates of guest address spaces: -1 = auto: direct on verified boards, else through GSP-RM [default]; 0 = through GSP-RM (DMA_INVALIDATE_TLB); 1 = direct register write (all address spaces, with SYS_MEMBAR); other values = auto");
+
+#define GSP_PHYS_VF_MMU_INVALIDATE	0x00b830b0u
+#define GSP_PHYS_VF_MMU_INVAL_TRIGGER	BIT(31)
+/* TRIGGER, ALL_VA, ALL_PDB, SYS_MEMBAR, ACK_GLOBALLY. */
+#define GSP_PHYS_VF_MMU_INVAL_ALL	0x800000c3u
+#define GSP_PHYS_VF_MMU_INVAL_POLL_NS	(100 * NSEC_PER_MSEC)
+
+/*
+ * Read once per invalidate: the caller acts on a failure by the same
+ * decision that issued it, even if the parameter changes meanwhile.
+ */
+static bool gsp_phys_tlb_direct_on(void)
+{
+	int mode = READ_ONCE(gsp_phys_tlb_direct);
+
+	if (!vgsp_arch_is_ga10x_or_ada(boot_stage.arch) || !mode)
+		return false;
+	if (READ_ONCE(boot_stage.rpc_corr.reply_lost)) {
+		pr_info_ratelimited("vgsp-verbatim: a GSP-RM reply is outstanding; TLB invalidates go through GSP-RM until it answers\n");
+		return false;
+	}
+	if (mode == 1)
+		return true;
+	return boot_stage.pdev &&
+	       vgsp_tlb_inval_direct(boot_stage.arch, boot_stage.pdev->device);
+}
+
+/*
+ * Wait until no invalidate is pending on the register: 0, -ETIMEDOUT after
+ * 100 ms, or -ENODEV at once when the read returns all ones (the GPU does
+ * not answer).
+ */
+static int gsp_phys_vf_mmu_inval_idle(void __iomem *bar0, u32 *reg)
+{
+	u64 deadline = ktime_get_ns() + GSP_PHYS_VF_MMU_INVAL_POLL_NS;
+
+	for (;;) {
+		*reg = readl(bar0 + GSP_PHYS_VF_MMU_INVALIDATE);
+		if (*reg == ~0u)
+			return -ENODEV;
+		if (!(*reg & GSP_PHYS_VF_MMU_INVAL_TRIGGER))
+			return 0;
+		if (ktime_get_ns() > deadline)
+			return -ETIMEDOUT;
+		udelay(1);
+	}
+}
+
+/*
+ * An invalidate of every address space, with the same register value the
+ * Blackwell path below writes. The PDB registers are left alone: GSP-RM
+ * may have written them for an invalidate of its own. Under
+ * gsp_phys_rm_lock, which every host request to GSP-RM holds as well, so
+ * GSP-RM issues none for vgsp meanwhile; kernel RM writes the register
+ * beside GSP-RM in the same way. A failure is returned, not retried
+ * through GSP-RM: its control reports success even when its own
+ * invalidate failed, and the caller keeps the replaced pages then.
+ */
+static int gsp_phys_vf_mmu_inval_all(void __iomem *bar0, const char *what)
+{
+	u32 reg = 0;
+	int ret;
+
+	ret = gsp_phys_vf_mmu_inval_idle(bar0, &reg);
+	if (!ret) {
+		dma_wmb();
+		writel(GSP_PHYS_VF_MMU_INVAL_ALL,
+		       bar0 + GSP_PHYS_VF_MMU_INVALIDATE);
+		ret = gsp_phys_vf_mmu_inval_idle(bar0, &reg);
+	}
+	if (ret)
+		pr_err_ratelimited("vgsp-verbatim: MMU_INVALIDATE[0x%x] %s (val=0x%08x %s)\n",
+				   GSP_PHYS_VF_MMU_INVALIDATE,
+				   ret == -ENODEV ? "not answering" : "busy",
+				   reg, what);
+	return ret;
+}
+
+/*
+ * @direct (optional) is set when the invalidate went to the register, whose
+ * failure is known to be real.
+ */
 static int gsp_phys_hw_inval_tlb_locked(void __iomem *bar0, u32 h_vas,
-					const char *what)
+					const char *what, bool *direct)
 {
 	struct gsp_phys_hw_dma_inval_tlb_params p;
 	u32 rpc = 0, status = 0;
+	bool on = gsp_phys_tlb_direct_on();
 
+	if (direct)
+		*direct = on;
+	if (on)
+		return gsp_phys_vf_mmu_inval_all(bar0, what);
 	if (vgsp_arch_is_blackwell(boot_stage.arch)) {
 		/*
 		 * On Blackwell (GB10B / GB202) EXTERNALLY_OWNED VASes,
@@ -71001,7 +71129,7 @@ static int gsp_phys_runlist_token(void __iomem *bar0, u32 engine, u32 *token);
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			   struct gsp_phys_hw_lane *out)
 {
-	bool stuck;
+	bool stuck, direct = false;
 	struct gsp_phys_rmcall_tsg_params tsg;
 	struct gsp_phys_rmcall_fault_buffers_params fbp;
 	struct gsp_phys_rmcall_ctxshare_params cs;
@@ -71686,8 +71814,13 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	if (ret)
 		goto err_rm;
 	gsp_phys_hw_lane_fill_ptes(out);
-	gsp_phys_hw_inval_tlb_locked(bar0, out->h_vas,
-				     "verbatim lane post-construct TLB inval");
+	ret = gsp_phys_hw_inval_tlb_locked(bar0, out->h_vas,
+					   "verbatim lane post-construct TLB inval",
+					   &direct);
+	/* Only a direct invalidate's failure is known to be real. */
+	if (ret && direct)
+		goto err_rm;
+	ret = 0;
 
 	/* (14) BIND(GR0) -> GPFIFO_SCHEDULE -> TSG_GPFIFO_SCHEDULE -> TIMESLICE (NO CILP!) */
 	rpc = 0;
@@ -71854,7 +71987,8 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 
 	if (!ret && (tlb_inval || (vgsp_arch_is_blackwell(boot_stage.arch) && n_ops > 0))) {
 		ret = gsp_phys_hw_inval_tlb_locked(bar0, h_vas,
-						   "verbatim DMA_INVALIDATE_TLB");
+						   "verbatim DMA_INVALIDATE_TLB",
+						   NULL);
 		if (ret)
 			pr_err("vgsp-verbatim: DMA_INVALIDATE_TLB failed hVas=0x%x ret=%d\n",
 			       h_vas, ret);
@@ -71878,7 +72012,7 @@ int gsp_phys_hw_tlb_invalidate(u32 h_vas)
 		return -EAGAIN;
 	}
 	ret = gsp_phys_hw_inval_tlb_locked(bar0, h_vas,
-					   "verbatim DMA_INVALIDATE_TLB");
+					   "verbatim DMA_INVALIDATE_TLB", NULL);
 	mutex_unlock(&gsp_phys_rm_lock);
 	return ret;
 }
@@ -72640,7 +72774,7 @@ u64 gsp_phys_hw_va_ext_end(void)
 int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			      struct gsp_phys_hw_lane *out)
 {
-	bool stuck;
+	bool stuck, direct = false;
 	struct gsp_phys_rmcall_tsg_params tsg;
 	struct gsp_phys_rmcall_channel_params ch;
 	struct gsp_phys_hw_ce_alloc_params ce_p;
@@ -73005,8 +73139,12 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	if (ret)
 		goto err_rm;
 	gsp_phys_hw_lane_fill_ptes(out);
-	gsp_phys_hw_inval_tlb_locked(bar0, out->h_vas,
-				     "verbatim CE lane post-construct TLB inval");
+	ret = gsp_phys_hw_inval_tlb_locked(bar0, out->h_vas,
+					   "verbatim CE lane post-construct TLB inval",
+					   &direct);
+	if (ret && direct)
+		goto err_rm;
+	ret = 0;
 
 	/* (8) BIND -> GPFIFO_SCHEDULE -> TSG_GPFIFO_SCHEDULE -> token. */
 	rpc = 0;
