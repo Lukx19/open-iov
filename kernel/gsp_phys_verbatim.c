@@ -98,6 +98,12 @@ module_param_named(gsp_phys_verb_release_idle_skip,
 MODULE_PARM_DESC(gsp_phys_verb_release_idle_skip,
 		 "Windows guests: a paging fence release syncs only the VA spaces with work on the hardware or a burst under way, and leaves an idle one to the sync before its next submission (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off, every VA space whose page tables may have changed; 1 = on)");
 
+static int gsp_phys_verb_fb_own_array = -1;
+module_param_named(gsp_phys_verb_fb_own_array, gsp_phys_verb_fb_own_array,
+		   int, 0444);
+MODULE_PARM_DESC(gsp_phys_verb_fb_own_array,
+		 "Count which guest video memory pages the mirrored VA spaces map in a per-vGPU array instead of the shared page-ownership hash (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off; 1 = on; never on GB10B; set at load)");
+
 static uint gsp_phys_verb_pte_settle_ms = 100u;
 module_param_named(gsp_phys_verb_pte_settle_ms, gsp_phys_verb_pte_settle_ms,
 		   uint, 0644);
@@ -1004,6 +1010,30 @@ static DEFINE_SPINLOCK(verbatim_gpa_lock);		/* L6 */
  */
 static struct hlist_head *verbatim_page_ht;
 static u32 verbatim_page_ht_bits;
+
+/*
+ * Ownership counts of a vGPU's video memory pages (GSP_VERBATIM_AP_FB) where
+ * verbatim_fb_own_wanted() says so, in place of the hash: one leaf of
+ * counters per 2 MiB, installed on first use. The counters change without a
+ * lock. An array and its leaves are freed only after an RCU grace period,
+ * so a reader inside rcu_read_lock() never sees them go. Pages past
+ * n_leaves stay in the hash; so does every page of a vGPU whose array could
+ * not be allocated (fb_own_off), until its ownership is purged.
+ */
+#define VERBATIM_FB_OWN_LEAF_SHIFT	9u
+#define VERBATIM_FB_OWN_LEAF_PAGES	BIT(VERBATIM_FB_OWN_LEAF_SHIFT)
+
+struct verbatim_fb_own {
+	struct list_head node;		/* verbatim_fb_own_list */
+	struct nv_vgpu_device *vgpu;
+	u32 n_leaves;
+	atomic_t *leaf[];
+};
+
+/* Every installed array; changed under verbatim_gpa_lock. */
+static LIST_HEAD(verbatim_fb_own_list);
+/* Serializes array creation, so that a failure is final for the vGPU. */
+static DEFINE_MUTEX(verbatim_fb_own_create_lock);
 
 /*
  * Per-vGPU, per-64 KiB guest VIDMEM residency state.
@@ -4445,6 +4475,195 @@ static inline u64 verbatim_page_own_mask(const struct nv_vgpu_device *vgpu)
 	return (vgpu && vgpu->is_gb10b) ? ~((2ULL << 20) - 1) : ~0xfffULL;
 }
 
+static bool verbatim_fb_own_wanted(const struct nv_vgpu_device *vgpu)
+{
+	int mode = READ_ONCE(gsp_phys_verb_fb_own_array);
+
+	if (!vgpu || vgpu->is_gb10b || !mode || READ_ONCE(vgpu->fb_own_off))
+		return false;
+	return mode == 1 || vgpu->fb_own_array;
+}
+
+/*
+ * The counter of video memory page @page_base in @own, or NULL when its leaf
+ * is not there. *@in_range is false when the page is the hash's: no array,
+ * or past its end. Caller is in an RCU read-side section.
+ */
+static atomic_t *verbatim_fb_own_ctr(struct verbatim_fb_own *own,
+				     u64 page_base, bool *in_range)
+{
+	u64 idx = page_base >> 12;
+	u64 l = idx >> VERBATIM_FB_OWN_LEAF_SHIFT;
+	atomic_t *leaf;
+
+	*in_range = own && l < own->n_leaves;
+	if (!*in_range)
+		return NULL;
+	/* The leaf was zeroed before the cmpxchg that installed it. */
+	leaf = smp_load_acquire(&own->leaf[l]);
+	return leaf ? &leaf[idx & (VERBATIM_FB_OWN_LEAF_PAGES - 1u)] : NULL;
+}
+
+/* Install @vgpu's array, or mark the vGPU as using the hash. Sleeps. */
+static void verbatim_fb_own_create(struct nv_vgpu_device *vgpu)
+{
+	struct verbatim_fb_own *own;
+	unsigned long flags;
+	u64 n;
+
+	mutex_lock(&verbatim_fb_own_create_lock);
+	if (rcu_access_pointer(vgpu->fb_own) || READ_ONCE(vgpu->fb_own_off))
+		goto out;
+	n = DIV_ROUND_UP_ULL(nv_vgpu_fb_emul_size(vgpu),
+			     (u64)VERBATIM_FB_OWN_LEAF_PAGES << 12);
+	own = n <= U32_MAX ? kvzalloc(struct_size(own, leaf, n), GFP_KERNEL) :
+			     NULL;
+	if (!own) {
+		/* Before any page of the vGPU went into the hash instead. */
+		WRITE_ONCE(vgpu->fb_own_off, true);
+		goto out;
+	}
+	own->vgpu = vgpu;
+	own->n_leaves = (u32)n;
+	spin_lock_irqsave(&verbatim_gpa_lock, flags);
+	list_add(&own->node, &verbatim_fb_own_list);
+	rcu_assign_pointer(vgpu->fb_own, own);
+	spin_unlock_irqrestore(&verbatim_gpa_lock, flags);
+out:
+	mutex_unlock(&verbatim_fb_own_create_lock);
+}
+
+/*
+ * Add an owner of video memory page @page_base in @vgpu's array. False when
+ * the page is the hash's. A leaf that cannot be allocated loses the add, as
+ * a hash node that cannot be allocated does. Sleeps.
+ */
+static bool verbatim_fb_own_add(struct nv_vgpu_device *vgpu, u64 page_base)
+{
+	struct verbatim_fb_own *own;
+	atomic_t *ctr, *leaf = NULL;
+	bool in_range, alloc_failed = false;
+
+	if (!verbatim_fb_own_wanted(vgpu))
+		return false;
+	if (!rcu_access_pointer(vgpu->fb_own))
+		verbatim_fb_own_create(vgpu);
+	for (;;) {
+		rcu_read_lock();
+		own = rcu_dereference(vgpu->fb_own);
+		ctr = verbatim_fb_own_ctr(own, page_base, &in_range);
+		if (ctr) {
+			atomic_inc(ctr);
+			rcu_read_unlock();
+			kfree(leaf);
+			return true;
+		}
+		if (!in_range) {
+			rcu_read_unlock();
+			kfree(leaf);
+			return false;
+		}
+		if (leaf) {
+			u64 l = (page_base >> 12) >> VERBATIM_FB_OWN_LEAF_SHIFT;
+
+			/* Fully ordered: the zeroed leaf before the pointer. */
+			if (!cmpxchg(&own->leaf[l], NULL, leaf))
+				leaf = NULL;
+			rcu_read_unlock();
+			continue;
+		}
+		rcu_read_unlock();
+		/* Lost only if no other walk installed the leaf meanwhile. */
+		if (alloc_failed)
+			return true;
+		leaf = kcalloc(VERBATIM_FB_OWN_LEAF_PAGES, sizeof(*leaf),
+			       GFP_KERNEL);
+		alloc_failed = !leaf;
+	}
+}
+
+/* Drop an owner of @page_base in @vgpu's array. False when it is the hash's. */
+static bool verbatim_fb_own_del(struct nv_vgpu_device *vgpu, u64 page_base)
+{
+	atomic_t *ctr;
+	bool in_range;
+
+	if (!verbatim_fb_own_wanted(vgpu))
+		return false;
+	rcu_read_lock();
+	ctr = verbatim_fb_own_ctr(rcu_dereference(vgpu->fb_own), page_base,
+				  &in_range);
+	/* An owner that was never counted is not dropped, as in the hash. */
+	if (ctr)
+		atomic_dec_if_positive(ctr);
+	rcu_read_unlock();
+	return in_range;
+}
+
+/*
+ * Whether @page_base has an owner in @vgpu's array (*@hit). False when the
+ * page is the hash's.
+ */
+static bool verbatim_fb_own_test(struct nv_vgpu_device *vgpu, u64 page_base,
+				 bool *hit)
+{
+	atomic_t *ctr;
+	bool in_range;
+
+	if (!verbatim_fb_own_wanted(vgpu))
+		return false;
+	rcu_read_lock();
+	ctr = verbatim_fb_own_ctr(rcu_dereference(vgpu->fb_own), page_base,
+				  &in_range);
+	*hit = ctr && atomic_read(ctr) > 0;
+	rcu_read_unlock();
+	return in_range;
+}
+
+/*
+ * Detach the arrays of @vgpu, or of every vGPU when NULL, and free them
+ * after a grace period. @hash_purged: the caller purged the hash for the
+ * same vGPUs, so a vGPU whose array failed may try one again; otherwise it
+ * keeps the hash, which may still hold its counts. Caller ensures no
+ * mirror or lane adds ownership meanwhile. Sleeps.
+ */
+static void verbatim_fb_own_purge(struct nv_vgpu_device *vgpu,
+				  bool hash_purged)
+{
+	struct verbatim_fb_own *own, *tmp;
+	unsigned long flags;
+	LIST_HEAD(dead);
+	u32 l, i, stray = 0;
+
+	spin_lock_irqsave(&verbatim_gpa_lock, flags);
+	list_for_each_entry_safe(own, tmp, &verbatim_fb_own_list, node) {
+		if (vgpu && own->vgpu != vgpu)
+			continue;
+		RCU_INIT_POINTER(own->vgpu->fb_own, NULL);
+		list_move(&own->node, &dead);
+	}
+	spin_unlock_irqrestore(&verbatim_gpa_lock, flags);
+	if (vgpu && hash_purged)
+		WRITE_ONCE(vgpu->fb_own_off, false);
+	if (list_empty(&dead))
+		return;
+	synchronize_rcu();
+	list_for_each_entry_safe(own, tmp, &dead, node) {
+		for (l = 0; l < own->n_leaves; l++) {
+			if (!own->leaf[l])
+				continue;
+			for (i = 0; i < VERBATIM_FB_OWN_LEAF_PAGES; i++)
+				stray += atomic_read(&own->leaf[l][i]) > 0;
+			kfree(own->leaf[l]);
+		}
+		list_del(&own->node);
+		kvfree(own);
+	}
+	if (stray)
+		pr_warn("vgsp-verbatim: purged %u stray video memory page owners on cleanup\n",
+			stray);
+}
+
 static void verbatim_page_own_add(struct nv_vgpu_device *vgpu,
 				  u64 page_base, u32 ap)
 {
@@ -4455,6 +4674,8 @@ static void verbatim_page_own_add(struct nv_vgpu_device *vgpu,
 	if (!vgpu || !ap || !verbatim_page_ht)
 		return;
 	page_base &= verbatim_page_own_mask(vgpu);
+	if (ap == GSP_VERBATIM_AP_FB && verbatim_fb_own_add(vgpu, page_base))
+		return;
 	bkt = verbatim_page_hash_key(vgpu, page_base, ap);
 
 	/* Fast path: increment existing bucket entry without kzalloc/kfree. */
@@ -4500,6 +4721,8 @@ static void verbatim_page_own_del(struct nv_vgpu_device *vgpu,
 	if (!vgpu || !ap || !verbatim_page_ht)
 		return;
 	page_base &= verbatim_page_own_mask(vgpu);
+	if (ap == GSP_VERBATIM_AP_FB && verbatim_fb_own_del(vgpu, page_base))
+		return;
 	bkt = verbatim_page_hash_key(vgpu, page_base, ap);
 
 	spin_lock_irqsave(&verbatim_gpa_lock, flags);
@@ -4544,6 +4767,7 @@ static void verbatim_page_own_purge_vgpu(struct nv_vgpu_device *vgpu)
 	if (purged)
 		pr_warn("vgsp-verbatim: purged %u stray page-ownership entries on cleanup\n",
 			purged);
+	verbatim_fb_own_purge(vgpu, true);
 }
 
 int gsp_phys_verbatim_mod_init(void)
@@ -4797,6 +5021,9 @@ bool gsp_phys_verbatim_page_owned(struct nv_vgpu_device *vgpu, u64 pa, u32 ap)
 		return false;
 
 	page_base = pa & verbatim_page_own_mask(vgpu);
+	if (ap == GSP_VERBATIM_AP_FB &&
+	    verbatim_fb_own_test(vgpu, page_base, &hit))
+		return hit;
 	bkt = verbatim_page_hash_key(vgpu, page_base, ap);
 
 	spin_lock_irqsave(&verbatim_gpa_lock, flags);
@@ -4831,13 +5058,22 @@ static bool verbatim_page_own_range_any_ap(struct nv_vgpu_device *vgpu,
 	spin_lock_irqsave(&verbatim_gpa_lock, flags);
 	for (p = iova & mask; p < end; p += step) {
 		struct gsp_verbatim_page_node *cur;
-		u32 bkt = verbatim_page_hash_key(vgpu, p, ap);
+		u32 bkt;
 
-		hlist_for_each_entry(cur, &verbatim_page_ht[bkt], node) {
-			if (cur->vgpu == vgpu && cur->page_base == p &&
-			    cur->ap == ap) {
-				hit = true;
+		/* RCU nests in the spinlock; the array takes no lock. */
+		if (ap == GSP_VERBATIM_AP_FB &&
+		    verbatim_fb_own_test(vgpu, p, &hit)) {
+			if (hit)
 				goto out_unlock;
+		} else {
+			bkt = verbatim_page_hash_key(vgpu, p, ap);
+			hlist_for_each_entry(cur, &verbatim_page_ht[bkt],
+					     node) {
+				if (cur->vgpu == vgpu && cur->page_base == p &&
+				    cur->ap == ap) {
+					hit = true;
+					goto out_unlock;
+				}
 			}
 		}
 		if (p + step < p)
@@ -18262,6 +18498,11 @@ void gsp_phys_verbatim_vgpu_cleanup(struct nv_vgpu_device *vgpu)
 	    !READ_ONCE(vgpu->gddr6_blk) && !READ_ONCE(vgpu->gddr6_slice_valid)) {
 		mutex_lock(&verbatim_lock);
 		verbatim_userd_pins_purge_locked(vgpu);
+		/*
+		 * An FB ownership array outlives its counts: never leave one
+		 * on the list for a vGPU that is about to be freed.
+		 */
+		verbatim_fb_own_purge(vgpu, false);
 		mutex_unlock(&verbatim_lock);
 		return;
 	}
