@@ -36,7 +36,9 @@ static void expect_u64(const char *what, u64 got, u64 want) {
 
 // Boards as gsp_phys_clk_policy() describes them.
 static const struct vgsp_clk_board a4000 = {.locked_min_ok = true, .board_floor_mhz = 1920};
+static const struct vgsp_clk_board rtx3070 = {.locked_min_ok = true};
 static const struct vgsp_clk_board rtx3090 = {.locked_min_ok = true};
+static const struct vgsp_clk_board rtx4060ti = {.locked_min_ok = true};
 static const struct vgsp_clk_board rtx4090 = {.locked_min_ok = true};
 static const struct vgsp_clk_board tu104 = {.locked_min_ok = true};
 static const struct vgsp_clk_board gb202 = {.locked_min_ok = true};
@@ -61,7 +63,11 @@ static const struct policy_case policies[] = {
     // holds VGSP_CLK_FLOOR_AUTO (VBIOS P0 max); GB10B holds its range lock;
     // load following stays opt-in everywhere.
     {"A4000 default", &a4000, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN, 1920, 0},
+    {"RTX 3070 default (auto P0 max)", &rtx3070, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN,
+     VGSP_CLK_FLOOR_AUTO, 0},
     {"RTX 3090 default (auto P0 max)", &rtx3090, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN,
+     VGSP_CLK_FLOOR_AUTO, 0},
+    {"RTX 4060 Ti default (auto P0 max)", &rtx4060ti, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN,
      VGSP_CLK_FLOOR_AUTO, 0},
     {"RTX 4090 default (auto P0 max)", &rtx4090, -1, -1, VGSP_CLK_FLOOR_LOCKED_MIN,
      VGSP_CLK_FLOOR_AUTO, 0},
@@ -239,8 +245,24 @@ static void check_answer_worse(void) {
                VGSP_CLK_ANS_NONE);
 }
 
+// Public GRAPHICS clock scaling between 1x (GPCCLK, adj=100) and 2x (GPC2CLK,
+// adj=50) internal clock domains, with zero-safe fallback to 100.
+static void check_domain_scaling(void) {
+    expect_u64("scale: 1x 1920 MHz -> kHz", vgsp_clk_mhz_to_raw_khz(1920, 100), 1920000);
+    expect_u64("scale: 2x 1920 MHz -> raw kHz", vgsp_clk_mhz_to_raw_khz(1920, 50), 3840000);
+    expect_u64("scale: adj=0 falls back to 1x", vgsp_clk_mhz_to_raw_khz(1920, 0), 1920000);
+    expect_u64("scale: 1x max 5000 MHz -> kHz", vgsp_clk_mhz_to_raw_khz(VGSP_CLK_FLOOR_MHZ_MAX, 100),
+               5000000);
+    expect_u64("scale: 2x max 5000 MHz -> raw kHz",
+               vgsp_clk_mhz_to_raw_khz(VGSP_CLK_FLOOR_MHZ_MAX, 50), 10000000);
+    expect_u64("scale: 1x raw -> pub kHz", vgsp_clk_raw_khz_to_pub(2775000, 100), 2775000);
+    expect_u64("scale: 2x raw -> pub kHz", vgsp_clk_raw_khz_to_pub(3840000, 50), 1920000);
+    expect_u64("scale: pub adj=0 falls back to 1x", vgsp_clk_raw_khz_to_pub(1848000, 0), 1848000);
+}
+
 int main(void) {
     check_policy();
+    check_domain_scaling();
     check_steps();
     check_answers();
     check_boost_mask();

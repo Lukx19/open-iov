@@ -13087,7 +13087,7 @@ static u32 gsp_phys_measure_gpc_khz_locked(void __iomem *bar0)
 
 	gsp_phys_query_gpc_domain_locked(bar0, &dom, &adj);
 	khz = gsp_phys_measure_clk_khz_locked(bar0, dom);
-	return (u32)div_u64((u64)khz * adj, 100u);
+	return vgsp_clk_raw_khz_to_pub(khz, adj);
 }
 
 /*
@@ -13140,7 +13140,7 @@ gsp_phys_rmcall_gpc_floor_locked(void __iomem *bar0, u32 mhz)
 
 		gsp_phys_query_gpc_domain_locked(bar0, &dom, &adj);
 		p[3] = cpu_to_le32(GSP_PHYS_PERF_LIMIT_INPUT_FREQ);
-		p[5] = cpu_to_le32((u32)div_u64((u64)mhz * 100000ULL, adj));
+		p[5] = cpu_to_le32(vgsp_clk_mhz_to_raw_khz(mhz, adj));
 		p[6] = cpu_to_le32(dom);
 	} else {
 		p[3] = cpu_to_le32(GSP_PHYS_PERF_LIMIT_INPUT_DISABLED);

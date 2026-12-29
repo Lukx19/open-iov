@@ -30,6 +30,33 @@
 #define VGSP_CLK_FLOOR_MHZ_MAX 5000u
 #define VGSP_CLK_FLOOR_AUTO 0xffffffffu
 
+/*
+ * Convert between public GRAPHICS clock (1x MHz/kHz) and internal clock domain
+ * kHz using CLK_GET_PUBLIC_DOMAIN_INFO_V2 freqAdjPct (100 for 1x GPCCLK, 50
+ * for 2x GPC2CLK). Falls back to 100 when @freq_adj_pct is 0.
+ */
+static inline u32 vgsp_clk_mhz_to_raw_khz(u32 mhz, u32 freq_adj_pct)
+{
+	u32 adj = freq_adj_pct ? freq_adj_pct : 100u;
+
+#ifdef __KERNEL__
+	return (u32)div_u64((u64)mhz * 100000ULL, adj);
+#else
+	return (u32)(((u64)mhz * 100000ULL) / adj);
+#endif
+}
+
+static inline u32 vgsp_clk_raw_khz_to_pub(u32 raw_khz, u32 freq_adj_pct)
+{
+	u32 adj = freq_adj_pct ? freq_adj_pct : 100u;
+
+#ifdef __KERNEL__
+	return (u32)div_u64((u64)raw_khz * adj, 100u);
+#else
+	return (u32)(((u64)raw_khz * adj) / 100ULL);
+#endif
+}
+
 enum vgsp_clk_floor_kind {
 	VGSP_CLK_FLOOR_NONE = 0,
 	VGSP_CLK_FLOOR_LOCKED_MIN,
