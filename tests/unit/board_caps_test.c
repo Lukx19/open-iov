@@ -753,6 +753,26 @@ static void check_emu_reg_active(void) {
                 !vgsp_emu_reg_active(VGSP_ARCH_GA102, 0));
 }
 
+static void check_emu_fast_rpc_poll(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: emulation fast RPC poll flag", b->name);
+        expect_true(what, vgsp_emu_fast_rpc_poll(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, AD102 identity: emulation fast RPC poll flag",
+                vgsp_emu_fast_rpc_poll(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no emulation fast RPC poll flag",
+                !vgsp_emu_fast_rpc_poll(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no emulation fast RPC poll flag",
+                !vgsp_emu_fast_rpc_poll(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no emulation fast RPC poll flag",
+                !vgsp_emu_fast_rpc_poll(VGSP_ARCH_GA102, 0));
+}
+
 // The lowest guest video memory offset that may move into GDDR6.
 static void check_gddr6_min_off(void) {
     const u64 k64 = 0x10000, m2 = 0x200000, m32 = 0x2000000;
@@ -987,6 +1007,7 @@ int main(void) {
     check_fb_own_array();
     check_inval_idle_defer();
     check_emu_reg_active();
+    check_emu_fast_rpc_poll();
     check_gddr6_min_off();
     check_complete();
     check_va_slots();

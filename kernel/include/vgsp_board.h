@@ -322,6 +322,12 @@ struct vgsp_ga10x_variant {
 	 * RPC does (gsp_emu_reg_active).
 	 */
 	bool emu_reg_active;
+	/*
+	 * Verified on this board: while the guest RM is active the
+	 * emulation thread looks for a queued guest RPC every 10 us instead
+	 * of every 50-120 us (gsp_emu_active_poll_us).
+	 */
+	bool emu_fast_rpc_poll;
 };
 
 /*
@@ -457,6 +463,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.fb_own_array = true,
 			.inval_idle_defer = true,
 			.emu_reg_active = true,
+			.emu_fast_rpc_poll = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -971,6 +978,23 @@ static inline bool vgsp_emu_reg_active(enum vgsp_gpu_arch arch, u16 host_dev)
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->emu_reg_active;
+}
+
+/*
+ * Whether the emulation thread of a vGPU with a GA10x or AD10x guest
+ * identity (@arch) on the physical board @host_dev polls for queued guest
+ * RPCs every 10 us while the guest RM is active: only on a board where that
+ * was verified.
+ */
+static inline bool vgsp_emu_fast_rpc_poll(enum vgsp_gpu_arch arch,
+					  u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->emu_fast_rpc_poll;
 }
 
 /* What gsp_phys_gddr6_min_off() decides from, for one vGPU. */

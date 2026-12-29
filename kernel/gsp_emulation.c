@@ -290,6 +290,32 @@ static void gsp_emu_note_reg_done(struct gsp_emu_context *ctx)
 	WRITE_ONCE(ctx->gb10b_last_rm_ns, ktime_get_ns());
 }
 
+#define GSP_EMU_ACTIVE_POLL_US		10u
+#define GSP_EMU_ACTIVE_POLL_MIN_US	5u
+
+static int gsp_emu_active_poll_us = -1;
+module_param(gsp_emu_active_poll_us, int, 0644);
+MODULE_PARM_DESC(gsp_emu_active_poll_us,
+		 "While the guest RM is active, the emulation thread looks for a queued guest RPC after this many us, as the guest's RPC queue head is written without a trap (-1 = auto: 10 on boards where this was verified, the RTX A4000, else 0 [default]; 0 = after 50-120 us; other values from 5 to 120)");
+
+/*
+ * The poll period while the guest RM is active, in us, or 0 for the
+ * 50-120 us wait. A guest RPC waits for this poll: about 150 us each with
+ * the long wait, and a small allocation issues several in a row. A kick
+ * does not end this sleep; gsp_emu_wake() does.
+ */
+static unsigned int gsp_emu_active_poll(const struct nv_vgpu_device *vgpu)
+{
+	int us = READ_ONCE(gsp_emu_active_poll_us);
+
+	if (us < 0)
+		return vgpu && vgpu->emu_fast_rpc_poll ?
+		       GSP_EMU_ACTIVE_POLL_US : 0;
+	if (!us || us > 120)
+		return 0;
+	return max_t(unsigned int, us, GSP_EMU_ACTIVE_POLL_MIN_US);
+}
+
 static int gsp_emu_wddm_poll = -1;
 module_param(gsp_emu_wddm_poll, int, 0644);
 MODULE_PARM_DESC(gsp_emu_wddm_poll,
@@ -1593,7 +1619,17 @@ static int gsp_emu_thread_fn(void *data)
 				    vgsp_is_host_client(ctx->vgpu))) {
 				if (ktime_get_ns() - READ_ONCE(ctx->gb10b_last_rm_ns) <
 				    50000000ULL) {
-					gsp_emu_idle_wait(ctx, 50, 120);
+					unsigned int pu =
+						gsp_emu_active_poll(ctx->vgpu);
+
+					/*
+					 * An exact hrtimer: the kick wait adds
+					 * the thread's timer slack (50 us).
+					 */
+					if (pu)
+						gsp_emu_sleep_us(ctx, pu, pu);
+					else
+						gsp_emu_idle_wait(ctx, 50, 120);
 				} else if (vgsp_is_host_client(ctx->vgpu)) {
 					bool disp_th =
 						vgsp_host_disp_thread_running();
