@@ -174,6 +174,11 @@ struct nv_vgpu_device {
 	bool poll_yield;
 	/* Board flag ptimer_phys of the host board, fixed at creation. */
 	bool ptimer_phys;
+	/*
+	 * The guest's BAR2 window (PCI BAR3) is mapped page by page instead
+	 * of trapped (bar2_mmap and the board flag), fixed at creation.
+	 */
+	bool bar2_mmap;
 	/* Board flag intr_view_resend_defer, fixed at creation. */
 	bool intr_view_resend_defer;
 	/* Board flag doorbell_eventfd, fixed at creation. */
@@ -258,6 +263,24 @@ struct nv_vgpu_device {
 	bool bar2_root_valid;
 	u64 bar2_pd2_pa;
 	u32 bar2_pd2_ap;
+	/*
+	 * Demand-paged BAR3 when bar2_mmap is set: the faults hold
+	 * bar1_mmu_sem for reading and pin video memory at the BAR1 epoch,
+	 * like BAR1; guest RAM pages they map are pinned in bar2_sys_pins.
+	 * bar2_mapped notes a fault since the last zap.
+	 */
+	struct mutex bar2_mapping_lock;	/* bar2_mapping, _vma_count, _mm_track */
+	struct address_space *bar2_mapping;
+	u32 bar2_vma_count;
+	struct nv_vgpu_vma_mm_track bar2_mm_track;
+	struct mutex bar2_zap_lock;	/* one bar2_zap() at a time */
+	struct mutex bar2_sys_pin_lock;	/* bar2_sys_pins and their count */
+	struct page **bar2_sys_pins;
+	u32 bar2_sys_pin_count;
+	u32 bar2_sys_pin_cap;
+	atomic_t bar2_mapped;
+	atomic64_t bar2_faults;
+	atomic64_t bar2_zaps;
 	u64 bar1_pdb_bar3_off;
 	u64 *bar1_snap;
 	u32 bar1_snap_pages;
@@ -416,6 +439,19 @@ static inline bool nv_vgpu_bar2_trapped(const struct nv_vgpu_device *vgpu)
 	return vgpu && (vgsp_arch_is_ga10x_or_ada(vgpu->arch) ||
 			vgsp_arch_is_gb202(vgpu->arch));
 }
+
+/*
+ * A translated BAR3 that QEMU maps: each page is translated on its first
+ * touch and dropped at the next guest MMU invalidate (nv_vgpu_bar2_mmap()).
+ */
+static inline bool nv_vgpu_bar2_mappable(const struct nv_vgpu_device *vgpu)
+{
+	return nv_vgpu_bar2_trapped(vgpu) && vgpu->bar2_mmap;
+}
+
+bool nv_vgpu_bar2_mmap_choose(enum vgsp_gpu_arch arch, u16 host_dev);
+int nv_vgpu_bar2_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
+void nv_vgpu_bar2_on_mmu_invalidate(struct nv_vgpu_device *vgpu);
 int nv_vgpu_pramin_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
 void nv_vgpu_pramin_zap_vmas(struct nv_vgpu_device *vgpu);
 void nv_vgpu_mm_track_add_locked(struct nv_vgpu_vma_mm_track *tr,

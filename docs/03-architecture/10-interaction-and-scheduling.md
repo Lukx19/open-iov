@@ -21,6 +21,7 @@ Every place two components touch, the mechanism, the measured latency class on
 | Interaction | Path and mechanism | Measured / Expected Latency | Status |
 |---|---|---|---|
 | Guest MMIO write to BAR1 | `VM_PFNMAP` demand-paged BAR1 GMMU (`bar1_mmu.c`, Turing): faults once per page, then direct access | tens of ns steady state | [done] |
+| Guest write to BAR2 (GA10x/AD10x/GB202, PCI BAR3) | Trapped: QEMU, then `nv_vgpu_bar2_rw()` translates through the guest's BAR2 page tables. With `bar2_mmap` (RTX A4000 by default): demand-paged like BAR1, mappings dropped at each guest `MMU_INVALIDATE` | trapped: several µs per 8-byte write; mapped: one fault per page per invalidate | [done] |
 | Guest doorbell signal (BAR0) | Write into BAR0 shadow → lockless `atomic64_inc(&verbatim_doorbell_pokes)` wakes `gsp-verbatim` | `< 2 µs` wakeup | [done] |
 | Guest RPC request (`cmdq`) | Pinned `cmd_hdr_page` (`0` `vfio_dma_rw` when idle; `51,257 -> 0` reads in prefill) + `CONTINUATION_RECORD` (fn `71`) | `10s of µs` | [done] |
 | RPC reply + interrupt (`statq`) | 24-slot reply headroom in 63-slot status ring → `eventfd` → KVM `irqfd` → Guest MSI-X | `µs` | [done] |

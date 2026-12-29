@@ -56,6 +56,30 @@ on silicon; not vendor-guaranteed stable across future architectures):
   later invalidate of the VAS succeeds (`released N pages kept after a
   failed invalidate`); a VAS whose channel was not freed keeps them for
   good, since it can outlive the vGPU and its shadow.
+* **Demand-paged GA10x BAR2 window (`bar2_mmap`, `kernel/bar1_mmu.c`):** The
+  GA10x/AD10x/GB202 guest RM writes its own video memory (page tables,
+  instance blocks) through BAR2 (PCI BAR3), translated through the guest's
+  BAR2 page tables (root from `UPDATE_BAR_PDE`). Trapped, each 8-byte write
+  leaves the guest to QEMU and costs several µs; a Linux guest writes a page
+  table of 512 entries this way for each allocation and about 76,000 entries
+  per 256 MiB allocated and freed. With `bar2_mmap` (fixed at load; auto: on
+  for the RTX A4000, board flag `bar2_mmap`; 1 enables it on any of these
+  guest identities) QEMU maps BAR3 and each page faults once: video memory
+  is pinned out of GDDR6 at the BAR1 epoch and mapped from the shadow, guest
+  RAM is pinned until the next zap, and a page with no root or no mapping
+  gets the flat BAR3 shadow, as the trapped path. Every guest
+  `MMU_INVALIDATE`, a new BAR2 root and every BAR1 unpin drop the mapped
+  pages (only when a page was mapped since the last zap): the guest
+  invalidates the BAR2 TLB after it changes BAR2 page tables, so a page
+  mapped through an old entry is not used after that. A guest RAM target
+  that cannot be pinned directly maps the shadow and logs `BAR2 page ...
+  maps guest memory ...`, and so does a page faulted through a table in
+  guest RAM before the guest RAM file is configured (`BAR2 page ...
+  faulted before guest RAM was configured`); the next guest
+  `MMU_INVALIDATE` drops such a page. A guest whose RAM is not a configured
+  file (plain anonymous memory) needs `bar2_mmap=0`. The mapping must be
+  shared and is not inherited by a fork. Other boards keep the trapped
+  path.
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
   pages at or above `gsp_phys_gddr6_min_off` (`32 MiB`; `2 MiB` for Linux
   guests with exact channels on boards with `VGSP_CAP_PERF_DEFAULTS`,

@@ -495,6 +495,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			vgsp_host_sync_disp_inst_mem(ctx->vgpu);
 			nv_vgpu_bar1_on_mmu_invalidate(ctx->vgpu, pdb_gpa,
 						       pdb_sys, all_pdb, val);
+			/* BAR2 page-table changes take effect at an invalidate. */
+			nv_vgpu_bar2_on_mmu_invalidate(ctx->vgpu);
 			if (gsp_phys_verbatim_active()) {
 				if (ctx->vgpu && !ctx->vgpu->is_wddm_guest &&
 				    !all_pdb)

@@ -251,6 +251,12 @@ struct vgsp_ga10x_variant {
 	 */
 	bool ptimer_phys;
 	/*
+	 * Verified on this board: the guest's BAR2 window (PCI BAR3) is
+	 * mapped into the guest page by page, translated on first touch,
+	 * instead of trapping every access (bar2_mmap).
+	 */
+	bool bar2_mmap;
+	/*
 	 * Verified on this board with Windows guests: an interrupt still
 	 * pending after a guest write to the interrupt view is signalled
 	 * again only if it is still pending 200 us later
@@ -400,6 +406,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.gpc_min_mhz = 1920,
 			.poll_yield = true,
 			.ptimer_phys = true,
+			.bar2_mmap = true,
 			.intr_view_resend_defer = true,
 			.doorbell_eventfd = true,
 			.l2_skip_peermem = true,
@@ -745,6 +752,21 @@ static inline bool vgsp_ptimer_phys(enum vgsp_gpu_arch arch, u16 host_dev)
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->ptimer_phys;
+}
+
+/*
+ * Whether the BAR2 window of a vGPU with a GA10x or AD10x guest identity
+ * (@arch) on the physical board @host_dev is mapped into the guest instead
+ * of trapped: only on a board where that was verified.
+ */
+static inline bool vgsp_bar2_mmap(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->bar2_mmap;
 }
 
 /*
