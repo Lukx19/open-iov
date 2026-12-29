@@ -302,6 +302,14 @@ struct nv_vgpu_device {
 	u64 *gddr6_bar1_epoch;
 	u32 gddr6_blk_count;
 	/*
+	 * A scan shortcut, conservative: set after a block enters
+	 * GDDR6_BLK_BAR1_PIN; the unpin scan clears it first and sets it again
+	 * if a block stays pinned, so it is briefly false while that scan runs,
+	 * and pins may be taken meanwhile. Clear outside a scan: no block is
+	 * in that state, so a guest MMU_INVALIDATE need not scan the table.
+	 */
+	bool gddr6_bar1_pin_hint;
+	/*
 	 * Per block: how many VAS mirrors read a page table in it, and
 	 * VGSP_PT_REF_OTHER for a pin taken for another reason; then, from
 	 * gddr6_pt_ref[gddr6_blk_count], how many live channels keep their

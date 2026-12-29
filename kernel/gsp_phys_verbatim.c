@@ -1255,6 +1255,18 @@ seen:
 }
 
 /*
+ * After a block entered GDDR6_BLK_BAR1_PIN: the state store comes before the
+ * hint, so the unpin scan that clears the hint sees the block or the hint is
+ * set again after it (gsp_phys_verbatim_fb_unpin_bar1_before()).
+ */
+static void verbatim_bar1_pin_note(struct nv_vgpu_device *vgpu)
+{
+	/* Block state before the hint; pairs with the unpin scan's barrier. */
+	smp_mb();
+	WRITE_ONCE(vgpu->gddr6_bar1_pin_hint, true);
+}
+
+/*
  * Lower block @b, which no mirror, no channel and nothing else holds, from
  * GDDR6_BLK_PT_PIN to GDDR6_BLK_BAR1_PIN at the current BAR1 epoch; returns
  * 1 then. Caller holds verbatim_lock and verbatim_gddr6_lock, @ref is of the
@@ -1275,6 +1287,7 @@ static u32 verbatim_pt_ref_lower_l2b(struct nv_vgpu_device *vgpu, u8 *ref,
 	 * verbatim_gddr6_lock.
 	 */
 	WRITE_ONCE(vgpu->gddr6_blk[b], GDDR6_BLK_BAR1_PIN);
+	verbatim_bar1_pin_note(vgpu);
 	/* Pairs with the bar1_invals increment. */
 	smp_mb();
 	ep = (u64)atomic64_read(&vgpu->bar1_invals);
@@ -2616,6 +2629,8 @@ static int verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 					for (k = run_start;
 					     k < run_start + run_cnt; k++)
 						WRITE_ONCE(blk[k], min_state);
+					if (min_state == GDDR6_BLK_BAR1_PIN)
+						verbatim_bar1_pin_note(vgpu);
 					atomic_sub((int)run_cnt,
 						   &vgpu->gddr6_active_blks);
 					atomic64_add(run_cnt,
@@ -2644,6 +2659,8 @@ static int verbatim_fb_pull_blocks_l2b(struct nv_vgpu_device *vgpu,
 				verbatim_bar1_epoch_raise(&epoch[b],
 							  bar1_epoch);
 		}
+		if (min_state == GDDR6_BLK_BAR1_PIN)
+			verbatim_bar1_pin_note(vgpu);
 	}
 	mutex_unlock(&verbatim_gddr6_lock);
 	return ret;
@@ -3917,8 +3934,9 @@ void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
 		u8 st = READ_ONCE(blk[b]);
 
 		if (st == GDDR6_BLK_SYSMEM) {
-			(void)cmpxchg(&blk[b], GDDR6_BLK_SYSMEM,
-				      GDDR6_BLK_BAR1_PIN);
+			if (cmpxchg(&blk[b], GDDR6_BLK_SYSMEM,
+				    GDDR6_BLK_BAR1_PIN) == GDDR6_BLK_SYSMEM)
+				verbatim_bar1_pin_note(vgpu);
 			st = READ_ONCE(blk[b]);
 		} else if (st == GDDR6_BLK_GDDR6) {
 			pr_warn_ratelimited("vgsp-gddr6: atomic BAR1 pin hit GDDR6-resident blk %u (off=0x%llx)\n",
@@ -4184,7 +4202,8 @@ bool gsp_phys_verbatim_fb_has_bar1_pins(const struct nv_vgpu_device *vgpu)
 	u32 cnt, b;
 	bool pins = false;
 
-	if (!vgpu || !gsp_phys_gddr6_enabled())
+	if (!vgpu || !gsp_phys_gddr6_enabled() ||
+	    !READ_ONCE(vgpu->gddr6_bar1_pin_hint))
 		return false;
 	rcu_read_lock();
 	blk = READ_ONCE(vgpu->gddr6_blk);
@@ -4198,19 +4217,29 @@ bool gsp_phys_verbatim_fb_has_bar1_pins(const struct nv_vgpu_device *vgpu)
 void gsp_phys_verbatim_fb_unpin_bar1_before(struct nv_vgpu_device *vgpu,
 					    u64 epoch)
 {
+	bool left = false;
 	u32 b;
 
 	if (!vgpu || !gsp_phys_gddr6_enabled())
 		return;
 	mutex_lock(&verbatim_gddr6_lock);
+	/* A block pinned during the scan sets the hint again. */
+	WRITE_ONCE(vgpu->gddr6_bar1_pin_hint, false);
+	/* Hint cleared before the scan; pairs with verbatim_bar1_pin_note(). */
+	smp_mb();
 	if (vgpu->gddr6_blk && vgpu->gddr6_bar1_epoch) {
 		for (b = 0; b < vgpu->gddr6_blk_count; b++) {
-			if (vgpu->gddr6_blk[b] == GDDR6_BLK_BAR1_PIN &&
-			    vgpu->gddr6_bar1_epoch[b] < epoch)
+			if (READ_ONCE(vgpu->gddr6_blk[b]) != GDDR6_BLK_BAR1_PIN)
+				continue;
+			if (vgpu->gddr6_bar1_epoch[b] < epoch)
 				WRITE_ONCE(vgpu->gddr6_blk[b],
 					   GDDR6_BLK_SYSMEM);
+			else
+				left = true;
 		}
 	}
+	if (left)
+		WRITE_ONCE(vgpu->gddr6_bar1_pin_hint, true);
 	mutex_unlock(&verbatim_gddr6_lock);
 }
 
