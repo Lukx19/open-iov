@@ -128,7 +128,9 @@ enum vgsp_gpu_arch {
  *	reply, interrupt view). Each has a module parameter that overrides it.
  * VGSP_CAP_EMU_KICK: guest writes of NV_PGSP_QUEUE_HEAD(0), the TLB
  *	invalidate triggers and the L2/FB cache-op registers wake the emulation
- *	thread at once instead of at its next poll. Enabled across all boards.
+ *	thread at once instead of at its next poll, where they trap: on
+ *	Turing and Ampere the page of NV_PGSP_QUEUE_HEAD(0) is mapped into the
+ *	guest, so a queued RPC waits for the poll. Enabled across all boards.
  * VGSP_CAP_L2_INVAL_FAST: the L2 invalidates that the host does for a
  *	guest's dropped MEM_OP_D entry may skip peermem, as
  *	gsp_phys_verb_l2_mode selects (auto: only with the board flag
@@ -288,6 +290,12 @@ struct vgsp_ga10x_variant {
 	 * 64 KiB, as a Linux guest's does (gsp_phys_gddr6_wddm_low).
 	 */
 	bool wddm_low_fb_gddr6;
+	/*
+	 * Verified on this board with Windows guests: while the guest RM is
+	 * active the emulation thread polls after a 120 us timeout, as
+	 * for Linux guests, instead of one jiffy (gsp_emu_wddm_poll).
+	 */
+	bool emu_wddm_poll;
 };
 
 /*
@@ -420,6 +428,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.doorbell_eventfd = true,
 			.l2_skip_peermem = true,
 			.wddm_low_fb_gddr6 = true,
+			.emu_wddm_poll = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -888,6 +897,22 @@ static inline bool vgsp_wddm_low_fb_gddr6(enum vgsp_gpu_arch arch,
 		return false;
 	v = vgsp_ga10x_variant(host_dev);
 	return v->pci_device == host_dev && v->wddm_low_fb_gddr6;
+}
+
+/*
+ * Whether the emulation thread of a Windows guest polls as often as a Linux
+ * guest's while the guest RM is active, for a vGPU with a GA10x or AD10x
+ * guest identity (@arch) on the physical board @host_dev: only on a board
+ * where that was verified.
+ */
+static inline bool vgsp_emu_wddm_poll(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->emu_wddm_poll;
 }
 
 /* What gsp_phys_gddr6_min_off() decides from, for one vGPU. */
