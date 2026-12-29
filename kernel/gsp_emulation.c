@@ -264,6 +264,33 @@ static bool gsp_emu_kicks(const struct nv_vgpu_device *vgpu)
 	return vgsp_has_cap(vgpu, VGSP_CAP_EMU_KICK);
 }
 
+static int gsp_emu_wddm_poll = -1;
+module_param(gsp_emu_wddm_poll, int, 0644);
+MODULE_PARM_DESC(gsp_emu_wddm_poll,
+		 "Windows guests: while the guest RM is active, the emulation thread polls after a 120 us timeout, as for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS, instead of one jiffy (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off; 1 = on)");
+
+/*
+ * While the guest RM was active in the last 50 ms, poll after a 120 us
+ * timeout that a kick ends early (VGSP_CAP_EMU_KICK), or after a sleep
+ * of 50 to 120 us without kicks.
+ * A guest RPC is seen at a poll: its queue head is in a page the guest
+ * writes without a trap (VGSP_CAP_EMU_KICK). A Windows guest's free waits
+ * for several RPCs, each up to a jiffy otherwise.
+ */
+static bool gsp_emu_fast_poll(const struct nv_vgpu_device *vgpu)
+{
+	int mode;
+
+	if (vgsp_perf_defaults(vgpu))
+		return true;
+	if (!vgpu || !vgpu->is_wddm_guest)
+		return false;
+	mode = READ_ONCE(gsp_emu_wddm_poll);
+	if (mode == 0)
+		return false;
+	return mode == 1 || vgpu->emu_wddm_poll;
+}
+
 /*
  * Wake the emulation thread for a register write it must answer. Without
  * this the guest waits for the thread's next poll: up to one jiffy (1 ms at
@@ -1534,7 +1561,7 @@ static int gsp_emu_thread_fn(void *data)
 			} else if (ctx->vgpu &&
 				   (vgsp_arch_is_blackwell(ctx->vgpu->arch) ||
 				    vgsp_exact_channels(ctx->vgpu) ||
-				    vgsp_perf_defaults(ctx->vgpu) ||
+				    gsp_emu_fast_poll(ctx->vgpu) ||
 				    vgsp_is_host_client(ctx->vgpu))) {
 				if (ktime_get_ns() - READ_ONCE(ctx->gb10b_last_rm_ns) <
 				    50000000ULL) {
