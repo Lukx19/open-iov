@@ -5,18 +5,19 @@
 > `dri-devel@lists.freedesktop.org`, `nouveau@lists.freedesktop.org`,
 > `linux-pci@vger.kernel.org`, and `linux-kernel@vger.kernel.org`.
 >
-> **Updated:** 2026-12-27 (`v1.0.12` baseline on `master`: merged and generalized
-> PR #20 across all consumer and workstation GPUs - lifetime safety, reconcile
-> TLB batching, 64 GiB GDDR6 promotion, raw-mode guest compression, strict RM
-> reply sequence matching, single-lane containment, WDDM SW strip, AD103/AD104/
-> AD106/AD107 + GB202 PRO board support, Blackwell R580 CE fast-scrub, multi-
-> instance NVENC0..2/NVDEC0..2, and dynamic multi-VRAM scaling - on top of
-> `v1.0.11` host-video `vgsp-disp`/async-lanes and `v1.0.10` unmodified Linux
-> `7.5` + Linux `6.8` + 6-GPU live silicon verification across `TU104`, `GA104`,
-> `GA102`, `AD106`, `AD102`, `GB202`, and `GB10`; `nova-core` ABI v2 auxiliary-bus
-> prototype and opt-in `#![no_std]` Rust isolation core merged; Dec 19-23 LKML
-> `[RFC]` thread and our Dec 23 follow-up on keeping mediated vGPU in-kernel
-> under GPLv2 on `nova-core` recorded below).
+> **Updated:** 2026-12-29 (`v1.0.13` baseline on `master`: merged and generalized
+> PR #27 across all supported consumer and workstation GPUs - automatic discrete
+> VBIOS P0 max GPC clock floor `VGSP_CLK_FLOOR_AUTO` + `CLK_GET_PUBLIC_DOMAIN_INFO_V2`
+> 1x/2x scaling + opt-in load-following `gsp_phys_clk_idle_ms`, 250 us warm
+> polling tier, immediate Linux/host FREE replies `VGSP_CAP_QUICK_FREE_REPLY`,
+> non-Blackwell WDDM paging CE lanes `VGSP_CAP_WDDM_PAGING_CE` fixing the Windows
+> NVENC regression since 1.0.10, live GDDR6 reads in `gsp_sema_service`, strict
+> USERD pin checks, and host-video CeUtils zero-scrub SYSMEM demotion fix -
+> live-verified across 6 GPUs (`TU104`, `GA104`, `GA102`, `AD106`, `AD102`,
+> `GB202`) with `0` GPU faults; `nova-core` ABI v2 auxiliary-bus prototype and
+> opt-in `#![no_std]` Rust isolation core merged; Dec 19-23 LKML `[RFC]` thread
+> and our Dec 23 follow-up on keeping mediated vGPU in-kernel under GPLv2 on
+> `nova-core` recorded below).
 
 ---
 
@@ -91,34 +92,34 @@ Key messages on the thread:
 
 ---
 
-## 2. Architecture Tracks in This Repository (`v1.0.12` on `master`)
+## 2. Architecture Tracks in This Repository (`v1.0.13` on `master`)
 
 Both tracks previously prototyped in PR #12 (`feat/nova-core-adoption`) and
 PR #13 (`feat/rust-isolation-components`) are merged into `master`:
 
-| Track | Status in `master` (`v1.0.12`) | 1st-Level GPU/GSP Owner | Language Boundary | Best Fit |
+| Track | Status in `master` (`v1.0.13`) | 1st-Level GPU/GSP Owner | Language Boundary | Best Fit |
 |---|---|---|---|---|
 | **Track C (Target Upstream Design): In-Kernel Rust 2nd-Level `nova-core` VFIO/mdev Driver** | Proposed in Dec 23 LKML follow-up; aligned with `Documentation/gpu/nova/core/todo.rst` | Upstream `drivers/gpu/nova-core/` (`drm-rust-next`) | Incremental Rust 2nd-level auxiliary driver behind typed, firmware-independent `nova-core` traits (standard VFIO/mdev only) | Long-term upstream Linux inclusion covering non-SR-IOV GeForce, workstation, embedded, and datacenter GPUs under GPLv2 |
 | **Track B (Out-of-Tree Prototype): `nova-core` Auxiliary-Bus Client + Opt-In Rust Isolation Core** | Merged on `master` (`VGSP_NOVA_CORE=1`, `VGSP_RUST=1`, `patches/nova-core/0001-*.patch`) | Local patched `nova-core` via `auxiliary_bus` (`nova-core.vgsp`), ABI v2 (`vgsp_nova_core_abi.h`), automatic fallback | C VFIO/mdev shell + optional `#![no_std]` Rust validator (`rpc.rs`, `gmmu.rs`, `vram.rs`, `nova_abi.rs`) | Out-of-tree integration prototype only (raw `Cmdq` RPC pass-through must be replaced with typed traits before any upstream submission) |
-| **Track A (Shipping Out-of-Tree Baseline): Standalone Pure-C VFIO Driver** | Shipping on `master` (`v1.0.12`, `.deb` / EL10 `.rpm` DKMS) | Self-contained `vgsp.ko` (`request_firmware()` only, zero embedded firmware) | 100% C (Linux `6.6` to unmodified `7.5`, `x86_64` and `aarch64`) | Production out-of-tree users on LTS and latest kernels (`6.6`-`7.5`), stock QEMU/KVM, and `GB10` SoCs today |
+| **Track A (Shipping Out-of-Tree Baseline): Standalone Pure-C VFIO Driver** | Shipping on `master` (`v1.0.13`, `.deb` / EL10 `.rpm` DKMS) | Self-contained `vgsp.ko` (`request_firmware()` only, zero embedded firmware) | 100% C (Linux `6.6` to unmodified `7.5`, `x86_64` and `aarch64`) | Production out-of-tree users on LTS and latest kernels (`6.6`-`7.5`), stock QEMU/KVM, and `GB10` SoCs today |
 
 ---
 
-## 3. Hard Upstream Acceptance Gates (Current Assessment, `v1.0.12`)
+## 3. Hard Upstream Acceptance Gates (Current Assessment, `v1.0.13`)
 
-| # | Upstream Kernel Gate | Current State (`2026-12-27`, `v1.0.12`) | Status | Remaining Pre-Upstream-Patch Action |
+| # | Upstream Kernel Gate | Current State (`2026-12-29`, `v1.0.13`) | Status | Remaining Pre-Upstream-Patch Action |
 |---|---|---|---|---|
 | 1 | `W=1` compiler warnings (`DEBUG={0,1}`) | **0 warnings, 0 errors** across default, `VGSP_HOST_VIDEO=0`, `VGSP_NOVA_CORE=0`, `VGSP_RUST=1`, and `VGSP_DEBUG=0` on Linux `6.8` and unmodified Linux `7.5` (`x86_64` and `aarch64`) | **READY** | None |
 | 2 | `scripts/checkpatch.pl --strict` | **0 errors, 0 warnings, 0 checks** on all new/modified kernel code; **0 errors** across `kernel/` | **READY** | Keep clean on any new upstream patch series |
 | 3 | `SPDX-License-Identifier: GPL-2.0` & `MODULE_*` metadata | 100% compliant (`//` in `.c`, `/* */` in `.h`), deduplicated `MODULE_*` | **READY** | None |
-| 4 | Release attack surface (`VGSP_DEBUG=0` & `elf-audit`) | **`ELF AUDIT PASS`**: `0` forbidden debug/fault hooks (`.BTF` stripped); `00-static.sh` `52/52` PASS; `make test-fast` `82/82` PASS | **READY** | Prune out-of-tree bring-up module params in any in-tree series |
+| 4 | Release attack surface (`VGSP_DEBUG=0` & `elf-audit`) | **`ELF AUDIT PASS`**: `0` forbidden debug/fault hooks (`.BTF` stripped); `00-static.sh` `53/53` PASS; `make test-fast` `84/84` PASS (`board_caps_test` `1243/1243`, `clk_policy_test` `144/144`) | **READY** | Prune out-of-tree bring-up module params in any in-tree series |
 | 5 | `EXPORT_SYMBOL` hygiene | `12` `EXPORT_SYMBOL_GPL` (down from `206`) | **READY** | Remove out-of-tree test exports in upstream patches |
 | 6 | Firmware loading (`request_firmware()` only) | **100% `request_firmware()`** with `MODULE_FIRMWARE()` declarations; zero embedded firmware or registry hex arrays in `kernel/` | **READY** | None |
 | 7 | Upstream `nova-core` tree alignment | `patches/nova-core/0001-*.patch` applies cleanly to `torvalds/linux v7.4` (`nova-core`), but exposes raw `Cmdq` RPC pass-through which violates `Documentation/gpu/nova/core/guidelines.rst` | **OUT-OF-TREE PROTOTYPE ONLY** | Contribute to and adopt typed, firmware-independent `nova-core` base API and `vGPU manager API` traits from `todo.rst` (shared with `nova-drm` and `vfio/nova-vgpu`) |
 | 8 | Out-of-tree `LINUX_VERSION_CODE` `#ifdef`s | Isolated in `include/vgsp_compat.h`, `mdev_compat.c`, and compile-time header probes (`VGSP_HAVE_DRIVER_SUPPORT_OVERRIDE`, `VGSP_HAVE_KVM_PAGE_TRACK_FILE`) | **OUT-OF-TREE ONLY** | Strip completely when formatting patches against `drm-rust-next` / `linux-next` |
-| 9 | Incremental Rust decomposition | Shipping out-of-tree `kernel/` is ~212k LOC C (serving 6.6-7.5 standalone) | **INCREMENTAL TRACK C** | Never dump out-of-tree C monolith into `linux-next`; build cleanly in Rust on `nova-core` auxiliary bus in small bisectable series as `todo.rst` primitives land |
+| 9 | Incremental Rust decomposition | Shipping out-of-tree `kernel/` is ~214k LOC C (serving 6.6-7.5 standalone) | **INCREMENTAL TRACK C** | Never dump out-of-tree C monolith into `linux-next`; build cleanly in Rust on `nova-core` auxiliary bus in small bisectable series as `todo.rst` primitives land |
 | 10 | `sparse` (`C=1`) endianness / `__iomem` / `__user` audit | `sparse` not yet installed/run in CI | **PENDING** | Run `C=1` on any C glue patches proposed upstream |
-| 11 | Multi-generation live silicon verification | **5 GPU generations / 6 discrete+SoC boards PASS (`faults: seen=0`)** across Linux `6.8` & unmodified Linux `7.5` (`v1.0.12`): Turing `TU104` (Linux 7.5 + Linux 6.8 PASS, `DMAR_FAULTS=0`, zero `TAINT_DRIVER_OVERRIDE`, `rpc_corr: strict`, KVM `intr-view` 5/5, Host Video steady 60 Hz `0.282 ms` + Linux + Win10 5-API), Ampere `GA104` (`RTX A4000`, 2-VM `31.0 TFLOP/s`, `run.sh 14/14`, `vk_compr`/`vk_raster`/`vk_game`) & `GA102` (`RTX 3090`, 2-VM `49.2 TFLOP/s`, `run.sh 14/14`, `vk_compr`/`vk_raster`/`vk_game`, Host+Guest CUDA), Ada `AD106` (`RTX 4060 Ti 16GB`, 2-VM `37.9 TFLOP/s`, `run.sh 14/14`, `vk_compr`/`vk_raster`/`vk_game`, Host Video) & `AD102` (`RTX 4090 48GB`, dynamic `22x2G` `44 GiB`, 2-VM `146.8 TFLOP/s`, `run.sh 14/14` incl. floor-swept `NVENC1/NVENC2`, `vk_compr`/`vk_raster`/`vk_game`), Blackwell `GB202` (`RTX 5090`, 2-VM `168.8 TFLOP/s` / `2,849 GB/s`, `run.sh 13/13` with CE fast-scrub, `vk_raster`/`vk_game`, Host+Guest CUDA, Windows 11 25H2 `572.83` + `621.47` full 5-API PASS with 0 TDRs), Blackwell `GB10` (`DGX Spark`, `aarch64` Linux `7.0` Secure Boot, 2-VM `50.0 TFLOP/s`, Jain `1.000`, `leaked_words=0`) | **VERIFIED** | Offer this multi-GPU live rig for `nova-core` `Tested-by:` and multi-VM VFIO CI coverage |
+| 11 | Multi-generation live silicon verification | **6 GPUs across 4 discrete generations PASS (`faults: seen=0`)** on `v1.0.13`: Turing `TU104` (unmodified Linux 7.5: GPC `735 -> 1846 MHz`, 1-VM `9.9 TFLOP/s` `+96.7%`, `08-host-video.sh 8/8` + 3x GL+CUDA+VK churn PASS, Win10 Crysis Remastered + Looking Glass + USB gamepad verified), Ampere `GA104` (`RTX 3070`, GPC `1773 -> 1935 MHz`, 1/2-VM `19.0/37.4 TFLOP/s`, `run.sh 14/14`, `vk_compr`/`vk_raster`/`vk_game`) & `GA102` (`RTX 3090`, GPC `1860 -> 2020 MHz`, 1/2-VM `29.5/57.7 TFLOP/s`, `run.sh 14/14`, `vk_raster 211.3 Gpix/s`, `vk_game 211.0 us`), Ada `AD106` (`RTX 4060 Ti 16GB`, GPC `2597 -> 2805 MHz`, 1/2-VM `20.7/40.8 TFLOP/s`, `run.sh 14/14`, `vk_game 510.5 us`) & `AD102` (`RTX 4090`, GPC `2551 -> 2775 MHz`, 1/2-VM `77.1/151.9 TFLOP/s`, `run.sh 14/14`, `vk_raster 392.7 Gpix/s`, `vk_game 223.2 us`), Blackwell `GB202` (`RTX 5090`, 1/2-VM `85.4/170.4 TFLOP/s` / `3,387 GB/s`, `run.sh 13/13`, `vk_raster 489.8 Gpix/s`, `vk_game 308.0 us`, `vram_scan 609 rounds`), plus `GB10` (`DGX Spark`, `aarch64` Linux `7.0` Secure Boot, 2-VM `50.0 TFLOP/s`) | **VERIFIED** | Offer this multi-GPU live rig for `nova-core` `Tested-by:` and multi-VM VFIO CI coverage |
 
 ---
 

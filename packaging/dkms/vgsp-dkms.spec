@@ -12,7 +12,7 @@
 %{!?_modprobedir:%global _modprobedir %{_prefix}/lib/modprobe.d}
 
 Name:           vgsp-dkms
-Version:        1.0.12
+Version:        1.0.13
 Release:        1%{?dist}
 Summary:        Open-IOV vGSP VFIO mediated virtual GPU kernel module (DKMS)
 
@@ -138,6 +138,11 @@ dkms remove -m %{dkms_name} -v %{version} -q --all --rpm_safe_upgrade || :
 %{_modprobedir}/vgsp-dkms.conf
 
 %changelog
+* Tue Dec 29 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.13-1
+- Merge and generalize PR #27 (credit: Lukas Jelinek / @Lukx19) across all supported consumer and workstation GPUs (TU104, GA10x, AD10x, GB202, GB10B): automatic discrete GPC clock floor (VGSP_CLK_FLOOR_AUTO via PERF_LIMIT_INPUT_PSTATE P0 POINT_MAX plus board override 1920 MHz on RTX A4000, CLK_GET_PUBLIC_DOMAIN_INFO_V2 1x/2x scaling, opt-in load-following gsp_phys_clk_idle_ms, and zero-safe clock scaling unit tests), 250 us warm polling tier (gsp_phys_verb_warm_ms=250), immediate guest FREE/DUP_OBJECT replies (VGSP_CAP_QUICK_FREE_REPLY), non-Blackwell WDDM paging CE lanes (VGSP_CAP_WDDM_PAGING_CE fixing Windows NVENC regression since 1.0.10), live GDDR6 reads for gsp_sema_service, strict USERD GDDR6 pin validation, and multi-frame GSP-RM reply stamping
+- Fix host-video CeUtils zero-scrub coherency in gsp_phys_verbatim_fb_zero_if_gddr6() so freed host VIDMEM blocks return cleanly to SYSMEM for subsequent BAR1 ioremapped nvidia-uvm rings/USERDs (verified with 08-host-video.sh 8/8 and 3x back-to-back GL+CUDA+VK churn on TU104 Linux 7.5 with 0 warnings and 0 faults)
+- Live-verified across 6 GPUs (TU104BM Linux 7.5 incl. Windows 10 Crysis Remastered + USB gamepad, RTX 3070 GA104, RTX 3090 GA102, RTX 4060 Ti 16GB AD106, RTX 4090 AD102, RTX 5090 GB202) with 0 GPU faults
+
 * Sun Dec 27 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.12-1
 - Merge and generalize PR #20 (credit: Lukas Jelinek / @Lukx19) across all supported consumer and workstation architectures (TU104, GA10x, AD10x, GB202, GB10B): lifetime safety, reconcile TLB batching, 64 GiB GDDR6 promotion, raw-mode guest GDDR6 compression, page-table/USERD block reclaim, WDDM dynamic channel moves and SW method strip, strict RM reply sequence matching, single-lane channel containment, 64 KiB low-FB GDDR6 promotion, board capability and kern-VAS unit tests, and vk_raster/vk_compr/vk_bigalloc/vk_game guest tests
 - Add Ada Lovelace AD103/AD104/AD106/AD107 PCI IDs (including RTX 4060 Ti 8G/16G, RTX 4070 Laptop, RTX 4060, RTX 2000 Ada) and GB202 PRO IDs, plus <2 MiB AD10x MAIN context PT extension (fixing AD106 GOLDEN 0xc997 hang)
