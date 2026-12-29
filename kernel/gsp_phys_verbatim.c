@@ -999,6 +999,22 @@ static atomic_t verbatim_exempt_refs = ATOMIC_INIT(0);
 static atomic_t verbatim_state_refs = ATOMIC_INIT(0);
 static atomic64_t verbatim_doorbell_pokes = ATOMIC64_INIT(0);
 static atomic64_t verbatim_pte_gen = ATOMIC64_INIT(1);
+/*
+ * Moves after a VAS may newly match a guest MMU invalidate (a new VAS, a
+ * new PDB, a lane attached), so that a vGPU's cached "no VAS has this PDB"
+ * (gsp_phys_verbatim_on_mmu_invalidate()) expires.
+ */
+static atomic64_t verbatim_match_gen = ATOMIC64_INIT(1);
+static bool gsp_phys_verb_inval_nomatch = true;
+module_param(gsp_phys_verb_inval_nomatch, bool, 0644);
+MODULE_PARM_DESC(gsp_phys_verb_inval_nomatch,
+		 "A guest MMU invalidate of a PDB that matched no mirrored VAS last time, with no VAS able to match since, returns without verbatim_lock (1, default); 0 always takes it");
+
+/* Fully ordered: the change that may make a VAS match is seen first. */
+static void verbatim_match_bump(void)
+{
+	(void)atomic64_inc_return(&verbatim_match_gen);
+}
 static u64 verbatim_pte_dirty_ns;
 /* Non-stall interrupts seen on the card; written by the verbatim thread. */
 static u64 verbatim_hw_nonstall_gen;
@@ -9360,6 +9376,7 @@ static void verbatim_vas_rebase_if_stale(struct gsp_verbatim_lane *lane)
 	vas->guest_pdb_entries = entries;
 	vas->guest_pdb_vidmem = vidmem;
 	vas->last_sync_ns = 0;
+	verbatim_match_bump();
 }
 
 static int verbatim_full_mirror_locked(struct gsp_verbatim_vas *vas,
@@ -9583,6 +9600,7 @@ verbatim_vas_upsert_locked(struct nv_vgpu_device *vgpu, u32 h_client,
 		vas->guest_pdb_entries = num_entries;
 		vas->guest_pdb_vidmem = vidmem;
 		vas->last_sync_ns = 0;
+		verbatim_match_bump();
 		return vas;
 	}
 	if (verbatim_vas_count >= GSP_VERBATIM_MAX_VAS_RECORDS) {
@@ -9626,6 +9644,7 @@ verbatim_vas_upsert_locked(struct nv_vgpu_device *vgpu, u32 h_client,
 	vas->guest_pdb_entries = num_entries;
 	vas->guest_pdb_vidmem = vidmem;
 	list_add_tail(&vas->list, &verbatim_vas_list);
+	verbatim_match_bump();
 	verbatim_vas_count++;
 	atomic_inc(&verbatim_state_refs);
 	return vas;
@@ -11422,7 +11441,8 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 {
 	struct gsp_verbatim_vas *matched[GSP_VERBATIM_MAX_VAS];
 	struct gsp_verbatim_vas *vas;
-	u32 n = 0, i;
+	u64 key = pdb_gpa | (pdb_sys ? 3ULL : 2ULL), mgen;
+	u32 n = 0, i, seen = 0;
 	bool defer;
 
 	if (!vgpu || !atomic_read(&verbatim_active_lanes))
@@ -11430,6 +11450,21 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 
 	defer = verbatim_inval_idle_defer(vgpu);
 	atomic64_inc(&verbatim_pte_gen);
+	/*
+	 * The same PDB matched no VAS last time and no VAS can have come to
+	 * match it since: nothing to do, and no wait for verbatim_lock, which
+	 * a walk or a scrub may hold for milliseconds while the guest spins.
+	 * Only this vGPU's emulation thread calls here. The generation is read
+	 * before the scan below, so a VAS that comes to match during the scan
+	 * leaves a stale one behind. A VAS that matches later walks before
+	 * its next submission, as pte_gen moved above.
+	 */
+	mgen = (u64)atomic64_read(&verbatim_match_gen);
+	/* Pairs with verbatim_match_bump(): the generation before the scan. */
+	smp_rmb();
+	if (READ_ONCE(gsp_phys_verb_inval_nomatch) && !all_pdb &&
+	    vgpu->verb_nomatch_key == key && vgpu->verb_nomatch_gen == mgen)
+		return;
 
 	/* Briefly take L1 to collect & refcount matching active VASes. */
 	mutex_lock(&verbatim_lock);
@@ -11444,6 +11479,7 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 			if ((!vas->guest_pdb_vidmem) != pdb_sys)
 				continue;
 		}
+		seen++;
 		/*
 		 * Nothing of this VAS is on the hardware: its next submission
 		 * walks it first, as synced_pte_gen is behind pte_gen, bumped
@@ -11480,6 +11516,10 @@ void gsp_phys_verbatim_on_mmu_invalidate(struct nv_vgpu_device *vgpu,
 			kref_get(&vas->ref);
 			matched[n++] = vas;
 		}
+	}
+	if (!all_pdb && !seen) {
+		vgpu->verb_nomatch_key = key;
+		vgpu->verb_nomatch_gen = mgen;
 	}
 	mutex_unlock(&verbatim_lock);
 
@@ -15064,6 +15104,7 @@ static int verbatim_lane_ensure_hw_core(struct gsp_verbatim_lane *lane,
 		}
 	}
 	vas->lane_refs++;
+	verbatim_match_bump();
 	mutex_unlock(&vas->mirror_lock);
 	if (!lane->vas) {
 		kref_get(&vas->ref);

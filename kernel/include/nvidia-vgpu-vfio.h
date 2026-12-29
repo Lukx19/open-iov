@@ -225,6 +225,13 @@ struct nv_vgpu_device {
 	u64 verb_settled_ns;
 	/* A settle left a table unread: invalidates walk at once again. */
 	bool verb_defer_off;
+	/*
+	 * The last guest MMU invalidate PDB (with its aperture bit) that
+	 * matched no mirrored VAS, and verbatim_match_gen at that scan; only
+	 * the emulation thread uses them.
+	 */
+	u64 verb_nomatch_key;
+	u64 verb_nomatch_gen;
 	/* The FB page-ownership array could not be allocated: use the hash. */
 	bool fb_own_off;
 	/* FB page-ownership counts (gsp_phys_verbatim.c), or NULL. */
