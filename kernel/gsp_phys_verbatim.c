@@ -3778,10 +3778,17 @@ void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
 
 	ep = (u64)atomic64_read(&vgpu->bar1_invals);
 	for (b = b0; b <= b1; b++) {
-		if (READ_ONCE(blk[b]) == GDDR6_BLK_SYSMEM)
+		u8 st = READ_ONCE(blk[b]);
+
+		if (st == GDDR6_BLK_SYSMEM) {
 			(void)cmpxchg(&blk[b], GDDR6_BLK_SYSMEM,
 				      GDDR6_BLK_BAR1_PIN);
-		if (READ_ONCE(blk[b]) == GDDR6_BLK_BAR1_PIN)
+			st = READ_ONCE(blk[b]);
+		} else if (st == GDDR6_BLK_GDDR6) {
+			pr_warn_ratelimited("vgsp-gddr6: atomic BAR1 pin hit GDDR6-resident blk %u (off=0x%llx)\n",
+					    b, fb_off);
+		}
+		if (st == GDDR6_BLK_BAR1_PIN)
 			verbatim_bar1_epoch_raise(&epoch[b], ep);
 	}
 out:
@@ -3951,7 +3958,16 @@ bool gsp_phys_verbatim_fb_zero_if_gddr6(struct nv_vgpu_device *vgpu,
 
 	if (shadow)
 		*shadow = false;
-	if (!vgpu || !len || !gsp_phys_gddr6_enabled() ||
+	/*
+	 * Host-video clients redirect BAR1 ioremap/mmap inside atomic kprobes
+	 * where gsp_phys_verbatim_fb_pin_bar1_atomic() can only pin SYSMEM
+	 * blocks and cannot sleep to demote GDDR6 blocks. Demoting freed host
+	 * VIDMEM back to SYSMEM during CeUtils zero-scrubs ensures subsequent
+	 * BAR1 ioremapped rings/USERDs/pushbuffers stay coherent with
+	 * gsp_phys_verbatim_fb_read_live().
+	 */
+	if (!vgpu || !len || vgsp_is_host_client(vgpu) ||
+	    !gsp_phys_gddr6_enabled() ||
 	    !atomic_read(&vgpu->gddr6_active_blks) || !vgpu->bars[1].vaddr)
 		return false;
 	if (end < fb_off || end > nv_vgpu_fb_emul_size(vgpu) ||

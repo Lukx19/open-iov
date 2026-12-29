@@ -372,6 +372,7 @@ grep -q 'VGSP_CAP_QUICK_FREE_REPLY' "$REPO/kernel/include/vgsp_board.h" && \
     grep -q '\.locked_min_ok = !boot_stage\.is_gb10b' "$REPO/kernel/gsp_phys_booter.c" && \
     grep -q 'gsp_phys_verb_warm_ms' "$REPO/kernel/gsp_phys_verbatim.c" && \
     grep -q 'gsp_phys_verbatim_fb_read_live' "$REPO/kernel/gsp_phys_verbatim.c" && \
+    grep -A25 '^bool gsp_phys_verbatim_fb_zero_if_gddr6(' "$REPO/kernel/gsp_phys_verbatim.c" | grep -q 'vgsp_is_host_client(vgpu)' && \
     t_ok "PR #27 perf/correctness improvements generalized across TU104/GA10x/AD10x/GB202/GB10B" || \
     t_not_ok "PR #27 perf/correctness improvements generalized across TU104/GA10x/AD10x/GB202/GB10B" "missing"
 
