@@ -58,9 +58,9 @@ wrong value in between. To cover that, an interrupt still pending after such
 a write is signalled once more. A Windows guest (572.83) writes the view 7
 times in each handler run, and the first write comes while the completion bit
 is still pending, so the second signal made it run the handler twice for every
-completion. With `gsp_intr_view_resend_us` (auto: 200 us on boards where it
-was verified, the RTX A4000, board flag `intr_view_resend_defer`; 0 elsewhere,
-which signals at once as before) the second signal is requested for that time
+completion. With `gsp_intr_view_resend_us` (auto: 200 us across all
+discrete GPUs via `vgsp_intr_view_resend_defer_default()`; 0 on `GB10B` or
+when overridden, which signals at once as before) the second signal is requested for that time
 and goes out only if the bit is still pending then. A handler that saw the
 interrupt has cleared the bit by then, and clearing the bit ends the delay, so
 the next interrupt of the same bit starts its own. A bit masked when the time

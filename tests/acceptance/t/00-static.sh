@@ -377,5 +377,19 @@ grep -q 'VGSP_CAP_QUICK_FREE_REPLY' "$REPO/kernel/include/vgsp_board.h" && \
     t_ok "PR #27 perf/correctness improvements generalized across TU104/GA10x/AD10x/GB202/GB10B" || \
     t_not_ok "PR #27 perf/correctness improvements generalized across TU104/GA10x/AD10x/GB202/GB10B" "missing"
 
+# PR #29 generalized across consumer/workstation GPUs: host page dir, direct VF TLB inval,
+# demand-paged BAR2, doorbell ioeventfd, physical PTIMER sync, deferred intr_view resend,
+# poll yield, WDDM low-FB GDDR6, FB ownership RCU array, idle-VAS defer, 10 us RPC poll, ZBC latch.
+grep -q 'gsp_phys_hw_v2_install_pt' "$REPO/kernel/gsp_phys_booter.c" && \
+    grep -q 'gsp_phys_vf_mmu_inval_all' "$REPO/kernel/gsp_phys_booter.c" && \
+    grep -q 'nv_vgpu_db_efd_ioctl' "$REPO/kernel/doorbell_eventfd.c" && \
+    grep -q 'nv_vgpu_bar2_mmap' "$REPO/kernel/bar1_mmu.c" && \
+    grep -q 'gsp_phys_gpu_read_ptimer' "$REPO/kernel/gsp_phys_gpu.c" && \
+    grep -q 'gsp_phys_hw_grp_keep_locked' "$REPO/kernel/gsp_phys_booter.c" && \
+    ! grep -q '\.host_page_dir = true' "$REPO/kernel/include/vgsp_board.h" && \
+    ! grep -q '\.poll_yield = true' "$REPO/kernel/include/vgsp_board.h" && \
+    t_ok "PR #29 latency/allocation/PTIMER/host-PD improvements generalized across TU104/GA10x/AD10x/GB202/GB10B" || \
+    t_not_ok "PR #29 latency/allocation/PTIMER/host-PD improvements generalized across TU104/GA10x/AD10x/GB202/GB10B" "missing"
+
 rm -rf "$REPO/scripts/__pycache__" "$REPO/tools/guest-diag/__pycache__" 2>/dev/null || true
 t_finish

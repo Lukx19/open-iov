@@ -2010,7 +2010,7 @@ void nv_vgpu_bar2_rw(struct nv_vgpu_device *vgpu, u64 off, void *buf,
 static int nv_vgpu_bar2_mmap_param = -1;
 module_param_named(bar2_mmap, nv_vgpu_bar2_mmap_param, int, 0444);
 MODULE_PARM_DESC(bar2_mmap,
-		 "Map the guest's BAR2 window (PCI BAR3) page by page instead of trapping every access, on GA10x, AD10x and GB202 guest identities; set at load (default -1 = the board's value: on for the RTX A4000; 0 = trap; 1 = map on any of them)");
+		 "Map the guest's BAR2 window (PCI BAR3) page by page instead of trapping every access, on GA10x, AD10x and GB202 guest identities; set at load (default -1 = auto: on for all BAR2-trapped discrete GPUs; 0 = trap; 1 = map)");
 
 static DEFINE_RATELIMIT_STATE(bar2_fault_rs, 5 * HZ, 10);
 

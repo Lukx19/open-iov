@@ -8816,7 +8816,7 @@ static void gsp_rm_send_ctrl_error(struct gsp_emu_context *ctx, u32 sequence,
 static int gsp_rm_zbc_ref_latch = -1;
 module_param(gsp_rm_zbc_ref_latch, int, 0644);
 MODULE_PARM_DESC(gsp_rm_zbc_ref_latch,
-		 "Once GSP-RM took a guest's ZBC reference (SET_ZBC_REFERENCED), answer the guest's later references without forwarding them; its releases are never forwarded, so GSP-RM still holds it (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off; 1 = on)");
+		 "Once GSP-RM took a guest's ZBC reference (SET_ZBC_REFERENCED), answer the guest's later references without forwarding them; its releases are never forwarded, so GSP-RM still holds it (-1 = auto: on for all supported boards [default]; 0 = off; 1 = on)");
 
 /*
  * Whether a guest ZBC reference can be answered here: GSP-RM already took

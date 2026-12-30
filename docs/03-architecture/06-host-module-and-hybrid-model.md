@@ -105,8 +105,8 @@ reads them for validation:
   GPU reads them through uncached PCIe accesses for every draw: `vk_raster
   -t draws` ran at 1.6 Mdraws/s (488 ns per draw without push constants)
   against 154 Mdraws/s native. From 64 KiB it runs at 146 Mdraws/s
-  (`logs/p10/pr4/`). Auto (-1) does so on boards where it was verified
-  (board flag `wddm_low_fb_gddr6`, the RTX A4000) with
+  (`logs/p10/pr4/`). Auto (-1) does so on all discrete GPUs
+  (`vgsp_wddm_low_fb_gddr6_default()`) with
   `VGSP_CAP_LOW_FB_GDDR6` and `VGSP_CAP_PERF_DEFAULTS`; 1 does so on any
   board with those capabilities, 0 keeps 32 MiB (Windows guests do not
   get the 2 MiB of `VGSP_CAP_PERF_DEFAULTS`). The parameter is fixed at
@@ -172,8 +172,8 @@ section 3.7 for the analysis.
 while it holds none, and drops it when the last such allocation is freed. A
 reference is forwarded to GSP-RM; a release is answered locally and never
 forwarded, so GSP-RM keeps the first reference it took. Where
-`gsp_rm_zbc_ref_latch` selects it (auto: board flag `zbc_ref_latch`, the RTX
-A4000), the guest's later references are answered locally as well while the
+`gsp_rm_zbc_ref_latch` selects it (auto: all supported boards via
+`vgsp_zbc_ref_latch_default()`), the guest's later references are answered locally as well while the
 physical backend that took the reference is still the live one, saving a
 GSP-RM call (about 250 µs) on each allocation in an allocate/free loop
 (Linux allocprobe 1 MiB alloc `0.80 → 0.55-0.58 ms` with the 10 µs RPC poll).

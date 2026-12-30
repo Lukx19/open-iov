@@ -69926,7 +69926,7 @@ static int gsp_phys_hw_v3_install_pt(struct gsp_phys_hw_vas *vas,
 static int gsp_phys_hw_host_pd = -1;
 module_param_named(gsp_phys_hw_host_pd, gsp_phys_hw_host_pd, int, 0644);
 MODULE_PARM_DESC(gsp_phys_hw_host_pd,
-		 "GA10x/AD10x guest address spaces mirrored on the host: -1 = auto: the host writes the page directory on verified boards, else GSP-RM installs each page table [default]; 0 = GSP-RM (DMA_UPDATE_PDE_2); 1 = the host writes the page directory; other values = auto; needs direct TLB invalidates (gsp_phys_tlb_direct)");
+		 "TU104/GA10x/AD10x guest address spaces mirrored on the host: -1 = auto: the host writes the GMMU v2 page directory on non-Blackwell discrete GPUs [default]; 0 = GSP-RM (DMA_UPDATE_PDE_2); 1 = host writes the page directory; other values = auto; needs direct TLB invalidates (gsp_phys_tlb_direct)");
 
 static bool gsp_phys_tlb_direct_cfg(void);
 
@@ -69934,7 +69934,7 @@ static bool gsp_phys_hw_host_pd_on(void)
 {
 	int mode = READ_ONCE(gsp_phys_hw_host_pd);
 
-	if (!vgsp_arch_is_ga10x_or_ada(boot_stage.arch) || !mode ||
+	if (vgsp_arch_is_blackwell(boot_stage.arch) || !mode ||
 	    !gsp_phys_tlb_direct_cfg())
 		return false;
 	if (mode == 1)
@@ -70073,7 +70073,7 @@ static int gsp_phys_hw_pde2_locked(void __iomem *bar0, u32 h_vas,
 static int gsp_phys_tlb_direct = -1;
 module_param_named(gsp_phys_tlb_direct, gsp_phys_tlb_direct, int, 0644);
 MODULE_PARM_DESC(gsp_phys_tlb_direct,
-		 "GA10x/AD10x host TLB invalidates of guest address spaces: -1 = auto: direct on verified boards, else through GSP-RM [default]; 0 = through GSP-RM (DMA_INVALIDATE_TLB); 1 = direct register write (all address spaces, with SYS_MEMBAR); other values = auto");
+		 "TU104/GA10x/AD10x host TLB invalidates of guest address spaces: -1 = auto: direct VF MMU_INVALIDATE register on non-Blackwell discrete GPUs [default]; 0 = through GSP-RM (DMA_INVALIDATE_TLB); 1 = direct register write (all address spaces, with SYS_MEMBAR); other values = auto");
 
 #define GSP_PHYS_VF_MMU_INVALIDATE	0x00b830b0u
 #define GSP_PHYS_VF_MMU_INVAL_TRIGGER	BIT(31)
@@ -70086,7 +70086,7 @@ static bool gsp_phys_tlb_direct_cfg(void)
 {
 	int mode = READ_ONCE(gsp_phys_tlb_direct);
 
-	if (!vgsp_arch_is_ga10x_or_ada(boot_stage.arch) || !mode)
+	if (vgsp_arch_is_blackwell(boot_stage.arch) || !mode)
 		return false;
 	if (mode == 1)
 		return true;

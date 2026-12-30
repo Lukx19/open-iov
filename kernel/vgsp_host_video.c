@@ -5861,6 +5861,16 @@ static int vgsp_host_init_vgpu_client(struct vgsp_host_video_dev *hdev,
 		      vgsp_ga10x_variant(phys_pdev->device) : NULL;
 	vgpu->is_gb10b = (vgpu->arch == VGSP_ARCH_GB10B);
 	vgpu->poll_yield = vgsp_poll_yield(vgpu->arch, phys_pdev->device);
+	vgpu->ptimer_phys = vgsp_ptimer_phys(vgpu->arch, phys_pdev->device);
+	vgpu->l2_skip_peermem = vgsp_l2_skip_peermem(vgpu->arch,
+						     phys_pdev->device);
+	vgpu->fb_own_array = vgsp_fb_own_array(vgpu->arch, phys_pdev->device);
+	vgpu->emu_reg_active = vgsp_emu_reg_active(vgpu->arch,
+						   phys_pdev->device);
+	vgpu->emu_fast_rpc_poll = vgsp_emu_fast_rpc_poll(vgpu->arch,
+							 phys_pdev->device);
+	vgpu->zbc_ref_latch = vgsp_zbc_ref_latch(vgpu->arch,
+						 phys_pdev->device);
 	vgpu->fb_emul_size = (u64)clamp_t(unsigned int,
 					  vgsp_host_vram_mb_effective(),
 					  512U, 8192U) << 20;

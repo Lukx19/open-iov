@@ -38,7 +38,7 @@
 static int gsp_doorbell_eventfd = -1;
 module_param(gsp_doorbell_eventfd, int, 0644);
 MODULE_PARM_DESC(gsp_doorbell_eventfd,
-		 "Handle guest doorbell eventfds in the kernel: -1 auto (verified boards), 0 off, 1 on");
+		 "Handle guest doorbell eventfds in the kernel: -1 auto (all supported boards), 0 off, 1 on");
 
 #define NV_VGPU_DB_EFD_MAX	16
 

@@ -315,11 +315,10 @@ ignores. The thread then went on spinning for its 150 us window, and
 the largest group of injections ran 128-256 us after the signal. On
 the RTX A4000 a Windows guest's small job took about 255 us, of which
 about 165 us were this wait (`logs/p10/prof4/`, `logs/p10/prof5/`).
-With `gsp_phys_poll_yield` (auto: on for boards where it was verified,
-the RTX A4000; the board flag `poll_yield`) the `gsp-verbatim` and
+With `gsp_phys_poll_yield` (auto: on across all supported boards via
+`vgsp_poll_yield_default()`) the `gsp-verbatim` and
 `gsp-sema-svc` threads call `schedule()` on such a request, and the work
-item runs within a few microseconds. Other boards keep the old behaviour
-until it is verified there.
+item runs within a few microseconds.
 
 The Windows guest's vectors fail the atomic path because of their
 destination: Windows sends the MSI to all processors, which on the 8-vCPU
@@ -338,11 +337,11 @@ driver to perform the write (`VFIO_DEVICE_IOEVENTFD`). Without that ioctl
 the QEMU main thread woke on the eventfd and wrote through the device
 fd: 8-16 us from the guest's write to the doorbell note with a Windows
 guest, 4-8 us with a Linux guest (`logs/p10/prof6/`). With
-`gsp_doorbell_eventfd` (auto: on for boards where it was verified, the
-RTX A4000; the board flag `doorbell_eventfd`) vgsp takes the eventfd
+`gsp_doorbell_eventfd` (auto: on across all supported boards via
+`vgsp_doorbell_eventfd_default()`) vgsp takes the eventfd
 itself for 4-byte writes in that page (`kernel/doorbell_eventfd.c`): the
 eventfd wake-up in the writing vCPU thread kicks the service threads and
-stores the value in the BAR0 shadow. Other boards keep the QEMU path.
+stores the value in the BAR0 shadow.
 The doorbell then reaches the note within 1 us (96-98% of doorbells with
 `vk_lat` nop poll, 76-99% over its four modes; 4-16 us before), but the
 small-job round trip did not change
@@ -664,9 +663,9 @@ matches, nothing is dropped and the host does no invalidate.
 
 The host's page tables never map peer memory (a guest PEER PTE becomes an
 invalid host PTE), so the peermem invalidate cannot drop a line the guest's
-work uses. `gsp_phys_verb_l2_mode` 1 skips it; auto (-1) does so on boards
-where it was verified (board flag `l2_skip_peermem`, the RTX A4000) for
-guest vGPUs; other boards and the host video client keep both. With a Linux guest on the A4000 that took the
+work uses. `gsp_phys_verb_l2_mode` 1 skips it; auto (-1) does so across all discrete
+GPUs (`vgsp_l2_skip_peermem_default()`) for guest vGPUs; `GB10B` and the
+host video client keep both. With a Linux guest on the A4000 that took the
 `vk_lat` median from 30.4 to 28.3 us (nop, poll) and from 37.4 to 35.4 us
 (fill, poll), two rounds in one boot (`logs/p10/l2ab/`).
 

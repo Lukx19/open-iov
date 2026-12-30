@@ -267,7 +267,7 @@ static bool gsp_emu_kicks(const struct nv_vgpu_device *vgpu)
 static int gsp_emu_reg_active = -1;
 module_param(gsp_emu_reg_active, int, 0644);
 MODULE_PARM_DESC(gsp_emu_reg_active,
-		 "A guest MMU invalidate or cache operation the emulation thread completed counts as guest RM activity, as an RPC does, so the guest's next one is seen by the short poll and not after the 0.5-1 ms idle sleep (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off; 1 = on)");
+		 "A guest MMU invalidate or cache operation the emulation thread completed counts as guest RM activity, as an RPC does, so the guest's next one is seen by the short poll and not after the 0.5-1 ms idle sleep (-1 = auto: on for all supported boards [default]; 0 = off; 1 = on)");
 
 /*
  * The guest spins on an MMU invalidate or cache operation until the thread
@@ -296,7 +296,7 @@ static void gsp_emu_note_reg_done(struct gsp_emu_context *ctx)
 static int gsp_emu_active_poll_us = -1;
 module_param(gsp_emu_active_poll_us, int, 0644);
 MODULE_PARM_DESC(gsp_emu_active_poll_us,
-		 "While the guest RM is active, the emulation thread looks for a queued guest RPC after this many us, as the guest's RPC queue head is written without a trap (-1 = auto: 10 on boards where this was verified, the RTX A4000, else 0 [default]; 0 = after 50-120 us; other values from 5 to 120)");
+		 "While the guest RM is active, the emulation thread looks for a queued guest RPC after this many us, as the guest's RPC queue head is written without a trap (-1 = auto: 10 on all supported boards [default]; 0 = after 50-120 us; other values from 5 to 120)");
 
 /*
  * The poll period while the guest RM is active, in us, or 0 for the
@@ -319,7 +319,7 @@ static unsigned int gsp_emu_active_poll(const struct nv_vgpu_device *vgpu)
 static int gsp_emu_wddm_poll = -1;
 module_param(gsp_emu_wddm_poll, int, 0644);
 MODULE_PARM_DESC(gsp_emu_wddm_poll,
-		 "Windows guests: while the guest RM is active, the emulation thread polls after a 120 us timeout, as for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS, instead of one jiffy (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off; 1 = on)");
+		 "Windows guests: while the guest RM is active, the emulation thread polls after a 120 us timeout, as for Linux guests, instead of one jiffy (-1 = auto: on for all discrete GPUs [default]; 0 = off; 1 = on)");
 
 /*
  * While the guest RM was active in the last 50 ms, poll after a 120 us
@@ -1348,7 +1348,7 @@ void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector)
 static int gsp_phys_ptimer_phys = -1;
 module_param_named(gsp_phys_ptimer_phys, gsp_phys_ptimer_phys, int, 0444);
 MODULE_PARM_DESC(gsp_phys_ptimer_phys,
-		 "The guest's GPU timer (PTIMER) follows the physical one, which the GPU writes into the guest's time stamps, read again every ms; GA10x and AD10x guest identities only (-1 = auto: on for boards where this was verified, the RTX A4000; 0 = off: it starts from the register shadow; 1 = on). Fixed at load.");
+		 "The guest's GPU timer (PTIMER) follows the physical one, which the GPU writes into the guest's time stamps, read again every ms; TU104, GA10x and AD10x guest identities (-1 = auto: on for non-Blackwell discrete GPUs [default]; 0 = off: start from shadow; 1 = on). Fixed at load.");
 
 #define GSP_EMU_PTIMER_SYNC_NS	(1000ULL * 1000ULL)
 /*
@@ -1371,14 +1371,15 @@ MODULE_PARM_DESC(gsp_phys_ptimer_phys,
 
 /*
  * Whether the guest timer of @vgpu follows the physical PTIMER:
- * gsp_phys_ptimer_phys, or in auto mode the board flag. GA10x and AD10x
- * guest identities only; others answer timer reads elsewhere.
+ * gsp_phys_ptimer_phys, or in auto mode the board policy. Non-Blackwell
+ * discrete GPUs (TU104, GA10x, AD10x); Blackwell answers timer reads in
+ * bar_emulation.c.
  */
 static bool gsp_emu_ptimer_phys_wanted(const struct nv_vgpu_device *vgpu)
 {
 	int mode = READ_ONCE(gsp_phys_ptimer_phys);
 
-	if (!vgpu || !vgpu->ga10x)
+	if (!vgpu || vgsp_arch_is_blackwell(vgpu->arch))
 		return false;
 	if (mode >= 0)
 		return mode > 0;
@@ -1494,7 +1495,7 @@ static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 	 * store, so a reader never sees a new high word with an old low word
 	 * when the low word wraps.
 	 */
-	if (vgsp_has_cap(ctx->vgpu, VGSP_CAP_WINDOWS) &&
+	if ((ctx->ptimer_phys || vgsp_has_cap(ctx->vgpu, VGSP_CAP_WINDOWS)) &&
 	    ctx->bar0_size >= 0xbb0088) {
 		writeq(val & ~0x1fULL, ctx->bar0_vaddr + 0xbb0080);
 	} else if (ctx->vgpu && ctx->vgpu->is_gb10b) {

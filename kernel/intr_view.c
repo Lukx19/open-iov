@@ -53,7 +53,7 @@ MODULE_PARM_DESC(gsp_intr_view,
 static int intr_view_resend_us = -1;
 module_param_named(gsp_intr_view_resend_us, intr_view_resend_us, int, 0644);
 MODULE_PARM_DESC(gsp_intr_view_resend_us,
-		 "An interrupt still pending after a guest write to the interrupt view is signalled again after this many us if still pending then (-1 = auto: 200 on boards where this was verified, the RTX A4000, else 0; 0 = at once)");
+		 "An interrupt still pending after a guest write to the interrupt view is signalled again after this many us if still pending then (-1 = auto: 200 on all discrete GPUs [default]; 0 = at once)");
 
 struct nv_vgpu_intr_view {
 	struct kvm_page_track_notifier_node node;

@@ -96,19 +96,19 @@ static int gsp_phys_verb_release_idle_skip = -1;
 module_param_named(gsp_phys_verb_release_idle_skip,
 		   gsp_phys_verb_release_idle_skip, int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_release_idle_skip,
-		 "Windows guests: a paging fence release syncs only the VA spaces with work on the hardware or a burst under way, and leaves an idle one to the sync before its next submission (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off, every VA space whose page tables may have changed; 1 = on)");
+		 "Windows guests: a paging fence release syncs only the VA spaces with work on the hardware or a burst under way, and leaves an idle one to the sync before its next submission (-1 = auto: on for all discrete GPUs [default]; 0 = off; 1 = on)");
 
 static int gsp_phys_verb_inval_idle_defer = -1;
 module_param_named(gsp_phys_verb_inval_idle_defer,
 		   gsp_phys_verb_inval_idle_defer, int, 0644);
 MODULE_PARM_DESC(gsp_phys_verb_inval_idle_defer,
-		 "Linux guests: a guest MMU invalidate walks only the VA spaces with work on the hardware, and leaves an idle one to a later walk, which the semaphore service does before it trusts page ownership (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off, every matching VA space; 1 = on)");
+		 "Linux guests: a guest MMU invalidate walks only the VA spaces with work on the hardware, and leaves an idle one to a later walk, which the semaphore service does before it trusts page ownership (-1 = auto: on for all discrete GPUs, never GB10B [default]; 0 = off; 1 = on)");
 
 static int gsp_phys_verb_fb_own_array = -1;
 module_param_named(gsp_phys_verb_fb_own_array, gsp_phys_verb_fb_own_array,
 		   int, 0444);
 MODULE_PARM_DESC(gsp_phys_verb_fb_own_array,
-		 "Count which guest video memory pages the mirrored VA spaces map in a per-vGPU array instead of the shared page-ownership hash (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off; 1 = on; never on GB10B; set at load)");
+		 "Count which guest video memory pages the mirrored VA spaces map in a per-vGPU array instead of the shared page-ownership hash (-1 = auto: on for all discrete GPUs, never GB10B [default]; 0 = off; 1 = on; set at load)");
 
 static uint gsp_phys_verb_pte_settle_ms = 100u;
 module_param_named(gsp_phys_verb_pte_settle_ms, gsp_phys_verb_pte_settle_ms,
@@ -294,7 +294,7 @@ MODULE_PARM_DESC(gsp_phys_verb_warm_ms,
 static int gsp_phys_poll_yield = -1;
 module_param_named(gsp_phys_poll_yield, gsp_phys_poll_yield, int, 0644);
 MODULE_PARM_DESC(gsp_phys_poll_yield,
-		 "Polling threads give the CPU away when the scheduler asks, also for a lazy preemption request (-1 = auto: on for boards where this was verified, the RTX A4000; 0 = off; 1 = on)");
+		 "Polling threads give the CPU away when the scheduler asks, also for a lazy preemption request (-1 = auto: on for all supported boards [default]; 0 = off; 1 = on)");
 
 static uint gsp_phys_verb_mirror_debounce_ms;
 module_param_named(gsp_phys_verb_mirror_debounce_ms,
@@ -9248,13 +9248,14 @@ static int gsp_phys_verbatim_sync_vas_locked(struct gsp_verbatim_vas *vas,
 				sc->new_wins[i]->installed = true;
 		}
 		/*
-		 * GA10x/AD10x: the TLB may hold translations the failed
-		 * commit replaced. A later pass may find nothing to change,
-		 * so hold new bursts until an invalidate of the whole VAS
-		 * succeeds; the reconcile repeats it at its back-off.
+		 * Non-Blackwell discrete GPUs (TU104, GA10x, AD10x): the TLB
+		 * may hold translations the failed commit replaced. A later
+		 * pass may find nothing to change, so hold new bursts until an
+		 * invalidate of the whole VAS succeeds; the reconcile repeats
+		 * it at its back-off.
 		 */
 		if (ret && vas->vgpu &&
-		    vgsp_arch_is_ga10x_or_ada(vas->vgpu->arch))
+		    !vgsp_arch_is_blackwell(vas->vgpu->arch))
 			verbatim_fb_inval_note_locked(vas, false);
 	}
 
@@ -16849,12 +16850,13 @@ static bool gsp_phys_verbatim_tick_slot(struct nv_vgpu_device *vgpu,
 			 * promoted memory: a new burst now could send its
 			 * writes to the BAR1 shadow. It waits, without any
 			 * burst state, for an invalidate to succeed; checked
-			 * under the lock the reconcile runs under. On GA10x and
-			 * AD10x a failed walk is held the same way, so the
-			 * watchdog also ends a commit that keeps failing.
+			 * under the lock the reconcile runs under. On
+			 * non-Blackwell discrete GPUs (TU104, GA10x, AD10x) a
+			 * failed walk is held the same way, so the watchdog
+			 * also ends a commit that keeps failing.
 			 */
 			inval_hold = READ_ONCE(lane->vas->fb_inval_pending) &&
-				     (!ret || vgsp_arch_is_ga10x_or_ada(vgpu->arch));
+				     (!ret || !vgsp_arch_is_blackwell(vgpu->arch));
 			mutex_unlock(&lane->vas->mirror_lock);
 			if (!vgpu->is_gb10b &&
 			    (u64)atomic64_read(&vgpu->gddr6_state_gen) !=

@@ -91,11 +91,12 @@
   injects MSI-X through the live eventfd (`gsp_emu_inject_completion_interrupt`,
   `:626`).
   Each pass also advances the guest's GPU timer in the BAR0 shadow
-  (`NV_PTIMER_TIME_0/1`, and for Windows guests the user-mode copy at
-  `0xbb0080`) by the host monotonic clock, from the shadow's start value.
-  With `gsp_phys_ptimer_phys` (fixed at load; GA10x and AD10x guest
-  identities only; auto: on for boards where it was verified, the RTX
-  A4000, board flag `ptimer_phys`) it starts from wall-clock time and
+  (`NV_PTIMER_TIME_0/1`, and the user-mode copy at `0xbb0080` whenever
+  physical PTIMER or `VGSP_CAP_WINDOWS` is active) by the host monotonic
+  clock, from the shadow's start value.
+  With `gsp_phys_ptimer_phys` (fixed at load; non-Blackwell discrete guest
+  identities `TU104`, `GA10x`, and `AD10x`; auto: on across all non-Blackwell
+  discrete GPUs via `vgsp_ptimer_phys_default()`) it starts from wall-clock time and
   follows the physical PTIMER, read again at most every ms (under the lock
   that keeps the board's BAR0 mapped, never waiting for it). The GPU
   writes the physical PTIMER, which the host set to wall-clock time when it

@@ -56,14 +56,15 @@ on silicon; not vendor-guaranteed stable across future architectures):
   later invalidate of the VAS succeeds (`released N pages kept after a
   failed invalidate`); a VAS whose channel was not freed keeps them for
   good, since it can outlive the vGPU and its shadow.
-* **Demand-paged GA10x BAR2 window (`bar2_mmap`, `kernel/bar1_mmu.c`):** The
+* **Demand-paged BAR2 window (`bar2_mmap`, `kernel/bar1_mmu.c`):** The
   GA10x/AD10x/GB202 guest RM writes its own video memory (page tables,
   instance blocks) through BAR2 (PCI BAR3), translated through the guest's
   BAR2 page tables (root from `UPDATE_BAR_PDE`). Trapped, each 8-byte write
   leaves the guest to QEMU and costs several µs; a Linux guest writes a page
   table of 512 entries this way for each allocation and about 76,000 entries
   per 256 MiB allocated and freed. With `bar2_mmap` (fixed at load; auto: on
-  for the RTX A4000, board flag `bar2_mmap`; 1 enables it on any of these
+  for all BAR2-trapped discrete GPUs `GA10x`, `AD10x`, `GB202` via
+  `vgsp_bar2_mmap_default()`; 1 enables it on any of these
   guest identities) QEMU maps BAR3 and each page faults once: video memory
   is pinned out of GDDR6 at the BAR1 epoch and mapped from the shadow, guest
   RAM is pinned until the next zap, and a page with no root or no mapping
@@ -94,8 +95,9 @@ on silicon; not vendor-guaranteed stable across future architectures):
   completes and before a replaced page is released. On GA10x/AD10x hosts
   this was a `DMA_INVALIDATE_TLB` control answered by GSP-RM in about
   250 µs, about 130 times per 256 MiB a Linux guest allocates and frees.
-  Where `gsp_phys_tlb_direct` selects it (auto: the RTX A4000, board flag
-  `tlb_inval_direct`; 1 on any GA10x/AD10x host; 0 keeps the control),
+  Where `gsp_phys_tlb_direct` selects it (auto: all non-Blackwell discrete
+  GPUs `TU104`, `GA10x`, `AD10x` via `vgsp_tlb_inval_direct_default()`;
+  1 on any `TU104`/`GA10x`/`AD10x` host; 0 keeps the control),
   vgsp writes the `MMU_INVALIDATE` register itself, as kernel RM issues its
   own invalidates: every address space, all VAs, with `SYS_MEMBAR` and a
   global ack, the value the Blackwell path writes. It first waits for an
@@ -114,11 +116,12 @@ on silicon; not vendor-guaranteed stable across future architectures):
   GSP-RM session.
 * **Host page directory (`gsp_phys_hw_host_pd`, `kernel/gsp_phys_booter.c`):**
   Each new 2 MiB window of a mirrored guest address space needs its page
-  table installed in the host address space's page directory. On GA10x/AD10x
+  table installed in the host address space's page directory. On TU104/GA10x/AD10x
   hosts that was a `DMA_UPDATE_PDE_2` control answered by GSP-RM in about
   250 µs: one per window, about 128 per 256 MiB, all inside the walk that
   maps the guest's new memory. Where `gsp_phys_hw_host_pd` selects it
-  (auto: the RTX A4000, board flag `host_page_dir`; 1 on any GA10x/AD10x
+  (auto: all non-Blackwell discrete GPUs `TU104`, `GA10x`, `AD10x` via
+  `vgsp_host_page_dir_default()`; 1 on any `TU104`/`GA10x`/`AD10x`
   host; 0 keeps the control), the address space is allocated
   `IS_EXTERNALLY_OWNED`, as on Blackwell, and vgsp writes the GMMU v2 page
   directory itself: PD3 (the root it already gives GSP-RM), PD2, PD1 and
@@ -167,10 +170,10 @@ on silicon; not vendor-guaranteed stable across future architectures):
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
   pages at or above `gsp_phys_gddr6_min_off` (`32 MiB`; `2 MiB` for Linux
   guests with exact channels on boards with `VGSP_CAP_PERF_DEFAULTS`,
-  `64 KiB` on those with `VGSP_CAP_LOW_FB_GDDR6` as well, the RTX A4000,
+  `64 KiB` on discrete GPUs with `VGSP_CAP_LOW_FB_GDDR6` as well,
   whose R570 guests give the low memory to programs too; Windows guests
   `32 MiB`, or `64 KiB` where `gsp_phys_gddr6_wddm_low` selects it, by
-  default only on the RTX A4000 (board flag `wddm_low_fb_gddr6`); a set
+  default on all discrete GPUs (`vgsp_wddm_low_fb_gddr6_default()`); a set
   `gsp_phys_gddr6_min_off`, fixed at load, is used but never below that
   `64 KiB`, else `2 MiB`) are promoted into
   real physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with
