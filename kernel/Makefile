@@ -135,6 +135,9 @@ endif
 ifneq ($(shell grep -qw "support_driver_override" $(_VGSP_HDR_DIR)/include/linux/device/driver.h 2>/dev/null && echo 1),)
 ccflags-y += -DVGSP_HAVE_DRIVER_SUPPORT_OVERRIDE=1
 endif
+ifneq ($(shell grep -qw "hrtimer_setup" $(_VGSP_HDR_DIR)/include/linux/hrtimer.h 2>/dev/null && echo 1),)
+ccflags-y += -DVGSP_HAVE_HRTIMER_SETUP=1
+endif
 
 ccflags-y += -I$(src)/include -I$(src)/architecture -I$(src)/version -DVGSP_DEBUG=$(VGSP_DEBUG) -Wall -Wextra -Wno-error -Wno-unused-parameter -Wno-unused-function
 

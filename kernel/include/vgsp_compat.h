@@ -28,9 +28,9 @@
 #define kzalloc_obj(P, gfp) kzalloc(sizeof(P), (gfp))
 #endif
 
-/* hrtimer_setup() arrived in 6.13. */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
+/* hrtimer_setup() arrived in 6.13 and is backported to EL10 6.12 kernels. */
 #include <linux/hrtimer.h>
+#ifndef VGSP_HAVE_HRTIMER_SETUP
 static inline void hrtimer_setup(struct hrtimer *timer,
 				 enum hrtimer_restart (*function)(struct hrtimer *),
 				 clockid_t clock_id, enum hrtimer_mode mode)
