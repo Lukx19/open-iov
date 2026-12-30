@@ -135,6 +135,9 @@ struct vgsp_gddr6_ck {
 	u8 kind[];
 };
 
+struct nv_vgpu_db_efd;
+struct verbatim_fb_own;
+
 struct nv_vgpu_device {
 	/* VFIO device for VFIO group - must be first for vfio_alloc_device */
 	struct vfio_device vfio_dev;
@@ -168,6 +171,74 @@ struct nv_vgpu_device {
 	const struct vgsp_ga10x_variant *ga10x;
 	bool is_gb10b;
 	bool is_wddm_guest;
+	/* Board flag poll_yield of the host board, fixed at creation. */
+	bool poll_yield;
+	/* Board flag ptimer_phys of the host board, fixed at creation. */
+	bool ptimer_phys;
+	/*
+	 * The guest's BAR2 window (PCI BAR3) is mapped page by page instead
+	 * of trapped (bar2_mmap and the board flag), fixed at creation.
+	 */
+	bool bar2_mmap;
+	/* Board flag intr_view_resend_defer, fixed at creation. */
+	bool intr_view_resend_defer;
+	/* Board flag doorbell_eventfd, fixed at creation. */
+	bool doorbell_eventfd;
+	/* Board flag l2_skip_peermem, fixed at creation. */
+	bool l2_skip_peermem;
+	/* Board flag wddm_low_fb_gddr6, fixed at creation. */
+	bool wddm_low_fb_gddr6;
+	/* Board flag emu_wddm_poll, fixed at creation. */
+	bool emu_wddm_poll;
+	/* Board flag wddm_release_idle_skip, fixed at creation. */
+	bool wddm_release_idle_skip;
+	/* Board flag fb_own_array, fixed at creation. */
+	bool fb_own_array;
+	/* Board flag inval_idle_defer, fixed at creation. */
+	bool inval_idle_defer;
+	/* Board flag emu_reg_active, fixed at creation. */
+	bool emu_reg_active;
+	/* Board flag emu_fast_rpc_poll, fixed at creation. */
+	bool emu_fast_rpc_poll;
+	/* Board flag zbc_ref_latch, fixed at creation. */
+	bool zbc_ref_latch;
+	/*
+	 * GSP-RM of backend generation zbc_ref_gen accepted a ZBC reference
+	 * forwarded for this guest. The guest's releases are never
+	 * forwarded, so that GSP-RM still holds it.
+	 */
+	bool zbc_ref_held;
+	u32 zbc_ref_gen;
+	/*
+	 * A guest MMU invalidate that left a VA space to its next pre-submit
+	 * walk (gsp_phys_verb_inval_idle_defer) bumps verb_skip_gen, under
+	 * verbatim_lock; gsp_phys_verbatim_settle_skipped() raises
+	 * verb_settled_gen to the generation it walked once none is left.
+	 * While they differ, a page the guest mapped or unmapped since may
+	 * still be counted wrong.
+	 */
+	atomic_t verb_skip_gen;
+	atomic_t verb_settled_gen;
+	/* ktime_get_ns() of the last such invalidate. */
+	u64 verb_skip_ns;
+	/* ktime_get_ns() of the last walk that left none of them. */
+	u64 verb_settled_ns;
+	/* A settle left a table unread: invalidates walk at once again. */
+	bool verb_defer_off;
+	/*
+	 * The last guest MMU invalidate PDB (with its aperture bit) that
+	 * matched no mirrored VAS, and verbatim_match_gen at that scan; only
+	 * the emulation thread uses them.
+	 */
+	u64 verb_nomatch_key;
+	u64 verb_nomatch_gen;
+	/* The FB page-ownership array could not be allocated: use the hash. */
+	bool fb_own_off;
+	/* FB page-ownership counts (gsp_phys_verbatim.c), or NULL. */
+	struct verbatim_fb_own __rcu *fb_own;
+	/* Doorbell eventfds handled in the kernel (doorbell_eventfd.c) */
+	struct mutex db_efd_lock;
+	struct nv_vgpu_db_efd *db_efd;
 #ifdef CONFIG_VFIO_VGSP_EXP_HOST_VIDEO
 	bool is_host_client;
 	void *host_priv;
@@ -241,6 +312,37 @@ struct nv_vgpu_device {
 	bool bar2_root_valid;
 	u64 bar2_pd2_pa;
 	u32 bar2_pd2_ap;
+	/*
+	 * Demand-paged BAR3 when bar2_mmap is set: the faults hold
+	 * bar1_mmu_sem for reading and pin video memory at the BAR1 epoch,
+	 * like BAR1; guest RAM pages they map are pinned in bar2_sys_pins.
+	 * bar2_mapped notes a fault since the last zap.
+	 */
+	struct mutex bar2_mapping_lock;	/* bar2_mapping, _vma_count, _mm_track */
+	struct address_space *bar2_mapping;
+	u32 bar2_vma_count;
+	struct nv_vgpu_vma_mm_track bar2_mm_track;
+	struct mutex bar2_zap_lock;	/* one bar2_zap() at a time */
+	struct mutex bar2_sys_pin_lock;	/* bar2_sys_pins and their count */
+	struct page **bar2_sys_pins;
+	u32 bar2_sys_pin_count;
+	u32 bar2_sys_pin_cap;
+	atomic_t bar2_mapped;
+	/*
+	 * BAR3 addresses mapped since the last zap, for a zap of that range
+	 * only (bar2_zap_range): the faults note them under bar2_range_lock.
+	 * A second mm, or a BAR3 VMA moved by mremap since the last zap
+	 * (bar2_vma_moves against bar2_moves_seen), zaps everything.
+	 */
+	spinlock_t bar2_range_lock;
+	struct mm_struct *bar2_range_mm;	/* compared, never dereferenced */
+	unsigned long bar2_range_lo;
+	unsigned long bar2_range_hi;		/* exclusive */
+	bool bar2_range_all;
+	atomic64_t bar2_vma_moves;		/* 64 bits: never wraps */
+	u64 bar2_moves_seen;			/* under bar2_zap_lock */
+	atomic64_t bar2_faults;
+	atomic64_t bar2_zaps;
 	u64 bar1_pdb_bar3_off;
 	u64 *bar1_snap;
 	u32 bar1_snap_pages;
@@ -261,6 +363,14 @@ struct nv_vgpu_device {
 	u8 *gddr6_blk;
 	u64 *gddr6_bar1_epoch;
 	u32 gddr6_blk_count;
+	/*
+	 * A scan shortcut, conservative: set after a block enters
+	 * GDDR6_BLK_BAR1_PIN; the unpin scan clears it first and sets it again
+	 * if a block stays pinned, so it is briefly false while that scan runs,
+	 * and pins may be taken meanwhile. Clear outside a scan: no block is
+	 * in that state, so a guest MMU_INVALIDATE need not scan the table.
+	 */
+	bool gddr6_bar1_pin_hint;
 	/*
 	 * Per block: how many VAS mirrors read a page table in it, and
 	 * VGSP_PT_REF_OTHER for a pin taken for another reason; then, from
@@ -399,6 +509,19 @@ static inline bool nv_vgpu_bar2_trapped(const struct nv_vgpu_device *vgpu)
 	return vgpu && (vgsp_arch_is_ga10x_or_ada(vgpu->arch) ||
 			vgsp_arch_is_gb202(vgpu->arch));
 }
+
+/*
+ * A translated BAR3 that QEMU maps: each page is translated on its first
+ * touch and dropped at the next guest MMU invalidate (nv_vgpu_bar2_mmap()).
+ */
+static inline bool nv_vgpu_bar2_mappable(const struct nv_vgpu_device *vgpu)
+{
+	return nv_vgpu_bar2_trapped(vgpu) && vgpu->bar2_mmap;
+}
+
+bool nv_vgpu_bar2_mmap_choose(enum vgsp_gpu_arch arch, u16 host_dev);
+int nv_vgpu_bar2_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
+void nv_vgpu_bar2_on_mmu_invalidate(struct nv_vgpu_device *vgpu);
 int nv_vgpu_pramin_mmap(struct nv_vgpu_device *vgpu, struct vm_area_struct *vma);
 void nv_vgpu_pramin_zap_vmas(struct nv_vgpu_device *vgpu);
 void nv_vgpu_mm_track_add_locked(struct nv_vgpu_vma_mm_track *tr,

@@ -22,7 +22,14 @@
 #     this again after changing the VM's PCI layout. Takes effect after a
 #     clean restart (shut down from inside the guest: a killed VM loses it);
 #   - turns off sleep, monitor timeout and hibernation, so a long run is not
-#     cut off.
+#     cut off;
+#   - on a guest with 8 logical processors and unless -KeepInterruptAffinity,
+#     sends the interrupts of every NVIDIA adapter instance to processors 1-7
+#     (interrupt affinity policy IrqPolicySpecifiedProcessors, mask 0xfe). By
+#     default Windows sends the MSI to all processors, which with 8 vCPUs is
+#     logical destination 0xff: KVM treats that as a broadcast and delivers it
+#     from a work item, a few microseconds later. Other processor counts are
+#     not measured and are left alone. Takes effect after a restart.
 # Then, and with -CheckOnly alone, it checks what the tests need: an NVIDIA
 # adapter without errors and with EnableGpuFirmware=1, an emulated display
 # adapter next to it (the vGPU has no display; when it is the only adapter
@@ -33,7 +40,8 @@
 
 param(
     [string]$PublicKeyFile = "",
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [switch]$KeepInterruptAffinity
 )
 
 Set-StrictMode -Version Latest
@@ -109,6 +117,61 @@ function Enable-GpuFirmware {
     }
 }
 
+# Interrupt affinity policy key of an adapter instance.
+function Get-AffinityPolicyKey([string]$InstanceId) {
+    return "HKLM:\SYSTEM\CurrentControlSet\Enum\$InstanceId\Device Parameters\" +
+        "Interrupt Management\Affinity Policy"
+}
+
+# Processors 1-7 with 8 logical processors, the measured case; 0 otherwise.
+function Get-InterruptAffinityMask {
+    if ([Environment]::ProcessorCount -ne 8) {
+        return [UInt64]0
+    }
+    return [UInt64]0xfe
+}
+
+# The policy's processor mask as "0x..."; $null when no specified-processors
+# policy is set, "not 8-byte binary" for a mask this script did not write.
+function Get-AffinityPolicyMask([string]$InstanceId) {
+    $policy = Get-ItemProperty -Path (Get-AffinityPolicyKey $InstanceId) `
+        -ErrorAction SilentlyContinue
+    if ($null -eq $policy -or $null -eq $policy.PSObject.Properties["DevicePolicy"] -or
+            $policy.DevicePolicy -ne 4 -or
+            $null -eq $policy.PSObject.Properties["AssignmentSetOverride"]) {
+        return $null
+    }
+    $value = $policy.AssignmentSetOverride
+    if ($value -isnot [byte[]] -or $value.Length -ne 8) {
+        return "not 8-byte binary"
+    }
+    return "0x{0:x}" -f [BitConverter]::ToUInt64($value, 0)
+}
+
+function Set-GpuInterruptAffinity {
+    $mask = Get-InterruptAffinityMask
+    if ($mask -eq 0) {
+        Write-Output ("{0} logical processors (not 8): interrupt affinity left alone" -f `
+                [Environment]::ProcessorCount)
+        return
+    }
+    $devices = @(Get-PnpDevice -Class Display |
+            Where-Object { $_.InstanceId -like "PCI\VEN_10DE*" })
+    foreach ($dev in $devices) {
+        $key = Get-AffinityPolicyKey $dev.InstanceId
+        # Keep other values of an existing key.
+        if (-not (Test-Path $key)) {
+            New-Item -Path $key -Force | Out-Null
+        }
+        # IrqPolicySpecifiedProcessors
+        New-ItemProperty -Path $key -Name DevicePolicy -PropertyType DWord -Value 4 `
+            -Force | Out-Null
+        New-ItemProperty -Path $key -Name AssignmentSetOverride -PropertyType Binary `
+            -Value ([BitConverter]::GetBytes([UInt64]$mask)) -Force | Out-Null
+        Write-Output ("interrupt affinity 0x{0:x} for {1}" -f $mask, $dev.InstanceId)
+    }
+}
+
 function Disable-Sleep {
     & powercfg.exe /change standby-timeout-ac 0
     & powercfg.exe /change monitor-timeout-ac 0
@@ -155,6 +218,17 @@ function Test-Prerequisites {
                 -ErrorAction SilentlyContinue).EnableGpuFirmware
         Write-Check "gpu-firmware" ($value -eq 1) `
             "$($entry.Device.InstanceId) EnableGpuFirmware=$value"
+        # Only slower without it: a note, not a check.
+        $want = "0x{0:x}" -f (Get-InterruptAffinityMask)
+        $have = Get-AffinityPolicyMask $entry.Device.InstanceId
+        if ($null -eq $have) {
+            $state = "default"
+        } elseif ($have -eq $want) {
+            $state = "set ($have)"
+        } else {
+            $state = "other ($have)"
+        }
+        Write-Output "NOTE gpu-interrupt-affinity $state $($entry.Device.InstanceId)"
     }
 
     $system32 = Join-Path $env:SystemRoot "System32"
@@ -180,6 +254,9 @@ if (-not $CheckOnly) {
         Add-AuthorizedKey $PublicKeyFile
     }
     Enable-GpuFirmware
+    if (-not $KeepInterruptAffinity) {
+        Set-GpuInterruptAffinity
+    }
     Disable-Sleep
 }
 Test-Prerequisites

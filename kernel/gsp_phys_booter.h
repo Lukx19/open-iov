@@ -951,8 +951,9 @@ struct gsp_phys_hw_vas {
 	u32 h_vas;		/* 0xcaf12000 + vas_slot * 0x10 */
 	u32 h_root_mem;		/* 0xcaf12004 + vas_slot * 0x10 */
 	struct gsp_phys_hw_pt root;	/* 1-page PD3 (TU104) or PD4 (GB10B) root */
-	struct list_head v3_pages;	/* GB10B host-owned PD3/PD2/PD1/PD0 pages */
+	struct list_head v3_pages;	/* host-written directory pages */
 	bool active;
+	bool host_pd;		/* GA10x/AD10x: the host writes PD3..PD0 */
 };
 
 #define GSP_PHYS_HW_CHILD_2D		BIT(0)	/* 0x902d */
@@ -1008,6 +1009,10 @@ struct gsp_phys_hw_lane_cfg {
 	u32 shared_h_ctxshare;	/* optional existing host ContextShare to join */
 	u32 join_subctx;	/* else: own ContextShare in it with this number, not 0 */
 	u32 join_ch_flags;	/* runqueue and thread of that channel */
+	/* That group's context, for a join in a host-written page directory */
+	u64 bind_va_base;	/* slice of the lane that made it; 0 = none */
+	u64 bind_main_pa;
+	u64 bind_main_size;
 	u32 child_mask;		/* GSP_PHYS_HW_CHILD_* bitmask */
 	u32 ce_engine_type;	/* COPYn, NVENC0 or NVDEC0 on shared async slots */
 	u32 gp_fifo_entries;	/* 4096 (8-page ring = 32 KiB; 512 fallback) */
@@ -1034,6 +1039,11 @@ struct gsp_phys_hw_lane {
 	bool is_ce;
 	bool shared_tsg;	/* joined another lane's h_tsg */
 	bool own_ctxshare;	/* h_ctxshare is ours although h_tsg is not */
+	bool grp_joined;	/* counted as a user of h_tsg / h_ctxshare */
+	/* The group context this channel runs on: 0 = none bound */
+	u64 grp_va_base;	/* slice of the lane that made it */
+	u64 grp_main_pa;
+	u64 grp_main_size;
 	u32 engine_type;	/* GR0, COPYn, NVENC0 or NVDEC0 */
 	u32 h_vas, h_tsg, h_ctxshare, h_channel;
 	u32 h_obj_2d, h_obj_ce, h_obj_i2m, h_obj_3d, h_obj_compute;

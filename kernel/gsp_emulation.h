@@ -238,6 +238,12 @@ struct gsp_emu_context {
 	u64 ptimer_base;
 	u64 ptimer_t0;
 	bool ptimer_seeded;
+	/* gsp_phys_ptimer_phys: follow the physical PTIMER (fixed at seeding) */
+	bool ptimer_phys;
+	u64 ptimer_sync;	/* host ns of the last physical read */
+	u64 ptimer_last;	/* last value shown; it never goes back */
+	bool ptimer_shown;	/* the guest may have read a tick */
+	u64 ptimer_ok;		/* host ns of the last read taken without slew */
 
 	/* Per-context adaptive polling state (isolated across concurrent VMs) */
 	int poll_count;

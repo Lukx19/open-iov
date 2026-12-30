@@ -56,11 +56,123 @@ on silicon; not vendor-guaranteed stable across future architectures):
   later invalidate of the VAS succeeds (`released N pages kept after a
   failed invalidate`); a VAS whose channel was not freed keeps them for
   good, since it can outlive the vGPU and its shadow.
+* **Demand-paged GA10x BAR2 window (`bar2_mmap`, `kernel/bar1_mmu.c`):** The
+  GA10x/AD10x/GB202 guest RM writes its own video memory (page tables,
+  instance blocks) through BAR2 (PCI BAR3), translated through the guest's
+  BAR2 page tables (root from `UPDATE_BAR_PDE`). Trapped, each 8-byte write
+  leaves the guest to QEMU and costs several µs; a Linux guest writes a page
+  table of 512 entries this way for each allocation and about 76,000 entries
+  per 256 MiB allocated and freed. With `bar2_mmap` (fixed at load; auto: on
+  for the RTX A4000, board flag `bar2_mmap`; 1 enables it on any of these
+  guest identities) QEMU maps BAR3 and each page faults once: video memory
+  is pinned out of GDDR6 at the BAR1 epoch and mapped from the shadow, guest
+  RAM is pinned until the next zap, and a page with no root or no mapping
+  gets the flat BAR3 shadow, as the trapped path. Every guest
+  `MMU_INVALIDATE`, a new BAR2 root and every BAR1 unpin drop the mapped
+  pages (only when a page was mapped since the last zap): the guest
+  invalidates the BAR2 TLB after it changes BAR2 page tables, so a page
+  mapped through an old entry is not used after that. With
+  `bar2_zap_range` (default 1) a zap drops only the range of BAR3
+  addresses faulted since the last one. Dropping the whole mapping looked
+  through every QEMU mapping and unmapped all of BAR3 from KVM, about
+  45 µs each time while the guest spun. A Linux guest remaps its BAR2
+  window and invalidates about 340 times per 256 MiB it allocates and
+  frees. A fault from a second process, or a BAR3 mapping moved by
+  `mremap` since the last zap, still drops everything, as
+  `bar2_zap_range=0` always does. A guest RAM target
+  that cannot be pinned directly maps the shadow and logs `BAR2 page ...
+  maps guest memory ...`, and so does a page faulted through a table in
+  guest RAM before the guest RAM file is configured (`BAR2 page ...
+  faulted before guest RAM was configured`); the next guest
+  `MMU_INVALIDATE` drops such a page. A guest whose RAM is not a configured
+  file (plain anonymous memory) needs `bar2_mmap=0`. The mapping must be
+  shared and is not inherited by a fork. Other boards keep the trapped
+  path.
+* **Host TLB invalidates (`gsp_phys_tlb_direct`, `kernel/gsp_phys_booter.c`):**
+  After vgsp changes the host page tables that mirror a guest address
+  space, it invalidates the host TLB before a guest `MMU_INVALIDATE`
+  completes and before a replaced page is released. On GA10x/AD10x hosts
+  this was a `DMA_INVALIDATE_TLB` control answered by GSP-RM in about
+  250 µs, about 130 times per 256 MiB a Linux guest allocates and frees.
+  Where `gsp_phys_tlb_direct` selects it (auto: the RTX A4000, board flag
+  `tlb_inval_direct`; 1 on any GA10x/AD10x host; 0 keeps the control),
+  vgsp writes the `MMU_INVALIDATE` register itself, as kernel RM issues its
+  own invalidates: every address space, all VAs, with `SYS_MEMBAR` and a
+  global ack, the value the Blackwell path writes. It first waits for an
+  invalidate GSP-RM may have pending and leaves the PDB registers alone.
+  Every host request to GSP-RM holds the same lock, so GSP-RM issues none
+  for vgsp meanwhile. If the register stays busy for 100 ms or reads all
+  ones, vgsp logs `MMU_INVALIDATE[...] busy` (or `not answering`) and the
+  invalidate fails: the caller keeps the replaced pages pinned, and a lane
+  being built is torn down. It does not ask GSP-RM instead, whose control
+  reports success even when its own invalidate failed. After a wait for a
+  host request's reply fails (no reply in time, or a queue error), GSP-RM
+  may still be working on it, so invalidates go through GSP-RM again,
+  queued after it (ratelimited: `a GSP-RM reply is outstanding`), until a
+  later reply matched by its sequence shows GSP-RM is past it; on hosts
+  whose replies are matched by function alone that lasts until the next
+  GSP-RM session.
+* **Host page directory (`gsp_phys_hw_host_pd`, `kernel/gsp_phys_booter.c`):**
+  Each new 2 MiB window of a mirrored guest address space needs its page
+  table installed in the host address space's page directory. On GA10x/AD10x
+  hosts that was a `DMA_UPDATE_PDE_2` control answered by GSP-RM in about
+  250 µs: one per window, about 128 per 256 MiB, all inside the walk that
+  maps the guest's new memory. Where `gsp_phys_hw_host_pd` selects it
+  (auto: the RTX A4000, board flag `host_page_dir`; 1 on any GA10x/AD10x
+  host; 0 keeps the control), the address space is allocated
+  `IS_EXTERNALLY_OWNED`, as on Blackwell, and vgsp writes the GMMU v2 page
+  directory itself: PD3 (the root it already gives GSP-RM), PD2, PD1 and
+  the small-page half of the PD0 dual entry, all in coherent system memory,
+  with the big-page half left invalid as the control leaves it. The page
+  table's PTEs are written before its PDE, host lanes' windows included,
+  and the TLB is invalidated after each batch. GSP-RM's `DMA_INVALIDATE_TLB`
+  does not invalidate an address space whose directory it does not own, so
+  the mode needs the direct invalidate (`gsp_phys_tlb_direct`): with it off
+  the mode is not selected, and while a GSP-RM reply is outstanding an
+  invalidate of such an address space fails (`no direct TLB invalidate for
+  host page directory`) and the caller keeps the pages. On GA10x/AD10x a
+  failed commit of a mirror pass, whatever failed in it, also holds new
+  bursts on the address space, as a failed reconcile invalidate does, until
+  an invalidate of it succeeds; while it keeps failing, the lane watchdog
+  faults the lane as for a failing reconcile invalidate. A host lane takes
+  its control and context windows out of the directory when it is
+  destroyed or its construction fails, since other lanes keep the address
+  space alive; if a clear or that invalidate fails, the lane's pages are
+  kept. Directory pages are kept until the address space is destroyed.
+  The GDDR6 migration copy engine's address space is created the same way.
+  GSP-RM binds no channel of an externally owned address space to its
+  group's context, so a host lane that joins another lane's group
+  (an async compute queue, or a stream sharing a context share) binds it
+  itself with a VA-only `PROMOTE_CTX` and a MAIN promote that does not
+  initialize, as UVM binds each channel; without that the first switch to
+  the channel faults (Xid 44). On the RTX A4000 this cut a 2 x 256 MiB
+  Vulkan allocation from about 345 to about 65 ms, with multi-queue
+  semaphore latency unchanged. The choice is read when an address space
+  is created.
+* **Joined groups (`kernel/gsp_phys_booter.c`):** A host lane that joins
+  another lane's group runs in that lane's TSG and, unless it made its
+  own, on its context share, with the context memory that lane promoted.
+  vgsp counts the joined lanes of each TSG and context share. The lane
+  that owns one frees it, with that memory, only when no joined lane uses
+  it: it waits up to 5 s for joined lanes that are still being torn down.
+  If a joined channel could not be freed, it may still run on that
+  context, so the owner keeps its group, memory and slot (`a joined
+  channel of group ... was not freed, the group and its memory are
+  kept`), and so does a context-share owner's own TSG owner. No new lane
+  joins a group in that state. A lane whose channel FREE failed frees
+  none of the RM objects the channel depends on: its context share, TSG,
+  instance block, context memory and registered pages stay allocated.
+  Debug builds can leave the next joined channels allocated, as if their
+  FREE failed, with `hw_chan_keep_joined`.
 * **Coherent Host PMA GDDR6 VRAM (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM`
   pages at or above `gsp_phys_gddr6_min_off` (`32 MiB`; `2 MiB` for Linux
   guests with exact channels on boards with `VGSP_CAP_PERF_DEFAULTS`,
   `64 KiB` on those with `VGSP_CAP_LOW_FB_GDDR6` as well, the RTX A4000,
-  whose R570 guests give the low memory to programs too) are promoted into
+  whose R570 guests give the low memory to programs too; Windows guests
+  `32 MiB`, or `64 KiB` where `gsp_phys_gddr6_wddm_low` selects it, by
+  default only on the RTX A4000 (board flag `wddm_low_fb_gddr6`); a set
+  `gsp_phys_gddr6_min_off`, fixed at load, is used but never below that
+  `64 KiB`, else `2 MiB`) are promoted into
   real physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with
   L2-cacheable `VIDMEM` leaf PTEs (`300.6 GB/s` D2D) and per-64 KiB
   residency tracking (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). The
@@ -80,6 +192,21 @@ on silicon; not vendor-guaranteed stable across future architectures):
   partly in the shadow is zeroed in place only past the checks a move makes;
   when a frozen VAS maps a block of it or a batch is still running, the fill
   takes the old path, which may move blocks back to the shadow. The
+  software path's semaphore writes, other fills and copies move only idle
+  blocks to the shadow, and write it with the block table held until the
+  write is done (`gsp_phys_verbatim_fb_access_now()`,
+  `gsp_phys_verbatim_fb_hold_shadow()`), so a promotion cannot copy the
+  shadow into GDDR6 between the move and the write and lose it. A block a
+  batch uses is read or written where it lives at once, through the
+  migration copy engine (`gsp_phys_verbatim_fb_fill_in_place()`), not
+  moved or waited for (a block that stays busy would make every write
+  wait; only the zero fill on the GPU above keeps its own wait first): a
+  move then could lose a write of the batch that lands in GDDR6 after the
+  copy. Such a write goes to the block's shadow copy too, which is not
+  authoritative while the block is in GDDR6, so the software path's
+  read-back of its own write sees it; a semaphore write to video memory
+  that could not be done at all fails to its caller as before and is no
+  longer re-resolved to another address. The
   semaphore service reads push text, ring entries and semaphore values
   that a guest VA names where each block lives: from the shadow when no
   block of the range is in GDDR6 and none moved during the copy, else in
@@ -194,7 +321,11 @@ on silicon; not vendor-guaranteed stable across future architectures):
   logged (`vgsp-compr: guest is told ...`). A torn down VAS mirror logs how
   many 4 KiB host PTE writes for guest video memory went into GDDR6 and how
   many onto the sysmem shadow, how many guest PTEs had a compressible kind,
-  and how many PTEs later moved into GDDR6 or back onto the shadow. These
+  and how many PTEs later moved into GDDR6 or back onto the shadow. When
+  any went onto the shadow, a second line gives the reason for each such
+  write (below `gsp_phys_gddr6_min_off`, no GDDR6 slice, and the block's
+  state: `SYSMEM`, `BAR1_PIN` or `PT_PIN`) and how many fell in each
+  256 MiB of guest video memory (the last range takes the rest). These
   host queries, the KGR snapshot getters before them and the ZBC queries
   below are optional diagnostics, and run only while every RM reply is
   provably matched to its request: the boot echo probe found that GSP-RM

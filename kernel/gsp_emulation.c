@@ -17,6 +17,7 @@
 #include <linux/kthread.h>
 #include <linux/sched.h>
 #include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/eventfd.h>
 #include <asm/io.h>
 
@@ -263,6 +264,85 @@ static bool gsp_emu_kicks(const struct nv_vgpu_device *vgpu)
 	return vgsp_has_cap(vgpu, VGSP_CAP_EMU_KICK);
 }
 
+static int gsp_emu_reg_active = -1;
+module_param(gsp_emu_reg_active, int, 0644);
+MODULE_PARM_DESC(gsp_emu_reg_active,
+		 "A guest MMU invalidate or cache operation the emulation thread completed counts as guest RM activity, as an RPC does, so the guest's next one is seen by the short poll and not after the 0.5-1 ms idle sleep (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off; 1 = on)");
+
+/*
+ * The guest spins on an MMU invalidate or cache operation until the thread
+ * clears it, and issues several in a row for one mapping. Without this only
+ * an RPC kept the short poll going, so after 50 ms without one each of them
+ * waited for the 0.5-1 ms idle sleep. Restarting the busy poll gives the
+ * scheduler a chance first: a guest that keeps issuing them must not keep
+ * the thread in udelay() for good. Called from the thread's loop, no lock
+ * held.
+ */
+static void gsp_emu_note_reg_done(struct gsp_emu_context *ctx)
+{
+	int mode = READ_ONCE(gsp_emu_reg_active);
+
+	if (!ctx->vgpu || mode == 0 ||
+	    (mode != 1 && !ctx->vgpu->emu_reg_active))
+		return;
+	cond_resched();
+	WRITE_ONCE(ctx->poll_count, 0);
+	WRITE_ONCE(ctx->gb10b_last_rm_ns, ktime_get_ns());
+}
+
+#define GSP_EMU_ACTIVE_POLL_US		10u
+#define GSP_EMU_ACTIVE_POLL_MIN_US	5u
+
+static int gsp_emu_active_poll_us = -1;
+module_param(gsp_emu_active_poll_us, int, 0644);
+MODULE_PARM_DESC(gsp_emu_active_poll_us,
+		 "While the guest RM is active, the emulation thread looks for a queued guest RPC after this many us, as the guest's RPC queue head is written without a trap (-1 = auto: 10 on boards where this was verified, the RTX A4000, else 0 [default]; 0 = after 50-120 us; other values from 5 to 120)");
+
+/*
+ * The poll period while the guest RM is active, in us, or 0 for the
+ * 50-120 us wait. A guest RPC waits for this poll: about 150 us each with
+ * the long wait, and a small allocation issues several in a row. A kick
+ * does not end this sleep; gsp_emu_wake() does.
+ */
+static unsigned int gsp_emu_active_poll(const struct nv_vgpu_device *vgpu)
+{
+	int us = READ_ONCE(gsp_emu_active_poll_us);
+
+	if (us < 0)
+		return vgpu && vgpu->emu_fast_rpc_poll ?
+		       GSP_EMU_ACTIVE_POLL_US : 0;
+	if (!us || us > 120)
+		return 0;
+	return max_t(unsigned int, us, GSP_EMU_ACTIVE_POLL_MIN_US);
+}
+
+static int gsp_emu_wddm_poll = -1;
+module_param(gsp_emu_wddm_poll, int, 0644);
+MODULE_PARM_DESC(gsp_emu_wddm_poll,
+		 "Windows guests: while the guest RM is active, the emulation thread polls after a 120 us timeout, as for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS, instead of one jiffy (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off; 1 = on)");
+
+/*
+ * While the guest RM was active in the last 50 ms, poll after a 120 us
+ * timeout that a kick ends early (VGSP_CAP_EMU_KICK), or after a sleep
+ * of 50 to 120 us without kicks.
+ * A guest RPC is seen at a poll: its queue head is in a page the guest
+ * writes without a trap (VGSP_CAP_EMU_KICK). A Windows guest's free waits
+ * for several RPCs, each up to a jiffy otherwise.
+ */
+static bool gsp_emu_fast_poll(const struct nv_vgpu_device *vgpu)
+{
+	int mode;
+
+	if (vgsp_perf_defaults(vgpu))
+		return true;
+	if (!vgpu || !vgpu->is_wddm_guest)
+		return false;
+	mode = READ_ONCE(gsp_emu_wddm_poll);
+	if (mode == 0)
+		return false;
+	return mode == 1 || vgpu->emu_wddm_poll;
+}
+
 /*
  * Wake the emulation thread for a register write it must answer. Without
  * this the guest waits for the thread's next poll: up to one jiffy (1 ms at
@@ -494,6 +574,8 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			vgsp_host_sync_disp_inst_mem(ctx->vgpu);
 			nv_vgpu_bar1_on_mmu_invalidate(ctx->vgpu, pdb_gpa,
 						       pdb_sys, all_pdb, val);
+			/* BAR2 page-table changes take effect at an invalidate. */
+			nv_vgpu_bar2_on_mmu_invalidate(ctx->vgpu);
 			if (gsp_phys_verbatim_active()) {
 				if (ctx->vgpu && !ctx->vgpu->is_wddm_guest &&
 				    !all_pdb)
@@ -505,6 +587,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			}
 			gsp_emu_shadow_write32(ctx, tlb_inv_regs[i],
 					       val & ~GSP_EMU_MMU_INVALIDATE_TRIGGER);
+			gsp_emu_note_reg_done(ctx);
 			pr_info_ratelimited("vgsp-boot: MMU_INVALIDATE[0x%x] trigger auto-cleared (val=0x%x)\n",
 					    tlb_inv_regs[i], val);
 		}
@@ -564,6 +647,7 @@ static void gsp_emu_poll_boot(struct gsp_emu_context *ctx)
 			if (vgsp_perf_defaults(ctx->vgpu))
 				gsp_phys_verbatim_note_pte_flushed();
 			gsp_emu_shadow_write32(ctx, gsp_emu_uflush_regs[i], 0);
+			gsp_emu_note_reg_done(ctx);
 			if (!vgsp_perf_defaults(ctx->vgpu))
 				gsp_phys_verbatim_note_pte_dirty();
 			ctx->uflush_noted &= ~BIT(i);
@@ -1261,6 +1345,46 @@ void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector)
  * ============================================================
  */
 
+static int gsp_phys_ptimer_phys = -1;
+module_param_named(gsp_phys_ptimer_phys, gsp_phys_ptimer_phys, int, 0444);
+MODULE_PARM_DESC(gsp_phys_ptimer_phys,
+		 "The guest's GPU timer (PTIMER) follows the physical one, which the GPU writes into the guest's time stamps, read again every ms; GA10x and AD10x guest identities only (-1 = auto: on for boards where this was verified, the RTX A4000; 0 = off: it starts from the register shadow; 1 = on). Fixed at load.");
+
+#define GSP_EMU_PTIMER_SYNC_NS	(1000ULL * 1000ULL)
+/*
+ * How far a later physical read may be behind or ahead of the shown time,
+ * plus GSP_EMU_PTIMER_PPM of the time since the last read that was taken
+ * without slew.
+ */
+#define GSP_EMU_PTIMER_BACK_NS	(1000ULL * 1000ULL)
+#define GSP_EMU_PTIMER_AHEAD_NS	(100ULL * 1000ULL * 1000ULL)
+#define GSP_EMU_PTIMER_PPM	1000U
+/*
+ * A read behind the shown time moves it back by at most this per read, one
+ * more than GSP_EMU_PTIMER_AHEAD_NS ahead moves it forward by this.
+ */
+#define GSP_EMU_PTIMER_SLEW_NS	(100ULL * 1000ULL)
+/* The same for a read in the first tick, against the wall-clock start. */
+#define GSP_EMU_PTIMER_FIRST_NS	(3600ULL * 1000ULL * 1000ULL * 1000ULL)
+/* A read that took longer (the thread was preempted) is not used. */
+#define GSP_EMU_PTIMER_READ_NS	(50ULL * 1000ULL)
+
+/*
+ * Whether the guest timer of @vgpu follows the physical PTIMER:
+ * gsp_phys_ptimer_phys, or in auto mode the board flag. GA10x and AD10x
+ * guest identities only; others answer timer reads elsewhere.
+ */
+static bool gsp_emu_ptimer_phys_wanted(const struct nv_vgpu_device *vgpu)
+{
+	int mode = READ_ONCE(gsp_phys_ptimer_phys);
+
+	if (!vgpu || !vgpu->ga10x)
+		return false;
+	if (mode >= 0)
+		return mode > 0;
+	return vgpu->ptimer_phys;
+}
+
 /*
  * Advance the emulated GPU PTIMER (NV_PTIMER_TIME_0/1 at BAR0 0x9400/0x9410).
  *
@@ -1269,8 +1393,29 @@ void gsp_emu_raise_nonstall_irq(struct gsp_emu_context *ctx, u32 vector)
  * host shadow mapped to the guest, so nothing advances these registers by
  * default: every RM deadline becomes unreachable and the DDX/GL client
  * spins forever inside the driver (observed as an Xorg hang at GDI/window
- * creation). Seed from the existing value to keep time continuous, then
- * advance by the host monotonic clock.
+ * creation). The timer starts from the value in the shadow (with
+ * gsp_phys_ptimer_phys from wall-clock time) and advances by the host
+ * monotonic clock.
+ *
+ * With gsp_phys_ptimer_phys it also follows the physical PTIMER. The GPU
+ * writes that one into the guest's semaphore releases and query time
+ * stamps, and the host set it to wall-clock time when it booted the board.
+ * A guest timer counting from the shadow's start value is decades away from
+ * those, and a guest that pairs the two (VK_EXT_calibrated_timestamps) gets
+ * nonsense. The physical timer is read at most every ms, and a read that
+ * took over 50 us is not used. In the first tick, before the guest can
+ * have seen the timer, a read within an hour of the wall-clock start is
+ * taken as it is (a board still booting reads a counter from power-on and
+ * is not followed). Later reads are taken when they are at most a ms
+ * behind and 100 ms ahead of the shown time, each plus 0.1% of the time
+ * since the last read that was taken without slew (so a drift or a start
+ * error is taken again after a while), so a lost or reset board cannot
+ * stop or throw the guest's timer. A read behind moves the timer back by at
+ * most 100 us per read (reads are a ms apart), so the timer runs on at 90%
+ * or more while it catches up instead of standing still; one more than
+ * 100 ms ahead moves it forward by 100 us per read. The computed value never goes
+ * back; the guest still reads the two 32-bit shadow registers, which are
+ * written one after the other, one at a time.
  */
 static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 {
@@ -1286,10 +1431,60 @@ static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 
 		ctx->ptimer_base = ((u64)hi << 32) | lo;
 		ctx->ptimer_t0 = now;
+		ctx->ptimer_phys = gsp_emu_ptimer_phys_wanted(ctx->vgpu);
+		if (ctx->ptimer_phys) {
+			/* Wall-clock time at the middle of two monotonic reads. */
+			u64 real = ktime_get_real_ns();
+			u64 after = ktime_get_ns();
+
+			ctx->ptimer_base = real;
+			ctx->ptimer_t0 = now + (after - now) / 2;
+			now = after;
+		}
+		ctx->ptimer_sync = now - GSP_EMU_PTIMER_SYNC_NS;
+		ctx->ptimer_last = 0;
+		ctx->ptimer_shown = false;
+		ctx->ptimer_ok = ctx->ptimer_t0;
 		ctx->ptimer_seeded = true;
+	}
+	if (ctx->ptimer_phys && now - ctx->ptimer_sync >= GSP_EMU_PTIMER_SYNC_NS) {
+		u64 before = ktime_get_ns();
+		u64 phys;
+
+		if (!gsp_phys_gpu_read_ptimer(&phys)) {
+			u64 after = ktime_get_ns();
+			u64 mid = before + (after - before) / 2;
+			u64 cur = ctx->ptimer_base + (mid - ctx->ptimer_t0);
+			u64 slack = div_u64(mid - ctx->ptimer_ok,
+					    1000000U / GSP_EMU_PTIMER_PPM);
+			u64 back = ctx->ptimer_shown ? GSP_EMU_PTIMER_BACK_NS + slack :
+						       GSP_EMU_PTIMER_FIRST_NS;
+			u64 ahead = ctx->ptimer_shown ? GSP_EMU_PTIMER_AHEAD_NS + slack :
+							GSP_EMU_PTIMER_FIRST_NS;
+
+			if (after - before <= GSP_EMU_PTIMER_READ_NS &&
+			    phys + back >= cur && phys <= cur + ahead) {
+				if (ctx->ptimer_shown &&
+				    phys + GSP_EMU_PTIMER_SLEW_NS < cur)
+					phys = cur - GSP_EMU_PTIMER_SLEW_NS;
+				else if (ctx->ptimer_shown &&
+					 phys > cur + GSP_EMU_PTIMER_AHEAD_NS)
+					phys = cur + GSP_EMU_PTIMER_SLEW_NS;
+				else
+					ctx->ptimer_ok = mid;
+				ctx->ptimer_base = phys;
+				ctx->ptimer_t0 = mid;
+			}
+			now = after;
+		}
+		ctx->ptimer_sync = now;
 	}
 
 	val = ctx->ptimer_base + (now - ctx->ptimer_t0);
+	if (ctx->ptimer_shown && val < ctx->ptimer_last)
+		val = ctx->ptimer_last;
+	ctx->ptimer_last = val;
+	ctx->ptimer_shown = true;
 	gsp_emu_shadow_write32(ctx, 0x9400, (u32)val & ~0x1fu);
 	gsp_emu_shadow_write32(ctx, 0x9410, (u32)(val >> 32));
 	/*
@@ -1420,11 +1615,21 @@ static int gsp_emu_thread_fn(void *data)
 			} else if (ctx->vgpu &&
 				   (vgsp_arch_is_blackwell(ctx->vgpu->arch) ||
 				    vgsp_exact_channels(ctx->vgpu) ||
-				    vgsp_perf_defaults(ctx->vgpu) ||
+				    gsp_emu_fast_poll(ctx->vgpu) ||
 				    vgsp_is_host_client(ctx->vgpu))) {
 				if (ktime_get_ns() - READ_ONCE(ctx->gb10b_last_rm_ns) <
 				    50000000ULL) {
-					gsp_emu_idle_wait(ctx, 50, 120);
+					unsigned int pu =
+						gsp_emu_active_poll(ctx->vgpu);
+
+					/*
+					 * An exact hrtimer: the kick wait adds
+					 * the thread's timer slack (50 us).
+					 */
+					if (pu)
+						gsp_emu_sleep_us(ctx, pu, pu);
+					else
+						gsp_emu_idle_wait(ctx, 50, 120);
 				} else if (vgsp_is_host_client(ctx->vgpu)) {
 					bool disp_th =
 						vgsp_host_disp_thread_running();

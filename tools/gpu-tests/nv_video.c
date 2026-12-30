@@ -39,7 +39,12 @@
 //   C-sN-psnr     every decoded frame reaches the minimum PSNR
 // -B keys: C_sN_encode_fps and C_sN_decode_fps (frames of all sessions per
 // second of wall time; decoding includes the copy to host memory but not the
-// comparison), C_sN_psnr_min_db, C_sN_kib_per_frame.
+// comparison), C_sN_psnr_min_db, C_sN_kib_per_frame. Per direction D (encode
+// or decode), each the longest session of that phase and only when every
+// session handled every frame: C_sN_D_setup_ms (encoder initialised and
+// input mapped, or decoder created), C_sN_D_frames_ms (the frames, decoding
+// without the comparison), C_sN_D_teardown_ms, and C_sN_D_steady_fps (frames
+// of all sessions over the longest frames phase).
 //
 // A codec the GPU cannot encode or decode is left out (reported on stderr);
 // SKIP when the driver libraries or a CUDA device are missing or no codec
@@ -117,6 +122,16 @@ struct nv_driver {
     CUfunction draw;
 };
 
+// Times of one session's encode or decode, from gt_now_ms(): start, end of
+// setup (encoder initialised and input mapped; decoder created), last frame
+// done, and end of teardown. Zero when not reached.
+struct nv_phases {
+    double start;
+    double ready;
+    double done;
+    double end;
+};
+
 struct nv_session {
     const struct nv_options *opt;
     struct nv_driver *drv;
@@ -138,6 +153,8 @@ struct nv_session {
     int min_psnr_frame;
     double compare_ms;
     int decode_rc;
+    struct nv_phases enc;
+    struct nv_phases dec;
 };
 
 static const struct nv_codec nv_codecs[] = {
@@ -531,6 +548,7 @@ static int encode_session(struct nv_session *s) {
     void *encoder = NULL;
     int rc = -1;
 
+    s->enc.start = gt_now_ms();
     if (push_ctx(drv) != 0) {
         return -1;
     }
@@ -584,6 +602,7 @@ static int encode_session(struct nv_session *s) {
         map.mappedResource = NULL;
         goto out;
     }
+    s->enc.ready = gt_now_ms();
     for (int i = 0; i < opt->frames; i++) {
         if (source_draw(s, &src, (unsigned int)i) != 0 ||
             encode_frame(s, encoder, &map, bitstream.bitstreamBuffer, i) != 0) {
@@ -593,6 +612,7 @@ static int encode_session(struct nv_session *s) {
         s->encoded++;
     }
     rc = encode_frame(s, encoder, &map, bitstream.bitstreamBuffer, -1);
+    s->enc.done = gt_now_ms();
 
 out:
     if (map.mappedResource != NULL) {
@@ -614,6 +634,7 @@ out:
     }
     source_close(s, &src);
     pop_ctx(drv);
+    s->enc.end = gt_now_ms();
     return rc;
 }
 
@@ -653,6 +674,7 @@ static int CUDAAPI on_sequence(void *user, CUVIDEOFORMAT *fmt) {
         s->decode_rc = -1;
         return 0;
     }
+    s->dec.ready = gt_now_ms();
     return NV_DECODE_SURFACES;
 }
 
@@ -787,6 +809,7 @@ static int decode_session(struct nv_session *s) {
     CUvideoparser parser = NULL;
     int rc = -1;
 
+    s->dec.start = gt_now_ms();
     s->frame = malloc((size_t)s->opt->width * s->opt->height * 3 / 2);
     if (s->frame == NULL) {
         fprintf(stderr, "error: out of memory for a decoded frame\n");
@@ -823,6 +846,7 @@ static int decode_session(struct nv_session *s) {
     if (cu_ok(drv, drv->cuvid->cuvidParseVideoData(parser, &end), "cuvidParseVideoData EOS") != 0) {
         goto out;
     }
+    s->dec.done = gt_now_ms();
     rc = s->decode_rc;
 
 out:
@@ -835,6 +859,7 @@ out:
     }
     s->decoder = NULL;
     pop_ctx(drv);
+    s->dec.end = gt_now_ms();
     return rc;
 }
 
@@ -990,6 +1015,42 @@ static int run_threads(struct nv_session *s, int count, void *(*fn)(void *)) {
     return rc;
 }
 
+// Setup, steady frames and teardown of one direction: the longest session
+// of each phase (the sessions run at once), and the steady frame rate over
+// the longest frames phase. Decode frame times leave out the host-side frame
+// compare. Nothing when a session did not reach the end of a phase or a
+// direction did not handle every frame (@complete is 0).
+static void report_phases(const struct nv_codec *codec, const struct nv_session *s, int count,
+                          int frames, int decode, int complete) {
+    const char *dir = decode ? "decode" : "encode";
+    double setup = 0, steady = 0, teardown = 0;
+    char key[64];
+
+    if (!complete) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        const struct nv_phases *p = decode ? &s[i].dec : &s[i].enc;
+        double f;
+
+        if (p->start == 0 || p->ready == 0 || p->done == 0 || p->end == 0) {
+            return;
+        }
+        f = p->done - p->ready - (decode ? s[i].compare_ms : 0);
+        setup = p->ready - p->start > setup ? p->ready - p->start : setup;
+        steady = f > steady ? f : steady;
+        teardown = p->end - p->done > teardown ? p->end - p->done : teardown;
+    }
+    snprintf(key, sizeof(key), "%s_s%d_%s_setup_ms", codec->name, count, dir);
+    gt_bench(key, setup, "ms");
+    snprintf(key, sizeof(key), "%s_s%d_%s_frames_ms", codec->name, count, dir);
+    gt_bench(key, steady, "ms");
+    snprintf(key, sizeof(key), "%s_s%d_%s_teardown_ms", codec->name, count, dir);
+    gt_bench(key, teardown, "ms");
+    snprintf(key, sizeof(key), "%s_s%d_%s_steady_fps", codec->name, count, dir);
+    gt_bench(key, steady > 0 ? (double)frames * count * 1e3 / steady : 0, "fps");
+}
+
 static void report_run(const struct nv_options *opt, const struct nv_codec *codec,
                        const struct nv_session *s, int count, double encode_ms, double decode_ms) {
     char name[64];
@@ -1048,6 +1109,8 @@ static void report_run(const struct nv_options *opt, const struct nv_codec *code
     gt_bench(key, min_psnr, "dB");
     snprintf(key, sizeof(key), "%s_s%d_kib_per_frame", codec->name, count);
     gt_bench(key, frames > 0 ? (double)bytes / 1024.0 / frames : 0, "KiB");
+    report_phases(codec, s, count, opt->frames, 0, encoded == count);
+    report_phases(codec, s, count, opt->frames, 1, all_frames);
 }
 
 static void run_codec(const struct nv_options *opt, struct nv_driver *drv,

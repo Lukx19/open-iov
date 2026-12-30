@@ -8813,6 +8813,27 @@ static void gsp_rm_send_ctrl_error(struct gsp_emu_context *ctx, u32 sequence,
 #define GSPRM_CTRL_SET_ZBC_REFERENCED		0x20800a69u
 #define GSPRM_CTRL_SET_ZBC_REFERENCED_R620	0x0080200au
 
+static int gsp_rm_zbc_ref_latch = -1;
+module_param(gsp_rm_zbc_ref_latch, int, 0644);
+MODULE_PARM_DESC(gsp_rm_zbc_ref_latch,
+		 "Once GSP-RM took a guest's ZBC reference (SET_ZBC_REFERENCED), answer the guest's later references without forwarding them; its releases are never forwarded, so GSP-RM still holds it (-1 = auto: on boards where this was verified, the RTX A4000 [default]; 0 = off; 1 = on)");
+
+/*
+ * Whether a guest ZBC reference can be answered here: GSP-RM already took
+ * one for this guest and was never asked to drop it. The guest takes one
+ * for each allocation of a ZBC kind made while it held none, so a loop of
+ * such allocations paid a GSP-RM call (about 250 us) each.
+ */
+static bool gsp_rm_zbc_ref_known(const struct nv_vgpu_device *vgpu)
+{
+	int mode = READ_ONCE(gsp_rm_zbc_ref_latch);
+
+	if (!vgpu || !READ_ONCE(vgpu->zbc_ref_held) || mode == 0 ||
+	    READ_ONCE(vgpu->zbc_ref_gen) != gsp_phys_backend_generation())
+		return false;
+	return mode == 1 || vgpu->zbc_ref_latch;
+}
+
 /* Reset cached GSP stall and engine non-stall interrupt vectors. */
 static void gsp_rm_intr_vecs_reset(struct nv_vgpu_device *vgpu)
 {
@@ -8986,7 +9007,8 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 	u32 out_status = 0;
 	u32 out_params_size = 0;
 	bool forwarded = false;
-	bool zbc_unused = false;
+	bool zbc_local = false;
+	u32 fwd_gen = gsp_phys_backend_generation();
 	static u32 gb10b_ctrl_log;
 
 	if (elem_bytes < (size_t)ehdr + sizeof(*rpc_hdr) + sizeof(req))
@@ -9081,11 +9103,11 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 					       0x1fu /* NV_ERR_INVALID_ARGUMENT */);
 			return;
 		}
-		if (!req_data[hdr_sz])
-			zbc_unused = true;
+		if (!req_data[hdr_sz] || gsp_rm_zbc_ref_known(ctx->vgpu))
+			zbc_local = true;
 	}
 
-	if (!zbc_unused &&
+	if (!zbc_local &&
 	    gsp_rm_gb10b_ctrl_should_forward(req.cmd,
 					     ctx->vgpu && ctx->vgpu->is_gb10b) &&
 	    req.paramsSize <= 100000u)
@@ -9410,6 +9432,14 @@ static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,
 		}
 	}
 	kfree(snap);
+
+	if (forwarded && !out_status && ctx->vgpu &&
+	    (req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED ||
+	     req.cmd == GSPRM_CTRL_SET_ZBC_REFERENCED_R620) &&
+	    req_data[hdr_sz] && fwd_gen == gsp_phys_backend_generation()) {
+		WRITE_ONCE(ctx->vgpu->zbc_ref_gen, fwd_gen);
+		WRITE_ONCE(ctx->vgpu->zbc_ref_held, true);
+	}
 
 	if (forwarded && reply && !out_status && req.cmd == 0x20800a1cu &&
 	    ctx->vgpu && vgsp_has_cap(ctx->vgpu, VGSP_CAP_COMPR_INFO))

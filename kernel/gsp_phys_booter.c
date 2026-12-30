@@ -175,15 +175,28 @@ module_param_named(gsp_phys_gddr6_vram, gsp_phys_gddr6_vram_param, bool, 0644);
 MODULE_PARM_DESC(gsp_phys_gddr6_vram,
 		 "Back eligible guest VIDMEM blocks (>= gsp_phys_gddr6_min_off) in real physical host GDDR6 FBMEM with L2-cacheable VIDMEM PTEs and coherent CE migration (default 1; 0 = legacy host DRAM SYSMEM)");
 
-#define GSP_PHYS_GDDR6_MIN_OFF		0x2000000ULL
-#define GSP_PHYS_GDDR6_MIN_OFF_TUNED	0x200000ULL
-#define GSP_PHYS_GDDR6_MIN_OFF_LOW	0x10000ULL
+/*
+ * Windows guests on boards with VGSP_CAP_LOW_FB_GDDR6 and
+ * VGSP_CAP_PERF_DEFAULTS: whether their video memory moves into GDDR6 from
+ * 64 KiB, as a Linux exact-channel guest's does, instead of from 32 MiB.
+ * Fixed at load: raising the floor at run time would leave blocks in GDDR6
+ * below it.
+ */
+static int gsp_phys_gddr6_wddm_low = -1;
+module_param_named(gsp_phys_gddr6_wddm_low, gsp_phys_gddr6_wddm_low, int, 0444);
+MODULE_PARM_DESC(gsp_phys_gddr6_wddm_low,
+		 "Windows guests on boards with VGSP_CAP_LOW_FB_GDDR6 and VGSP_CAP_PERF_DEFAULTS, fixed at load: -1 = auto: 1 on verified boards, else 0 [default]; 0 = GDDR6 from 32 MiB; 1 = GDDR6 from 64 KiB (the driver places small buffers there); other values = 0");
 
+
+/*
+ * Fixed at load, as gsp_phys_gddr6_wddm_low: the paths that skip memory
+ * below the floor would miss a block a higher floor left in GDDR6.
+ */
 static unsigned long long gsp_phys_gddr6_min_off_param;
 module_param_named(gsp_phys_gddr6_min_off, gsp_phys_gddr6_min_off_param,
-		   ullong, 0644);
+		   ullong, 0444);
 MODULE_PARM_DESC(gsp_phys_gddr6_min_off,
-		 "Minimum guest FB offset eligible for physical host GDDR6 backing (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS, 64 KiB with VGSP_CAP_LOW_FB_GDDR6 as well, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM; at least 64 KiB with VGSP_CAP_LOW_FB_GDDR6, else 2 MiB)");
+		 "Minimum guest FB offset eligible for physical host GDDR6 backing, fixed at load (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS, 64 KiB with VGSP_CAP_LOW_FB_GDDR6 as well, 64 KiB for Windows guests where gsp_phys_gddr6_wddm_low selects it, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM; a set value is rounded up to 64 KiB and is at least 64 KiB where that low floor applies, else 2 MiB)");
 
 /*
  * phys_gr_dump_push: development-only raw-push capture. Hexdump the captured
@@ -3030,6 +3043,16 @@ struct gsp_phys_rpc_corr {
 	DECLARE_BITMAP(echoed, GSP_PHYS_RPC_CORR_FN_MAX);
 	/* A stage-3 diagnostic lost its reply (see gsp_phys_diag_control()). */
 	bool diag_stopped;
+	/*
+	 * A wait for a host request's reply failed, so GSP-RM may still be
+	 * working on it; cleared by the next reply matched by its sequence
+	 * (a STRICT session), which GSP-RM sends only after it handled every
+	 * earlier request of the queue. A reply matched by function alone may
+	 * be the late one itself, so on other sessions it stays set. While
+	 * set, host TLB invalidates go through GSP-RM, queued after that
+	 * request, not to the register (gsp_phys_tlb_direct).
+	 */
+	bool reply_lost;
 };
 
 static struct gsp_phys_boot_stage {
@@ -4226,6 +4249,7 @@ static void gsp_phys_scratch14_log(void __iomem *bar0, const char *where)
 }
 
 static void gsp_phys_hw_notif_pool_reset(void);
+static void gsp_phys_hw_grp_reset(void);
 
 /*
  * Clear every piece of host-RM-client ladder state (stage progress, handles,
@@ -4388,6 +4412,7 @@ static void gsp_phys_rmcall_reset(void)
 		memset(&boot_stage.rmcall_ctx_pt_hi[i], 0,
 		       sizeof(boot_stage.rmcall_ctx_pt_hi[i]));
 	gsp_phys_hw_notif_pool_reset();
+	gsp_phys_hw_grp_reset();
 }
 
 int gsp_phys_boot_prime(struct gsp_phys_boot *boot, struct pci_dev *pdev,
@@ -6144,7 +6169,7 @@ static int gsp_phys_status_queue_next(struct gsp_phys_status_queue *sq,
  * walk holds the status-walk mutex for its whole duration, so it can never
  * race the drains over the shared read pointer.
  */
-static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
+static int gsp_phys_status_walk_locked(struct gsp_phys_status_queue *sq,
 				       u32 function, u32 sequence, u32 seq_span,
 				       u32 timeout_ms,
 				       struct gsp_phys_rx_record *rec)
@@ -6257,6 +6282,27 @@ static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
 		}
 		gsp_phys_rx_record_free(&one);
 	}
+}
+
+/*
+ * Every caller waits for the reply of a request it submitted, so a failed
+ * wait, whatever the cause, may leave that request with GSP-RM.
+ */
+static int gsp_phys_status_wait_locked(struct gsp_phys_status_queue *sq,
+				       u32 function, u32 sequence, u32 seq_span,
+				       u32 timeout_ms,
+				       struct gsp_phys_rx_record *rec)
+{
+	struct gsp_phys_rpc_corr *c = &boot_stage.rpc_corr;
+	int ret;
+
+	ret = gsp_phys_status_walk_locked(sq, function, sequence, seq_span,
+					  timeout_ms, rec);
+	if (ret)
+		WRITE_ONCE(c->reply_lost, true);
+	else if (seq_span && gsp_phys_rpc_corr_strict())
+		WRITE_ONCE(c->reply_lost, false);
+	return ret;
 }
 
 static int gsp_phys_status_wait(struct gsp_phys_status_queue *sq,
@@ -69868,6 +69914,116 @@ static int gsp_phys_hw_v3_install_pt(struct gsp_phys_hw_vas *vas,
 	return 0;
 }
 
+/*
+ * GA10x and AD10x: whether a mirrored guest address space gets a page
+ * directory that the host writes itself (GMMU v2: PD3, PD2, PD1 and the PD0
+ * dual entries), as Blackwell's already does, instead of asking GSP-RM to
+ * install each 2 MiB window's page table with DMA_UPDATE_PDE_2, which it
+ * answers in about 250 us. Read when the address space is created. Needs
+ * the direct TLB invalidate (gsp_phys_tlb_direct): GSP-RM's control does
+ * not invalidate an address space whose directory it does not own.
+ */
+static int gsp_phys_hw_host_pd = -1;
+module_param_named(gsp_phys_hw_host_pd, gsp_phys_hw_host_pd, int, 0644);
+MODULE_PARM_DESC(gsp_phys_hw_host_pd,
+		 "GA10x/AD10x guest address spaces mirrored on the host: -1 = auto: the host writes the page directory on verified boards, else GSP-RM installs each page table [default]; 0 = GSP-RM (DMA_UPDATE_PDE_2); 1 = the host writes the page directory; other values = auto; needs direct TLB invalidates (gsp_phys_tlb_direct)");
+
+static bool gsp_phys_tlb_direct_cfg(void);
+
+static bool gsp_phys_hw_host_pd_on(void)
+{
+	int mode = READ_ONCE(gsp_phys_hw_host_pd);
+
+	if (!vgsp_arch_is_ga10x_or_ada(boot_stage.arch) || !mode ||
+	    !gsp_phys_tlb_direct_cfg())
+		return false;
+	if (mode == 1)
+		return true;
+	return boot_stage.pdev &&
+	       vgsp_host_page_dir(boot_stage.arch, boot_stage.pdev->device);
+}
+
+/* NV_MMU_VER2_PDE: ADDRESS_SYS (pa >> 12) at 53:8, SYS_COH aperture, VOL. */
+#define GSP_PHYS_HW_V2_PDE_SYS(dma) \
+	((((u64)(dma) >> 12) << 8) | (2ULL << 1) | BIT_ULL(3))
+#define GSP_PHYS_HW_V2_PDE_DMA(ent) \
+	((((u64)(ent) >> 8) & GENMASK_ULL(45, 0)) << 12)
+
+/*
+ * The host-written GMMU v2 counterpart of DMA_UPDATE_PDE_2: point the PD0
+ * entry of 2 MiB window @pde_index at the 4 KiB page table @pt_pa, or clear
+ * it when @pt_pa is 0, allocating the directory pages above it on the way.
+ * As with the control, the big-page half stays invalid. Directory pages
+ * live until the address space is destroyed. Caller holds
+ * gsp_phys_rm_lock and invalidates the TLB afterwards.
+ */
+static int gsp_phys_hw_v2_install_pt(struct gsp_phys_hw_vas *vas,
+				     u64 pde_index, u64 pt_pa)
+{
+	u64 va = pde_index << 21;
+	u32 idx[3] = {
+		(u32)((va >> 47) & 0x3u),   /* PD3 (root) */
+		(u32)((va >> 38) & 0x1ffu), /* PD2 */
+		(u32)((va >> 29) & 0x1ffu), /* PD1 */
+	};
+	u32 i0 = (u32)((va >> 21) & 0xffu); /* PD0 dual entry (16 B) */
+	u8 *tbl = vas->root.va;
+	void *slot;
+	u32 lvl;
+
+	/* Beyond the 128 TiB address space, as the control refuses it. */
+	if (!tbl || va >= GSP_PHYS_HW_VAS_SIZE_128T)
+		return -EINVAL;
+
+	for (lvl = 0; lvl < 3; lvl++) {
+		u64 ent = get_unaligned_le64(tbl + (size_t)idx[lvl] * 8);
+		u64 child_dma = GSP_PHYS_HW_V2_PDE_DMA(ent);
+		void *child_va;
+
+		if (ent) {
+			child_va = gsp_phys_hw_v3_lookup_va(vas, child_dma);
+			if (!child_va)
+				return -EFAULT;
+		} else {
+			struct gsp_phys_hw_v3_page *np;
+
+			if (!pt_pa)
+				return 0; /* unmapping an absent branch */
+			np = kzalloc_obj(*np, GFP_KERNEL);
+			if (!np)
+				return -ENOMEM;
+			if (gsp_phys_hw_pt_alloc(&np->pt)) {
+				kfree(np);
+				return -ENOMEM;
+			}
+			list_add(&np->list, &vas->v3_pages);
+			child_va = np->pt.va;
+			/* The zeroed child before the entry that points to it. */
+			dma_wmb();
+			put_unaligned_le64(GSP_PHYS_HW_V2_PDE_SYS(np->pt.dma),
+					   tbl + (size_t)idx[lvl] * 8);
+		}
+		tbl = child_va;
+	}
+
+	/* The page table's PTEs before the entry that points to it. */
+	slot = tbl + (size_t)i0 * 16;
+	dma_wmb();
+	put_unaligned_le64(pt_pa ? GSP_PHYS_HW_V2_PDE_SYS(pt_pa) : 0ULL,
+			   slot + 8);
+	put_unaligned_le64(0ULL, slot);
+	dma_wmb();
+	return 0;
+}
+
+/* Caller holds gsp_phys_rm_lock. */
+static bool gsp_phys_hw_vas_host_pd_locked(u32 h_vas)
+{
+	struct gsp_phys_hw_vas *vas = gsp_phys_hw_vas_find_locked(h_vas);
+
+	return vas && vas->host_pd;
+}
+
 static int gsp_phys_hw_pde2_locked(void __iomem *bar0, u32 h_vas,
 				   u32 pde_index, u64 pt_pa, u64 huge_pte,
 				   const char *what)
@@ -69875,6 +70031,14 @@ static int gsp_phys_hw_pde2_locked(void __iomem *bar0, u32 h_vas,
 	struct gsp_phys_rmcall_update_pde2_params p;
 	u32 rpc = 0, status = 0;
 
+	if (!vgsp_arch_is_blackwell(boot_stage.arch)) {
+		struct gsp_phys_hw_vas *vas = gsp_phys_hw_vas_find_locked(h_vas);
+
+		/* GA10x has no 2 MiB host leaves: @huge_pte is GB10B's. */
+		if (vas && vas->host_pd)
+			return gsp_phys_hw_v2_install_pt(vas, (u64)pde_index,
+							 pt_pa);
+	}
 	if (vgsp_arch_is_blackwell(boot_stage.arch)) {
 		struct gsp_phys_hw_vas *vas = gsp_phys_hw_vas_find_locked(h_vas);
 
@@ -69900,12 +70064,130 @@ static int gsp_phys_hw_pde2_locked(void __iomem *bar0, u32 h_vas,
 				       &rpc, &status, what);
 }
 
+/*
+ * GA10x and AD10x: whether the host's TLB invalidates of the mirrored
+ * address spaces go to the MMU_INVALIDATE register directly, as kernel RM
+ * issues its own (kgmmuCommitTlbInvalidate_TU102), instead of as a
+ * DMA_INVALIDATE_TLB control that GSP-RM answers in about 250 us.
+ */
+static int gsp_phys_tlb_direct = -1;
+module_param_named(gsp_phys_tlb_direct, gsp_phys_tlb_direct, int, 0644);
+MODULE_PARM_DESC(gsp_phys_tlb_direct,
+		 "GA10x/AD10x host TLB invalidates of guest address spaces: -1 = auto: direct on verified boards, else through GSP-RM [default]; 0 = through GSP-RM (DMA_INVALIDATE_TLB); 1 = direct register write (all address spaces, with SYS_MEMBAR); other values = auto");
+
+#define GSP_PHYS_VF_MMU_INVALIDATE	0x00b830b0u
+#define GSP_PHYS_VF_MMU_INVAL_TRIGGER	BIT(31)
+/* TRIGGER, ALL_VA, ALL_PDB, SYS_MEMBAR, ACK_GLOBALLY. */
+#define GSP_PHYS_VF_MMU_INVAL_ALL	0x800000c3u
+#define GSP_PHYS_VF_MMU_INVAL_POLL_NS	(100 * NSEC_PER_MSEC)
+
+/* Whether the parameter and the board select direct TLB invalidates. */
+static bool gsp_phys_tlb_direct_cfg(void)
+{
+	int mode = READ_ONCE(gsp_phys_tlb_direct);
+
+	if (!vgsp_arch_is_ga10x_or_ada(boot_stage.arch) || !mode)
+		return false;
+	if (mode == 1)
+		return true;
+	return boot_stage.pdev &&
+	       vgsp_tlb_inval_direct(boot_stage.arch, boot_stage.pdev->device);
+}
+
+/*
+ * Read once per invalidate: the caller acts on a failure by the same
+ * decision that issued it, even if the parameter changes meanwhile.
+ */
+static bool gsp_phys_tlb_direct_on(void)
+{
+	if (!gsp_phys_tlb_direct_cfg())
+		return false;
+	if (READ_ONCE(boot_stage.rpc_corr.reply_lost)) {
+		pr_info_ratelimited("vgsp-verbatim: a GSP-RM reply is outstanding; TLB invalidates go through GSP-RM until it answers\n");
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Wait until no invalidate is pending on the register: 0, -ETIMEDOUT after
+ * 100 ms, or -ENODEV at once when the read returns all ones (the GPU does
+ * not answer).
+ */
+static int gsp_phys_vf_mmu_inval_idle(void __iomem *bar0, u32 *reg)
+{
+	u64 deadline = ktime_get_ns() + GSP_PHYS_VF_MMU_INVAL_POLL_NS;
+
+	for (;;) {
+		*reg = readl(bar0 + GSP_PHYS_VF_MMU_INVALIDATE);
+		if (*reg == ~0u)
+			return -ENODEV;
+		if (!(*reg & GSP_PHYS_VF_MMU_INVAL_TRIGGER))
+			return 0;
+		if (ktime_get_ns() > deadline)
+			return -ETIMEDOUT;
+		udelay(1);
+	}
+}
+
+/*
+ * An invalidate of every address space, with the same register value the
+ * Blackwell path below writes. The PDB registers are left alone: GSP-RM
+ * may have written them for an invalidate of its own. Under
+ * gsp_phys_rm_lock, which every host request to GSP-RM holds as well, so
+ * GSP-RM issues none for vgsp meanwhile; kernel RM writes the register
+ * beside GSP-RM in the same way. A failure is returned, not retried
+ * through GSP-RM: its control reports success even when its own
+ * invalidate failed, and the caller keeps the replaced pages then.
+ */
+static int gsp_phys_vf_mmu_inval_all(void __iomem *bar0, const char *what)
+{
+	u32 reg = 0;
+	int ret;
+
+	ret = gsp_phys_vf_mmu_inval_idle(bar0, &reg);
+	if (!ret) {
+		dma_wmb();
+		writel(GSP_PHYS_VF_MMU_INVAL_ALL,
+		       bar0 + GSP_PHYS_VF_MMU_INVALIDATE);
+		ret = gsp_phys_vf_mmu_inval_idle(bar0, &reg);
+	}
+	if (ret)
+		pr_err_ratelimited("vgsp-verbatim: MMU_INVALIDATE[0x%x] %s (val=0x%08x %s)\n",
+				   GSP_PHYS_VF_MMU_INVALIDATE,
+				   ret == -ENODEV ? "not answering" : "busy",
+				   reg, what);
+	return ret;
+}
+
+/*
+ * @direct (optional) is set when the invalidate went to the register, whose
+ * failure is known to be real.
+ */
 static int gsp_phys_hw_inval_tlb_locked(void __iomem *bar0, u32 h_vas,
-					const char *what)
+					const char *what, bool *direct)
 {
 	struct gsp_phys_hw_dma_inval_tlb_params p;
 	u32 rpc = 0, status = 0;
+	bool on = gsp_phys_tlb_direct_on();
 
+	if (direct)
+		*direct = on;
+	if (on)
+		return gsp_phys_vf_mmu_inval_all(bar0, what);
+	/*
+	 * GSP-RM keeps no root of an externally owned address space, so its
+	 * control returns success without invalidating anything. Fail, as a
+	 * failed direct invalidate does: the caller keeps the pages.
+	 */
+	if (!vgsp_arch_is_blackwell(boot_stage.arch) &&
+	    gsp_phys_hw_vas_host_pd_locked(h_vas)) {
+		if (direct)
+			*direct = true;
+		pr_err_ratelimited("vgsp-verbatim: no direct TLB invalidate for host page directory hVas=0x%x (%s)\n",
+				   h_vas, what);
+		return -EAGAIN;
+	}
 	if (vgsp_arch_is_blackwell(boot_stage.arch)) {
 		/*
 		 * On Blackwell (GB10B / GB202) EXTERNALLY_OWNED VASes,
@@ -70330,6 +70612,15 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 			 */
 			vas_p.flags = cpu_to_le32(BIT(3) | BIT(8));
 			vas_p.va_size = cpu_to_le64(0x0002000000000000ULL);
+		} else if (gsp_phys_hw_host_pd_on()) {
+			/*
+			 * The host writes the page directory: GSP-RM keeps
+			 * none of it, as for Blackwell.
+			 */
+			out->host_pd = true;
+			vas_p.flags = cpu_to_le32(GSP_PHYS_RMCALL_VAS_FLAG_IS_EXTERNALLY_OWNED |
+						  GSP_PHYS_RMCALL_VAS_FLAG_ALLOW_ZERO_ADDRESS);
+			vas_p.va_size = cpu_to_le64(GSP_PHYS_HW_VAS_SIZE_128T);
 		} else {
 			vas_p.flags = cpu_to_le32(GSP_PHYS_RMCALL_VAS_FLAG_SHARED_MANAGEMENT |
 						  GSP_PHYS_RMCALL_VAS_FLAG_ALLOW_ZERO_ADDRESS);
@@ -70379,8 +70670,9 @@ int gsp_phys_hw_vas_create(u32 vas_slot, struct gsp_phys_hw_vas *out)
 	out->active = true;
 	hw_vas_slots[vas_slot] = out;
 	mutex_unlock(&gsp_phys_rm_lock);
-	pr_info("vgsp-verbatim: host VAS created slot=%u hVas=0x%x rootDma=0x%llx vaSize=0x%llx\n",
-		vas_slot, h_vas, (u64)out->root.dma, GSP_PHYS_HW_VAS_SIZE_128T);
+	pr_info("vgsp-verbatim: host VAS created slot=%u hVas=0x%x rootDma=0x%llx vaSize=0x%llx%s\n",
+		vas_slot, h_vas, (u64)out->root.dma, GSP_PHYS_HW_VAS_SIZE_128T,
+		out->host_pd ? " host page directory" : "");
 	return 0;
 
 err_free_vas:
@@ -70544,16 +70836,66 @@ static void gsp_phys_hw_lane_ctx_map(struct gsp_phys_hw_lane *hw,
 	}
 }
 
-static inline u64 gsp_phys_hw_lane_ctx_va(const struct gsp_phys_hw_lane *hw,
-					  u64 ctx_off)
+/* The VA of context buffer @ctx_off of the lane whose slice is at @va_base. */
+static inline u64 gsp_phys_hw_ctx_va_at(u64 va_base, u64 ctx_off)
 {
 	if (gsp_phys_rmcall_ad102_layout()) {
 		if (ctx_off == GSP_PHYS_RMCALL_AD102_VA_GOLDEN9_ATTRIBUTE_CB)
-			return hw->va_base + GSP_PHYS_HW_AD102_LANE_OFF_ATTR;
+			return va_base + GSP_PHYS_HW_AD102_LANE_OFF_ATTR;
 		if (ctx_off == GSP_PHYS_RMCALL_AD102_VA_GOLDEN9_RTV_CB_GLOBAL)
-			return hw->va_base + GSP_PHYS_HW_AD102_LANE_OFF_RTV;
+			return va_base + GSP_PHYS_HW_AD102_LANE_OFF_RTV;
 	}
-	return hw->va_base + (ctx_off - GSP_PHYS_HW_VA_CTX_SHIFT);
+	return va_base + (ctx_off - GSP_PHYS_HW_VA_CTX_SHIFT);
+}
+
+static inline u64 gsp_phys_hw_lane_ctx_va(const struct gsp_phys_hw_lane *hw,
+					  u64 ctx_off)
+{
+	return gsp_phys_hw_ctx_va_at(hw->va_base, ctx_off);
+}
+
+/*
+ * The VA-only PROMOTE_CTX entries (R1) of the context of the lane whose
+ * slice is at @va_base: the number filled in.
+ */
+static u32 gsp_phys_hw_lane_r1_fill(struct gsp_phys_rmcall_promote_params *p,
+				    u64 va_base)
+{
+	const struct {
+		u16 id;
+		u64 va;
+	} e[] = {
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_ATTRIBUTE_CB,
+		  gsp_phys_rmcall_va_attr() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_UNR_PRIV_MAP,
+		  gsp_phys_rmcall_va_unr() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_FECS_EVENT,
+		  gsp_phys_rmcall_va_fecs() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PRIV_MAP,
+		  gsp_phys_rmcall_va_priv() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PAGEPOOL,
+		  gsp_phys_rmcall_va_pagepool() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_RTV_CB_GLOBAL,
+		  gsp_phys_rmcall_va_rtv() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_MAIN,
+		  GSP_PHYS_RMCALL_VA_GR_CTX },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_BUNDLE_CB,
+		  gsp_phys_rmcall_va_bundle() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PM,
+		  gsp_phys_rmcall_va_pm() },
+		{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PATCH,
+		  gsp_phys_rmcall_va_gr_patch() },
+	};
+	u32 k;
+
+	memset(p, 0, sizeof(*p));
+	for (k = 0; k < ARRAY_SIZE(e); k++) {
+		u64 va = gsp_phys_hw_ctx_va_at(va_base, e[k].va);
+
+		gsp_phys_rmcall_promote_entry_fill(p, k, e[k].id, 0, va, 0, 0,
+						   0, 0);
+	}
+	return ARRAY_SIZE(e);
 }
 
 static void gsp_phys_hw_lane_fill_ptes(struct gsp_phys_hw_lane *hw)
@@ -70646,6 +70988,9 @@ static int gsp_phys_hw_lane_install_windows_locked(void __iomem *bar0,
 	u32 i;
 	int ret;
 
+	/* A host-written PDE goes live at once: its PTEs come first. */
+	if (gsp_phys_hw_vas_host_pd_locked(hw->h_vas))
+		gsp_phys_hw_lane_fill_ptes(hw);
 	scnprintf(what, sizeof(what), "verbatim slot%u ctl PDE_2 (%s)",
 		  hw->lane_slot, pass);
 	ret = gsp_phys_hw_pde2_locked(bar0, hw->h_vas,
@@ -70889,6 +71234,29 @@ vgsp_dbg_param_named(hw_chan_alloc_noreply, gsp_phys_hw_chan_alloc_noreply,
 vgsp_dbg_param_desc(hw_chan_alloc_noreply,
 		    "report the next N verbatim channel ALLOCs as unanswered");
 
+/*
+ * Fault injection (VGSP_DEBUG builds): the next N channels of lanes that
+ * joined another lane's group are not freed at all, and their FREE is
+ * reported as failed, so they stay live in GSP-RM as a stuck one may.
+ */
+static unsigned int gsp_phys_hw_chan_keep_joined;
+vgsp_dbg_param_named(hw_chan_keep_joined, gsp_phys_hw_chan_keep_joined,
+		     uint, 0644);
+vgsp_dbg_param_desc(hw_chan_keep_joined,
+		    "leave the next N channels of joined verbatim lanes allocated, as if their FREE failed");
+
+static bool gsp_phys_hw_chan_keep_inject(const struct gsp_phys_hw_lane *hw)
+{
+	unsigned int left = READ_ONCE(gsp_phys_hw_chan_keep_joined);
+
+	if (!left || !hw->shared_tsg)
+		return false;
+	WRITE_ONCE(gsp_phys_hw_chan_keep_joined, left - 1);
+	pr_info("vgsp-verbatim: injected stuck joined channel h=0x%x, left allocated (%u left)\n",
+		hw->h_channel, left - 1);
+	return true;
+}
+
 static int gsp_phys_hw_chan_alloc_inject(int ret, u32 h_channel)
 {
 	unsigned int left = READ_ONCE(gsp_phys_hw_chan_alloc_noreply);
@@ -70902,6 +71270,12 @@ static int gsp_phys_hw_chan_alloc_inject(int ret, u32 h_channel)
 }
 #else
 static inline bool gsp_phys_hw_chan_free_inject(u32 h_channel)
+{
+	return false;
+}
+
+static inline bool
+gsp_phys_hw_chan_keep_inject(const struct gsp_phys_hw_lane *hw)
 {
 	return false;
 }
@@ -70939,6 +71313,193 @@ static int gsp_phys_hw_chan_alloc(void __iomem *bar0,
 	return ret;
 }
 
+/*
+ * Joined groups. A lane that joins another lane's group (shared_tsg) runs in
+ * that lane's TSG and, unless it made its own, on its context share, with
+ * the context memory that lane promoted. The lane that owns a TSG or a
+ * context share frees it, and that memory, only when no joined lane uses
+ * it: it waits for joined lanes still being torn down, and keeps all of it
+ * once one of them could not be freed, since that channel may still run.
+ * Entries are keyed by RM handle. Under gsp_phys_rm_lock; the wait reads
+ * them without it.
+ */
+#define GSP_PHYS_HW_GRP_MAX	256u
+#define GSP_PHYS_HW_GRP_WAIT_MS	5000u
+
+static struct {
+	u32 h;		/* TSG or context share; 0 = free entry */
+	u16 users;	/* joined lanes that use it */
+	bool quarantined;
+} gsp_phys_hw_grp[GSP_PHYS_HW_GRP_MAX];
+static DECLARE_WAIT_QUEUE_HEAD(gsp_phys_hw_grp_waitq);
+
+static int gsp_phys_hw_grp_find(u32 h, bool add)
+{
+	int i, free = -1;
+
+	if (!h)
+		return -1;
+	for (i = 0; i < GSP_PHYS_HW_GRP_MAX; i++) {
+		if (READ_ONCE(gsp_phys_hw_grp[i].h) == h)
+			return i;
+		if (free < 0 && !READ_ONCE(gsp_phys_hw_grp[i].h))
+			free = i;
+	}
+	if (!add || free < 0)
+		return -1;
+	WRITE_ONCE(gsp_phys_hw_grp[free].users, 0);
+	WRITE_ONCE(gsp_phys_hw_grp[free].quarantined, false);
+	WRITE_ONCE(gsp_phys_hw_grp[free].h, h);
+	return free;
+}
+
+/* A new RM session: the handles of the old one mean nothing. */
+static void gsp_phys_hw_grp_reset(void)
+{
+	memset(gsp_phys_hw_grp, 0, sizeof(gsp_phys_hw_grp));
+	wake_up_all(&gsp_phys_hw_grp_waitq);
+}
+
+static void gsp_phys_hw_grp_put(int i, bool stuck)
+{
+	if (i < 0)
+		return;
+	if (stuck)
+		WRITE_ONCE(gsp_phys_hw_grp[i].quarantined, true);
+	else if (gsp_phys_hw_grp[i].users)
+		WRITE_ONCE(gsp_phys_hw_grp[i].users,
+			   gsp_phys_hw_grp[i].users - 1);
+	if (!gsp_phys_hw_grp[i].users && !gsp_phys_hw_grp[i].quarantined)
+		WRITE_ONCE(gsp_phys_hw_grp[i].h, 0);
+}
+
+static bool gsp_phys_hw_grp_quarantined(u32 h)
+{
+	int i = gsp_phys_hw_grp_find(h, false);
+
+	return i >= 0 && gsp_phys_hw_grp[i].quarantined;
+}
+
+/* A joined lane starts to use the group's TSG and context share. */
+static int gsp_phys_hw_grp_join_locked(struct gsp_phys_hw_lane *hw)
+{
+	int t, c = -1;
+
+	t = gsp_phys_hw_grp_find(hw->h_tsg, true);
+	if (t < 0)
+		return -ENOSPC;
+	if (!hw->own_ctxshare && hw->h_ctxshare) {
+		c = gsp_phys_hw_grp_find(hw->h_ctxshare, true);
+		if (c < 0) {
+			if (!gsp_phys_hw_grp[t].users &&
+			    !gsp_phys_hw_grp[t].quarantined)
+				WRITE_ONCE(gsp_phys_hw_grp[t].h, 0);
+			return -ENOSPC;
+		}
+		WRITE_ONCE(gsp_phys_hw_grp[c].users,
+			   gsp_phys_hw_grp[c].users + 1);
+	}
+	WRITE_ONCE(gsp_phys_hw_grp[t].users, gsp_phys_hw_grp[t].users + 1);
+	hw->grp_joined = true;
+	return 0;
+}
+
+/* A joined lane is gone; a stuck one quarantines what it used. */
+static void gsp_phys_hw_grp_leave_locked(struct gsp_phys_hw_lane *hw)
+{
+	if (!hw->grp_joined)
+		return;
+	hw->grp_joined = false;
+	gsp_phys_hw_grp_put(gsp_phys_hw_grp_find(hw->h_tsg, false), hw->stuck);
+	if (!hw->own_ctxshare)
+		gsp_phys_hw_grp_put(gsp_phys_hw_grp_find(hw->h_ctxshare, false),
+				    hw->stuck);
+	wake_up_all(&gsp_phys_hw_grp_waitq);
+}
+
+/* The group handle a lane owns and frees: its TSG or its context share. */
+static u32 gsp_phys_hw_grp_owned(const struct gsp_phys_hw_lane *hw)
+{
+	if (hw->is_ce || !hw->h_tsg)
+		return 0;
+	if (!hw->shared_tsg)
+		return hw->h_tsg;
+	return hw->own_ctxshare ? hw->h_ctxshare : 0;
+}
+
+static bool gsp_phys_hw_grp_settled(u32 key)
+{
+	int k = gsp_phys_hw_grp_find(key, false);
+
+	return k < 0 || !READ_ONCE(gsp_phys_hw_grp[k].users) ||
+	       READ_ONCE(gsp_phys_hw_grp[k].quarantined);
+}
+
+/*
+ * Whether the lane must keep the group it owns: a joined lane that could
+ * not be freed uses it, or one still uses it after GSP_PHYS_HW_GRP_WAIT_MS
+ * (@wait) or at once (!@wait). Drops gsp_phys_rm_lock while it waits.
+ */
+static bool gsp_phys_hw_grp_keep_locked(struct gsp_phys_hw_lane *hw,
+					bool wait)
+{
+	unsigned long left = wait ? msecs_to_jiffies(GSP_PHYS_HW_GRP_WAIT_MS) : 0;
+	u32 key = gsp_phys_hw_grp_owned(hw);
+
+	if (!key)
+		return false;
+	for (;;) {
+		int k = gsp_phys_hw_grp_find(key, false);
+		int t = gsp_phys_hw_grp_find(hw->h_tsg, false);
+
+		if ((k >= 0 && gsp_phys_hw_grp[k].quarantined) ||
+		    (t >= 0 && gsp_phys_hw_grp[t].quarantined))
+			return true;
+		if (k < 0 || !gsp_phys_hw_grp[k].users)
+			return false;
+		if (!left)
+			return true;
+		mutex_unlock(&gsp_phys_rm_lock);
+		left = wait_event_timeout(gsp_phys_hw_grp_waitq,
+					  gsp_phys_hw_grp_settled(key), left);
+		mutex_lock(&gsp_phys_rm_lock);
+	}
+}
+
+/*
+ * Host page directory: the address space outlives the lane when other lanes
+ * share it, so take the lane's windows out of the directory before their
+ * page tables are freed. If the TLB cannot be invalidated, the lane's pages
+ * are kept, as for a channel that was not freed.
+ */
+static void gsp_phys_hw_lane_unmap_windows_locked(void __iomem *bar0,
+						  struct gsp_phys_hw_lane *hw)
+{
+	struct gsp_phys_hw_vas *vas;
+	int ret;
+	u32 i;
+
+	if (hw->stuck || !hw->c[GSP_PHYS_HW_C_CTLPT].va ||
+	    vgsp_arch_is_blackwell(boot_stage.arch))
+		return;
+	vas = gsp_phys_hw_vas_find_locked(hw->h_vas);
+	if (!vas || !vas->host_pd)
+		return;
+	ret = gsp_phys_hw_v2_install_pt(vas, hw->va_ring >> 21, 0ULL);
+	for (i = 0; !ret && i < hw->ctxpt_pages; i++)
+		ret = gsp_phys_hw_v2_install_pt(vas, (u64)hw->ctx_first_win + i,
+						0ULL);
+	if (!ret)
+		ret = bar0 ? gsp_phys_hw_inval_tlb_locked(bar0, hw->h_vas,
+							  "verbatim lane unmap TLB inval",
+							  NULL) : -ENODEV;
+	if (ret) {
+		pr_err("vgsp-verbatim: slot %u windows not cleared (%d), the lane's pages are kept\n",
+		       hw->lane_slot, ret);
+		hw->stuck = true;
+	}
+}
+
 static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 					       struct gsp_phys_hw_lane *hw)
 {
@@ -70961,6 +71522,8 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 				!boot_stage.rmcall_client ? "no host client" :
 				"RM not ready");
 		}
+		gsp_phys_hw_lane_unmap_windows_locked(bar0, hw);
+		gsp_phys_hw_grp_leave_locked(hw);
 		return;
 	}
 
@@ -71007,10 +71570,21 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 	 * DMA can hit.
 	 */
 	if (hw->h_channel &&
-	    (gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
+	    (gsp_phys_hw_chan_keep_inject(hw) ||
+	     gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_channel,
 					 "channel") ||
 	     gsp_phys_hw_chan_free_inject(hw->h_channel)))
 		hw->stuck = true;
+	if (hw->stuck) {
+		/*
+		 * The channel may still run on its context share, TSG,
+		 * instance block and context memory: keep every RM object it
+		 * depends on, and quarantine the group it joined.
+		 */
+		gsp_phys_hw_grp_leave_locked(hw);
+		gsp_phys_status_drain_quiet_locked();
+		return;
+	}
 	if ((!hw->shared_tsg || hw->own_ctxshare) && hw->h_ctxshare)
 		gsp_phys_rmcall_free_locked(bar0, hw->h_tsg, hw->h_ctxshare,
 					    "ctxshare");
@@ -71043,6 +71617,8 @@ static void gsp_phys_hw_lane_destroy_rm_locked(void __iomem *bar0,
 						    hw->h_mem[i],
 						    gsp_phys_hw_chunk_names[i]);
 	}
+	gsp_phys_hw_lane_unmap_windows_locked(bar0, hw);
+	gsp_phys_hw_grp_leave_locked(hw);
 	gsp_phys_status_drain_quiet_locked();
 }
 
@@ -71059,6 +71635,16 @@ int gsp_phys_hw_lane_destroy(struct gsp_phys_hw_lane *hw)
 		return 0;
 
 	mutex_lock(&gsp_phys_rm_lock);
+	if (gsp_phys_hw_grp_keep_locked(hw, true)) {
+		pr_err("vgsp-verbatim: slot %u: a joined channel of group 0x%x was not freed, the group and its memory are kept\n",
+		       hw->lane_slot, gsp_phys_hw_grp_owned(hw));
+		gsp_phys_hw_lane_unregister(hw);
+		hw->stuck = true;
+		gsp_phys_hw_grp_leave_locked(hw);
+		mutex_unlock(&gsp_phys_rm_lock);
+		memset(hw, 0, sizeof(*hw));
+		return -EIO;
+	}
 	bar0 = gsp_phys_gpu_bar0();
 	/*
 	 * VGSP_CAP_CHAN_CONTAIN: consume the status records already queued,
@@ -71089,7 +71675,7 @@ static int gsp_phys_runlist_token(void __iomem *bar0, u32 engine, u32 *token);
 int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			   struct gsp_phys_hw_lane *out)
 {
-	bool stuck;
+	bool stuck, direct = false;
 	struct gsp_phys_rmcall_tsg_params tsg;
 	struct gsp_phys_rmcall_fault_buffers_params fbp;
 	struct gsp_phys_rmcall_ctxshare_params cs;
@@ -71270,6 +71856,12 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	}
 
 	if (shared_tsg) {
+		/* A stuck channel may still run in it: join no new one. */
+		if (gsp_phys_hw_grp_quarantined(cfg->shared_h_tsg) ||
+		    gsp_phys_hw_grp_quarantined(cfg->shared_h_ctxshare)) {
+			ret = -EBUSY;
+			goto err_rm;
+		}
 		out->h_tsg = cfg->shared_h_tsg;
 		out->h_ctxshare = cfg->shared_h_ctxshare;
 		if (!out->h_ctxshare) {
@@ -71290,6 +71882,9 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			out->h_ctxshare = hb + 0x08u;
 			out->own_ctxshare = true;
 		}
+		ret = gsp_phys_hw_grp_join_locked(out);
+		if (ret)
+			goto err_rm;
 	} else {
 		/* (2) TSG (GR0) bound to cfg->h_vas */
 		memset(&tsg, 0, sizeof(tsg));
@@ -71598,39 +72193,11 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 
 				memset(p, 0, sizeof(*p));
 				if (do_r1) {
-					const struct {
-						u16 id;
-						u64 va;
-					} e[] = {
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_ATTRIBUTE_CB,
-						  gsp_phys_rmcall_va_attr() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_UNR_PRIV_MAP,
-						  gsp_phys_rmcall_va_unr() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_FECS_EVENT,
-						  gsp_phys_rmcall_va_fecs() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PRIV_MAP,
-						  gsp_phys_rmcall_va_priv() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PAGEPOOL,
-						  gsp_phys_rmcall_va_pagepool() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_RTV_CB_GLOBAL,
-						  gsp_phys_rmcall_va_rtv() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_MAIN,
-						  GSP_PHYS_RMCALL_VA_GR_CTX },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_BUNDLE_CB,
-						  gsp_phys_rmcall_va_bundle() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PM,
-						  gsp_phys_rmcall_va_pm() },
-						{ GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_PATCH,
-						  gsp_phys_rmcall_va_gr_patch() },
-					};
-					u32 k;
+					u32 n = gsp_phys_hw_lane_r1_fill(p,
+							out->va_base);
 
-					for (k = 0; k < ARRAY_SIZE(e); k++)
-						gsp_phys_rmcall_promote_entry_fill(p, k, e[k].id,
-							0, gsp_phys_hw_lane_ctx_va(out, e[k].va), 0, 0, 0, 0);
 					ret = gsp_phys_hw_lane_promote_locked(bar0, out, p,
-							ARRAY_SIZE(e),
-							"verbatim PROMOTE_CTX R1");
+							n, "verbatim PROMOTE_CTX R1");
 				} else {
 					gsp_phys_rmcall_promote_entry_fill(p, 0,
 						GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_MAIN,
@@ -71645,6 +72212,45 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 					goto err_rm;
 			}
 		}
+	}
+
+	/*
+	 * A channel that joins a group in a host-written page directory binds
+	 * the group's context itself, VAs only and with no initialization, as
+	 * UVM binds each channel of an address space it owns: GSP-RM binds no
+	 * channel of an externally owned one, and one whose instance block
+	 * lacks the context faults on the first switch to it (Xid 44).
+	 */
+	if (shared_tsg && cfg->bind_va_base &&
+	    gsp_phys_hw_vas_host_pd_locked(cfg->h_vas)) {
+		u64 main_va = gsp_phys_hw_ctx_va_at(cfg->bind_va_base,
+						    GSP_PHYS_RMCALL_VA_GR_CTX);
+		u32 n = gsp_phys_hw_lane_r1_fill(p, cfg->bind_va_base);
+
+		ret = gsp_phys_hw_lane_promote_locked(bar0, out, p, n,
+						      "verbatim join PROMOTE_CTX R1");
+		if (ret)
+			goto err_rm;
+		memset(p, 0, sizeof(*p));
+		gsp_phys_rmcall_promote_entry_fill(p, 0,
+						   GSP_PHYS_RMCALL_GR_CTX_BUFFER_ID_MAIN,
+						   cfg->bind_main_pa, main_va,
+						   cfg->bind_main_size,
+						   GSP_PHYS_RMCALL_GR_CTX_PHYS_ATTR_FB,
+						   0, 0);
+		ret = gsp_phys_hw_lane_promote_locked(bar0, out, p, 1,
+						      "verbatim join PROMOTE_CTX F2");
+		if (ret)
+			goto err_rm;
+	}
+	if (shared_tsg) {
+		out->grp_va_base = cfg->bind_va_base;
+		out->grp_main_pa = cfg->bind_main_pa;
+		out->grp_main_size = cfg->bind_main_size;
+	} else {
+		out->grp_va_base = out->va_base;
+		out->grp_main_pa = out->main_pa;
+		out->grp_main_size = out->main_size;
 	}
 
 	/* (12) Child engine class objects on h_channel (3D before Compute on Blackwell) */
@@ -71774,8 +72380,13 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	if (ret)
 		goto err_rm;
 	gsp_phys_hw_lane_fill_ptes(out);
-	gsp_phys_hw_inval_tlb_locked(bar0, out->h_vas,
-				     "verbatim lane post-construct TLB inval");
+	ret = gsp_phys_hw_inval_tlb_locked(bar0, out->h_vas,
+					   "verbatim lane post-construct TLB inval",
+					   &direct);
+	/* Only a direct invalidate's failure is known to be real. */
+	if (ret && direct)
+		goto err_rm;
+	ret = 0;
 
 	/* (14) BIND(GR0) -> GPFIFO_SCHEDULE -> TSG_GPFIFO_SCHEDULE -> TIMESLICE (NO CILP!) */
 	rpc = 0;
@@ -71875,7 +72486,14 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	return 0;
 
 err_rm:
-	gsp_phys_hw_lane_destroy_rm_locked(bar0, out);
+	if (gsp_phys_hw_grp_keep_locked(out, false)) {
+		pr_err("vgsp-verbatim: slot %u: group 0x%x has a joined channel, its objects and memory are kept\n",
+		       cfg->lane_slot, gsp_phys_hw_grp_owned(out));
+		out->stuck = true;
+		gsp_phys_hw_grp_leave_locked(out);
+	} else {
+		gsp_phys_hw_lane_destroy_rm_locked(bar0, out);
+	}
 	mutex_unlock(&gsp_phys_rm_lock);
 	kvfree(p);
 	if (out->stuck) {
@@ -71916,6 +72534,9 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 		bool bw = vgsp_arch_is_blackwell(boot_stage.arch);
 
 		ops[i].done = false;
+		/* A host-written PDE goes after its PTEs, as on Blackwell. */
+		if (!bw && gsp_phys_hw_vas_host_pd_locked(h_vas))
+			bw = true;
 		if (bw && !ops[i].huge_pte &&
 		    ops[i].pt_va && ops[i].leaf_ptes) {
 			memcpy(ops[i].pt_va, ops[i].leaf_ptes,
@@ -71940,9 +72561,12 @@ int gsp_phys_hw_vas_commit_ptes(u32 h_vas, struct gsp_phys_hw_pde2_op *ops,
 	}
 	dma_wmb();
 
-	if (!ret && (tlb_inval || (vgsp_arch_is_blackwell(boot_stage.arch) && n_ops > 0))) {
+	if (!ret && (tlb_inval || ((vgsp_arch_is_blackwell(boot_stage.arch) ||
+				    gsp_phys_hw_vas_host_pd_locked(h_vas)) &&
+				   n_ops > 0))) {
 		ret = gsp_phys_hw_inval_tlb_locked(bar0, h_vas,
-						   "verbatim DMA_INVALIDATE_TLB");
+						   "verbatim DMA_INVALIDATE_TLB",
+						   NULL);
 		if (ret)
 			pr_err("vgsp-verbatim: DMA_INVALIDATE_TLB failed hVas=0x%x ret=%d\n",
 			       h_vas, ret);
@@ -71966,7 +72590,7 @@ int gsp_phys_hw_tlb_invalidate(u32 h_vas)
 		return -EAGAIN;
 	}
 	ret = gsp_phys_hw_inval_tlb_locked(bar0, h_vas,
-					   "verbatim DMA_INVALIDATE_TLB");
+					   "verbatim DMA_INVALIDATE_TLB", NULL);
 	mutex_unlock(&gsp_phys_rm_lock);
 	return ret;
 }
@@ -72728,7 +73352,7 @@ u64 gsp_phys_hw_va_ext_end(void)
 int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 			      struct gsp_phys_hw_lane *out)
 {
-	bool stuck;
+	bool stuck, direct = false;
 	struct gsp_phys_rmcall_tsg_params tsg;
 	struct gsp_phys_rmcall_channel_params ch;
 	struct gsp_phys_hw_ce_alloc_params ce_p;
@@ -73093,8 +73717,12 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 	if (ret)
 		goto err_rm;
 	gsp_phys_hw_lane_fill_ptes(out);
-	gsp_phys_hw_inval_tlb_locked(bar0, out->h_vas,
-				     "verbatim CE lane post-construct TLB inval");
+	ret = gsp_phys_hw_inval_tlb_locked(bar0, out->h_vas,
+					   "verbatim CE lane post-construct TLB inval",
+					   &direct);
+	if (ret && direct)
+		goto err_rm;
+	ret = 0;
 
 	/* (8) BIND -> GPFIFO_SCHEDULE -> TSG_GPFIFO_SCHEDULE -> token. */
 	rpc = 0;
@@ -73350,31 +73978,28 @@ u64 gsp_phys_gddr6_usable_mb(void)
  */
 u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 {
-	u64 v = READ_ONCE(gsp_phys_gddr6_min_off_param);
-	bool low = vgsp_exact_channels(vgpu) && vgsp_perf_defaults(vgpu) &&
-		   vgsp_has_cap(vgpu, VGSP_CAP_LOW_FB_GDDR6);
-	u64 floor = low ? GSP_PHYS_GDDR6_MIN_OFF_LOW : 0x200000ULL;
+	/*
+	 * Linux exact-channel guests and the host display client promote from
+	 * 2 MiB so that double-buffered Reverse PRIME scanout surfaces (often
+	 * around 16-32 MiB) live wholly in GDDR6, and from 64 KiB on boards
+	 * with VGSP_CAP_LOW_FB_GDDR6, where R570 render targets sit in the low
+	 * 2 MiB too. Windows guests keep 32 MiB unless gsp_phys_gddr6_wddm_low
+	 * selects 64 KiB: their driver places small vertex and index buffers
+	 * there, which the GPU reads for every draw. BAR1/BAR2 and single-page
+	 * NISO surfaces pin their own blocks in SYSMEM automatically.
+	 */
+	struct vgsp_gddr6_floor_in in = {
+		.exact_channels = vgsp_exact_channels(vgpu),
+		.wddm = vgpu && vgpu->is_wddm_guest,
+		.host_client = vgsp_is_host_client(vgpu),
+		.perf_cap = vgpu && vgsp_has_cap(vgpu, VGSP_CAP_PERF_DEFAULTS),
+		.low_cap = vgpu && vgsp_has_cap(vgpu, VGSP_CAP_LOW_FB_GDDR6),
+		.wddm_low_board = vgpu && vgpu->wddm_low_fb_gddr6,
+		.wddm_low_mode = READ_ONCE(gsp_phys_gddr6_wddm_low),
+		.param = READ_ONCE(gsp_phys_gddr6_min_off_param),
+	};
 
-	if (!v)
-		/*
-		 * Promote from 2 MiB into physical GDDR6 for Linux exact-channel
-		 * guests, Windows WDDM guests, and host display clients so double-
-		 * buffered Reverse PRIME scanout surfaces (often allocated around
-		 * 16-32 MiB) live wholly in zero-copy physical GDDR6 instead of
-		 * straddling a 32 MiB SYSMEM/GDDR6 split. On boards with
-		 * VGSP_CAP_LOW_FB_GDDR6, Linux exact-channel guests promote
-		 * from 64 KiB so R570 render targets in the low 2 MiB also run
-		 * from GDDR6. BAR1/BAR2 and single-page NISO surfaces pin their
-		 * own blocks in SYSMEM automatically.
-		 */
-		v = low ? GSP_PHYS_GDDR6_MIN_OFF_LOW :
-		    ((vgsp_exact_channels(vgpu) ||
-		      (vgpu && vgpu->is_wddm_guest) ||
-		      vgsp_is_host_client(vgpu)) &&
-		     vgsp_perf_defaults(vgpu)) ?
-		    GSP_PHYS_GDDR6_MIN_OFF_TUNED : GSP_PHYS_GDDR6_MIN_OFF;
-	/* Keep at least block 0 (64 KiB) or the low 2 MiB, block aligned. */
-	return ALIGN(max_t(u64, v, floor), 0x10000ULL);
+	return vgsp_gddr6_min_off_pick(&in);
 }
 
 static void gsp_phys_gddr6_state_show(struct seq_file *m)

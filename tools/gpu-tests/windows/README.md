@@ -13,6 +13,7 @@ Codec SDK. In the guest it needs only the NVIDIA driver.
 | `nv_video_d3d11` | `../nv_video.c -i d3d11` | the same with D3D11 NV12 textures as encoder input |
 | `vk_raster` | `../vk_raster.c`, unchanged | rasterization benchmark, as on Linux; not in the default run, only with `-Only vk_raster` (`run.sh --windows --guest USER@HOST --only vk_raster`) |
 | `vk_game` | `../vk_game.c`, unchanged | submission, frame pacing, object create/destroy, VRAM region and queue overlap costs, as on Linux; not in the default run, only with `-Only vk_game` |
+| `vk_alloc`, `cu_alloc` | `../vk_alloc.c`, `../cu_alloc.c`, unchanged | small Vulkan and CUDA allocation, map and command pool costs, as on Linux; not in the default run, only with `-Only vk_alloc` or `-Only cu_alloc` |
 
 ## Host: what the cross build needs
 
@@ -104,7 +105,9 @@ make -C tools/gpu-tests windows            # or: tools/gpu-tests/windows/build.s
    Win32-OpenSSH MSI from <https://github.com/PowerShell/Win32-OpenSSH/releases>
    first), opens TCP port 22, makes PowerShell the SSH shell, authorises the
    key for administrators, sets `EnableGpuFirmware=1` for every NVIDIA adapter
-   instance and turns off sleep and hibernation.
+   instance, on a guest with 8 logical processors sends the adapters'
+   interrupts to processors 1-7 (see below; `-KeepInterruptAffinity` leaves
+   the policy as it is) and turns off sleep and hibernation.
 4. Shut down from inside the guest (`Stop-Computer`) and start the VM again.
 5. Check from the host:
 
@@ -117,6 +120,18 @@ make -C tools/gpu-tests windows            # or: tools/gpu-tests/windows/build.s
    without errors, an emulated display adapter, `EnableGpuFirmware=1` on the
    present adapter, the five DLLs and a running `sshd`. The exit status is 0
    when every check passed.
+
+By default Windows sends the GPU's MSI to all processors. With 8 vCPUs that
+was logical destination 0xff, which KVM treats as a broadcast: it cannot
+deliver it from the context that signals the interrupt and queues the
+delivery to a work item instead. The interrupt affinity policy that
+`setup-guest.ps1` sets on such a guest (`IrqPolicySpecifiedProcessors`, mask
+0xfe) gives a destination KVM delivers at once. On the RTX A4000 with an
+8-vCPU Windows 11 guest (572.83) that took the `vk_lat` round trip from 59.5
+to 52.2 us with `-m wait` and from 51.4 to 49.2 us with `-m poll` (`nop`
+jobs). Other processor counts were not measured; the script leaves them
+alone. `-CheckOnly` reports the policy as a `NOTE` line (`set`, `default`,
+or `other` with its mask), not as a check.
 
 The same script can run unattended from `FirstLogonCommands` in
 `autounattend.xml` (copy it and the key onto the installation media), then

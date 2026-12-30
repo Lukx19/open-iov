@@ -90,6 +90,36 @@
   doorbell/shared-memory RPC class (`gsp_emu_dispatch_rpc`, `:458`), and
   injects MSI-X through the live eventfd (`gsp_emu_inject_completion_interrupt`,
   `:626`).
+  Each pass also advances the guest's GPU timer in the BAR0 shadow
+  (`NV_PTIMER_TIME_0/1`, and for Windows guests the user-mode copy at
+  `0xbb0080`) by the host monotonic clock, from the shadow's start value.
+  With `gsp_phys_ptimer_phys` (fixed at load; GA10x and AD10x guest
+  identities only; auto: on for boards where it was verified, the RTX
+  A4000, board flag `ptimer_phys`) it starts from wall-clock time and
+  follows the physical PTIMER, read again at most every ms (under the lock
+  that keeps the board's BAR0 mapped, never waiting for it). The GPU
+  writes the physical PTIMER, which the host set to wall-clock time when it
+  booted the board, into the guest's semaphore releases and query time
+  stamps; a guest timer that starts from the shadow's start value is
+  decades away from those. On the A4000 the Windows guest's
+  `VK_EXT_calibrated_timestamps` put GPU times about 1.8e15 µs (the Unix
+  time of the vGPU's start) away from the CPU's without it. In the first
+  tick, before the guest can have read the timer, a physical read within an
+  hour of the wall-clock start is taken as it is (a board still booting
+  reads a counter from power-on and is not followed); later reads only when
+  at most a ms behind and 100 ms ahead of the shown time, each plus 0.1% of
+  the time since the last read that needed no slew (so a drift is taken
+  again after a while), so a lost or reset board cannot stop or throw the guest's
+  timer. A read behind the shown time moves it back by at most 100 µs per
+  read, so the timer runs on at 90% or more while it catches up; one more
+  than 100 ms ahead moves it forward by 100 µs per read. A read that took over 50 µs
+  (the thread was preempted) or a word that reads all ones or as a PRI
+  error (`0xbadf....`) is not used. The computed value never goes back.
+  `TIME_0` and `TIME_1` are still written one after the other and read by
+  the guest one at a time, so when the low word wraps a guest can see them
+  torn, even one that reads the high word twice, if the thread pauses
+  between the two stores (the Windows user-mode copy is one 64-bit store).
+  Other boards keep the shadow-based timer.
 * The guest's real 570.144 physical-path protocol (msgq over *guest* system
   memory, vfio_dma_rw transport) is handled entirely in
   `gsp_rm_emulation.c`: queue-chain parse (`:806`), status-queue link

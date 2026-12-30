@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Open-IOV contributors
+//
+// vgsp-timeline.bt - host timeline of the GPU work under vgsp.ko.
+//
+// Run it through vgsp-timeline.sh, which checks the probe points and passes:
+//   $1  QEMU process id (KVM exits of other processes are left out)
+//   $2  delay before the timeline window, in ms
+//   $3  length of the timeline window, in ms
+//   $4  length of the whole run, in s (at least $2 + $3)
+//
+// Inside the window every event is printed as one line: time in us from the
+// window start, the event, its arguments and, for calls, how long they took.
+// Over the whole run each kind of event is counted and the calls are
+// summarised as histograms (us), printed at the end.
+//
+// Only the KVM exits are filtered by process. Every other event is a
+// host-wide vgsp event: run one guest and no other vgpu work (host video,
+// migration) while tracing, or the counts mix several sources.
+//
+// Events: guest doorbells; VAS synchronisations (page-table walks); ring
+// submits; host GPU TLB invalidates and L2 invalidates; guest MMU
+// invalidates; guest memory pins; BAR2 writes; RM controls by command and
+// host GSP RPCs; completion and non-stall interrupts; trapped interrupt-page
+// writes; idle waits of the emulation thread; KVM exits of the QEMU process
+// by reason.
+
+BEGIN {
+	@w0 = nsecs + (uint64)$2 * 1000000;
+	@w1 = @w0 + (uint64)$3 * 1000000;
+	@end = nsecs + (uint64)$4 * 1000000000;
+	printf("timeline: window %d ms after %d ms, run %d s, QEMU pid %d\n", $3, $2, $4, $1);
+}
+
+// Guest doorbell (arg0 = token), from every path: doorbell eventfd, trapped
+// write and the BAR0 shadow scan. The eventfd handler inlines
+// nv_vgpu_doorbell_kick, so the probe sits on the common callee.
+kprobe:gsp_sema_service_doorbell {
+	@n["doorbell"] = count();
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu doorbell token=0x%x tid=%d\n", (nsecs - @w0) / 1000, arg0, tid);
+	}
+}
+
+// VAS synchronisation of the verbatim backend: the page-table walk before a
+// submit, after a guest MMU invalidate and in the background.
+kprobe:gsp_phys_verbatim_sync_vas_locked { @sync_s[tid] = nsecs; }
+kretprobe:gsp_phys_verbatim_sync_vas_locked /@sync_s[tid]/ {
+	$d = (nsecs - @sync_s[tid]) / 1000;
+	@n["vas_sync"] = count();
+	@us["vas_sync"] = hist($d);
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu vas-sync %lu us\n", (nsecs - @w0) / 1000, $d);
+	}
+	delete(@sync_s[tid]);
+}
+kprobe:gsp_phys_verbatim_note_pte_dirty {
+	@n["pte_dirty"] = count();
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu pte-dirty\n", (nsecs - @w0) / 1000);
+	}
+}
+
+// Ring submit to the hardware lane (arg2 = GP entries).
+kprobe:gsp_phys_hw_ring_submit {
+	@n["submit"] = count();
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu submit entries=%u tid=%d\n", (nsecs - @w0) / 1000, arg2, tid);
+	}
+}
+
+// Host GPU TLB and L2 invalidates.
+kprobe:gsp_phys_hw_tlb_invalidate { @tlb_s[tid] = nsecs; }
+kretprobe:gsp_phys_hw_tlb_invalidate /@tlb_s[tid]/ {
+	$d = (nsecs - @tlb_s[tid]) / 1000;
+	@n["tlb_invalidate"] = count();
+	@us["tlb_invalidate"] = hist($d);
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu tlb-invalidate %lu us rc=%d\n", (nsecs - @w0) / 1000, $d, (int32)retval);
+	}
+	delete(@tlb_s[tid]);
+}
+kprobe:gsp_phys_gpu_l2_invalidate { @l2_s[tid] = nsecs; }
+kretprobe:gsp_phys_gpu_l2_invalidate /@l2_s[tid]/ {
+	$d = (nsecs - @l2_s[tid]) / 1000;
+	@n["l2_invalidate"] = count();
+	@us["l2_invalidate"] = hist($d);
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu l2-invalidate %lu us\n", (nsecs - @w0) / 1000, $d);
+	}
+	delete(@l2_s[tid]);
+}
+
+// Guest MMU invalidate (arg1 = PDB address, arg3 = all PDBs).
+kprobe:gsp_phys_verbatim_on_mmu_invalidate {
+	@n["mmu_invalidate"] = count();
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu mmu-invalidate pdb=0x%lx all=%d\n", (nsecs - @w0) / 1000, arg1, arg3 & 1);
+	}
+}
+
+// Guest memory pins (arg1 = guest physical address).
+kprobe:gsp_phys_gpa_to_hpa_pin_vgpu {
+	@n["pin_gpa"] = count();
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu pin gpa=0x%lx\n", (nsecs - @w0) / 1000, arg1);
+	}
+}
+kprobe:nv_vgpu_memory_pin {
+	@n["pin_memory"] = count();
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu pin-memory gpa=0x%lx size=0x%lx\n", (nsecs - @w0) / 1000, arg1, arg2);
+	}
+}
+
+// BAR2 accesses (arg1 = offset, arg3 = length, arg4 = write).
+kprobe:nv_vgpu_bar2_rw /arg4 & 1/ {
+	@n["bar2_write"] = count();
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu bar2-write off=0x%lx len=%lu\n", (nsecs - @w0) / 1000, arg1, arg3);
+	}
+}
+
+// RM controls of the guest by command, and host GSP RPCs by function
+// (76 = GSP_RM_CONTROL) with their round trip.
+kprobe:gsp_rm_gb10b_ctrl_should_forward {
+	@n["rm_control"] = count();
+	@rm_cmd[arg0] = count();
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu rm-control cmd=0x%08x\n", (nsecs - @w0) / 1000, arg0);
+	}
+}
+kprobe:gsp_phys_backend_rpc {
+	@rpc_s[tid] = nsecs;
+	@rpc_f[tid] = arg0;
+}
+kretprobe:gsp_phys_backend_rpc /@rpc_s[tid]/ {
+	$d = (nsecs - @rpc_s[tid]) / 1000;
+	@n["gsp_rpc"] = count();
+	@rpc_us[@rpc_f[tid]] = hist($d);
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu gsp-rpc fn=%u %lu us rc=%d\n", (nsecs - @w0) / 1000, @rpc_f[tid], $d,
+		       (int32)retval);
+	}
+	delete(@rpc_s[tid]);
+	delete(@rpc_f[tid]);
+}
+
+// Interrupts toward the guest.
+kprobe:gsp_emu_inject_completion_interrupt {
+	@n["inject"] = count();
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu inject cpu=%d\n", (nsecs - @w0) / 1000, cpu);
+	}
+}
+kprobe:gsp_emu_raise_nonstall_irq {
+	@n["nonstall"] = count();
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu nonstall vector=%u\n", (nsecs - @w0) / 1000, arg1);
+	}
+}
+kprobe:nv_vgpu_intr_view_write {
+	@n["intr_page_write"] = count();
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu intr-write off=0x%lx\n", (nsecs - @w0) / 1000, arg0 & 0xfff);
+	}
+}
+
+// Idle waits of the emulation thread. The compiler splits the function and
+// the outer part calls the inner one, so only the outermost call is timed.
+kprobe:gsp_emu_idle_wait* {
+	if (@idle_d[tid] == 0) {
+		@idle_s[tid] = nsecs;
+	}
+	@idle_d[tid]++;
+}
+kretprobe:gsp_emu_idle_wait* /@idle_d[tid]/ {
+	@idle_d[tid]--;
+	if (@idle_d[tid] == 0) {
+		$d = (nsecs - @idle_s[tid]) / 1000;
+		@n["emu_idle_wait"] = count();
+		@us["emu_idle_wait"] = hist($d);
+		if (nsecs > @w0 && nsecs < @w1) {
+			printf("%9lu emu-idle %lu us\n", (nsecs - @w0) / 1000, $d);
+		}
+		delete(@idle_s[tid]);
+		delete(@idle_d[tid]);
+	}
+}
+
+// KVM exits of the QEMU process by reason.
+tracepoint:kvm:kvm_exit /pid == $1/ {
+	@n["kvm_exit"] = count();
+	@exit_reason[args->exit_reason] = count();
+	if (nsecs > @w0 && nsecs < @w1) {
+		printf("%9lu kvm-exit vcpu=%u reason=0x%x\n", (nsecs - @w0) / 1000, args->vcpu_id,
+		       args->exit_reason);
+	}
+}
+
+interval:ms:100 /nsecs > @end/ { exit(); }
+
+END {
+	printf("\ncounts over the run:\n");
+	print(@n);
+	printf("\ncall times (us):\n");
+	print(@us);
+	printf("\nhost GSP RPC times by function (us):\n");
+	print(@rpc_us);
+	printf("\nRM controls by command:\n");
+	print(@rm_cmd, 40);
+	printf("\nKVM exits by reason:\n");
+	print(@exit_reason);
+	clear(@n);
+	clear(@us);
+	clear(@rpc_us);
+	clear(@rm_cmd);
+	clear(@exit_reason);
+	clear(@sync_s);
+	clear(@tlb_s);
+	clear(@l2_s);
+	clear(@rpc_s);
+	clear(@rpc_f);
+	clear(@idle_s);
+	clear(@idle_d);
+	clear(@w0);
+	clear(@w1);
+	clear(@end);
+}

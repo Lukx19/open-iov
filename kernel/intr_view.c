@@ -14,11 +14,16 @@
  *
  * Between these two steps another vCPU can read the raw value and miss a
  * pending interrupt. For that case an interrupt that is still pending after a
- * write is signalled once more.
+ * write is signalled once more: at once, or, where verified
+ * (gsp_intr_view_resend_us), only if it is still pending a little later. A
+ * guest handler that did see the interrupt clears it in that time;
+ * signalling it at once made a Windows guest run its handler twice for every
+ * completion.
  *
  * Without KVM write tracking the page stays trapped.
  */
 
+#include <linux/hrtimer.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -45,6 +50,11 @@ module_param_named(gsp_intr_view, intr_view_param, int, 0444);
 MODULE_PARM_DESC(gsp_intr_view,
 		 "Let the guest read the CPU interrupt registers without a trap (-1 = auto: on for Linux guests on boards with VGSP_CAP_PERF_DEFAULTS, 0 = off, 1 = on)");
 
+static int intr_view_resend_us = -1;
+module_param_named(gsp_intr_view_resend_us, intr_view_resend_us, int, 0644);
+MODULE_PARM_DESC(gsp_intr_view_resend_us,
+		 "An interrupt still pending after a guest write to the interrupt view is signalled again after this many us if still pending then (-1 = auto: 200 on boards where this was verified, the RTX A4000, else 0; 0 = at once)");
+
 struct nv_vgpu_intr_view {
 	struct kvm_page_track_notifier_node node;
 	struct nv_vgpu_device *vgpu;
@@ -58,6 +68,11 @@ struct nv_vgpu_intr_view {
 	gfn_t gfn;
 	bool tracked;
 	u32 resent[INTR_LEAVES];	/* pending bits signalled once more */
+	/* Under ctx->shadow_lock: bits whose second signal is delayed. */
+	u32 deferred[INTR_LEAVES];
+	u64 defer_ns[INTR_LEAVES];	/* when each leaf's deferral began */
+	u64 armed_ns;			/* resend_timer deadline, 0 = none */
+	struct hrtimer resend_timer;	/* delayed signal, see the top */
 
 	typeof(kvm_page_track_register_notifier) *reg;
 	typeof(kvm_page_track_unregister_notifier) *unreg;
@@ -105,25 +120,133 @@ void nv_vgpu_intr_view_sync_locked(struct nv_vgpu_bar_emul_ctx *ctx)
 		WRITE_ONCE(dst[i], READ_ONCE(src[i]));
 }
 
-/* True if an enabled interrupt is pending that was not signalled again yet. */
-static bool intr_view_resend_locked(struct nv_vgpu_intr_view *v, const u8 *regs)
+/* Delay of the second signal in ns, 0 = at once. */
+static u64 intr_view_resend_delay_ns(const struct nv_vgpu_device *vgpu)
 {
+	int us = READ_ONCE(intr_view_resend_us);
+
+	if (us < 0)
+		us = vgpu->intr_view_resend_defer ? 200 : 0;
+	return (u64)min(us, 100000) * NSEC_PER_USEC;
+}
+
+/*
+ * True if an enabled interrupt is pending that was not signalled again yet;
+ * marks it. With @defer the marked bits are also deferred: they are
+ * signalled by the timer once their deadline (first deferral + the delay)
+ * has passed, if still pending then. A cleared bit ends its deferral, so a
+ * new interrupt of the same bit starts a new one.
+ */
+static bool intr_view_resend_locked(struct nv_vgpu_intr_view *v, const u8 *regs,
+				    bool defer, u64 now)
+{
+	u32 top_en = *(const u32 *)(regs + INTR_TOP_EN);
 	bool resend = false;
 	u32 i;
 
 	for (i = 0; i < INTR_LEAVES; i++) {
 		u32 leaf = *(const u32 *)(regs + INTR_LEAF(i));
-		u32 top_en = *(const u32 *)(regs + INTR_TOP_EN);
 		u32 pend = leaf & *(const u32 *)(regs + INTR_LEAF_EN(i));
+		u32 fresh;
 
 		v->resent[i] &= leaf;
+		v->deferred[i] &= leaf;
 		if (!(top_en & BIT(i / 2u)))
 			continue;
-		if (pend & ~v->resent[i])
-			resend = true;
-		v->resent[i] |= pend;
+		fresh = pend & ~v->resent[i];
+		if (!fresh)
+			continue;
+		resend = true;
+		v->resent[i] |= fresh;
+		if (defer) {
+			if (!v->deferred[i])
+				v->defer_ns[i] = now;
+			v->deferred[i] |= fresh;
+		}
 	}
 	return resend;
+}
+
+/*
+ * The guest cleared @bits of LEAF(@idx), under ctx->shadow_lock in the same
+ * section: a new interrupt of those bits must not inherit their marks.
+ * Only where the second signal is delayed; elsewhere the next write prunes
+ * the marks as before.
+ */
+void nv_vgpu_intr_view_leaf_cleared_locked(struct nv_vgpu_bar_emul_ctx *ctx,
+					   u32 idx, u32 bits)
+{
+	struct nv_vgpu_intr_view *v = ctx ? READ_ONCE(ctx->intr_view) : NULL;
+
+	if (!v || idx >= INTR_LEAVES ||
+	    (!v->deferred[idx] && !intr_view_resend_delay_ns(v->vgpu)))
+		return;
+	v->resent[idx] &= ~bits;
+	v->deferred[idx] &= ~bits;
+}
+
+/*
+ * Deferred bits at @now: true if one is still pending and enabled past its
+ * deadline (those are then no longer deferred). A deferred bit that is
+ * masked now is unmarked, so that the write which enables it again signals
+ * it. *@next: the earliest deadline still to come, 0 for none.
+ */
+static bool intr_view_due_locked(struct nv_vgpu_intr_view *v, const u8 *regs,
+				 u64 now, u64 delay, u64 *next)
+{
+	u32 top_en = *(const u32 *)(regs + INTR_TOP_EN);
+	bool resend = false;
+	u32 i;
+
+	*next = 0;
+	for (i = 0; i < INTR_LEAVES; i++) {
+		u32 leaf = *(const u32 *)(regs + INTR_LEAF(i));
+		u32 en = (top_en & BIT(i / 2u)) ?
+			 *(const u32 *)(regs + INTR_LEAF_EN(i)) : 0;
+		u32 masked;
+
+		v->resent[i] &= leaf;
+		v->deferred[i] &= leaf;
+		masked = v->deferred[i] & ~en;
+		v->resent[i] &= ~masked;
+		v->deferred[i] &= ~masked;
+		if (!v->deferred[i])
+			continue;
+		if (now - v->defer_ns[i] >= delay) {
+			resend = true;
+			v->deferred[i] = 0;
+		} else if (!*next || v->defer_ns[i] + delay < *next) {
+			*next = v->defer_ns[i] + delay;
+		}
+	}
+	return resend;
+}
+
+static enum hrtimer_restart intr_view_resend_fn(struct hrtimer *t)
+{
+	struct nv_vgpu_intr_view *v =
+		container_of(t, struct nv_vgpu_intr_view, resend_timer);
+	struct nv_vgpu_device *vgpu = v->vgpu;
+	struct nv_vgpu_bar_emul_ctx *ctx = vgpu->bar_emul_ctx;
+	unsigned long flags;
+	bool resend;
+	u64 next;
+
+	/*
+	 * v->armed_ns stays set until here, so a write meanwhile does not
+	 * start the timer again unless its deadline is earlier; the next
+	 * deadline is armed explicitly.
+	 */
+	spin_lock_irqsave(&ctx->shadow_lock, flags);
+	resend = intr_view_due_locked(v, intr_view_shadow(ctx), ktime_get_ns(),
+				      intr_view_resend_delay_ns(vgpu), &next);
+	v->armed_ns = next;
+	if (next)
+		hrtimer_start(t, ns_to_ktime(next), HRTIMER_MODE_ABS_SOFT);
+	spin_unlock_irqrestore(&ctx->shadow_lock, flags);
+	if (resend && vgpu->gsp_comm_ctx)
+		gsp_emu_inject_completion_interrupt(vgpu->gsp_comm_ctx, 0);
+	return HRTIMER_NORESTART;
 }
 
 static void nv_vgpu_intr_view_write(gpa_t gpa, const u8 *data, int bytes,
@@ -134,9 +257,10 @@ static void nv_vgpu_intr_view_write(gpa_t gpa, const u8 *data, int bytes,
 	struct nv_vgpu_device *vgpu = v->vgpu;
 	struct nv_vgpu_bar_emul_ctx *ctx = vgpu->bar_emul_ctx;
 	u64 off = NV_VGPU_INTR_VIEW_OFFSET + offset_in_page(gpa);
+	u64 delay = intr_view_resend_delay_ns(vgpu);
 	unsigned long flags;
 	bool resend;
-	u64 val = 0;
+	u64 val = 0, now;
 	int n;
 
 	if (!READ_ONCE(v->tracked) || gpa_to_gfn(gpa) != READ_ONCE(v->gfn) ||
@@ -152,9 +276,20 @@ static void nv_vgpu_intr_view_write(gpa_t gpa, const u8 *data, int bytes,
 
 	spin_lock_irqsave(&ctx->shadow_lock, flags);
 	nv_vgpu_intr_view_sync_locked(ctx);
-	resend = intr_view_resend_locked(v, intr_view_shadow(ctx));
+	now = ktime_get_ns();
+	resend = intr_view_resend_locked(v, intr_view_shadow(ctx), delay != 0,
+					 now);
+	/*
+	 * An armed timer arms itself again for later deadlines; move it
+	 * earlier if this one comes first (the delay can change at run time).
+	 */
+	if (resend && delay && (!v->armed_ns || now + delay < v->armed_ns)) {
+		v->armed_ns = now + delay;
+		hrtimer_start(&v->resend_timer, ns_to_ktime(v->armed_ns),
+			      HRTIMER_MODE_ABS_SOFT);
+	}
 	spin_unlock_irqrestore(&ctx->shadow_lock, flags);
-	if (resend && vgpu->gsp_comm_ctx)
+	if (resend && !delay && vgpu->gsp_comm_ctx)
 		gsp_emu_inject_completion_interrupt(vgpu->gsp_comm_ctx, 0);
 }
 
@@ -314,6 +449,8 @@ void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu,
 	v->kvm_file = vdev->kvm;
 #endif
 	mutex_init(&v->lock);
+	hrtimer_setup(&v->resend_timer, intr_view_resend_fn, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_SOFT);
 	v->node.track_write = nv_vgpu_intr_view_write;
 	v->node.track_remove_region = nv_vgpu_intr_view_remove;
 	if (v->reg(intr_view_track_ctx(v), &v->node))
@@ -339,6 +476,8 @@ void nv_vgpu_intr_view_close(struct nv_vgpu_device *vgpu)
 	v->unreg(intr_view_track_ctx(v), &v->node);
 	if (v->tracked)
 		v->remove(intr_view_track_ctx(v), v->gfn);
+	/* No write can arm it any more. */
+	hrtimer_cancel(&v->resend_timer);
 	/* The emulation threads use the view under shadow_lock. */
 	spin_lock_irqsave(&ctx->shadow_lock, flags);
 	WRITE_ONCE(ctx->intr_view, NULL);
@@ -351,6 +490,10 @@ void nv_vgpu_intr_view_close(struct nv_vgpu_device *vgpu)
 #else
 
 void nv_vgpu_intr_view_sync_locked(struct nv_vgpu_bar_emul_ctx *ctx) { }
+void nv_vgpu_intr_view_leaf_cleared_locked(struct nv_vgpu_bar_emul_ctx *ctx,
+					   u32 idx, u32 bits)
+{
+}
 void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu,
 			    struct vfio_device *vdev)
 {

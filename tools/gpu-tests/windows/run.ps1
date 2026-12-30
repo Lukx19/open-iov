@@ -41,7 +41,9 @@ $all = @(
     @{ Name = "nv_video_d3d11"; Exe = "nv_video.exe"; Args = "-i d3d11" },
     @{ Name = "vk_raster"; Exe = "vk_raster.exe"; Args = ""; Optional = $true },
     @{ Name = "vk_game"; Exe = "vk_game.exe"; Args = ""; Optional = $true },
-    @{ Name = "vk_compr"; Exe = "vk_compr.exe"; Args = ""; Optional = $true }
+    @{ Name = "vk_compr"; Exe = "vk_compr.exe"; Args = ""; Optional = $true },
+    @{ Name = "vk_alloc"; Exe = "vk_alloc.exe"; Args = ""; Optional = $true },
+    @{ Name = "cu_alloc"; Exe = "cu_alloc.exe"; Args = ""; Optional = $true }
 )
 
 if ($Only -ne "") {

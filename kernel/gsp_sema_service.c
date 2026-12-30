@@ -2148,9 +2148,8 @@ struct sema_svc {
 	u64			gpfifo_entry_log;	/* per-entry log budget */
 	u64			walk_dbg;	/* C4: GR put/walk witness budget */
 	u64			gr_rel_auth_log;	/* F1: GR-REL-AUTHOR budget, 256/session */
-	u64			doorbell_count;		/* NV_VIRTUAL_FUNCTION_DOORBELL pokes */
+	atomic64_t		doorbell_count;		/* NV_VIRTUAL_FUNCTION_DOORBELL pokes */
 	u32			doorbell_token;		/* last token written */
-	u32			doorbell_log;		/* token log budget */
 	bool			doorbell_pending;	/* pump on next service pass */
 
 	/*
@@ -2888,10 +2887,20 @@ static int svc_write_ap_raw(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 static int svc_write_ap(struct nv_vgpu_device *vgpu, u64 addr, u32 aperture,
 			void *buf, size_t len)
 {
-	/* A block still in GDDR6 is authoritative: do not write the shadow. */
-	if (aperture == SVC_APERTURE_FB &&
-	    gsp_phys_verbatim_fb_require_sysmem(vgpu, addr, len, false))
-		return SVC_FB_UNREADY;
+	/*
+	 * A block still in GDDR6 is authoritative: move it to the shadow and
+	 * write it there before any promotion can copy the shadow back, or,
+	 * while a batch uses it, write it where it lives at once.
+	 */
+	if (aperture == SVC_APERTURE_FB) {
+		if (!vgpu->bars[1].vaddr ||
+		    !svc_span_ok(addr, len, svc_fb_shadow_size(vgpu)))
+			return -EINVAL;
+		if (gsp_phys_verbatim_fb_access_now(vgpu, addr, buf, len,
+						    true))
+			return SVC_FB_UNREADY;
+		return 0;
+	}
 	return svc_write_ap_raw(vgpu, addr, aperture, buf, len);
 }
 
@@ -10352,11 +10361,12 @@ out:
 }
 
 /*
- * svc_sem_read() for a caller that writes the word next. A word held in
- * GDDR6 is moved back to the shadow first, as the write itself would move
- * it (svc_write_ap()), and read there. Still held after a few tries (the
- * copy engine failed, or the block keeps moving): SVC_FB_UNREADY, and the
- * write would fail the same way.
+ * svc_sem_read() for a caller that writes the word next. A word the
+ * lock-free read could not get is read the way the write will go
+ * (svc_write_ap()): from the shadow once its block is idle and moved there,
+ * or where it lives while a batch may still use it, waiting for a move in
+ * progress. Still not read after a few tries (the copy engine failed):
+ * SVC_FB_UNREADY, and the write would fail the same way.
  */
 static int svc_sem_read_wr(struct nv_vgpu_device *vgpu, u64 va, u32 *val)
 {
@@ -10379,10 +10389,11 @@ static int svc_sem_read_wr(struct nv_vgpu_device *vgpu, u64 va, u32 *val)
 		} else if (svc_resolve_va(vgpu, va, &addr, &ap)) {
 			return SVC_FB_UNREADY;
 		}
-		if (svc_ap_of(ap) != SVC_APERTURE_FB ||
-		    gsp_phys_verbatim_fb_require_sysmem(vgpu, addr,
-							sizeof(*val), false))
+		if (svc_ap_of(ap) != SVC_APERTURE_FB)
 			return SVC_FB_UNREADY;
+		if (!gsp_phys_verbatim_fb_access_now(vgpu, addr, val,
+						     sizeof(*val), false))
+			return 0;
 	}
 }
 
@@ -10516,6 +10527,48 @@ static void svc_wddm_release_irq(struct nv_vgpu_device *vgpu, u32 irq_h)
 
 
 /*
+ * Quiet time after the last guest MMU invalidate left to a later walk
+ * before the service thread walks those VA spaces itself.
+ */
+#define SVC_VERB_SETTLE_QUIET_US	2000u
+
+/*
+ * Walk the VA spaces a guest MMU invalidate left to their next submission
+ * (gsp_phys_verb_inval_idle_defer) before a page-ownership answer is used:
+ * until then a page the guest unmapped still counts as owned and one it
+ * mapped does not. Only where verbatim_lock and every mirror_lock may be
+ * taken; every caller runs in process context with no spinlock held, and
+ * the deferral needs CONFIG_PREEMPT_COUNT, so preemptible() is a reliable
+ * last check. False when a VA space is still behind (a table left unread
+ * for GSP_VERB_SETTLE_WAIT_US, after which the deferral is off for @vgpu):
+ * a caller that can try again later should, rather than act on page
+ * ownership once.
+ */
+static bool svc_verb_settle(struct nv_vgpu_device *vgpu)
+{
+	if (!gsp_phys_verbatim_skip_pending(vgpu))
+		return true;
+	if (!preemptible()) {
+		pr_warn_once("sema-svc: page ownership asked in atomic context with a guest invalidate left to a later walk\n");
+		return false;
+	}
+	if (gsp_phys_verbatim_settle_skipped(vgpu, 0))
+		return true;
+	pr_warn_ratelimited("sema-svc: a VA space a guest invalidate left behind still has a table left unread\n");
+	return false;
+}
+
+/*
+ * svc_verb_settle() once no invalidate was left for SVC_VERB_SETTLE_QUIET_US,
+ * or GSP_VERB_SETTLE_MAX_NS after the last settle while they keep coming.
+ */
+static void svc_verb_settle_quiet(struct nv_vgpu_device *vgpu)
+{
+	if (gsp_phys_verbatim_skip_pending(vgpu))
+		gsp_phys_verbatim_settle_skipped(vgpu, SVC_VERB_SETTLE_QUIET_US);
+}
+
+/*
  * irq_h names the channel whose non-stall vector a WDDM guest is sent after
  * the write; it can differ from h when a caller writes with h = 0.
  */
@@ -10536,6 +10589,10 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 
 	if (READ_ONCE(svc_ro_live))
 		svc_ro_host_write(vgpu, va, val);
+
+	/* Page ownership below and in svc_gl_shsurf_sync() is exact. */
+	if (sync_verbatim_vas)
+		svc_verb_settle(vgpu);
 
 	/*
 	 * V14 (CONT.430): the GLX shared-surface refCount word. The decoded
@@ -10728,6 +10785,16 @@ static int svc_sem_write_irq(struct nv_vgpu_device *vgpu, u32 h, u64 va,
 	 * Bounded: exactly one re-resolve; its result is read back but never
 	 * re-resolved again, so a hopeless VA costs one extra attempt.
 	 */
+	/*
+	 * Video memory that could not be written now (its block busy and the
+	 * copy engine failed, or the block kept moving) is no sign of a stale
+	 * translation: the caller retries, no write goes to another address.
+	 */
+	if (wap == SVC_APERTURE_FB && svc_fb_held(rc)) {
+		if (is_pool)
+			svc_pool_wr_note(h, va, addr, src, cur, val, "fail");
+		return rc;
+	}
 	/* Exact channels: the owner's own directory cannot be stale. */
 	if (is_pool && vgsp_exact_channels(vgpu)) {
 		if (rc)
@@ -12430,6 +12497,43 @@ static void svc_fill_note_sysmem(struct nv_vgpu_device *vgpu, bool *touched,
 		*touched_out = true;
 }
 
+/*
+ * Store @pat (its first 8 bytes, repeated) over @len bytes at @fb_off of the
+ * vidmem shadow while no block of the range can be promoted; a range a batch
+ * uses now is filled where its blocks live instead, none moved or waited
+ * for. The sysmem note goes right before the store. 0, or SVC_FB_UNREADY
+ * when the range was not (or not wholly) written.
+ */
+static int svc_fill_fb(struct nv_vgpu_device *vgpu, u64 fb_off, size_t len,
+		       const u8 *pat, bool *touched, bool *touched_out)
+{
+	u8 *base = (u8 *)vgpu->bars[1].vaddr + fb_off;
+	size_t i;
+	int ret;
+
+	ret = gsp_phys_verbatim_fb_hold_shadow(vgpu, fb_off, len);
+	if (ret == -EBUSY) {
+		svc_fill_note_sysmem(vgpu, touched, touched_out);
+		if (gsp_phys_verbatim_fb_fill_in_place(vgpu, fb_off, len, pat,
+						       8))
+			return SVC_FB_UNREADY;
+		return 0;
+	}
+	if (ret)
+		return SVC_FB_UNREADY;
+	svc_fill_note_sysmem(vgpu, touched, touched_out);
+	if (!memchr_inv(pat, 0, 8)) {
+		memset(base, 0, len);
+	} else {
+		for (i = 0; i + 8 <= len; i += 8)
+			memcpy(base + i, pat, 8);
+		if (i < len)
+			memcpy(base + i, pat, len - i);
+	}
+	gsp_phys_verbatim_fb_release_shadow();
+	return 0;
+}
+
 static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 elem,
 		       u32 count, u32 phys, u32 aperture, u64 *done_out,
 		       bool *touched_sysmem_out)
@@ -12743,15 +12847,9 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 			/* Zeroed where each block lives, none moved. */
 			gddr6_zeroed = true;
 		} else {
-			if (gsp_phys_verbatim_fb_require_sysmem(vgpu, addr,
-								total, false))
+			if (svc_fill_fb(vgpu, addr, total, pat,
+					&touched_sysmem, touched_sysmem_out))
 				return SVC_FB_UNREADY;
-			svc_fill_note_sysmem(vgpu, &touched_sysmem,
-					     touched_sysmem_out);
-			for (o = 0; o + 8 <= total; o += 8)
-				memcpy(base + addr + o, pat, 8);
-			if (o < total)
-				memcpy(base + addr + o, pat, total - o);
 		}
 		if (done_out)
 			*done_out = (u64)total;
@@ -12879,24 +12977,12 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 					/* Zeroed where each block lives. */
 					gddr6_zeroed = true;
 				} else {
-					if (gsp_phys_verbatim_fb_require_sysmem(
-						vgpu, wpa, run, false)) {
+					if (svc_fill_fb(vgpu, wpa, run, pat,
+							&touched_sysmem,
+							touched_sysmem_out)) {
 						if (done_out)
 							*done_out = (u64)o;
 						return SVC_FB_UNREADY;
-					}
-					svc_fill_note_sysmem(vgpu,
-							     &touched_sysmem,
-							     touched_sysmem_out);
-					if (value == 0) {
-						memset(base + wpa, 0, run);
-					} else {
-						for (i = 0; i + 8 <= run; i += 8)
-							memcpy(base + wpa + i,
-							       pat, 8);
-						if (i < run)
-							memcpy(base + wpa + i,
-							       pat, run - i);
 					}
 				}
 				for (po = 0; po < run; ) {
@@ -12941,17 +13027,13 @@ static int svc_fill_1d(struct nv_vgpu_device *vgpu, u64 addr, u64 value, u32 ele
 				/* Zeroed where each block lives, none moved. */
 				gddr6_zeroed = true;
 			} else {
-				if (gsp_phys_verbatim_fb_require_sysmem(vgpu,
-									wpa,
-									chunk,
-									false)) {
+				if (svc_fill_fb(vgpu, wpa, chunk, pat,
+						&touched_sysmem,
+						touched_sysmem_out)) {
 					if (done_out)
 						*done_out = (u64)o;
 					return SVC_FB_UNREADY;
 				}
-				svc_fill_note_sysmem(vgpu, &touched_sysmem,
-						     touched_sysmem_out);
-				memcpy(base + wpa, bounce, chunk);
 			}
 		} else {
 			svc_fill_note_sysmem(vgpu, &touched_sysmem,
@@ -22959,8 +23041,9 @@ static int svc_copy_1d(struct nv_vgpu_device *vgpu, u64 dst, u64 src, size_t tot
 				if (!base || pa + chunk > svc_fb_shadow_size(vgpu))
 					SVC_COPY_TRUNC_RET(-EINVAL);
 				/* No block may move until the copy is done. */
-				if (gsp_phys_verbatim_fb_access(vgpu, pa, bounce,
-								chunk, false))
+				if (gsp_phys_verbatim_fb_access_now(vgpu, pa,
+								    bounce, chunk,
+								    false))
 					SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
 			} else if (svc_read(vgpu, pa, bounce, chunk)) {
 				SVC_COPY_TRUNC_RET(-EIO);
@@ -22971,8 +23054,9 @@ static int svc_copy_1d(struct nv_vgpu_device *vgpu, u64 dst, u64 src, size_t tot
 
 			if (!base || src + o + chunk > size)
 				SVC_COPY_TRUNC_RET(-EINVAL);
-			if (gsp_phys_verbatim_fb_access(vgpu, src + o, bounce,
-							chunk, false))
+			if (gsp_phys_verbatim_fb_access_now(vgpu, src + o,
+							    bounce, chunk,
+							    false))
 				SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
 		} else {
 			if (svc_read(vgpu, src + o, bounce, chunk))
@@ -23095,8 +23179,9 @@ src_page_done:
 
 				if (!base || pa + chunk > svc_fb_shadow_size(vgpu))
 					SVC_COPY_TRUNC_RET(-EINVAL);
-				if (gsp_phys_verbatim_fb_access(vgpu, pa, bounce,
-								chunk, true))
+				if (gsp_phys_verbatim_fb_access_now(vgpu, pa,
+								    bounce, chunk,
+								    true))
 					SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
 			} else if (svc_write(vgpu, pa, bounce, chunk)) {
 				SVC_COPY_TRUNC_RET(-EIO);
@@ -23125,8 +23210,9 @@ src_page_done:
 
 			if (!base || dst + o + chunk > size)
 				SVC_COPY_TRUNC_RET(-EINVAL);
-			if (gsp_phys_verbatim_fb_access(vgpu, dst + o, bounce,
-							chunk, true))
+			if (gsp_phys_verbatim_fb_access_now(vgpu, dst + o,
+							    bounce, chunk,
+							    true))
 				SVC_COPY_TRUNC_RET(SVC_FB_UNREADY);
 			svc_note_pte_dirty(vgpu);
 			if (audit && (!o || o + chunk == total))
@@ -44108,6 +44194,9 @@ static void svc_client_slot_sweep(struct nv_vgpu_device *vgpu)
 	if (time_before(jiffies, svc_client_slot_at))
 		return;
 	svc_client_slot_at = jiffies + msecs_to_jiffies(2);
+	/* Page ownership below is exact; if not, the next sweep tries again. */
+	if (!svc_verb_settle(vgpu))
+		return;
 
 	spin_lock_irqsave(&svc.chan_lock, flags);
 	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
@@ -53639,6 +53728,8 @@ static int svc_ddx_notif_complete_armed(struct nv_vgpu_device *vgpu, u32 h,
 	 * Scan the RM-derived candidates (newest first) only until the armed
 	 * client slot is found and completed.
 	 */
+	if (!done && svc_fwd_req.gr_notify_cand_n && !svc_verb_settle(vgpu))
+		return 0;	/* a speculative scan: not against stale ownership */
 	for (ci = 0; !done && ci < svc_fwd_req.gr_notify_cand_n; ci++) {
 		u64 cpa = svc_fwd_req.gr_notify_cand_pa[ci];
 		u32 csz = svc_fwd_req.gr_notify_cand_size[ci];
@@ -53674,6 +53765,13 @@ static void svc_ddx_release_author(struct nv_vgpu_device *vgpu)
 		svc_fwd_req.gr_ddx_rel_done = true;
 		return;
 	}
+	/*
+	 * Page ownership below is exact, and settled before the forward-only
+	 * read so the walk cannot sleep between it and the write. A VA space
+	 * still behind leaves done unlatched for the next caller.
+	 */
+	if (!svc_verb_settle(vgpu))
+		return;
 	pay = svc_fwd_req.gr_rel_payload;
 	off = (u32)(svc_fwd_req.gr_rel_va & (SEMA_PAGE_SIZE - 1));
 	page = svc_fwd_req.gr_rel_va & ~(u64)(SEMA_PAGE_SIZE - 1);
@@ -68251,17 +68349,27 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 		u32 bh = READ_ONCE(svc_gl_bringup_h);
 		u64 sva = svc_gl.rel_va ? svc_gl.rel_va : SVC_GLSHSURF_VA;
 
+		bool watch_due = (gsp_sema_gl_shsurf_watch ||
+				  gsp_sema_gl_shsurf_kick) &&
+				 time_after(jiffies, watch_at);
+
+		/*
+		 * Page ownership in the shared-surface syncs below is exact;
+		 * if not, the edge and the watch wait for a later pass.
+		 */
+		bool exact = !(bh || watch_due) || svc_verb_settle(vgpu);
+
 		/*
 		 * r75c: consume the registration edge first; it re-applies the
 		 * held release and posts the event even when the periodic
 		 * shared-surface watch is disabled.
 		 */
-		if (bh) {
-			WRITE_ONCE(svc_gl_bringup_h, 0);
+		if (bh && exact) {
+			/* A registration since the read stays for the next pass. */
+			(void)cmpxchg(&svc_gl_bringup_h, bh, 0);
 			svc_gl_bringup_apply(vgpu, bh);
 		}
-		if ((gsp_sema_gl_shsurf_watch || gsp_sema_gl_shsurf_kick) &&
-		    time_after(jiffies, watch_at)) {
+		if (watch_due && exact) {
 			watch_at = jiffies + HZ;
 			gsp_sema_gl_shsurf_kick = false;
 			(void)svc_gl_shsurf_sync(vgpu, 0, sva, 0);
@@ -76440,6 +76548,18 @@ void gsp_sema_service_sess_flush_force(void)
 	pr_info("sema-svc: forced session flush requested\n");
 }
 
+/*
+ * After a pass that did work the thread goes straight on. @yield_cpu: also
+ * give the CPU away on a lazy preemption request (gsp_phys_poll_resched()).
+ */
+static void svc_resched(bool yield_cpu)
+{
+	if (yield_cpu)
+		gsp_phys_poll_resched(true);
+	else
+		cond_resched();
+}
+
 static int svc_thread(void *arg)
 {
 	struct nv_vgpu_device *vgpus[SVC_MAX_GUESTS];
@@ -76451,6 +76571,7 @@ static int svc_thread(void *arg)
 	while (!kthread_should_stop() && !READ_ONCE(svc.stop)) {
 		bool pumped = false;
 		bool any_verb_busy = false;
+		bool yield_cpu = false;
 
 		/* No gsp-verbatim thread: retry its promotions here. */
 		if (!gsp_phys_verbatim_thread_running())
@@ -76520,6 +76641,10 @@ static int svc_thread(void *arg)
 			msleep(500);
 			continue;
 		}
+		/* See gsp_phys_poll_resched(): KVM's deferred MSI injection. */
+		for (g = 0; g < n_vgpus; g++)
+			if (gsp_phys_poll_yield_wanted(vgpus[g]))
+				yield_cpu = true;
 
 		/* Host-injection queue drain: once per pass, not per guest. */
 		svc_handle_map_add();
@@ -76559,6 +76684,14 @@ static int svc_thread(void *arg)
 				vgsp_host_sync_disp_inst_mem_periodic(vgpu);
 				ddx_before = svc_ddx_applied;
 				if (!vgsp_is_host_client(vgpu)) {
+					/*
+					 * Walk the VASes guest invalidates
+					 * left behind once they are quiet,
+					 * or 100 ms after the last such walk:
+					 * a cleanup, which a table left
+					 * unread still postpones.
+					 */
+					svc_verb_settle_quiet(vgpu);
 					svc_shared_hold(vgpu);	/* CONT.36: GL slot-word keeper */
 					svc_ro_tick(vgpu);
 					svc_pub_track_tick(vgpu);
@@ -76644,7 +76777,7 @@ static int svc_thread(void *arg)
 			 * was just scheduled; run everything now.
 			 */
 			done_before = svc.gpfifo_entries_done;
-			svc.doorbell_pending = false;
+			WRITE_ONCE(svc.doorbell_pending, false);
 			svc_pump_channels(vgpu);
 			if (svc.gpfifo_entries_done != done_before ||
 			    svc_ddx_applied != ddx_before)
@@ -76754,7 +76887,7 @@ static int svc_thread(void *arg)
 
 			if (pumped) {
 				exact_last_pumped_ns = now_ns;
-				cond_resched();
+				svc_resched(yield_cpu);
 				goto pass_put;
 			}
 			if (now_ns - exact_last_pumped_ns < 50000000ULL) {
@@ -76798,7 +76931,7 @@ static int svc_thread(void *arg)
 
 				if (pumped) {
 					svc_last_pumped_ns = ktime_get_ns();
-					cond_resched();
+					svc_resched(yield_cpu);
 					goto pass_put;
 				}
 				if (svc.wddm_acq_held_any) {
@@ -76836,10 +76969,12 @@ static int svc_thread(void *arg)
 					bool still_inflight = false;
 					bool completed = false;
 
-					if (ktime_get_ns() < spin_until)
+					if (ktime_get_ns() < spin_until) {
+						gsp_phys_poll_resched(yield_cpu);
 						cpu_relax();
-					else
+					} else {
 						usleep_range(20, 60);
+					}
 					for (g = 0; g < n_vgpus; g++) {
 						if (!gsp_phys_verbatim_has_inflight(vgpus[g]))
 							continue;
@@ -76874,7 +77009,7 @@ static int svc_thread(void *arg)
 				for (g = 0; g < n_vgpus; g++)
 					svc_bar0_pcfg_scan(vgpus[g]);
 				if (pumped)
-					cond_resched();
+					svc_resched(yield_cpu);
 				else
 					usleep_range(20, 60);
 				goto pass_put;
@@ -76884,7 +77019,7 @@ static int svc_thread(void *arg)
 		if (pumped) {
 			if (n_vgpus &&
 			    (vgpus[0]->is_gb10b || vgpus[0]->is_wddm_guest))
-				cond_resched();
+				svc_resched(yield_cpu);
 			else
 				usleep_range(1000, 1500);
 			goto pass_put;
@@ -77019,9 +77154,11 @@ pass_put:
  */
 void gsp_sema_service_doorbell(u32 token)
 {
-	svc.doorbell_token = token;
-	svc.doorbell_count++;
-	svc.doorbell_pending = true;
+	u64 count = atomic64_inc_return(&svc.doorbell_count);
+
+	/* Concurrent callers: vCPU threads deliver doorbell eventfds. */
+	WRITE_ONCE(svc.doorbell_token, token);
+	WRITE_ONCE(svc.doorbell_pending, true);
 
 	/*
 	 * Wake the service thread: a doorbell means a channel just became
@@ -77032,12 +77169,9 @@ void gsp_sema_service_doorbell(u32 token)
 	if (svc.task)
 		wake_up_process(svc.task);
 
-	if (gsp_sema_dbg && svc.doorbell_log < 64) {
+	if (gsp_sema_dbg && count <= 64)
 		pr_info("sema-svc: doorbell token=0x%x runlist=%u vector=%u (count=%llu)\n",
-			token, (token >> 16) & 0x7f, token & 0xfff,
-			svc.doorbell_count);
-		svc.doorbell_log++;
-	}
+			token, (token >> 16) & 0x7f, token & 0xfff, count);
 }
 
 int gsp_sema_service_start(void)

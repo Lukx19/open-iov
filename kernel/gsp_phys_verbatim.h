@@ -2,6 +2,7 @@
 #ifndef _GSP_PHYS_VERBATIM_H_
 #define _GSP_PHYS_VERBATIM_H_
 
+#include <linux/time64.h>
 #include <linux/types.h>
 
 struct nv_vgpu_device;
@@ -21,6 +22,8 @@ extern bool gsp_sema_verbatim_fast_poll;
 bool gsp_phys_verbatim_active(void);
 bool gsp_phys_verbatim_thread_running(void);
 bool gsp_phys_verbatim_has_inflight(struct nv_vgpu_device *vgpu);
+bool gsp_phys_poll_yield_wanted(const struct nv_vgpu_device *vgpu);
+void gsp_phys_poll_resched(bool wanted);
 bool gsp_phys_verbatim_busy_ms(struct nv_vgpu_device *vgpu, u32 window_ms);
 bool gsp_phys_verbatim_busy(struct nv_vgpu_device *vgpu);
 int gsp_phys_verbatim_read_chan_va(struct nv_vgpu_device *vgpu, u32 h_channel,
@@ -98,6 +101,25 @@ void gsp_phys_verbatim_note_pte_flushed(void);
  * mapping may be stale, so the fence must not be released yet.
  */
 int gsp_phys_verbatim_sync_all_vas(struct nv_vgpu_device *vgpu);
+/*
+ * Walk the VA spaces a Linux guest MMU invalidate left to their next
+ * submission, so page ownership matches the guest's tables again; with
+ * @quiet_us only once none was left for that long or the last settle is
+ * GSP_VERB_SETTLE_MAX_NS old; otherwise retried for GSP_VERB_SETTLE_WAIT_US.
+ * True when none is left. Not with verbatim_lock or a mirror_lock held.
+ */
+#define GSP_VERB_SETTLE_MAX_NS (100ULL * NSEC_PER_MSEC)
+#define GSP_VERB_SETTLE_WAIT_US 20000u
+/*
+ * A VA space that submitted within this long is streaming: its next
+ * pre-submit walk is due soon anyway, so a guest invalidate walks it at once
+ * rather than leave the semaphore service a walk on its completion path.
+ */
+#define GSP_VERB_DEFER_QUIET_NS (50ULL * NSEC_PER_MSEC)
+bool gsp_phys_verbatim_settle_skipped(struct nv_vgpu_device *vgpu,
+				      u32 quiet_us);
+/* A Linux guest MMU invalidate left a VA space to its next walk. */
+bool gsp_phys_verbatim_skip_pending(struct nv_vgpu_device *vgpu);
 bool gsp_phys_verbatim_pte_skip_on(const struct nv_vgpu_device *vgpu);
 
 /* Pump tick (called on gsp-sema-svc thread) & optional doorbell counter. */
@@ -151,12 +173,20 @@ int gsp_phys_verbatim_fb_require_sysmem_epoch(struct nv_vgpu_device *vgpu,
 					      bool pin_bar1, u64 bar1_epoch);
 int gsp_phys_verbatim_fb_access(struct nv_vgpu_device *vgpu, u64 fb_off,
 				void *buf, size_t len, bool write);
+int gsp_phys_verbatim_fb_access_now(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    void *buf, size_t len, bool write);
 int gsp_phys_verbatim_fb_read_live(struct nv_vgpu_device *vgpu, u64 fb_off,
 				   void *buf, size_t len);
 int gsp_phys_verbatim_fb_read_shadow(struct nv_vgpu_device *vgpu, u64 fb_off,
 				     void *buf, size_t len);
 int gsp_phys_verbatim_fb_fill(struct nv_vgpu_device *vgpu, u64 fb_off,
 			      size_t len, const u8 *pat, size_t pat_len);
+int gsp_phys_verbatim_fb_hold_shadow(struct nv_vgpu_device *vgpu, u64 fb_off,
+				     size_t len);
+int gsp_phys_verbatim_fb_fill_in_place(struct nv_vgpu_device *vgpu,
+				       u64 fb_off, size_t len, const u8 *pat,
+				       size_t pat_len);
+void gsp_phys_verbatim_fb_release_shadow(void);
 bool gsp_phys_verbatim_fb_sysmem_pinned(struct nv_vgpu_device *vgpu,
 					u64 fb_off, size_t len);
 int gsp_phys_verbatim_fb_pin_sysmem(struct nv_vgpu_device *vgpu, u64 fb_off,

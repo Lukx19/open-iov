@@ -389,13 +389,13 @@ static const struct guest_case guests[] = {
 
 static void check_guests(void) {
     static const u32 bits[] = {
-        VGSP_CAP_EXACT_CHANNELS,  VGSP_CAP_WINDOWS,          VGSP_CAP_HW_VIDEO,
-        VGSP_CAP_RUNLIST_TOKEN,   VGSP_CAP_LANE_VA_EXT,      VGSP_CAP_COHERENT_LADDER,
-        VGSP_CAP_SCRUB_EXEC,      VGSP_CAP_DIE_GR,           VGSP_CAP_SHARED_NOTIF,
-        VGSP_CAP_FB_ORIGIN_2M,    VGSP_CAP_PERF_DEFAULTS,    VGSP_CAP_EMU_KICK,
-        VGSP_CAP_L2_INVAL_FAST,   VGSP_CAP_FROZEN_FAULT,     VGSP_CAP_COMPR_INFO,
-        VGSP_CAP_ZBC_TABLE,       VGSP_CAP_RPC_SEQ_MATCH,    VGSP_CAP_CHAN_CONTAIN,
-        VGSP_CAP_WDDM_SW_STRIP,   VGSP_CAP_GUEST_COMPR,      VGSP_CAP_LOW_FB_GDDR6,
+        VGSP_CAP_EXACT_CHANNELS,   VGSP_CAP_WINDOWS,        VGSP_CAP_HW_VIDEO,
+        VGSP_CAP_RUNLIST_TOKEN,    VGSP_CAP_LANE_VA_EXT,    VGSP_CAP_COHERENT_LADDER,
+        VGSP_CAP_SCRUB_EXEC,       VGSP_CAP_DIE_GR,         VGSP_CAP_SHARED_NOTIF,
+        VGSP_CAP_FB_ORIGIN_2M,     VGSP_CAP_PERF_DEFAULTS,  VGSP_CAP_EMU_KICK,
+        VGSP_CAP_L2_INVAL_FAST,    VGSP_CAP_FROZEN_FAULT,   VGSP_CAP_COMPR_INFO,
+        VGSP_CAP_ZBC_TABLE,        VGSP_CAP_RPC_SEQ_MATCH,  VGSP_CAP_CHAN_CONTAIN,
+        VGSP_CAP_WDDM_SW_STRIP,    VGSP_CAP_GUEST_COMPR,    VGSP_CAP_LOW_FB_GDDR6,
         VGSP_CAP_QUICK_FREE_REPLY, VGSP_CAP_WDDM_PAGING_CE,
     };
     char what[128];
@@ -477,6 +477,403 @@ static void check_wddm_paging_ce_lanes(void) {
                 !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GB10B, 0x2e12));
     expect_true("no host board (GA102 identity): no WDDM paging CE lanes",
                 !vgsp_wddm_paging_ce_lanes(VGSP_ARCH_GA102, 0));
+}
+
+// The polling threads yield on a lazy preemption request only on boards where
+// that was verified (only the RTX A4000), for GA10x and AD10x guest identities
+// on that board.
+static void check_poll_yield(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: polling threads yield", b->name);
+        expect_true(what, vgsp_poll_yield(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: polling threads yield",
+                vgsp_poll_yield(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no yield", !vgsp_poll_yield(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no yield", !vgsp_poll_yield(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no yield", !vgsp_poll_yield(VGSP_ARCH_GA102, 0));
+}
+
+// The guest's GPU timer follows the physical PTIMER only on boards where that was
+// verified (only the RTX A4000), for GA10x and AD10x guest identities on that
+// board.
+static void check_ptimer_phys(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: guest timer follows the physical one", b->name);
+        expect_true(what, vgsp_ptimer_phys(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: physical timer",
+                vgsp_ptimer_phys(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, AD102 identity: physical timer",
+                vgsp_ptimer_phys(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: shadow timer",
+                !vgsp_ptimer_phys(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: shadow timer",
+                !vgsp_ptimer_phys(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: shadow timer", !vgsp_ptimer_phys(VGSP_ARCH_GA102, 0));
+}
+
+// BAR2 is mapped page by page only on boards where that was verified (only
+// the RTX A4000), for GA10x and AD10x guest identities on that board.
+static void check_bar2_mmap(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: BAR2 mapped page by page", b->name);
+        expect_true(what, vgsp_bar2_mmap(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: BAR2 mapped", vgsp_bar2_mmap(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, AD102 identity: BAR2 mapped", vgsp_bar2_mmap(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: BAR2 not mapped",
+                !vgsp_bar2_mmap(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: BAR2 not mapped",
+                !vgsp_bar2_mmap(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: BAR2 not mapped", !vgsp_bar2_mmap(VGSP_ARCH_GA102, 0));
+}
+
+// Host TLB invalidates go to the register directly only on boards where that
+// was verified (only the RTX A4000), for a GA10x or AD10x host architecture.
+static void check_tlb_inval_direct(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: direct TLB invalidates", b->name);
+        expect_true(what, vgsp_tlb_inval_direct(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000, AD102 arch: direct TLB invalidates",
+                vgsp_tlb_inval_direct(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000, TU104 arch: TLB invalidates through GSP-RM",
+                !vgsp_tlb_inval_direct(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000, GB202 arch: TLB invalidates through GSP-RM",
+                !vgsp_tlb_inval_direct(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: TLB invalidates through GSP-RM",
+                !vgsp_tlb_inval_direct(VGSP_ARCH_GA102, 0));
+}
+
+// The host writes the page directory of mirrored guest address spaces only on
+// boards where that was verified (only the RTX A4000), for a GA10x or AD10x
+// host architecture.
+static void check_host_page_dir(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: host-written page directory", b->name);
+        expect_true(what, vgsp_host_page_dir(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000, AD102 arch: host-written page directory",
+                vgsp_host_page_dir(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000, TU104 arch: GSP-RM installs page tables",
+                !vgsp_host_page_dir(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000, GB202 arch: not this path (Blackwell has its own)",
+                !vgsp_host_page_dir(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: GSP-RM installs page tables",
+                !vgsp_host_page_dir(VGSP_ARCH_GA102, 0));
+}
+
+// The interrupt view delays its second signal only on boards where that was
+// verified (only the RTX A4000), for GA10x and AD10x guest identities on that
+// board.
+static void check_intr_view_resend_defer(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: delayed second interrupt signal", b->name);
+        expect_true(what, vgsp_intr_view_resend_defer(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: delayed second signal",
+                vgsp_intr_view_resend_defer(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: second signal at once",
+                !vgsp_intr_view_resend_defer(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("no host board: second signal at once",
+                !vgsp_intr_view_resend_defer(VGSP_ARCH_GA102, 0));
+}
+
+// Doorbell eventfds are handled in the kernel only on boards where that was
+// verified (only the RTX A4000), for GA10x and AD10x guest identities on that
+// board.
+static void check_doorbell_eventfd(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: doorbell eventfd in the kernel", b->name);
+        expect_true(what, vgsp_doorbell_eventfd(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: doorbell eventfd in the kernel",
+                vgsp_doorbell_eventfd(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: doorbell eventfd in QEMU",
+                !vgsp_doorbell_eventfd(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("no host board: doorbell eventfd in QEMU",
+                !vgsp_doorbell_eventfd(VGSP_ARCH_GA102, 0));
+}
+
+// The host skips the peermem L2 invalidate by default only on boards where
+// that was verified (only the RTX A4000), for GA10x and AD10x guest identities
+// on that board.
+static void check_l2_skip_peermem(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: peermem L2 invalidate skipped", b->name);
+        expect_true(what, vgsp_l2_skip_peermem(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: peermem L2 invalidate skipped",
+                vgsp_l2_skip_peermem(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, AD102 identity: peermem L2 invalidate skipped",
+                vgsp_l2_skip_peermem(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: both L2 invalidates",
+                !vgsp_l2_skip_peermem(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("no host board: both L2 invalidates", !vgsp_l2_skip_peermem(VGSP_ARCH_GA102, 0));
+}
+
+// Windows guests' video memory moves into GDDR6 from 64 KiB by default only on
+// boards where that was verified (only the RTX A4000), for GA10x and AD10x
+// guest identities on that board.
+static void check_wddm_low_fb_gddr6(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: Windows GDDR6 from 64 KiB", b->name);
+        expect_true(what, vgsp_wddm_low_fb_gddr6(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, 3090 identity: Windows GDDR6 from 64 KiB",
+                vgsp_wddm_low_fb_gddr6(VGSP_ARCH_GA102, 0x24b0));
+    expect_true("A4000 host, AD102 identity: Windows GDDR6 from 64 KiB",
+                vgsp_wddm_low_fb_gddr6(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: Windows GDDR6 from 2 MiB",
+                !vgsp_wddm_low_fb_gddr6(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("no host board: Windows GDDR6 from 2 MiB",
+                !vgsp_wddm_low_fb_gddr6(VGSP_ARCH_GA102, 0));
+}
+
+static void check_emu_wddm_poll(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: fast Windows poll flag", b->name);
+        expect_true(what, vgsp_emu_wddm_poll(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, AD102 identity: fast Windows poll flag",
+                vgsp_emu_wddm_poll(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no fast Windows poll flag",
+                !vgsp_emu_wddm_poll(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no fast Windows poll flag",
+                !vgsp_emu_wddm_poll(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no fast Windows poll flag",
+                !vgsp_emu_wddm_poll(VGSP_ARCH_GA102, 0));
+}
+
+static void check_wddm_release_idle_skip(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: Windows release idle-VAS skip flag", b->name);
+        expect_true(what, vgsp_wddm_release_idle_skip(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, AD102 identity: Windows release idle-VAS skip flag",
+                vgsp_wddm_release_idle_skip(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no Windows release idle-VAS skip flag",
+                !vgsp_wddm_release_idle_skip(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no Windows release idle-VAS skip flag",
+                !vgsp_wddm_release_idle_skip(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no Windows release idle-VAS skip flag",
+                !vgsp_wddm_release_idle_skip(VGSP_ARCH_GA102, 0));
+}
+
+static void check_fb_own_array(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: FB page-ownership array flag", b->name);
+        expect_true(what, vgsp_fb_own_array(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, AD102 identity: FB page-ownership array flag",
+                vgsp_fb_own_array(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no FB page-ownership array flag",
+                !vgsp_fb_own_array(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no FB page-ownership array flag",
+                !vgsp_fb_own_array(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no FB page-ownership array flag",
+                !vgsp_fb_own_array(VGSP_ARCH_GA102, 0));
+}
+
+static void check_inval_idle_defer(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: idle-VAS invalidate defer flag", b->name);
+        expect_true(what, vgsp_inval_idle_defer(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, AD102 identity: idle-VAS invalidate defer flag",
+                vgsp_inval_idle_defer(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no idle-VAS invalidate defer flag",
+                !vgsp_inval_idle_defer(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no idle-VAS invalidate defer flag",
+                !vgsp_inval_idle_defer(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no idle-VAS invalidate defer flag",
+                !vgsp_inval_idle_defer(VGSP_ARCH_GA102, 0));
+}
+
+static void check_emu_reg_active(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: emulation register-activity flag", b->name);
+        expect_true(what, vgsp_emu_reg_active(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, AD102 identity: emulation register-activity flag",
+                vgsp_emu_reg_active(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no emulation register-activity flag",
+                !vgsp_emu_reg_active(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no emulation register-activity flag",
+                !vgsp_emu_reg_active(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no emulation register-activity flag",
+                !vgsp_emu_reg_active(VGSP_ARCH_GA102, 0));
+}
+
+static void check_emu_fast_rpc_poll(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: emulation fast RPC poll flag", b->name);
+        expect_true(what, vgsp_emu_fast_rpc_poll(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, AD102 identity: emulation fast RPC poll flag",
+                vgsp_emu_fast_rpc_poll(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no emulation fast RPC poll flag",
+                !vgsp_emu_fast_rpc_poll(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no emulation fast RPC poll flag",
+                !vgsp_emu_fast_rpc_poll(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no emulation fast RPC poll flag",
+                !vgsp_emu_fast_rpc_poll(VGSP_ARCH_GA102, 0));
+}
+
+static void check_zbc_ref_latch(void) {
+    char what[128];
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(boards); i++) {
+        const struct board_case *b = &boards[i];
+        enum vgsp_gpu_arch arch = vgsp_arch_from_pci_dev(b->dev);
+
+        snprintf(what, sizeof(what), "%s: ZBC reference latch flag", b->name);
+        expect_true(what, vgsp_zbc_ref_latch(arch, b->dev) == (b->dev == 0x24b0));
+    }
+    expect_true("A4000 host, AD102 identity: ZBC reference latch flag",
+                vgsp_zbc_ref_latch(VGSP_ARCH_AD102, 0x24b0));
+    expect_true("A4000 host, TU104 identity: no ZBC reference latch flag",
+                !vgsp_zbc_ref_latch(VGSP_ARCH_TU104, 0x24b0));
+    expect_true("A4000 host, GB202 identity: no ZBC reference latch flag",
+                !vgsp_zbc_ref_latch(VGSP_ARCH_GB202, 0x24b0));
+    expect_true("no host board: no ZBC reference latch flag",
+                !vgsp_zbc_ref_latch(VGSP_ARCH_GA102, 0));
+}
+
+// The lowest guest video memory offset that may move into GDDR6.
+static void check_gddr6_min_off(void) {
+    const u64 k64 = 0x10000, m2 = 0x200000, m32 = 0x2000000;
+    struct vgsp_gddr6_floor_in in;
+    struct vgsp_gddr6_floor_in a4000 = {
+        .perf_cap = true, .low_cap = true, .wddm_low_board = true, .wddm_low_mode = -1};
+
+    in = a4000;
+    in.exact_channels = true;
+    expect_u64("Linux exact, LOW_FB_GDDR6: 64 KiB", vgsp_gddr6_min_off_pick(&in), k64);
+    in.low_cap = false;
+    expect_u64("Linux exact, no LOW_FB_GDDR6: 2 MiB", vgsp_gddr6_min_off_pick(&in), m2);
+    in.perf_cap = false;
+    expect_u64("Linux exact, no PERF_DEFAULTS: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in = a4000;
+    expect_u64("Linux, no exact channels: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in.host_client = true;
+    expect_u64("host client: 2 MiB", vgsp_gddr6_min_off_pick(&in), m2);
+
+    in = a4000;
+    in.wddm = true;
+    expect_u64("Windows, auto, board flag: 64 KiB", vgsp_gddr6_min_off_pick(&in), k64);
+    in.wddm_low_board = false;
+    expect_u64("Windows, auto, no board flag: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in.wddm_low_mode = 1;
+    expect_u64("Windows, 1, no board flag: 64 KiB", vgsp_gddr6_min_off_pick(&in), k64);
+    in.low_cap = false;
+    expect_u64("Windows, 1, no LOW_FB_GDDR6: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in = a4000;
+    in.wddm = true;
+    in.perf_cap = false;
+    expect_u64("Windows, auto, no PERF_DEFAULTS: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in = a4000;
+    in.wddm = true;
+    in.wddm_low_mode = 0;
+    expect_u64("Windows, 0, board flag: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in.wddm_low_mode = 7;
+    expect_u64("Windows, other value: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+    in.wddm_low_mode = -1;
+    in.host_client = true;
+    expect_u64("Windows host client: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
+
+    in = a4000;
+    in.wddm = true;
+    in.param = 0x123456;
+    expect_u64("set offset: block aligned", vgsp_gddr6_min_off_pick(&in), 0x130000);
+    in.param = 0x1000;
+    expect_u64("set offset below 64 KiB: 64 KiB", vgsp_gddr6_min_off_pick(&in), k64);
+    in.wddm_low_mode = 0;
+    expect_u64("set offset below 2 MiB without 64 KiB: 2 MiB", vgsp_gddr6_min_off_pick(&in), m2);
+    in.param = ~0ULL;
+    expect_u64("largest set offset: no wrap", vgsp_gddr6_min_off_pick(&in), ~0xffffULL);
+    in.param = ~0xffffULL + 1;
+    expect_u64("set offset past the last block: no wrap", vgsp_gddr6_min_off_pick(&in), ~0xffffULL);
+    in.param = ~0xffffULL;
+    expect_u64("last block boundary kept", vgsp_gddr6_min_off_pick(&in), ~0xffffULL);
+    in.param = ~0xffffULL - 1;
+    expect_u64("just below the last block", vgsp_gddr6_min_off_pick(&in), ~0xffffULL);
 }
 
 // A capability without its prerequisite is dropped.
@@ -640,6 +1037,23 @@ int main(void) {
     check_guests();
     check_quick_free_reply();
     check_wddm_paging_ce_lanes();
+    check_poll_yield();
+    check_ptimer_phys();
+    check_bar2_mmap();
+    check_tlb_inval_direct();
+    check_host_page_dir();
+    check_intr_view_resend_defer();
+    check_doorbell_eventfd();
+    check_l2_skip_peermem();
+    check_wddm_low_fb_gddr6();
+    check_emu_wddm_poll();
+    check_wddm_release_idle_skip();
+    check_fb_own_array();
+    check_inval_idle_defer();
+    check_emu_reg_active();
+    check_emu_fast_rpc_poll();
+    check_zbc_ref_latch();
+    check_gddr6_min_off();
     check_complete();
     check_va_slots();
     check_bounds();

@@ -303,6 +303,53 @@ than 3 ms: one-session NVDEC decode in a Linux guest ran at about 100 fps
 and rose to about 180 fps when another job kept the vGPU busy
 (`logs/vexp1/`).
 
+When the thread finds a completed job it signals the guest interrupt
+through the guest's eventfd. KVM delivered almost none of a Windows
+guest's vectors (572.83) from that context: in a 4 s host-wide probe,
+`kvm_arch_set_irq_inatomic()` returned `-EWOULDBLOCK` 30,709 times and
+succeeded 18 times, so irqfd queued its inject work on the signalling
+CPU. With a Linux guest it succeeded 118,551 times and deferred 12. The
+host kernel preempts lazily (`full (lazy)`), so the work item's wake-up
+normally only sets `TIF_NEED_RESCHED_LAZY`, which `cond_resched()`
+ignores. The thread then went on spinning for its 150 us window, and
+the largest group of injections ran 128-256 us after the signal. On
+the RTX A4000 a Windows guest's small job took about 255 us, of which
+about 165 us were this wait (`logs/p10/prof4/`, `logs/p10/prof5/`).
+With `gsp_phys_poll_yield` (auto: on for boards where it was verified,
+the RTX A4000; the board flag `poll_yield`) the `gsp-verbatim` and
+`gsp-sema-svc` threads call `schedule()` on such a request, and the work
+item runs within a few microseconds. Other boards keep the old behaviour
+until it is verified there.
+
+The Windows guest's vectors fail the atomic path because of their
+destination: Windows sends the MSI to all processors, which on the 8-vCPU
+guest is address 0xfeeff00c, logical destination 0xff with lowest-priority
+delivery, and KVM treats destination 0xff as a broadcast. The Linux guest
+uses a physical destination. With the guest's interrupt affinity policy set
+to processors 1-7 (`tools/gpu-tests/windows/setup-guest.ps1` does this on
+an 8-processor guest) the
+destination is 0xfe and 64,844 of 64,844 deliveries took the atomic path; the
+Windows small-job round trip fell by 2-7 us (`logs/p10/aff/`).
+
+The guest's submission doorbell (BAR0 + 0x88704) lies in the PCI config
+mirror page, which QEMU traps for NVIDIA devices. After ten identical
+writes QEMU turns the doorbell into a KVM ioeventfd and asks the VFIO
+driver to perform the write (`VFIO_DEVICE_IOEVENTFD`). Without that ioctl
+the QEMU main thread woke on the eventfd and wrote through the device
+fd: 8-16 us from the guest's write to the doorbell note with a Windows
+guest, 4-8 us with a Linux guest (`logs/p10/prof6/`). With
+`gsp_doorbell_eventfd` (auto: on for boards where it was verified, the
+RTX A4000; the board flag `doorbell_eventfd`) vgsp takes the eventfd
+itself for 4-byte writes in that page (`kernel/doorbell_eventfd.c`): the
+eventfd wake-up in the writing vCPU thread kicks the service threads and
+stores the value in the BAR0 shadow. Other boards keep the QEMU path.
+The doorbell then reaches the note within 1 us (96-98% of doorbells with
+`vk_lat` nop poll, 76-99% over its four modes; 4-16 us before), but the
+small-job round trip did not change
+(`logs/p10/dbA-off/`, `logs/p10/dbA-on/`): `gsp-verbatim` submits when
+its running pass reaches the ring, and a pass takes 8-32 us, much of it
+in the pre-submission VAS walk (`logs/p10/win1/`, `logs/p10/walk1/`).
+
 | Stage | What happens | State (2026-10-08) |
 |---|---|---|
 | 1 | Guest CUDA builds the launch (push methods, QMD, params, SASS refs) | `[live]` observed with the stock driver |
@@ -609,9 +656,19 @@ bounds the polling cost of a stuck L2; any completed invalidate of the
 domain ends the backoff. A dropped `MEM_OP_D` entry cannot wait in the
 stream, so each of its domains is polled once per submit attempt, right
 before the submit (not while the batch is deferred), with no backoff, and its
-timeout does not extend the register path's backoff; on failure the batch
-is not held and the error is logged with the lane. If every entry of a batch
+timeout does not extend the register path's backoff. On failure the error
+is logged with the lane; a Linux guest's batch on an exact-channel board
+with `VGSP_CAP_L2_INVAL_FAST` is held and retried for up to 1 s (then the
+lane is faulted), any other batch is not held. If every entry of a batch
 matches, nothing is dropped and the host does no invalidate.
+
+The host's page tables never map peer memory (a guest PEER PTE becomes an
+invalid host PTE), so the peermem invalidate cannot drop a line the guest's
+work uses. `gsp_phys_verb_l2_mode` 1 skips it; auto (-1) does so on boards
+where it was verified (board flag `l2_skip_peermem`, the RTX A4000) for
+guest vGPUs; other boards and the host video client keep both. With a Linux guest on the A4000 that took the
+`vk_lat` median from 30.4 to 28.3 us (nop, poll) and from 37.4 to 35.4 us
+(fill, poll), two rounds in one boot (`logs/p10/l2ab/`).
 
 ### 3.5a Copy-out change detection: fingerprint rule
 

@@ -52,6 +52,20 @@ registers 16 times per interrupt. The KVM interrupt view
 (`CONFIG_VFIO_VGSP_KVM_INTR_VIEW`) removes the trap on those reads. It works
 on the guest's virtual copy of the registers, not on the card.
 
+Guest writes to the view still trap (KVM write tracking). KVM stores the raw
+value in the view before vgsp emulates the write, so another vCPU can read a
+wrong value in between. To cover that, an interrupt still pending after such
+a write is signalled once more. A Windows guest (572.83) writes the view 7
+times in each handler run, and the first write comes while the completion bit
+is still pending, so the second signal made it run the handler twice for every
+completion. With `gsp_intr_view_resend_us` (auto: 200 us on boards where it
+was verified, the RTX A4000, board flag `intr_view_resend_defer`; 0 elsewhere,
+which signals at once as before) the second signal is requested for that time
+and goes out only if the bit is still pending then. A handler that saw the
+interrupt has cleared the bit by then, and clearing the bit ends the delay, so
+the next interrupt of the same bit starts its own. A bit masked when the time
+comes is unmarked, so the write that enables it again signals it.
+
 ## 3. Exactly one owner acknowledges the interrupt
 
 The bit is write 1 to clear. Whoever clears it consumes the event. If two

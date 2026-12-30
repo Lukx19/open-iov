@@ -89,14 +89,30 @@ reads them for validation:
 * **Turing TU104 (`gsp_phys_gddr6_vram=1`):** Guest `VIDMEM` pages at or
   above `gsp_phys_gddr6_min_off` (`32 MiB`; `2 MiB` for Linux guests with
   exact channels on boards with `VGSP_CAP_PERF_DEFAULTS`; on the RTX A4000,
-  which also has `VGSP_CAP_LOW_FB_GDDR6`, `64 KiB`) are backed by real
+  which also has `VGSP_CAP_LOW_FB_GDDR6`, `64 KiB`, for Windows guests as
+  well through `gsp_phys_gddr6_wddm_low`, see below; a set value, fixed at
+  load, is used but never below that floor) are backed by real
   physical **GDDR6**
   from the host-owned lower PMA region (`[0x04000000, gsp_fw_rsvd_start)`),
   managed in 64 KiB residency blocks (`SYSMEM` / `GDDR6` / `BAR1_PIN` /
   `PT_PIN`) with L2-cacheable Turing GMMU v2 leaf PTEs (`300.6 GB/s` D2D) and
   automatic demotion on guest CPU BAR1 faults (`bar1_epoch`). Pages below
-  `32 MiB` (RM bootstrap + 1080p scanout) stay coherent in SYSMEM for
-  zero-copy host capture.
+  the floor (with `32 MiB`: RM bootstrap + 1080p scanout) stay coherent in
+  SYSMEM for zero-copy host capture.
+* **Windows guests from 64 KiB (`gsp_phys_gddr6_wddm_low`):** the Windows
+  driver places small buffers, such as a program's vertex and index
+  buffers, below 2 MiB of its video memory. Kept in the sysmem shadow, the
+  GPU reads them through uncached PCIe accesses for every draw: `vk_raster
+  -t draws` ran at 1.6 Mdraws/s (488 ns per draw without push constants)
+  against 154 Mdraws/s native. From 64 KiB it runs at 146 Mdraws/s
+  (`logs/p10/pr4/`). Auto (-1) does so on boards where it was verified
+  (board flag `wddm_low_fb_gddr6`, the RTX A4000) with
+  `VGSP_CAP_LOW_FB_GDDR6` and `VGSP_CAP_PERF_DEFAULTS`; 1 does so on any
+  board with those capabilities, 0 keeps 32 MiB (Windows guests do not
+  get the 2 MiB of `VGSP_CAP_PERF_DEFAULTS`). The parameter is fixed at
+  load: raising the floor later would leave blocks in GDDR6 below it.
+  Block 0 stays in the shadow, and page tables, USERD, rings and BAR1
+  pages still pin their own blocks.
 * **Blackwell GB10 (`0FB` Unified Memory):** GB10 has no discrete GDDR VRAM.
   Guest RAM backed by 2 MiB THP shared `tmpfs` is pinned via VFIO and mapped
   through ARM SMMUv3 `dma_map_sgtable()` into Blackwell 5-level `PD0.big`
@@ -150,6 +166,17 @@ emulated inventory is now complete (the async copy engine included). See
 and
 [`../../userspace/cuda/docs/05-570.144-decompilation.md`](../../userspace/cuda/docs/05-570.144-decompilation.md)
 section 3.7 for the analysis.
+
+**ZBC references.** The guest takes a ZBC reference
+(`INTERNAL_MEMSYS_SET_ZBC_REFERENCED`) for each allocation of a ZBC kind made
+while it holds none, and drops it when the last such allocation is freed. A
+reference is forwarded to GSP-RM; a release is answered locally and never
+forwarded, so GSP-RM keeps the first reference it took. Where
+`gsp_rm_zbc_ref_latch` selects it (auto: board flag `zbc_ref_latch`, the RTX
+A4000), the guest's later references are answered locally as well while the
+physical backend that took the reference is still the live one, saving a
+GSP-RM call (about 250 µs) on each allocation in an allocate/free loop
+(Linux allocprobe 1 MiB alloc `0.80 → 0.55-0.58 ms` with the 10 µs RPC poll).
 
 **Current work-execution bridge.** The module also decodes push buffers as
 method streams and executes the work it understands in software - memsets,

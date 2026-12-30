@@ -68,6 +68,8 @@ bool nv_vgpu_intr_view_active(const struct nv_vgpu_device *vgpu);
 int nv_vgpu_intr_view_mmap(struct nv_vgpu_device *vgpu,
 			   struct vm_area_struct *vma);
 void nv_vgpu_intr_view_sync_locked(struct nv_vgpu_bar_emul_ctx *ctx);
+void nv_vgpu_intr_view_leaf_cleared_locked(struct nv_vgpu_bar_emul_ctx *ctx,
+					   u32 idx, u32 bits);
 #else
 static inline void nv_vgpu_intr_view_open(struct nv_vgpu_device *vgpu,
 					  struct vfio_device *vdev)
@@ -88,6 +90,11 @@ static inline int nv_vgpu_intr_view_mmap(struct nv_vgpu_device *vgpu,
 
 static inline void
 nv_vgpu_intr_view_sync_locked(struct nv_vgpu_bar_emul_ctx *ctx) { }
+static inline void
+nv_vgpu_intr_view_leaf_cleared_locked(struct nv_vgpu_bar_emul_ctx *ctx,
+				      u32 idx, u32 bits)
+{
+}
 #endif
 
 int nv_vgpu_bar_emul_init(struct nv_vgpu_device *vgpu);
@@ -103,6 +110,8 @@ int nv_vgpu_bar_emul_read(struct nv_vgpu_device *vgpu, int bar_idx,
 			   u64 offset, void *val, size_t size);
 int nv_vgpu_bar_emul_write(struct nv_vgpu_device *vgpu, int bar_idx,
 			    u64 offset, void *val, size_t size);
+int nv_vgpu_bar_emul_pcfg_store(struct nv_vgpu_device *vgpu, u64 offset,
+				u32 val);
 
 int nv_vgpu_bar_emul_handle_fault(struct nv_vgpu_device *vgpu,
 				   unsigned long addr, bool write);

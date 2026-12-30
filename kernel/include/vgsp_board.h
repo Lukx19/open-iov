@@ -128,10 +128,13 @@ enum vgsp_gpu_arch {
  *	reply, interrupt view). Each has a module parameter that overrides it.
  * VGSP_CAP_EMU_KICK: guest writes of NV_PGSP_QUEUE_HEAD(0), the TLB
  *	invalidate triggers and the L2/FB cache-op registers wake the emulation
- *	thread at once instead of at its next poll. Enabled across all boards.
+ *	thread at once instead of at its next poll, where they trap: on
+ *	Turing and Ampere the page of NV_PGSP_QUEUE_HEAD(0) is mapped into the
+ *	guest, so a queued RPC waits for the poll. Enabled across all boards.
  * VGSP_CAP_L2_INVAL_FAST: the L2 invalidates that the host does for a
  *	guest's dropped MEM_OP_D entry may skip peermem, as
- *	gsp_phys_verb_l2_mode selects (default 0: both), and failed Linux-guest
+ *	gsp_phys_verb_l2_mode selects (auto: only with the board flag
+ *	l2_skip_peermem; otherwise both), and failed Linux-guest
  *	L2 invalidates hold and retry up to 1 s. Enabled on all discrete GPUs.
  * VGSP_CAP_FROZEN_FAULT: with VGSP_CAP_EXACT_CHANNELS, a lane whose VA space
  *	mirror is frozen (a channel on it was not freed) is faulted when it has
@@ -171,7 +174,10 @@ enum vgsp_gpu_arch {
  *	VGSP_CAP_PERF_DEFAULTS move guest video memory into GDDR6 from 64 KiB
  *	(block 0 stays in the shadow) instead of from 2 MiB: an R570 guest
  *	keeps its FB region at 0 and places render targets there once its boot
- *	session frees the memory. Enabled on all discrete GPUs.
+ *	session frees the memory. Windows guests do so as well where
+ *	gsp_phys_gddr6_wddm_low selects it (auto: only with the board flag
+ *	wddm_low_fb_gddr6): their driver places small buffers there.
+ *	Enabled on all discrete GPUs.
  * VGSP_CAP_QUICK_FREE_REPLY: Linux guests (and host-video clients) receive
  *	emulated FREE and DUP_OBJECT replies immediately without the legacy
  *	2 ms busy-wait (free_reply_delay_us=-1 auto). Windows guests keep 2 ms
@@ -234,6 +240,107 @@ struct vgsp_ga10x_variant {
 	u32 caps;		/* VGSP_CAP_* */
 	u32 ce_fault_buf_size;	/* copy engine fault/method buffer, 0 = default */
 	u16 gpc_min_mhz;	/* optional explicit GPC floor MHz, 0 = auto P0 max */
+	/*
+	 * Verified on this board with Windows guests: the polling threads
+	 * give the CPU away when the scheduler asks, so KVM's deferred
+	 * guest interrupt injection runs at once (gsp_phys_poll_yield).
+	 */
+	bool poll_yield;
+	/*
+	 * Verified on this board: the guest's GPU timer (PTIMER, and the
+	 * Windows user-mode copy of it) follows the physical PTIMER, which
+	 * the GPU writes into the guest's time stamps (gsp_phys_ptimer_phys).
+	 */
+	bool ptimer_phys;
+	/*
+	 * Verified on this board: the guest's BAR2 window (PCI BAR3) is
+	 * mapped into the guest page by page, translated on first touch,
+	 * instead of trapping every access (bar2_mmap).
+	 */
+	bool bar2_mmap;
+	/*
+	 * Verified on this board: the host's TLB invalidates of the guests'
+	 * mirrored address spaces are written to the MMU_INVALIDATE register
+	 * directly, as kernel RM does, instead of asking GSP-RM for each
+	 * (gsp_phys_tlb_direct).
+	 */
+	bool tlb_inval_direct;
+	/*
+	 * Verified on this board with Windows and Linux guests: the host
+	 * writes the page directory of a mirrored guest address space
+	 * itself (gsp_phys_hw_host_pd), instead of asking GSP-RM for each
+	 * 2 MiB window's page table.
+	 */
+	bool host_page_dir;
+	/*
+	 * Verified on this board with Windows guests: an interrupt still
+	 * pending after a guest write to the interrupt view is signalled
+	 * again only if it is still pending 200 us later
+	 * (gsp_intr_view_resend_us), not at once.
+	 */
+	bool intr_view_resend_defer;
+	/*
+	 * Verified on this board with Windows and Linux guests: a guest
+	 * doorbell write that QEMU turned into a KVM ioeventfd is handled
+	 * in the host kernel (gsp_doorbell_eventfd), not by the QEMU main
+	 * thread.
+	 */
+	bool doorbell_eventfd;
+	/*
+	 * Verified on this board with Linux guests: the host does only the
+	 * sysmem L2 invalidate for a guest's dropped MEM_OP_D entry, not the
+	 * peermem one (gsp_phys_verb_l2_mode).
+	 */
+	bool l2_skip_peermem;
+	/*
+	 * Verified on this board with Windows guests: with
+	 * VGSP_CAP_LOW_FB_GDDR6 their video memory moves into GDDR6 from
+	 * 64 KiB, as a Linux guest's does (gsp_phys_gddr6_wddm_low).
+	 */
+	bool wddm_low_fb_gddr6;
+	/*
+	 * Verified on this board with Windows guests: while the guest RM is
+	 * active the emulation thread polls after a 120 us timeout, as
+	 * for Linux guests, instead of one jiffy (gsp_emu_wddm_poll).
+	 */
+	bool emu_wddm_poll;
+	/*
+	 * Verified on this board with Windows guests: a paging fence release
+	 * syncs only the VA spaces with work on the hardware or a burst under
+	 * way; an idle one is walked before its next submission
+	 * (gsp_phys_verb_release_idle_skip).
+	 */
+	bool wddm_release_idle_skip;
+	/*
+	 * Verified on this board: the video memory pages that mirrored VA
+	 * spaces map are counted in a per-vGPU array instead of the shared
+	 * page-ownership hash (gsp_phys_verb_fb_own_array).
+	 */
+	bool fb_own_array;
+	/*
+	 * Verified on this board with Linux guests: a guest MMU invalidate
+	 * leaves a VA space with nothing on the hardware to the walk before
+	 * its next submission (gsp_phys_verb_inval_idle_defer).
+	 */
+	bool inval_idle_defer;
+	/*
+	 * Verified on this board: a guest MMU invalidate or cache operation
+	 * the emulation thread completes counts as guest RM activity, as an
+	 * RPC does (gsp_emu_reg_active).
+	 */
+	bool emu_reg_active;
+	/*
+	 * Verified on this board: while the guest RM is active the
+	 * emulation thread looks for a queued guest RPC every 10 us instead
+	 * of every 50-120 us (gsp_emu_active_poll_us).
+	 */
+	bool emu_fast_rpc_poll;
+	/*
+	 * Verified on this board: once GSP-RM took a guest's ZBC reference,
+	 * the guest's later references are answered without asking it again
+	 * (gsp_rm_zbc_ref_latch).
+	 */
+	bool zbc_ref_latch;
 };
 
 /*
@@ -356,6 +463,22 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.ce_fault_buf_size = 0x5000,
 			/* Measured sustained GPC floor on the RTX A4000. */
 			.gpc_min_mhz = 1920,
+			.poll_yield = true,
+			.ptimer_phys = true,
+			.bar2_mmap = true,
+			.tlb_inval_direct = true,
+			.host_page_dir = true,
+			.intr_view_resend_defer = true,
+			.doorbell_eventfd = true,
+			.l2_skip_peermem = true,
+			.wddm_low_fb_gddr6 = true,
+			.emu_wddm_poll = true,
+			.wddm_release_idle_skip = true,
+			.fb_own_array = true,
+			.inval_idle_defer = true,
+			.emu_reg_active = true,
+			.emu_fast_rpc_poll = true,
+			.zbc_ref_latch = true,
 		},
 		/* Ada Lovelace AD10x family (arch_id = 0x19) */
 		{
@@ -667,6 +790,306 @@ static inline u32 vgsp_ga10x_caps(u16 dev_id)
 	if (v->pci_device != dev_id)
 		return 0;
 	return vgsp_caps_complete(v->caps);
+}
+
+/*
+ * Whether the polling threads serving a vGPU with a GA10x or AD10x guest
+ * identity (@arch) on the physical board @host_dev yield the CPU when the
+ * scheduler asks: only on a board where that was verified.
+ */
+static inline bool vgsp_poll_yield(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->poll_yield;
+}
+
+/*
+ * Whether the guest's GPU timer of a vGPU with a GA10x or AD10x guest
+ * identity (@arch) on the physical board @host_dev follows the physical
+ * PTIMER: only on a board where that was verified.
+ */
+static inline bool vgsp_ptimer_phys(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->ptimer_phys;
+}
+
+/*
+ * Whether the BAR2 window of a vGPU with a GA10x or AD10x guest identity
+ * (@arch) on the physical board @host_dev is mapped into the guest instead
+ * of trapped: only on a board where that was verified.
+ */
+static inline bool vgsp_bar2_mmap(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->bar2_mmap;
+}
+
+/*
+ * Whether the host GPU @host_dev, of architecture @arch (GA10x or AD10x),
+ * takes its TLB invalidates on the MMU_INVALIDATE register instead of
+ * through GSP-RM: only on a board where that was verified.
+ */
+static inline bool vgsp_tlb_inval_direct(enum vgsp_gpu_arch arch,
+					 u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->tlb_inval_direct;
+}
+
+/*
+ * Whether the host GPU @host_dev, of architecture @arch (GA10x or AD10x),
+ * gets mirrored guest address spaces whose page directory the host writes
+ * itself: only on a board where that was verified.
+ */
+static inline bool vgsp_host_page_dir(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->host_page_dir;
+}
+
+/*
+ * Whether the interrupt view of a vGPU with a GA10x or AD10x guest identity
+ * (@arch) on the physical board @host_dev signals a still-pending interrupt
+ * again only after a delay: only on a board where that was verified.
+ */
+static inline bool vgsp_intr_view_resend_defer(enum vgsp_gpu_arch arch,
+					       u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->intr_view_resend_defer;
+}
+
+/*
+ * Whether the doorbell eventfds of a vGPU with a GA10x or AD10x guest
+ * identity (@arch) on the physical board @host_dev are handled in the host
+ * kernel: only on a board where that was verified.
+ */
+static inline bool vgsp_doorbell_eventfd(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->doorbell_eventfd;
+}
+
+/*
+ * Whether the host skips the peermem L2 invalidate for a dropped MEM_OP_D
+ * entry of a vGPU with a GA10x or AD10x guest identity (@arch) on the
+ * physical board @host_dev: only on a board where that was verified.
+ */
+static inline bool vgsp_l2_skip_peermem(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->l2_skip_peermem;
+}
+
+/*
+ * Whether a Windows guest's video memory moves into GDDR6 from 64 KiB by
+ * default, for a vGPU with a GA10x or AD10x guest identity (@arch) on the
+ * physical board @host_dev: only on a board where that was verified.
+ */
+static inline bool vgsp_wddm_low_fb_gddr6(enum vgsp_gpu_arch arch,
+					  u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->wddm_low_fb_gddr6;
+}
+
+/*
+ * Whether the emulation thread of a Windows guest polls as often as a Linux
+ * guest's while the guest RM is active, for a vGPU with a GA10x or AD10x
+ * guest identity (@arch) on the physical board @host_dev: only on a board
+ * where that was verified.
+ */
+static inline bool vgsp_emu_wddm_poll(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->emu_wddm_poll;
+}
+
+/*
+ * Whether a Windows guest's paging fence release may leave idle VA spaces to
+ * their pre-submit sync, for a vGPU with a GA10x or AD10x guest identity
+ * (@arch) on the physical board @host_dev: only on a board where that was
+ * verified.
+ */
+static inline bool vgsp_wddm_release_idle_skip(enum vgsp_gpu_arch arch,
+					       u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->wddm_release_idle_skip;
+}
+
+/*
+ * Whether the video memory page ownership of a vGPU with a GA10x or AD10x
+ * guest identity (@arch) on the physical board @host_dev is counted in a
+ * per-vGPU array: only on a board where that was verified.
+ */
+static inline bool vgsp_fb_own_array(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->fb_own_array;
+}
+
+/*
+ * Whether a guest MMU invalidate may leave an idle VA space of a vGPU with a
+ * GA10x or AD10x guest identity (@arch) on the physical board @host_dev to
+ * its pre-submit walk: only on a board where that was verified.
+ */
+static inline bool vgsp_inval_idle_defer(enum vgsp_gpu_arch arch,
+					 u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->inval_idle_defer;
+}
+
+/*
+ * Whether the emulation thread of a vGPU with a GA10x or AD10x guest
+ * identity (@arch) on the physical board @host_dev counts a completed guest
+ * MMU invalidate or cache operation as activity: only on a board where that
+ * was verified.
+ */
+static inline bool vgsp_emu_reg_active(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->emu_reg_active;
+}
+
+/*
+ * Whether the emulation thread of a vGPU with a GA10x or AD10x guest
+ * identity (@arch) on the physical board @host_dev polls for queued guest
+ * RPCs every 10 us while the guest RM is active: only on a board where that
+ * was verified.
+ */
+static inline bool vgsp_emu_fast_rpc_poll(enum vgsp_gpu_arch arch,
+					  u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->emu_fast_rpc_poll;
+}
+
+/*
+ * Whether a vGPU with a GA10x or AD10x guest identity (@arch) on the
+ * physical board @host_dev answers the guest's ZBC references itself once
+ * GSP-RM took one: only on a board where that was verified.
+ */
+static inline bool vgsp_zbc_ref_latch(enum vgsp_gpu_arch arch, u16 host_dev)
+{
+	const struct vgsp_ga10x_variant *v;
+
+	if (arch != VGSP_ARCH_GA102 && arch != VGSP_ARCH_AD102)
+		return false;
+	v = vgsp_ga10x_variant(host_dev);
+	return v->pci_device == host_dev && v->zbc_ref_latch;
+}
+
+/* What gsp_phys_gddr6_min_off() decides from, for one vGPU. */
+struct vgsp_gddr6_floor_in {
+	bool exact_channels;	/* vgsp_exact_channels() */
+	bool wddm;		/* a Windows (WDDM) guest */
+	bool host_client;	/* the host video client */
+	bool perf_cap;		/* VGSP_CAP_PERF_DEFAULTS */
+	bool low_cap;		/* VGSP_CAP_LOW_FB_GDDR6 */
+	bool wddm_low_board;	/* board flag wddm_low_fb_gddr6 */
+	int wddm_low_mode;	/* gsp_phys_gddr6_wddm_low */
+	u64 param;		/* gsp_phys_gddr6_min_off, 0 = auto */
+};
+
+#define VGSP_GDDR6_MIN_OFF		0x2000000ULL	/* 32 MiB */
+#define VGSP_GDDR6_MIN_OFF_TUNED	0x200000ULL	/* 2 MiB */
+#define VGSP_GDDR6_MIN_OFF_LOW		0x10000ULL	/* 64 KiB, block 1 */
+
+/*
+ * The lowest guest video memory offset that may move into GDDR6, 64 KiB
+ * aligned. Auto: 64 KiB for Linux exact-channel guests on boards with
+ * VGSP_CAP_PERF_DEFAULTS and VGSP_CAP_LOW_FB_GDDR6, and for Windows guests
+ * on such boards where gsp_phys_gddr6_wddm_low selects it (-1: the board
+ * flag); 2 MiB for other Linux exact-channel guests and the host client on
+ * boards with VGSP_CAP_PERF_DEFAULTS; 32 MiB otherwise. A set parameter is
+ * used, but never below 64 KiB where auto is 64 KiB, else 2 MiB.
+ */
+static inline u64 vgsp_gddr6_min_off_pick(const struct vgsp_gddr6_floor_in *in)
+{
+	bool perf_linux = !in->wddm && in->perf_cap;
+	bool wddm_low = in->wddm && !in->host_client && in->perf_cap &&
+			in->low_cap &&
+			(in->wddm_low_mode == -1 ? in->wddm_low_board :
+						   in->wddm_low_mode == 1);
+	bool low = (in->exact_channels && perf_linux && in->low_cap) ||
+		   wddm_low;
+	u64 floor = low ? VGSP_GDDR6_MIN_OFF_LOW : VGSP_GDDR6_MIN_OFF_TUNED;
+	u64 v = in->param;
+
+	if (!v)
+		v = low ? VGSP_GDDR6_MIN_OFF_LOW :
+		    ((in->exact_channels || in->wddm || in->host_client) &&
+		     perf_linux) ? VGSP_GDDR6_MIN_OFF_TUNED :
+				   VGSP_GDDR6_MIN_OFF;
+	if (v < floor)
+		v = floor;
+	/* Past the last 64 KiB boundary: nothing is eligible, no wrap to 0. */
+	if (v > ~0xffffULL)
+		return ~0xffffULL;
+	return (v + 0xffffULL) & ~0xffffULL;
 }
 
 static inline u32 vgsp_arch_caps(enum vgsp_gpu_arch arch, u16 dev_id)

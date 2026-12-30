@@ -235,6 +235,45 @@ sudo apt update && sudo apt install -y nvidia-driver-580-open
 sudo reboot
 ```
 
+### Linux guests: page tables in system memory (RTX A4000)
+
+By default the guest driver keeps its GPU page tables in video memory. It
+writes each one through a BAR2 window that it remaps and invalidates first,
+and each of these invalidates makes the host walk the matching VA spaces
+that have channels again. On the RTX
+A4000 this makes a 256 MiB `vkAllocateMemory` take about 300 ms (2.8 ms on
+the bare-metal GPU). With page tables in system memory the guest driver
+writes them directly, and the physical GPU still walks only the host's
+mirror of them:
+
+```bash
+# Inside the Linux guest; add to an existing NVreg_RegistryDwords with ';'
+echo 'options nvidia NVreg_RegistryDwords="RMInstLoc=0x01000001"' | \
+    sudo tee /etc/modprobe.d/nvidia-vgsp.conf
+# Only if nvidia.ko is in the initramfs: sudo update-initramfs -u
+sudo reboot
+grep RegistryDwords /proc/driver/nvidia/params   # must show RMInstLoc=0x01000001
+```
+
+`RMInstLoc` bits 1:0 place the page table entries and bits 25:24 the page
+directories of GPU contexts (`NV_REG_STR_RM_INST_LOC_PTE` and `_PDE` in
+`src/nvidia/interface/nvrm_registry.h` of NVIDIA's open kernel modules);
+the value 1 (`_COH`) means coherent system memory. The BAR page tables
+(bits 3:2 and 27:26) stay where they are. Page tables then take guest RAM
+instead of guest video memory. Measured with the
+570.144 guest driver on the RTX A4000. The Linux suite (14/14) and
+`vk_game` pass with it. `tools/gpu-tests` medians, bare metal / default /
+system-memory page tables:
+
+| Operation | Bare metal | Default | System memory |
+|---|---|---|---|
+| `vk_game` allocate 256 MiB | 2.80 ms | 298 ms | 26.4 ms |
+| `vk_game` free 256 MiB | 1.57 ms | 87.8 ms | 10.5 ms |
+| `vk_game` allocate 16 MiB | 0.27 ms | 24.9 ms | 5.35 ms |
+| `vk_game` create 1024x1024 image | 0.14 ms | 11.2 ms | 4.69 ms |
+
+Other boards have not been measured with it.
+
 ---
 
 ## 6. Verify Hardware Execution & Anti-Fallback Proof
