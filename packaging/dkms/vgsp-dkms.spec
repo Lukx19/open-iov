@@ -12,7 +12,7 @@
 %{!?_modprobedir:%global _modprobedir %{_prefix}/lib/modprobe.d}
 
 Name:           vgsp-dkms
-Version:        1.0.13
+Version:        1.0.14
 Release:        1%{?dist}
 Summary:        Open-IOV vGSP VFIO mediated virtual GPU kernel module (DKMS)
 
@@ -138,6 +138,10 @@ dkms remove -m %{dkms_name} -v %{version} -q --all --rpm_safe_upgrade || :
 %{_modprobedir}/vgsp-dkms.conf
 
 %changelog
+* Tue Dec 29 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.14-1
+- Merge and generalize PR #29 (credit: Lukas Jelinek / @Lukx19) across all supported consumer and workstation GPUs (TU104, GA10x, AD10x, GB202, GB10B): host-written GMMU v2 page directories (gsp_phys_hw_host_pd), direct VF MMU_INVALIDATE register writes (gsp_phys_tlb_direct, 0xb830b0), demand-paged BAR2/BAR3 mmap with range-only zap (bar2_mmap + bar2_zap_range), KVM VFIO_DEVICE_IOEVENTFD kernel doorbell handling (kernel/doorbell_eventfd.c), per-vGPU RCU FB page-ownership array (fb_own_array), idle-VAS invalidate deferral and WDDM release skip, lockless unmatched invalidate fast path, 10 us active RPC polling + register activity tracking, local ZBC reference latch, poll_yield for lazy-preemption hosts, deferred KVM intr_view resend, WDDM low-FB GDDR6 promotion from 64 KiB, physical PTIMER synchronization (NV_PTIMER_TIME_0/1 + NV_USERMODE_TIME_0/1 0xbb0080), stuck joined-channel group retention, and new vk_alloc/cu_alloc/bpftrace timeline tools
+- Live A/B verified (1.0.13 vs 1.0.14) across 6 GPUs (TU104BM Linux 7.5 + Windows 10, RTX 3070 GA104, RTX 3090 GA102, RTX 4060 Ti 16GB AD106, RTX 4090 AD102, RTX 5090 GB202) with 0 GPU faults: texture upload 23x-153x faster on Linux (3.3x on Win10), 256 MiB alloc/free up to 27x/148x faster, Win10 small-job latency 2.15x lower (387 -> 180 us), multi-tenant + zero-scrub + 32-stream containment + vgsp_host_video=1 coexistence + clean bare-metal rebind PASS across all boards
+
 * Tue Dec 29 2026 Arthur Hanson Rasmusson <arthur@vgpu.io> - 1.0.13-1
 - Merge and generalize PR #27 (credit: Lukas Jelinek / @Lukx19) across all supported consumer and workstation GPUs (TU104, GA10x, AD10x, GB202, GB10B): automatic discrete GPC clock floor (VGSP_CLK_FLOOR_AUTO via PERF_LIMIT_INPUT_PSTATE P0 POINT_MAX plus board override 1920 MHz on RTX A4000, CLK_GET_PUBLIC_DOMAIN_INFO_V2 1x/2x scaling, opt-in load-following gsp_phys_clk_idle_ms, and zero-safe clock scaling unit tests), 250 us warm polling tier (gsp_phys_verb_warm_ms=250), immediate guest FREE/DUP_OBJECT replies (VGSP_CAP_QUICK_FREE_REPLY), non-Blackwell WDDM paging CE lanes (VGSP_CAP_WDDM_PAGING_CE fixing Windows NVENC regression since 1.0.10), live GDDR6 reads for gsp_sema_service, strict USERD GDDR6 pin validation, and multi-frame GSP-RM reply stamping
 - Fix host-video CeUtils zero-scrub coherency in gsp_phys_verbatim_fb_zero_if_gddr6() so freed host VIDMEM blocks return cleanly to SYSMEM for subsequent BAR1 ioremapped nvidia-uvm rings/USERDs (verified with 08-host-video.sh 8/8 and 3x back-to-back GL+CUDA+VK churn on TU104 Linux 7.5 with 0 warnings and 0 faults)
