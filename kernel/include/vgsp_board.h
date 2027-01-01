@@ -194,7 +194,9 @@ enum vgsp_gpu_arch {
  *	the start of FB, and address 0 means "not known" here. None of its FB
  *	moves to GDDR6: host processes map its pages through BAR1 from a
  *	kprobe, which cannot move a block back from GDDR6, so the mapping
- *	would reach a stale copy. RTX A4000 with host nvidia 595 only.
+ *	would reach a stale copy. Set on the RTX A4000 only, whatever the
+ *	host driver; validated with 595.99.02. R570/575 static info layouts
+ *	(fb_origin0) keep the region at 0.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)

@@ -343,13 +343,20 @@ EGL hangs in `eglMakeCurrent`. With `VGSP_CAP_HOST_FB_SYSMEM` (RTX A4000
 entry only) the host client gets two changes:
 
 * **FB region from 2 MiB**, as guests with `VGSP_CAP_FB_ORIGIN_2M` already
-  have (static info layout and the NVKV region), so the root page
-  directory is never at offset 0.
+  have (static info layout, also without a live snapshot, and the NVKV
+  region), so the root page directory is never at offset 0. Host drivers
+  with the R570/575 layout (`fb_origin0`) keep the region at 0.
 * **No GDDR6 promotion:** `vgsp_gddr6_min_off_pick()` makes no block
   eligible, whatever `gsp_phys_gddr6_min_off` says. Host processes map
   BAR1 through kprobes in atomic context, which cannot move a GDDR6 block
   back to the shadow, so a promoted block would give the CPU a stale copy
   (hung UVM channel setup, missing text and blank windows in GNOME).
+
+The physical display slice is unchanged: a scanout surface on a physical
+head is still copied from host RAM to it by the scanout mirror, which
+tracks surfaces up to 64 MiB (`VGSP_HOST_SCANOUT_MAX_STRIPES`). Without
+GDDR6 promotion a larger surface (for example 7680x4320 at 32 bpp) has no
+path to the physical head.
 
 Cost: host GPU work runs from host RAM over PCIe (a CUDA device copy
 reaches about 39 GB/s instead of 114 GB/s). Verified on the RTX A4000 with

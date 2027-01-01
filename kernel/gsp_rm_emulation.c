@@ -2816,6 +2816,23 @@ static void gsp_rm_handle_get_static_info(struct gsp_emu_context *ctx,
 					nv_vgpu_fb_emul_size(ctx->vgpu));
 	gsp_rm_apply_static_overlay_layout(ctx, reply, dst_lay);
 	gsp_rm_stamp_gid_uuid(ctx->vgpu, reply, dst_lay);
+	/*
+	 * Without a live snapshot, the host client with
+	 * VGSP_CAP_HOST_FB_SYSMEM still gets the 2 MiB FB origin, as in
+	 * gsp_rm_patch_slice_static_info_layout(). Guests keep origin 0
+	 * here: this is the normal TU104 path.
+	 */
+	if (ctx->vgpu && vgsp_is_host_client(ctx->vgpu) &&
+	    vgsp_has_cap(ctx->vgpu, VGSP_CAP_HOST_FB_SYSMEM) &&
+	    vgsp_has_cap(ctx->vgpu, VGSP_CAP_FB_ORIGIN_2M) &&
+	    !dst_lay->fb_origin0 &&
+	    nv_vgpu_fb_emul_size(ctx->vgpu) > SZ_2M) {
+		struct tu104_fb_region *region =
+			(void *)(reply + dst_lay->off_fbRegionInfoParams + 8);
+		u64 base = SZ_2M;
+
+		memcpy(&region->base, &base, 8);
+	}
 
 	nv_vgpu_info(ctx->vgpu, "vgsp-rm: GET_GSP_STATIC_INFO seq=%u -> %u bytes (abi=%s req=%u fb=%lluMB)",
 		     sequence, dst_lay->total_size, dst_lay->label, req_sci_sz,
