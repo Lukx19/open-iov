@@ -383,7 +383,8 @@ Why promotion breaks the host client, while guests are fine:
 * The host BAR2 sync demoted at most 32 pages per sync and mirrored the
   rest from a stale shadow.
 
-With `gsp_phys_host_gddr6=1` the host client keeps the GDDR6 floor and:
+With `gsp_phys_host_gddr6=1`, on boards with `VGSP_CAP_HOST_FB_SYSMEM`
+only, the host client keeps the GDDR6 floor and:
 
 * keeps its BAR1 pins across MMU invalidates;
 * demotes and pins each block newly mapped by a BAR1 invalidate before
@@ -392,12 +393,26 @@ With `gsp_phys_host_gddr6=1` the host client keeps the GDDR6 floor and:
   BAR1 on demand;
 * a block first reached by a host CPU mapping in a kprobe is pinned there,
   and demoted by `task_work` before the task returns to user space (a
-  workqueue for a kernel thread);
+  workqueue for a kernel thread); the request takes the live host client
+  when it runs and drops a request made for an earlier host client;
+* a promotion publishes only blocks still in SYSMEM, so a pin taken during
+  its copy keeps the block in the shadow;
 * the BAR2 sync demotes in batches of 32 pages until a batch comes back
-  short (up to 64 batches).
+  short or fails (up to 63 batches, then a pass that only mirrors); a BAR2 page still in GDDR6 (a failed
+  demotion, or a sync from a kprobe, which cannot sleep) is neither merged
+  nor mirrored and is retried at a later sync;
+* a block whose demotion failed goes on a per-client retry list (32
+  entries) that every later BAR1 invalidate and demotion request works
+  off; if the list is full, the block can stay stale until a later
+  demotion reaches it (an error is logged).
 
 Limits: another thread of the same process can touch the new mapping
 before the task work runs, and the kernel-thread path is asynchronous.
+Demotions use the host client's forced quiescence: the host has no exact
+channel tracking, so the wait is bounded (8 ms) and skips lanes inflight
+for 10 ms or more. A long-running kernel that writes a block at the moment
+the CPU first maps it can lose those writes. This is the main reason the
+parameter stays experimental and off by default.
 Keep the parameter off for production until this is closed. Measured on the
 RTX A4000 with host driver `595.99.02`: CUDA device copy about 280 GB/s,
 EGL, GNOME on the slice and 3 guests running, no stale reads seen.

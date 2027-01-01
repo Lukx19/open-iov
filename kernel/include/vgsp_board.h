@@ -192,9 +192,10 @@ enum vgsp_gpu_arch {
  *	starts at 2 MiB, as Linux guests with VGSP_CAP_FB_ORIGIN_2M are: the
  *	host driver puts the root page directory of its GL address spaces at
  *	the start of FB, and address 0 means "not known" here. None of its FB
- *	moves to GDDR6: host processes map its pages through BAR1 from a
- *	kprobe, which cannot move a block back from GDDR6, so the mapping
- *	would reach a stale copy. Set on the RTX A4000 only, whatever the
+ *	moves to GDDR6 (unless the experimental gsp_phys_host_gddr6 is set):
+ *	host processes map its pages through BAR1 from a kprobe, which cannot
+ *	move a block back from GDDR6, so the mapping would reach a stale
+ *	copy. Set on the RTX A4000 only, whatever the
  *	host driver; validated with 595.99.02. R570/575 static info layouts
  *	(fb_origin0) keep the region at 0.
  */

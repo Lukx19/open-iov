@@ -1642,13 +1642,16 @@ int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,
  */
 static bool bar1_host_keeps_pins(const struct nv_vgpu_device *vgpu)
 {
-	return vgsp_is_host_client(vgpu) && gsp_phys_host_gddr6_enabled();
+	return gsp_phys_host_gddr6_active(vgpu);
 }
 
 /*
  * Demote and pin the 64 KiB blocks of every BAR1 page whose translation is
  * new in @snap (relative to @old). Runs before the invalidate completes, so
  * the driver maps these pages to user space only after they are in SYSMEM.
+ * Blocks whose demotion failed go on the retry list
+ * (gsp_phys_verbatim_host_retry()), since a later snapshot may no longer
+ * hold them while their CPU mapping is still live.
  */
 static void bar1_host_pin_new(struct nv_vgpu_device *vgpu, const u64 *snap,
 			      const u64 *old, u32 pages, u32 old_pages,
@@ -1674,10 +1677,12 @@ static void bar1_host_pin_new(struct nv_vgpu_device *vgpu, const u64 *snap,
 			continue;
 		ret = gsp_phys_verbatim_fb_require_sysmem_epoch(
 			vgpu, blk, SZ_64K, true, epoch);
-		if (ret)
+		if (ret) {
+			gsp_phys_verbatim_host_retry_blk(vgpu, blk);
 			failed++;
-		else
+		} else {
 			pinned++;
+		}
 		cond_resched();
 	}
 	if (pinned || failed)
@@ -1778,7 +1783,9 @@ void nv_vgpu_bar1_on_mmu_invalidate(struct nv_vgpu_device *vgpu, u64 pdb_gpa,
 	kvfree(old_snap);
 
 	bar1_zap_vmas(vgpu);
-	if (!bar1_host_keeps_pins(vgpu))
+	if (bar1_host_keeps_pins(vgpu))
+		gsp_phys_verbatim_host_retry(vgpu);
+	else
 		gsp_phys_verbatim_fb_unpin_bar1_before(vgpu, new_epoch);
 	bar1_sys_pins_release(old_pins, old_pin_count);
 }

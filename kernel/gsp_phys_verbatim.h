@@ -200,8 +200,21 @@ void gsp_phys_verbatim_fb_unpin_bar1_before(struct nv_vgpu_device *vgpu,
 void gsp_phys_verbatim_fb_ensure_state(struct nv_vgpu_device *vgpu);
 void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
 					  u64 fb_off, size_t len);
+void gsp_phys_verbatim_host_retry(struct nv_vgpu_device *vgpu);
+void gsp_phys_verbatim_host_retry_blk(struct nv_vgpu_device *vgpu, u64 fb_off);
 void gsp_phys_verbatim_fb_pin_bar1_atomic_nq(struct nv_vgpu_device *vgpu,
 					     u64 fb_off, size_t len);
+bool gsp_phys_verbatim_fb_any_gddr6(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    size_t len);
+#else
+static inline void gsp_phys_verbatim_host_retry(struct nv_vgpu_device *vgpu)
+{
+}
+
+static inline void gsp_phys_verbatim_host_retry_blk(struct nv_vgpu_device *vgpu,
+						    u64 fb_off)
+{
+}
 #endif
 
 #endif /* _GSP_PHYS_VERBATIM_H_ */

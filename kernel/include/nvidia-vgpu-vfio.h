@@ -352,6 +352,9 @@ struct nv_vgpu_device {
 	u32 bar1_sys_pin_cap;
 	atomic64_t bar1_faults;
 	atomic64_t bar1_invals;
+	/* gsp_phys_host_gddr6: blocks (+1) whose demotion failed; 0 = free */
+	atomic_t host_retry_blk[32];
+	u32 host_gen; /* host client instance, never 0 */
 	u32 bar1_log_count;
 
 	/* Per-vGPU physical GDDR6 slice & coherence state (strict multi-tenant isolation) */

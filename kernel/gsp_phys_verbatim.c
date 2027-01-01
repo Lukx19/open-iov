@@ -3172,6 +3172,33 @@ static bool verbatim_fb_quiesce_users_locked(struct gsp_verbatim_vas *vas,
 }
 
 /*
+ * Publish a promoted run: only blocks still in SYSMEM move to GDDR6. An
+ * atomic host BAR1 pin (no verbatim_gddr6_lock) may have taken a block during
+ * the copy; that block stays in the shadow. Only the host client with
+ * gsp_phys_host_gddr6 pins that way; other clients keep the plain store.
+ * Returns the blocks published.
+ */
+static u32 verbatim_promote_publish(struct nv_vgpu_device *vgpu, u8 *blk,
+				    u32 run_b, u32 run_cnt)
+{
+	u32 k, n = 0;
+
+	if (!gsp_phys_host_gddr6_active(vgpu)) {
+		for (k = 0; k < run_cnt; k++)
+			WRITE_ONCE(blk[run_b + k], GDDR6_BLK_GDDR6);
+		n = run_cnt;
+	} else {
+		for (k = 0; k < run_cnt; k++)
+			if (cmpxchg(&blk[run_b + k], GDDR6_BLK_SYSMEM,
+				    GDDR6_BLK_GDDR6) == GDDR6_BLK_SYSMEM)
+				n++;
+	}
+	atomic_add((int)n, &vgpu->gddr6_active_blks);
+	atomic64_add(n, &verbatim_gddr6_promotes);
+	return n;
+}
+
+/*
  * Batch-promote contiguous SYSMEM blocks overlapping an array of 512 effective
  * guest PTEs into this vGPU's isolated physical host GDDR6 slice. Caller holds
  * verbatim_lock + vas->mirror_lock. Returns true if the blocks are in use and
@@ -3366,20 +3393,14 @@ flush_and_start:
 		{
 			u64 roff = (u64)run_b << GSP_GDDR6_BLK_SHIFT;
 			u32 rlen = run_cnt << GSP_GDDR6_BLK_SHIFT;
-			u32 k;
 
 			if (!gsp_phys_gddr6_copy_to_fb(
 					vgpu->gddr6_slice_off,
 					vgpu->gddr6_slice_bytes,
 					roff, (u8 *)vgpu->bars[1].vaddr + roff,
 					rlen, vgsp_gddr6_ck(vgpu))) {
-				for (k = 0; k < run_cnt; k++)
-					WRITE_ONCE(blk[run_b + k],
-						   GDDR6_BLK_GDDR6);
-				atomic_add((int)run_cnt,
-					   &vgpu->gddr6_active_blks);
-				atomic64_add(run_cnt, &verbatim_gddr6_promotes);
-				promoted += run_cnt;
+				promoted += verbatim_promote_publish(
+					vgpu, blk, run_b, run_cnt);
 				if (promote_budget) {
 					if (*promote_budget > run_cnt)
 						*promote_budget -= run_cnt;
@@ -3401,20 +3422,14 @@ flush_run:
 		if (run_cnt) {
 			u64 roff = (u64)run_b << GSP_GDDR6_BLK_SHIFT;
 			u32 rlen = run_cnt << GSP_GDDR6_BLK_SHIFT;
-			u32 k;
 
 			if (!gsp_phys_gddr6_copy_to_fb(
 					vgpu->gddr6_slice_off,
 					vgpu->gddr6_slice_bytes,
 					roff, (u8 *)vgpu->bars[1].vaddr + roff,
 					rlen, vgsp_gddr6_ck(vgpu))) {
-				for (k = 0; k < run_cnt; k++)
-					WRITE_ONCE(blk[run_b + k],
-						   GDDR6_BLK_GDDR6);
-				atomic_add((int)run_cnt,
-					   &vgpu->gddr6_active_blks);
-				atomic64_add(run_cnt, &verbatim_gddr6_promotes);
-				promoted += run_cnt;
+				promoted += verbatim_promote_publish(
+					vgpu, blk, run_b, run_cnt);
 				if (promote_budget) {
 					if (*promote_budget > run_cnt)
 						*promote_budget -= run_cnt;
@@ -3429,18 +3444,14 @@ flush_run:
 	if (run_cnt) {
 		u64 roff = (u64)run_b << GSP_GDDR6_BLK_SHIFT;
 		u32 rlen = run_cnt << GSP_GDDR6_BLK_SHIFT;
-		u32 k;
 
 		if (!gsp_phys_gddr6_copy_to_fb(
 				vgpu->gddr6_slice_off,
 				vgpu->gddr6_slice_bytes,
 				roff, (u8 *)vgpu->bars[1].vaddr + roff, rlen,
 				vgsp_gddr6_ck(vgpu))) {
-			for (k = 0; k < run_cnt; k++)
-				WRITE_ONCE(blk[run_b + k], GDDR6_BLK_GDDR6);
-			atomic_add((int)run_cnt, &vgpu->gddr6_active_blks);
-			atomic64_add(run_cnt, &verbatim_gddr6_promotes);
-			promoted += run_cnt;
+			promoted += verbatim_promote_publish(vgpu, blk, run_b,
+							     run_cnt);
 			if (promote_budget) {
 				if (*promote_budget > run_cnt)
 					*promote_budget -= run_cnt;
@@ -3989,29 +4000,96 @@ void gsp_phys_verbatim_fb_ensure_state(struct nv_vgpu_device *vgpu)
  * A host process mapped a block that is in GDDR6 (atomic context, from a
  * kprobe on nvidia.ko's mapping path). The mapping points at the shadow, so
  * demoting the block before the task returns to user space makes it correct
- * before the first access.
+ * before the first access. The request holds no vGPU reference (the host
+ * client's teardown waits for its users, maybe from this very task): the
+ * callback takes the live host client when it runs and drops the request if
+ * that is another instance (host_gen).
  */
 struct verbatim_host_demote {
 	struct callback_head cb;
 	struct work_struct work;
-	struct nv_vgpu_device *vgpu;
 	u64 off;
 	size_t len;
+	u32 gen;
 };
+
+/*
+ * Remember blocks [b0, b1] whose demotion failed while a host CPU mapping of
+ * them may be live; the next BAR1 invalidate or demotion request retries
+ * them. Atomic context is fine.
+ */
+static void verbatim_host_retry_add(struct nv_vgpu_device *vgpu, u32 b0, u32 b1)
+{
+	u32 b, s;
+
+	for (b = b0; b <= b1; b++) {
+		for (s = 0; s < ARRAY_SIZE(vgpu->host_retry_blk); s++)
+			if (atomic_read(&vgpu->host_retry_blk[s]) ==
+			    (int)(b + 1u))
+				break;
+		if (s < ARRAY_SIZE(vgpu->host_retry_blk))
+			continue;
+		for (s = 0; s < ARRAY_SIZE(vgpu->host_retry_blk); s++)
+			if (atomic_cmpxchg(&vgpu->host_retry_blk[s], 0,
+					   (int)(b + 1u)) == 0)
+				break;
+		if (s == ARRAY_SIZE(vgpu->host_retry_blk)) {
+			pr_err_ratelimited(
+				"vgsp-gddr6: host retry list full; blks %u..%u may stay stale until a later demotion\n",
+				b, b1);
+			return;
+		}
+	}
+}
+
+void gsp_phys_verbatim_host_retry_blk(struct nv_vgpu_device *vgpu, u64 fb_off)
+{
+	u32 b = (u32)(fb_off >> GSP_GDDR6_BLK_SHIFT);
+
+	verbatim_host_retry_add(vgpu, b, b);
+}
+
+/* Retry the failed host demotions of @vgpu. Sleeps. */
+void gsp_phys_verbatim_host_retry(struct nv_vgpu_device *vgpu)
+{
+	u32 s, b;
+
+	if (!gsp_phys_host_gddr6_active(vgpu))
+		return;
+	for (s = 0; s < ARRAY_SIZE(vgpu->host_retry_blk); s++) {
+		b = (u32)atomic_xchg(&vgpu->host_retry_blk[s], 0);
+		if (!b--)
+			continue;
+		if (gsp_phys_verbatim_fb_require_sysmem_epoch(
+			    vgpu, (u64)b << GSP_GDDR6_BLK_SHIFT, SZ_64K, true,
+			    (u64)atomic64_read(&vgpu->bar1_invals)))
+			verbatim_host_retry_add(vgpu, b, b);
+	}
+}
 
 static void verbatim_host_demote_fn(struct callback_head *cb)
 {
 	struct verbatim_host_demote *d =
 		container_of(cb, struct verbatim_host_demote, cb);
+	struct nv_vgpu_device *vgpu = vgsp_host_vgpu_try_get();
 	int ret;
 
-	ret = gsp_phys_verbatim_fb_require_sysmem_epoch(
-		d->vgpu, d->off, d->len, true,
-		(u64)atomic64_read(&d->vgpu->bar1_invals));
-	if (ret)
-		pr_err_ratelimited(
-			"vgsp-gddr6: host mapping of 0x%llx+0x%zx could not leave GDDR6 (%d)\n",
-			d->off, d->len, ret);
+	if (vgpu && vgpu->host_gen == d->gen) {
+		gsp_phys_verbatim_host_retry(vgpu);
+		ret = gsp_phys_verbatim_fb_require_sysmem_epoch(
+			vgpu, d->off, d->len, true,
+			(u64)atomic64_read(&vgpu->bar1_invals));
+		if (ret) {
+			verbatim_host_retry_add(
+				vgpu, (u32)(d->off >> GSP_GDDR6_BLK_SHIFT),
+				(u32)((d->off + d->len - 1) >>
+				      GSP_GDDR6_BLK_SHIFT));
+			pr_err_ratelimited(
+				"vgsp-gddr6: host mapping of 0x%llx+0x%zx could not leave GDDR6 (%d)\n",
+				d->off, d->len, ret);
+		}
+	}
+	vgsp_host_vgpu_put(vgpu);
 	kfree(d);
 	module_put(THIS_MODULE);
 }
@@ -4028,7 +4106,7 @@ static void verbatim_host_demote_queue(struct nv_vgpu_device *vgpu, u32 b0,
 	bool user = current->mm && !(current->flags & PF_KTHREAD);
 	struct verbatim_host_demote *d;
 
-	if (!vgsp_is_host_client(vgpu) || !gsp_phys_host_gddr6_enabled()) {
+	if (!gsp_phys_host_gddr6_active(vgpu)) {
 		pr_warn_ratelimited(
 			"vgsp-gddr6: atomic BAR1 pin hit GDDR6-resident blks %u..%u\n",
 			b0, b1);
@@ -4037,12 +4115,13 @@ static void verbatim_host_demote_queue(struct nv_vgpu_device *vgpu, u32 b0,
 	d = kmalloc(sizeof(*d), GFP_ATOMIC | __GFP_NOWARN);
 	if (!d || !try_module_get(THIS_MODULE)) {
 		kfree(d);
+		verbatim_host_retry_add(vgpu, b0, b1);
 		pr_err_ratelimited(
 			"vgsp-gddr6: cannot queue demotion of host blks %u..%u\n",
 			b0, b1);
 		return;
 	}
-	d->vgpu = vgpu;
+	d->gen = vgpu->host_gen;
 	d->off = (u64)b0 << GSP_GDDR6_BLK_SHIFT;
 	d->len = (size_t)(b1 - b0 + 1u) << GSP_GDDR6_BLK_SHIFT;
 	if (!user) {
@@ -4061,6 +4140,7 @@ static void verbatim_host_demote_queue(struct nv_vgpu_device *vgpu, u32 b0,
 	if (task_work_add(current, &d->cb, TWA_RESUME)) {
 		kfree(d);
 		module_put(THIS_MODULE);
+		verbatim_host_retry_add(vgpu, b0, b1);
 		return;
 	}
 	pr_info_ratelimited(
@@ -4106,8 +4186,10 @@ static void verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu, u64 fb_off,
 			if (cmpxchg(&blk[b], GDDR6_BLK_SYSMEM,
 				    GDDR6_BLK_BAR1_PIN) == GDDR6_BLK_SYSMEM)
 				verbatim_bar1_pin_note(vgpu);
+			/* A promotion may have won the race. */
 			st = READ_ONCE(blk[b]);
-		} else if (st == GDDR6_BLK_GDDR6) {
+		}
+		if (st == GDDR6_BLK_GDDR6) {
 			gd0 = min(gd0, b);
 			gd1 = b;
 		}
@@ -4124,6 +4206,34 @@ void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
 					  u64 fb_off, size_t len)
 {
 	verbatim_fb_pin_bar1_atomic(vgpu, fb_off, len, true, _RET_IP_);
+}
+
+/*
+ * Any block of [fb_off, fb_off + len) in GDDR6 right now. Unlike
+ * gsp_phys_verbatim_fb_needs_sysmem() it reads the block states even while
+ * gddr6_active_blks is 0 (a promotion publishes before it counts).
+ */
+bool gsp_phys_verbatim_fb_any_gddr6(struct nv_vgpu_device *vgpu, u64 fb_off,
+				    size_t len)
+{
+	u32 blk_count, b0, b1, b;
+	bool any = false;
+	u8 *blk;
+
+	if (!vgpu || !len || fb_off + len < fb_off)
+		return false;
+	rcu_read_lock();
+	blk = READ_ONCE(vgpu->gddr6_blk);
+	blk_count = READ_ONCE(vgpu->gddr6_blk_count);
+	b0 = (u32)(fb_off >> GSP_GDDR6_BLK_SHIFT);
+	b1 = (u32)((fb_off + len - 1ULL) >> GSP_GDDR6_BLK_SHIFT);
+	if (blk && b0 < blk_count) {
+		b1 = min(b1, blk_count - 1u);
+		for (b = b0; b <= b1 && !any; b++)
+			any = READ_ONCE(blk[b]) == GDDR6_BLK_GDDR6;
+	}
+	rcu_read_unlock();
+	return any;
 }
 
 /* For a caller that demotes the GDDR6 blocks of @fb_off itself right after. */

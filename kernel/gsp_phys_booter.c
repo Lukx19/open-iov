@@ -74007,7 +74007,7 @@ u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 
 /*
  * gsp_phys_host_gddr6: let the host-video client use GDDR6 on boards with
- * VGSP_CAP_HOST_FB_SYSMEM. Host processes map BAR1 through nvidia.ko, whose
+ * VGSP_CAP_HOST_FB_SYSMEM (no effect elsewhere). Host processes map BAR1 through nvidia.ko, whose
  * CPU mappings vgsp cannot zap, so the host client keeps its BAR1 pins across
  * MMU invalidates. The BAR1 invalidate handler demotes and pins each newly
  * mapped block; a block first reached by a host CPU mapping (atomic kprobe)
@@ -74023,6 +74023,14 @@ MODULE_PARM_DESC(
 bool gsp_phys_host_gddr6_enabled(void)
 {
 	return READ_ONCE(gsp_phys_host_gddr6);
+}
+
+/* gsp_phys_host_gddr6 applies to @vgpu: the host client of such a board. */
+bool gsp_phys_host_gddr6_active(const struct nv_vgpu_device *vgpu)
+{
+	return vgsp_is_host_client(vgpu) &&
+	       vgsp_has_cap(vgpu, VGSP_CAP_HOST_FB_SYSMEM) &&
+	       gsp_phys_host_gddr6_enabled();
 }
 
 static void gsp_phys_gddr6_state_show(struct seq_file *m)

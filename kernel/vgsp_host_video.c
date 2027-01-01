@@ -470,6 +470,7 @@ static DEFINE_MUTEX(vgsp_host_lock);
 static DEFINE_SPINLOCK(vgsp_host_vgpu_lock);
 static struct vgsp_host_video_dev *g_host_dev;
 static struct vgsp_host_video_dev *g_host_vgpu_dev;
+static atomic_t vgsp_host_gen_ctr;
 
 struct nv_vgpu_device *vgsp_host_vgpu_try_get(void)
 {
@@ -685,15 +686,29 @@ static void vgsp_host_bar2_pass2_slot(struct vgsp_host_video_dev *hdev,
 	hdev->bar2_last_fb_pa[idx] = cur_fb_pa;
 }
 
-static void vgsp_host_bar2_demote_list(struct nv_vgpu_device *vgpu,
-				       const u64 *pas, u32 n)
+/* Returns the number of pages that could not leave GDDR6. */
+static u32 vgsp_host_bar2_demote_list(struct nv_vgpu_device *vgpu,
+				      const u64 *pas, u32 n)
 {
-	u32 i;
+	u32 i, failed = 0;
 
 	for (i = 0; i < n; i++)
-		gsp_phys_verbatim_fb_require_sysmem_epoch(vgpu, pas[i],
-							  PAGE_SIZE, true,
-							  U64_MAX);
+		if (gsp_phys_verbatim_fb_require_sysmem_epoch(
+			    vgpu, pas[i], PAGE_SIZE, true, U64_MAX))
+			failed++;
+	return failed;
+}
+
+/*
+ * gsp_phys_host_gddr6: a BAR2 page whose block is still in GDDR6 is left for
+ * a later sync (its demotion is queued), so that its stale shadow is neither
+ * merged nor mirrored.
+ */
+static bool vgsp_host_bar2_defer(struct nv_vgpu_device *vgpu, bool host_gddr6,
+				 u64 fb_pa)
+{
+	return host_gddr6 &&
+	       gsp_phys_verbatim_fb_any_gddr6(vgpu, fb_pa, PAGE_SIZE);
 }
 
 static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
@@ -705,15 +720,16 @@ static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
 	u64 bar3_sz, fb_sz, pte_off, pt_bytes;
 	u64 demote_pas[32];
 	u32 n_pages, idx, synced = 0, seeded = 0, mirrored = 0;
-	u32 n_demote, pass;
+	u32 n_demote, pass, passes;
 	bool first_pass = false;
-	bool is_bw;
+	bool is_bw, host_gddr6;
 
 	if (!vgpu || !vgpu->is_host_client || vgpu->is_gb10b)
 		return;
 	hdev = vgpu->host_priv;
 	if (!hdev || !vgpu->bars[3].vaddr || !vgpu->bars[1].vaddr)
 		return;
+	host_gddr6 = gsp_phys_host_gddr6_active(vgpu);
 
 	is_bw = vgsp_arch_is_blackwell(vgpu->arch);
 	bar3 = vgpu->bars[3].vaddr;
@@ -729,11 +745,13 @@ static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
 	pt_bytes = max_t(u64, (u64)n_pages * 8ULL, 0x10000ULL);
 
 	/*
-	 * Demote in batches of ARRAY_SIZE(demote_pas) until a batch comes back
-	 * short, so no newly mapped page is mirrored from a stale shadow. The
-	 * last pass only mirrors, with the lock held.
+	 * Demote in batches of ARRAY_SIZE(demote_pas). With gsp_phys_host_gddr6
+	 * repeat until a batch comes back short or fails; pages left in GDDR6
+	 * are deferred (vgsp_host_bar2_defer()). The last pass only mirrors,
+	 * with the lock held.
 	 */
-	for (pass = 0; pass < VGSP_HOST_BAR2_DEMOTE_PASSES; pass++) {
+	passes = host_gddr6 ? VGSP_HOST_BAR2_DEMOTE_PASSES : 2U;
+	for (pass = 0; pass < passes; pass++) {
 		spin_lock_irqsave(&hdev->bar2_sync_lock, flags);
 
 		if (READ_ONCE(hdev->bar2_resetting)) {
@@ -745,7 +763,7 @@ static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
 			break;
 
 		pte_off = hdev->bar2_pte_off;
-		if (pass + 1U < VGSP_HOST_BAR2_DEMOTE_PASSES && allow_demote) {
+		if (pass + 1U < passes && allow_demote) {
 			u32 max_d = ARRAY_SIZE(demote_pas);
 
 			n_demote = vgsp_host_bar2_collect_demotes(hdev, vgpu,
@@ -759,8 +777,9 @@ static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
 			if (n_demote) {
 				spin_unlock_irqrestore(&hdev->bar2_sync_lock,
 						       flags);
-				vgsp_host_bar2_demote_list(vgpu, demote_pas,
-							   n_demote);
+				if (vgsp_host_bar2_demote_list(vgpu, demote_pas,
+							       n_demote))
+					passes = pass + 2U;
 				continue;
 			}
 		}
@@ -904,6 +923,8 @@ static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
 				continue;
 			if (bar2_va >= pte_off && bar2_va < pte_off + pt_bytes)
 				continue;
+			if (vgsp_host_bar2_defer(vgpu, host_gddr6, fb_pa))
+				continue;
 			if (memcmp(fb + fb_pa, bar3 + bar2_va, 0x1000) != 0) {
 				memcpy(fb + fb_pa, bar3 + bar2_va, 0x1000);
 				synced++;
@@ -934,7 +955,7 @@ static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
 			u64 e = le64_to_cpu(pt[idx]);
 			bool old_valid = !!hdev->bar2_last_valid[idx];
 			u64 bar2_va, cur_fb_pa = 0, old_fb_pa;
-			bool cur_valid;
+			bool cur_valid, defer = false;
 			u8 *shad;
 
 			if (!e && !old_valid)
@@ -961,6 +982,26 @@ static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
 									     PAGE_SIZE);
 					any_remap = true;
 				}
+				defer = vgsp_host_bar2_defer(vgpu, host_gddr6,
+							     cur_fb_pa);
+			}
+			if (defer) {
+				/*
+				 * Flush the old mapping into its old page, then
+				 * forget it, so the next sync sees the new page
+				 * as new.
+				 */
+				if (old_valid && cur_fb_pa != old_fb_pa &&
+				    !first_pass &&
+				    vgsp_host_merge_bar2_to_fb(fb + old_fb_pa,
+							       bar3 + bar2_va,
+							       shad))
+					synced++;
+				hdev->bar2_last_valid[idx] = 0;
+				hdev->bar2_last_fb_pa[idx] = 0;
+				continue;
+			}
+			if (cur_valid) {
 				if (use_compact) {
 					hdev->bar2_active_idx[n_active] =
 						(u16)idx;
@@ -1028,7 +1069,12 @@ static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
 				if (!old_valid && !cur_valid)
 					continue;
 
-				if (cur_valid) {
+				if (cur_valid &&
+				    vgsp_host_bar2_defer(vgpu, host_gddr6,
+							 cur_fb_pa)) {
+					hdev->bar2_last_valid[idx] = 0;
+					hdev->bar2_last_fb_pa[idx] = 0;
+				} else if (cur_valid) {
 					vgsp_host_bar2_pass2_slot(hdev, bar3, fb,
 								  idx, cur_fb_pa,
 								  &seeded,
@@ -1059,6 +1105,16 @@ void vgsp_host_sync_bar2_to_fb(struct nv_vgpu_device *vgpu)
 void vgsp_host_sync_bar2_to_fb_nolock(struct nv_vgpu_device *vgpu)
 {
 	vgsp_host_sync_bar2_to_fb_impl(vgpu, false);
+}
+
+/*
+ * From a kprobe (atomic). With gsp_phys_host_gddr6 a BAR2 page may need a
+ * demotion, which sleeps: defer it instead. Other boards keep the previous
+ * call.
+ */
+static void vgsp_host_sync_bar2_to_fb_atomic(struct nv_vgpu_device *vgpu)
+{
+	vgsp_host_sync_bar2_to_fb_impl(vgpu, !gsp_phys_host_gddr6_active(vgpu));
 }
 
 void vgsp_host_sync_bar2_to_fb_periodic(struct nv_vgpu_device *vgpu)
@@ -2802,7 +2858,9 @@ resource_size_t vgsp_host_video_bar1_reserve_len(struct pci_dev *phys_pdev)
 	bar1_len = rounddown_pow_of_two(bar1_len >> 1);
 	cap = vgsp_host_bar1_mb;
 	/* GDDR6 for the host needs on-demand BAR1 mappings. */
-	if (!cap && gsp_phys_host_gddr6_enabled())
+	if (!cap && gsp_phys_host_gddr6_enabled() &&
+	    vgsp_guest_has_cap(vgsp_arch_from_pci_dev(phys_pdev->device),
+			       phys_pdev->device, VGSP_CAP_HOST_FB_SYSMEM))
 		cap = 256;
 	if (cap) {
 		cap = rounddown_pow_of_two(max_t(resource_size_t, 32, cap))
@@ -3894,7 +3952,7 @@ static int vgsp_ioremap_ret(struct kretprobe_instance *ri,
 		if (!hdev->vgpu || !hdev->vgpu->bars[1].vaddr)
 			return 0;
 		if (READ_ONCE(hdev->bar2_pte_found))
-			vgsp_host_sync_bar2_to_fb(hdev->vgpu);
+			vgsp_host_sync_bar2_to_fb_atomic(hdev->vgpu);
 		off = (unsigned long)(d->phys_addr - hdev->vbar1_res.start);
 		if (!nv_vgpu_bar1_resolve_vidmem_atomic(hdev->vgpu, off,
 							d->size, &fb_pa)) {
@@ -4053,12 +4111,12 @@ static bool vgsp_host_translate_user_pfn(struct vgsp_host_video_dev *hdev,
 		bool hit;
 
 		if (allow_bar2_sync && READ_ONCE(hdev->bar2_pte_found))
-			vgsp_host_sync_bar2_to_fb(vgpu);
+			vgsp_host_sync_bar2_to_fb_atomic(vgpu);
 
 		hit = nv_vgpu_bar1_resolve_page_atomic(vgpu, off, &resolved);
 		if (!hit && !allow_bar2_sync &&
 		    READ_ONCE(hdev->bar2_pte_found)) {
-			vgsp_host_sync_bar2_to_fb(vgpu);
+			vgsp_host_sync_bar2_to_fb_atomic(vgpu);
 			hit = nv_vgpu_bar1_resolve_page_atomic(vgpu, off,
 							       &resolved);
 		}
@@ -6205,6 +6263,8 @@ int vgsp_host_video_start(struct pci_dev *phys_pdev)
 	{
 		unsigned long flags;
 
+		hdev->vgpu->host_gen =
+			(u32)atomic_inc_return(&vgsp_host_gen_ctr) ?: 1;
 		spin_lock_irqsave(&vgsp_host_vgpu_lock, flags);
 		g_host_vgpu_dev = hdev;
 		spin_unlock_irqrestore(&vgsp_host_vgpu_lock, flags);
