@@ -11830,6 +11830,14 @@ struct svc_memset_op {
 	 * array is per-decode local state).
 	 */
 	const u8 *inline_src;
+	/*
+	 * Block-linear source (LAUNCH_DMA SRC_MEMORY_LAYOUT = BLOCKLINEAR,
+	 * no remap, pitch destination): SET_SRC_BLOCK_SIZE, SRC_WIDTH in
+	 * bytes, SRC_HEIGHT in rows and SRC_ORIGIN (bytes, rows). src is the
+	 * surface base; rows/bytes/dpitch give the destination rows.
+	 */
+	u32 src_bl;
+	u32 src_blk, src_w, src_h, src_ox, src_oy;
 };
 
 /* Decoder state carried across the methods of one push. */
@@ -21123,6 +21131,64 @@ static u32 gsp_sema_inline_log;
  * write path is the aperture-aware accessor. Idempotent: the same bytes at
  * the same PA every time, which is why a replay is safe to admit.
  */
+/* Largest block-linear source span one copy may read (an 8K RGBA frame). */
+#define SVC_BL_MAX_SPAN (160ULL << 20)
+
+/*
+ * A block-linear source layout svc_copy_bl2pitch() covers: blocks one GOB
+ * wide, one deep, up to 32 GOBs tall, Fermi-8 GOBs, within the surface.
+ */
+static bool svc_bl2pitch_ok(const struct svc_memset_op *m)
+{
+	u32 gx = m->src_blk & 0xfu, gy = (m->src_blk >> 4) & 0xfu;
+	u32 gz = (m->src_blk >> 8) & 0xfu, gh = (m->src_blk >> 12) & 0xfu;
+	u64 bh, rows;
+
+	if (gx || gz || gy > 5u || gh > 1u || !m->bytes || !m->rows ||
+	    m->bytes > SZ_1M || (u64)m->src_ox + m->bytes > m->src_w ||
+	    (u64)m->src_oy + m->rows > m->src_h)
+		return false;
+	bh = 8ULL << gy;
+	rows = ((u64)m->src_oy + m->rows - 1u) / bh - m->src_oy / bh + 1u;
+	return rows * DIV_ROUND_UP((u64)m->src_w, 64u) * (512ULL << gy) <=
+	       SVC_BL_MAX_SPAN;
+}
+
+static int svc_copy_bl2pitch(struct nv_vgpu_device *vgpu, u32 ch_h,
+			     const struct svc_memset_op *m, u64 *done_out);
+
+/*
+ * Turn a decoded copy with a block-linear source (LAUNCH_DMA
+ * SRC_MEMORY_LAYOUT = BLOCKLINEAR, pitch destination, no remap) into an
+ * svc_copy_bl2pitch() op when the layout is covered; otherwise keep the
+ * linear copy.
+ */
+static void svc_op_bl_source(struct svc_memset_op *m,
+			     const struct svc_push_state *st, u32 dma,
+			     u32 blk_size, u32 width, u32 height)
+{
+	struct svc_memset_op bl;
+
+	if ((dma & 0x80u) || !(dma & 0x100u) || m->src_phys || !width ||
+	    !height || !st->line_length)
+		return;
+	bl = *m;
+	bl.src_bl = 1;
+	bl.src = st->offset_in;
+	bl.src_blk = blk_size;
+	bl.src_w = width;
+	bl.src_h = height;
+	bl.src_ox = st->have_src_origin ? st->src_origin_x : 0;
+	bl.src_oy = st->have_src_origin ? st->src_origin_y : 0;
+	bl.bytes = st->line_length;
+	bl.rows = st->line_count ? st->line_count : 1u;
+	bl.dpitch = st->have_pitch_out && st->pitch_out ? st->pitch_out :
+							  st->line_length;
+	bl.inline_src = NULL;
+	if (svc_bl2pitch_ok(&bl))
+		*m = bl;
+}
+
 static int svc_copy_inline(struct nv_vgpu_device *vgpu, u64 dst, u32 aperture,
 			   const u8 *src, size_t total, u64 *done_out)
 {
@@ -24295,7 +24361,9 @@ svc_wait_done:
 				     (u64)m->elem * m->count;
 			u64 ce_done = 0;
 
-			if (m->type == 1 && m->inline_src)
+			if (m->type == 1 && m->src_bl)
+				rc = svc_copy_bl2pitch(vgpu, ch_h, m, &ce_done);
+			else if (m->type == 1 && m->inline_src)
 				rc = svc_copy_inline(vgpu, m->dst,
 						     m->aperture,
 						     m->inline_src,
@@ -34457,6 +34525,15 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 						m->inline_src =
 							buf + (u32)(m->src -
 								    push_va);
+					/*
+					 * A block-linear source is a tiled
+					 * surface (a render target read back
+					 * with CopyTextureRegion): copy it
+					 * GOB by GOB, not as linear bytes.
+					 */
+					svc_op_bl_source(
+						m, &st, dma, ce_src_blk_size,
+						ce_src_width, ce_src_height);
 					n_ops++;
 					ops_seq++;
 				} else if (gsp_sema_dbg && svc.dma_skip_log < 32) {
@@ -63018,6 +63095,13 @@ static int svc_detile_page_read(struct nv_vgpu_device *vgpu, u64 pa, u32 ap,
 {
 	if (!pa && svc_ap_of(ap) != SVC_APERTURE_FB)
 		return -ENOENT;
+	/* Video memory may be in GDDR6, with a stale shadow. */
+	if (svc_ap_of(ap) == SVC_APERTURE_FB && vgpu->bars[1].vaddr &&
+	    pa + len <= svc_fb_shadow_size(vgpu))
+		return gsp_phys_verbatim_fb_access_now(vgpu, pa, dst, len,
+						       false) ?
+			       -EIO :
+			       0;
 	return svc_read_ap(vgpu, pa, svc_ap_of(ap), dst, len) ? -EIO : 0;
 }
 
@@ -63509,6 +63593,161 @@ static void svc_detile_dst_fail(u32 ch_h, u64 push_va, u64 base, u64 va,
 }
 
 /* Replay one decoded BL->PITCH copy. Returns 0 or a negative errno. */
+/*
+ * Byte offset of (x bytes, y rows) inside a 64 B x 8 row GOB: 16 B sectors,
+ * ordered x[5], y[2], x[4], y[1], y[0] from the top bit down.
+ */
+static inline u32 svc_gob_off(u32 x, u32 y)
+{
+	return ((x >> 5) & 1u) << 8 | ((y >> 2) & 1u) << 7 |
+	       ((x >> 4) & 1u) << 6 | ((y >> 1) & 1u) << 5 | (y & 1u) << 4 |
+	       (x & 15u);
+}
+
+/*
+ * Read one source page of a block-linear copy. Video memory is read through
+ * gsp_phys_verbatim_fb_access_now(), as svc_copy() does: a render target is
+ * often in GDDR6 and its shadow is stale.
+ */
+static int svc_bl_read_page(struct nv_vgpu_device *vgpu, u32 ch_vas, u64 va,
+			    u8 *dst, size_t len)
+{
+	int ap = SVC_APERTURE_SYS;
+	u64 pa = 0;
+
+	if ((!ch_vas || svc_vas_lookup_h(vgpu, ch_vas, va, &pa, &ap)) &&
+	    svc_lookup(vgpu, va, &pa, &ap))
+		return -ENOENT;
+	if (ap != SVC_APERTURE_FB)
+		return svc_read(vgpu, pa, dst, len) ? -EIO : 0;
+	if (!vgpu->bars[1].vaddr || pa + len > svc_fb_shadow_size(vgpu))
+		return -EINVAL;
+	return gsp_phys_verbatim_fb_access_now(vgpu, pa, dst, len, false) ?
+		       SVC_FB_UNREADY :
+		       0;
+}
+
+static int svc_bl2pitch_write(struct nv_vgpu_device *vgpu, u32 ch_h,
+			      const struct svc_memset_op *m, u64 va,
+			      const u8 *row, u32 len)
+{
+	u32 done = 0;
+
+	while (done < len) {
+		u32 chunk = (u32)min_t(
+			u64, len - done,
+			SEMA_PAGE_SIZE - ((va + done) & (SEMA_PAGE_SIZE - 1)));
+		int ap = m->aperture == CE_APERTURE_VID ? SVC_APERTURE_FB :
+							  SVC_APERTURE_SYS;
+		u64 pa = va + done;
+		int rc = 0, live_rc = 0, trust_rc = 0;
+		u32 via = 0;
+
+		if (!m->phys)
+			rc = svc_detile_resolve_dst(vgpu, ch_h, va + done, &pa,
+						    &ap, &via, &live_rc,
+						    &trust_rc, false);
+		if (!rc)
+			rc = svc_write_ap(vgpu, pa, (u32)ap,
+					  (void *)(row + done), chunk);
+		if (rc)
+			return rc == SVC_FB_UNREADY ? rc : -EIO;
+		done += chunk;
+	}
+	return 0;
+}
+
+/* Bounded witness of the first copies. */
+static void svc_bl2pitch_witness(u32 ch_h, u32 ch_vas,
+				 const struct svc_memset_op *m, u64 span,
+				 int rc)
+{
+	static atomic_t left = ATOMIC_INIT(4);
+
+	if (atomic_dec_if_positive(&left) < 0)
+		return;
+	pr_info("vgsp-sema: CE-BL exec h=0x%x src=0x%llx dst=0x%llx rows=%u bytes=%u span=0x%llx vas=0x%x rc=%d\n",
+		ch_h, m->src, m->dst, m->rows, (u32)m->bytes, span, ch_vas, rc);
+}
+
+/*
+ * Execute a CE copy from a block-linear surface to a pitch destination
+ * without component remap (struct svc_memset_op.src_bl), such as a D3D12
+ * CopyTextureRegion of a render target (the Looking Glass IDD frame). The
+ * source lies in the GPU's block-linear layout: blocks one GOB wide and
+ * 2^gy GOBs tall, row-major with the surface width rounded up to 64 bytes.
+ * The decode admits only layouts svc_bl2pitch_ok() accepts; every size
+ * comes from the guest and is checked again here.
+ */
+static int svc_copy_bl2pitch(struct nv_vgpu_device *vgpu, u32 ch_h,
+			     const struct svc_memset_op *m, u64 *done_out)
+{
+	u32 gy = (m->src_blk >> 4) & 0xfu;
+	u32 ch_vas = ch_h ? svc_channel_owner_vas(vgpu, ch_h) : 0;
+	u64 stride, block_bytes, br0, br1, span, base, off;
+	u32 bh, r, x;
+	u8 *src = NULL, *row = NULL;
+	int rc = 0;
+
+	if (done_out)
+		*done_out = 0;
+	if (!svc_bl2pitch_ok(m))
+		return -EINVAL;
+	bh = 8u << gy;
+	block_bytes = 512ULL << gy;
+	stride = DIV_ROUND_UP((u64)m->src_w, 64u);
+	br0 = m->src_oy / bh;
+	br1 = ((u64)m->src_oy + m->rows - 1u) / bh;
+	span = (br1 - br0 + 1u) * stride * block_bytes;
+	if (!ch_vas)
+		ch_vas = READ_ONCE(svc_cur_vas);
+	base = m->src + br0 * stride * block_bytes;
+	src = kvmalloc(span, GFP_KERNEL);
+	row = kvmalloc(m->bytes, GFP_KERNEL);
+	if (!src || !row) {
+		rc = -ENOMEM;
+		goto out;
+	}
+	for (off = 0; off < span; off += SEMA_PAGE_SIZE) {
+		rc = svc_bl_read_page(
+			vgpu, ch_vas, base + off, src + off,
+			(size_t)min_t(u64, SEMA_PAGE_SIZE, span - off));
+		if (rc)
+			goto out;
+	}
+	for (r = 0; r < m->rows; r++) {
+		u32 y = m->src_oy + r;
+		u64 yoff = (u64)(y / bh - br0) * stride * block_bytes +
+			   (u64)((y % bh) >> 3) * 512u;
+		s64 dva = (s64)m->dst + (s64)r * (s32)m->dpitch;
+
+		for (x = 0; x < m->bytes;) {
+			u32 sx = m->src_ox + x;
+			u32 n = min_t(u32, 16u - (sx & 15u), m->bytes - x);
+
+			memcpy(row + x,
+			       src + yoff + (u64)(sx >> 6) * block_bytes +
+				       svc_gob_off(sx, y),
+			       n);
+			x += n;
+		}
+		if (dva < 0) {
+			rc = -EINVAL;
+			goto out;
+		}
+		rc = svc_bl2pitch_write(vgpu, ch_h, m, (u64)dva, row, m->bytes);
+		if (rc)
+			goto out;
+	}
+	if (done_out)
+		*done_out = (u64)m->bytes * m->rows;
+out:
+	svc_bl2pitch_witness(ch_h, ch_vas, m, span, rc);
+	kvfree(row);
+	kvfree(src);
+	return rc;
+}
+
 static noinline int svc_ce_detile_copy(struct nv_vgpu_device *vgpu, u32 ch_h,
 			      u64 push_va, const struct svc_detile_desc *d,
 			      bool *hold_out, const char **reason_out,

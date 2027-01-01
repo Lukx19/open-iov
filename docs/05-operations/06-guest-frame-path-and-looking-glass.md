@@ -100,3 +100,40 @@ gcc -O2 -o egl_frame tools/guest-diag/egl_frame.c -lEGL -lGLESv2
   the guest's own RM. Next step: reproduce with the guest RM's
   `ResmanDebugLevel` raised (a guest module reload, the service's m177 path)
   to capture which inner call returns the generic error.
+
+## 6. Windows IDD block-linear copy (2027-01-02)
+
+The Looking Glass IDD driver on a Windows guest (ForceIndirectCopy) reads
+the desktop surface with a single Copy Engine request, `LAUNCH_DMA=0x301`:
+the source is BLOCKLINEAR (bit 7 clear), the destination is PITCH (bit 8),
+multi-line (bit 9), and there is no remap. On the A4000 the surface
+parameters were `SET_SRC_BLOCK_SIZE=0x1040` (one GOB wide, 16 GOBs tall),
+`SET_SRC_WIDTH=5120` bytes, `SET_SRC_HEIGHT=800`, `LINE_LENGTH_IN=5120`,
+`LINE_COUNT=800` and `PITCH_OUT=5120`. Flat 4 MiB pitch copies into the
+IVSHMEM staging surface follow it.
+
+The software CE used to copy the block-linear source as if it were linear,
+so the LG client showed a scrambled image. The service now decodes this
+case (`svc_op_bl_source()`) and runs `svc_copy_bl2pitch()`:
+
+* A block is one GOB (64 B x 8 rows, 512 B) wide and `8 << gy` rows tall.
+  Blocks are row-major with `ceil(width / 64)` blocks per block row.
+* Inside a GOB the byte offset of `(x, y)` is
+  `((x >> 5) & 1) << 8 | ((y >> 2) & 1) << 7 | ((x >> 4) & 1) << 6 |
+  ((y >> 1) & 1) << 5 | (y & 1) << 4 | (x & 15)`. It was verified offline
+  against a captured surface (W/hvtest notes, detile variant 3).
+* Only `gx == 0`, `gz == 0`, `gy <= 5`, GOB height 1, rows of at most
+  1 MiB and a source span of at most 160 MiB are accepted. Anything else
+  keeps the previous linear behaviour, so a wrong guest request cannot make
+  the host read outside the surface it named.
+* Reads go through `gsp_phys_verbatim_fb_access_now()`. The render target
+  lives in GDDR6, so the raw shadow read used by the older detile helpers
+  returns zeros. The M1 detile helper (`svc_detile_page_read`) uses the
+  same coherent read now.
+
+Windows display mode matters. With the IDD monitor in *extend* mode the LG
+client shows an empty second desktop (a thin strip at the top, black below),
+which looks like a copy bug but is not. Switch the guest to *clone* mode
+(`DisplaySwitch.exe /clone`, run as the console user) to see the real
+desktop. The change applies to every board, but only the A4000 was
+tested; other boards are listed in the fork's untestable-problems issue.
