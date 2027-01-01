@@ -175,7 +175,8 @@ on silicon; not vendor-guaranteed stable across future architectures):
   `32 MiB`, or `64 KiB` where `gsp_phys_gddr6_wddm_low` selects it, by
   default on all discrete GPUs (`vgsp_wddm_low_fb_gddr6_default()`); a set
   `gsp_phys_gddr6_min_off`, fixed at load, is used but never below that
-  `64 KiB`, else `2 MiB`) are promoted into
+  `64 KiB`, else `2 MiB`; none for the host-video client on boards
+  with `VGSP_CAP_HOST_FB_SYSMEM`) are promoted into
   real physical host GDDR6 (`[0x04000000, gsp_fw_rsvd_start)`) with
   L2-cacheable `VIDMEM` leaf PTEs (`300.6 GB/s` D2D) and per-64 KiB
   residency tracking (`SYSMEM` / `GDDR6` / `BAR1_PIN` / `PT_PIN`). The

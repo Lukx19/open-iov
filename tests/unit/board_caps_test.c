@@ -27,7 +27,7 @@ typedef uint64_t u64;
 #include "vgsp_board.h"
 
 // Every listed GA10x and AD10x board (consumer GeForce and workstation alike)
-// shares full capability parity: zero enterprise/workstation-only gating.
+// shares full capability parity, except the A4000-only host video rule below.
 #define FULL_CAPS                                                                                  \
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | VGSP_CAP_HW_VIDEO | VGSP_CAP_RUNLIST_TOKEN |     \
      VGSP_CAP_LANE_VA_EXT | VGSP_CAP_COHERENT_LADDER | VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR |     \
@@ -36,6 +36,8 @@ typedef uint64_t u64;
      VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP |                     \
      VGSP_CAP_GUEST_COMPR | VGSP_CAP_LOW_FB_GDDR6 | VGSP_CAP_QUICK_FREE_REPLY |                    \
      VGSP_CAP_WDDM_PAGING_CE)
+// The RTX A4000 adds the host video client's memory rule (host nvidia 595).
+#define A4000_CAPS (FULL_CAPS | VGSP_CAP_HOST_FB_SYSMEM)
 // Boards outside the GA10x/AD10x table (vgsp_arch_caps()).
 #define TU104_CAPS                                                                                 \
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT | VGSP_CAP_SCRUB_EXEC |                        \
@@ -84,7 +86,7 @@ struct board_case {
 };
 
 static const struct board_case boards[] = {
-    {"RTX A4000 (GA104)", 0x24b0, VGSP_ARCH_GA102, FULL_CAPS, FULL_CAPS, 13312},
+    {"RTX A4000 (GA104)", 0x24b0, VGSP_ARCH_GA102, A4000_CAPS, A4000_CAPS, 13312},
     {"RTX 3090 (GA102)", 0x2204, VGSP_ARCH_GA102, FULL_CAPS, FULL_CAPS, 22528},
     {"RTX 3090 Ti (GA102)", 0x2203, VGSP_ARCH_GA102, FULL_CAPS, FULL_CAPS, 22528},
     {"RTX 3080 Ti (GA102)", 0x2208, VGSP_ARCH_GA102, FULL_CAPS, FULL_CAPS, 10240},
@@ -283,14 +285,15 @@ static void check_a4000_cap_bits(void) {
     expect_u64("VGSP_CAP_COMPR_INFO is bit 15", VGSP_CAP_COMPR_INFO, (u64)1 << 15);
     expect_u64("VGSP_CAP_ZBC_TABLE is bit 16", VGSP_CAP_ZBC_TABLE, (u64)1 << 16);
     expect_u64("VGSP_CAP_RPC_SEQ_MATCH is bit 17", VGSP_CAP_RPC_SEQ_MATCH, (u64)1 << 17);
-    expect_u64("consumer RTX 3090 == workstation RTX A4000 caps", vgsp_ga10x_caps(0x2204),
-               vgsp_ga10x_caps(0x24b0));
+    expect_u64("VGSP_CAP_HOST_FB_SYSMEM is bit 24", VGSP_CAP_HOST_FB_SYSMEM, (u64)1 << 24);
+    expect_u64("consumer RTX 3090 == workstation RTX A4000 caps (but HOST_FB_SYSMEM)",
+               vgsp_ga10x_caps(0x2204), vgsp_ga10x_caps(0x24b0) & ~VGSP_CAP_HOST_FB_SYSMEM);
     expect_u64("consumer RTX 4090 == workstation RTX 6000 Ada caps", vgsp_ga10x_caps(0x2684),
                vgsp_ga10x_caps(0x26b1));
-    expect_u64("consumer RTX 4060 Ti (AD106) == RTX A4000 caps", vgsp_ga10x_caps(0x2803),
-               vgsp_ga10x_caps(0x24b0));
-    expect_u64("consumer RTX 4060 (AD107) == RTX A4000 caps", vgsp_ga10x_caps(0x2882),
-               vgsp_ga10x_caps(0x24b0));
+    expect_u64("consumer RTX 4060 Ti (AD106) == RTX A4000 caps (but HOST_FB_SYSMEM)",
+               vgsp_ga10x_caps(0x2803), vgsp_ga10x_caps(0x24b0) & ~VGSP_CAP_HOST_FB_SYSMEM);
+    expect_u64("consumer RTX 4060 (AD107) == RTX A4000 caps (but HOST_FB_SYSMEM)",
+               vgsp_ga10x_caps(0x2882), vgsp_ga10x_caps(0x24b0) & ~VGSP_CAP_HOST_FB_SYSMEM);
 }
 
 // Every discrete non-Blackwell (GMMU v2) GPU gets runtime-checked guest
@@ -374,8 +377,8 @@ struct guest_case {
 };
 
 static const struct guest_case guests[] = {
-    {"A4000 host, default identity", 0x24b0, 0x24b0, FULL_CAPS},
-    {"A4000 host, 3090 override", 0x24b0, 0x2204, FULL_CAPS},
+    {"A4000 host, default identity", 0x24b0, 0x24b0, A4000_CAPS},
+    {"A4000 host, 3090 override", 0x24b0, 0x2204, A4000_CAPS},
     {"A4000 host, TU104 override", 0x24b0, 0x1ed3, TU104_CAPS},
     {"A4000 host, GB202 override", 0x24b0, 0x2b85, GB202_CAPS},
     {"3090 host, A4000 override", 0x2204, 0x24b0, FULL_CAPS},
@@ -396,7 +399,7 @@ static void check_guests(void) {
         VGSP_CAP_L2_INVAL_FAST,    VGSP_CAP_FROZEN_FAULT,   VGSP_CAP_COMPR_INFO,
         VGSP_CAP_ZBC_TABLE,        VGSP_CAP_RPC_SEQ_MATCH,  VGSP_CAP_CHAN_CONTAIN,
         VGSP_CAP_WDDM_SW_STRIP,    VGSP_CAP_GUEST_COMPR,    VGSP_CAP_LOW_FB_GDDR6,
-        VGSP_CAP_QUICK_FREE_REPLY, VGSP_CAP_WDDM_PAGING_CE,
+        VGSP_CAP_QUICK_FREE_REPLY, VGSP_CAP_WDDM_PAGING_CE, VGSP_CAP_HOST_FB_SYSMEM,
     };
     char what[128];
 
@@ -859,6 +862,12 @@ static void check_gddr6_min_off(void) {
     expect_u64("Linux, no exact channels: 32 MiB", vgsp_gddr6_min_off_pick(&in), m32);
     in.host_client = true;
     expect_u64("host client: 2 MiB", vgsp_gddr6_min_off_pick(&in), m2);
+    in.host_sysmem = true;
+    expect_u64("host client, HOST_FB_SYSMEM: nothing eligible", vgsp_gddr6_min_off_pick(&in),
+               ~0xffffULL);
+    in.param = k64;
+    expect_u64("host client, HOST_FB_SYSMEM, set 64 KiB: nothing eligible",
+               vgsp_gddr6_min_off_pick(&in), ~0xffffULL);
 
     in = a4000;
     in.wddm = true;
@@ -925,12 +934,12 @@ static const struct complete_case completes[] = {
          VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_COMPR_INFO |
          VGSP_CAP_ZBC_TABLE | VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN |
          VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR | VGSP_CAP_QUICK_FREE_REPLY |
-         VGSP_CAP_WDDM_PAGING_CE,
+         VGSP_CAP_WDDM_PAGING_CE | VGSP_CAP_HOST_FB_SYSMEM,
      VGSP_CAP_WINDOWS | VGSP_CAP_SCRUB_EXEC | VGSP_CAP_DIE_GR | VGSP_CAP_PERF_DEFAULTS |
          VGSP_CAP_EMU_KICK | VGSP_CAP_L2_INVAL_FAST | VGSP_CAP_FROZEN_FAULT | VGSP_CAP_COMPR_INFO |
          VGSP_CAP_ZBC_TABLE | VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN |
          VGSP_CAP_WDDM_SW_STRIP | VGSP_CAP_GUEST_COMPR | VGSP_CAP_QUICK_FREE_REPLY |
-         VGSP_CAP_WDDM_PAGING_CE},
+         VGSP_CAP_WDDM_PAGING_CE | VGSP_CAP_HOST_FB_SYSMEM},
     {"full set", FULL_CAPS, FULL_CAPS},
 };
 

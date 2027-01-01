@@ -196,7 +196,7 @@ static unsigned long long gsp_phys_gddr6_min_off_param;
 module_param_named(gsp_phys_gddr6_min_off, gsp_phys_gddr6_min_off_param,
 		   ullong, 0444);
 MODULE_PARM_DESC(gsp_phys_gddr6_min_off,
-		 "Minimum guest FB offset eligible for physical host GDDR6 backing, fixed at load (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS, 64 KiB with VGSP_CAP_LOW_FB_GDDR6 as well, 64 KiB for Windows guests where gsp_phys_gddr6_wddm_low selects it, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM; a set value is rounded up to 64 KiB and is at least 64 KiB where that low floor applies, else 2 MiB)");
+		 "Minimum guest FB offset eligible for physical host GDDR6 backing, fixed at load (default 0 = auto: 2 MiB for Linux guests on boards with VGSP_CAP_EXACT_CHANNELS and VGSP_CAP_PERF_DEFAULTS, 64 KiB with VGSP_CAP_LOW_FB_GDDR6 as well, 64 KiB for Windows guests where gsp_phys_gddr6_wddm_low selects it, else 32 MiB, keeping RM bootstrap tables, 1080p virtual-display scanout, UVM page directories, and GL/Vulkan USERD pools in host SYSMEM; a set value is rounded up to 64 KiB and is at least 64 KiB where that low floor applies, else 2 MiB; the host-video client gets no GDDR6 backing on boards with VGSP_CAP_HOST_FB_SYSMEM)");
 
 /*
  * phys_gr_dump_push: development-only raw-push capture. Hexdump the captured
@@ -73997,6 +73997,8 @@ u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 		.wddm_low_board = vgpu && vgpu->wddm_low_fb_gddr6,
 		.wddm_low_mode = READ_ONCE(gsp_phys_gddr6_wddm_low),
 		.param = READ_ONCE(gsp_phys_gddr6_min_off_param),
+		.host_sysmem = vgsp_is_host_client(vgpu) &&
+			       vgsp_has_cap(vgpu, VGSP_CAP_HOST_FB_SYSMEM),
 	};
 
 	return vgsp_gddr6_min_off_pick(&in);

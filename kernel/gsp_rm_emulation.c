@@ -2615,10 +2615,13 @@ static void gsp_rm_patch_slice_static_info_layout(struct nv_vgpu_device *vgpu,
 		 * VGSP_CAP_FB_ORIGIN_2M is set (matching the R620+ NVKV path):
 		 * R580+ Vulkan/OpenGL guests allocate their root PD3 at the
 		 * start of FB, and address 0 is treated as "unknown PDB".
-		 * R570/575 guests keep the region at 0 (fb_origin0).
+		 * R570/575 guests keep the region at 0 (fb_origin0). The host
+		 * client does the same with VGSP_CAP_HOST_FB_SYSMEM.
 		 */
 		val64 = (vgpu && !vgpu->is_wddm_guest && !l->fb_origin0 &&
-			 !vgsp_is_host_client(vgpu) && fb_size > SZ_2M &&
+			 (!vgsp_is_host_client(vgpu) ||
+			  vgsp_has_cap(vgpu, VGSP_CAP_HOST_FB_SYSMEM)) &&
+			 fb_size > SZ_2M &&
 			 vgsp_has_cap(vgpu, VGSP_CAP_FB_ORIGIN_2M)) ? SZ_2M : 0;
 		memcpy(&region->base, &val64, 8);
 		val64 = fb_size - 1ULL;
@@ -12497,7 +12500,9 @@ static u32 gsp_rm_encode_sci_nvkv(struct gsp_emu_context *ctx,
 		 * means "not known" in many places here, so keep it free.
 		 */
 		if (!base && !ctx->vgpu->is_wddm_guest &&
-		    !vgsp_is_host_client(ctx->vgpu) && limit > SZ_2M &&
+		    (!vgsp_is_host_client(ctx->vgpu) ||
+		     vgsp_has_cap(ctx->vgpu, VGSP_CAP_HOST_FB_SYSMEM)) &&
+		    limit > SZ_2M &&
 		    vgsp_has_cap(ctx->vgpu, VGSP_CAP_FB_ORIGIN_2M))
 			base = SZ_2M;
 		if (r[28])

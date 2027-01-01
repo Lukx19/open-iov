@@ -334,6 +334,29 @@ design resolves all ten findings using standard mainline kernel mechanics:
 
 ---
 
+### 7.1 RTX A4000 with host driver R595 (`VGSP_CAP_HOST_FB_SYSMEM`)
+
+Host driver `595.99.02` on the RTX A4000 places its root page directory at
+FB offset 0. vgsp reads a PDB of 0 as "no page directory", so the VA space
+of every host GL client (a DUP of the driver's VA space) stays unknown and
+EGL hangs in `eglMakeCurrent`. With `VGSP_CAP_HOST_FB_SYSMEM` (RTX A4000
+entry only) the host client gets two changes:
+
+* **FB region from 2 MiB**, as guests with `VGSP_CAP_FB_ORIGIN_2M` already
+  have (static info layout and the NVKV region), so the root page
+  directory is never at offset 0.
+* **No GDDR6 promotion:** `vgsp_gddr6_min_off_pick()` makes no block
+  eligible, whatever `gsp_phys_gddr6_min_off` says. Host processes map
+  BAR1 through kprobes in atomic context, which cannot move a GDDR6 block
+  back to the shadow, so a promoted block would give the CPU a stale copy
+  (hung UVM channel setup, missing text and blank windows in GNOME).
+
+Cost: host GPU work runs from host RAM over PCIe (a CUDA device copy
+reaches about 39 GB/s instead of 114 GB/s). Verified on the RTX A4000 with
+CUDA, EGL and GNOME on the slice (shell, X11 GL, GTK4 GL clients). Other
+boards keep the previous host-client behaviour; the RTX 3090 was validated
+with host driver `620.73.04`.
+
 ## 8. Final `v1.0.5` Release Soak Record (2026-12-17, `b079af0d`)
 
 - **Localhost Turing `TU104` `EXP=0` Default-Off Regression Gate:**

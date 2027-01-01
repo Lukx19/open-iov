@@ -188,6 +188,13 @@ enum vgsp_gpu_arch {
  *	itself and process 4 still stay on the emulated path. Enabled on all
  *	non-Blackwell discrete GPUs (TU104, GA10x, AD10x); Blackwell keeps the
  *	1.0.10 exclusion.
+ * VGSP_CAP_HOST_FB_SYSMEM: the host video client is told that its FB region
+ *	starts at 2 MiB, as Linux guests with VGSP_CAP_FB_ORIGIN_2M are: the
+ *	host driver puts the root page directory of its GL address spaces at
+ *	the start of FB, and address 0 means "not known" here. None of its FB
+ *	moves to GDDR6: host processes map its pages through BAR1 from a
+ *	kprobe, which cannot move a block back from GDDR6, so the mapping
+ *	would reach a stale copy. RTX A4000 with host nvidia 595 only.
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -212,6 +219,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_LOW_FB_GDDR6		BIT(21)
 #define VGSP_CAP_QUICK_FREE_REPLY	BIT(22)
 #define VGSP_CAP_WDDM_PAGING_CE		BIT(23)
+#define VGSP_CAP_HOST_FB_SYSMEM		BIT(24)
 
 #define VGSP_GA10X_FULL_CAPS ( \
 	VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | \
@@ -357,7 +365,7 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vram_budget_mb = 13312,
 			.name = "NVIDIA RTX A4000",
 			.vbios_fw = "ga104_vbios.bin",
-			.caps = VGSP_GA10X_FULL_CAPS,
+			.caps = VGSP_GA10X_FULL_CAPS | VGSP_CAP_HOST_FB_SYSMEM,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 			/* Measured sustained GPC floor on the RTX A4000. */
@@ -934,6 +942,7 @@ struct vgsp_gddr6_floor_in {
 	bool wddm_low_board;	/* board flag wddm_low_fb_gddr6 */
 	int wddm_low_mode;	/* gsp_phys_gddr6_wddm_low */
 	u64 param;		/* gsp_phys_gddr6_min_off, 0 = auto */
+	bool host_sysmem;	/* host client, VGSP_CAP_HOST_FB_SYSMEM */
 };
 
 #define VGSP_GDDR6_MIN_OFF		0x2000000ULL	/* 32 MiB */
@@ -961,6 +970,9 @@ static inline u64 vgsp_gddr6_min_off_pick(const struct vgsp_gddr6_floor_in *in)
 	u64 floor = low ? VGSP_GDDR6_MIN_OFF_LOW : VGSP_GDDR6_MIN_OFF_TUNED;
 	u64 v = in->param;
 
+	/* Nothing is eligible, whatever the parameter says. */
+	if (in->host_sysmem)
+		return ~0xffffULL;
 	if (!v)
 		v = low ? VGSP_GDDR6_MIN_OFF_LOW :
 		    ((in->exact_channels || in->wddm || in->host_client) &&
