@@ -35,6 +35,7 @@
 #include <linux/list.h>
 #include <linux/log2.h>
 #include <linux/mm.h>
+#include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/ratelimit.h>
@@ -44,6 +45,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/task_work.h>
 #include <linux/vfio.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
@@ -3983,9 +3985,94 @@ void gsp_phys_verbatim_fb_ensure_state(struct nv_vgpu_device *vgpu)
 	mutex_unlock(&verbatim_gddr6_lock);
 }
 
-void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
-					  u64 fb_off, size_t len)
+/*
+ * A host process mapped a block that is in GDDR6 (atomic context, from a
+ * kprobe on nvidia.ko's mapping path). The mapping points at the shadow, so
+ * demoting the block before the task returns to user space makes it correct
+ * before the first access.
+ */
+struct verbatim_host_demote {
+	struct callback_head cb;
+	struct work_struct work;
+	struct nv_vgpu_device *vgpu;
+	u64 off;
+	size_t len;
+};
+
+static void verbatim_host_demote_fn(struct callback_head *cb)
 {
+	struct verbatim_host_demote *d =
+		container_of(cb, struct verbatim_host_demote, cb);
+	int ret;
+
+	ret = gsp_phys_verbatim_fb_require_sysmem_epoch(
+		d->vgpu, d->off, d->len, true,
+		(u64)atomic64_read(&d->vgpu->bar1_invals));
+	if (ret)
+		pr_err_ratelimited(
+			"vgsp-gddr6: host mapping of 0x%llx+0x%zx could not leave GDDR6 (%d)\n",
+			d->off, d->len, ret);
+	kfree(d);
+	module_put(THIS_MODULE);
+}
+
+static void verbatim_host_demote_work(struct work_struct *work)
+{
+	verbatim_host_demote_fn(
+		&container_of(work, struct verbatim_host_demote, work)->cb);
+}
+
+static void verbatim_host_demote_queue(struct nv_vgpu_device *vgpu, u32 b0,
+				       u32 b1, unsigned long caller)
+{
+	bool user = current->mm && !(current->flags & PF_KTHREAD);
+	struct verbatim_host_demote *d;
+
+	if (!vgsp_is_host_client(vgpu) || !gsp_phys_host_gddr6_enabled()) {
+		pr_warn_ratelimited(
+			"vgsp-gddr6: atomic BAR1 pin hit GDDR6-resident blks %u..%u\n",
+			b0, b1);
+		return;
+	}
+	d = kmalloc(sizeof(*d), GFP_ATOMIC | __GFP_NOWARN);
+	if (!d || !try_module_get(THIS_MODULE)) {
+		kfree(d);
+		pr_err_ratelimited(
+			"vgsp-gddr6: cannot queue demotion of host blks %u..%u\n",
+			b0, b1);
+		return;
+	}
+	d->vgpu = vgpu;
+	d->off = (u64)b0 << GSP_GDDR6_BLK_SHIFT;
+	d->len = (size_t)(b1 - b0 + 1u) << GSP_GDDR6_BLK_SHIFT;
+	if (!user) {
+		/*
+		 * No return to user space to wait for: demote as soon as a
+		 * worker runs. Best effort; the caller may touch it first.
+		 */
+		INIT_WORK(&d->work, verbatim_host_demote_work);
+		schedule_work(&d->work);
+		pr_warn_ratelimited(
+			"vgsp-gddr6: host kernel mapping reached GDDR6 blks %u..%u (%s, %pS); demotion queued\n",
+			b0, b1, current->comm, (void *)caller);
+		return;
+	}
+	init_task_work(&d->cb, verbatim_host_demote_fn);
+	if (task_work_add(current, &d->cb, TWA_RESUME)) {
+		kfree(d);
+		module_put(THIS_MODULE);
+		return;
+	}
+	pr_info_ratelimited(
+		"vgsp-gddr6: host mapping reached GDDR6 blks %u..%u (%s, %pS); demotion queued\n",
+		b0, b1, current->comm, (void *)caller);
+}
+
+static void verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu, u64 fb_off,
+					size_t len, bool queue,
+					unsigned long caller)
+{
+	u32 gd0 = U32_MAX, gd1 = 0;
 	u64 min_off, ep;
 	u8 *blk;
 	u64 *epoch;
@@ -4021,14 +4108,29 @@ void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
 				verbatim_bar1_pin_note(vgpu);
 			st = READ_ONCE(blk[b]);
 		} else if (st == GDDR6_BLK_GDDR6) {
-			pr_warn_ratelimited("vgsp-gddr6: atomic BAR1 pin hit GDDR6-resident blk %u (off=0x%llx)\n",
-					    b, fb_off);
+			gd0 = min(gd0, b);
+			gd1 = b;
 		}
 		if (st == GDDR6_BLK_BAR1_PIN)
 			verbatim_bar1_epoch_raise(&epoch[b], ep);
 	}
 out:
 	rcu_read_unlock();
+	if (gd0 != U32_MAX && queue)
+		verbatim_host_demote_queue(vgpu, gd0, gd1, caller);
+}
+
+void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
+					  u64 fb_off, size_t len)
+{
+	verbatim_fb_pin_bar1_atomic(vgpu, fb_off, len, true, _RET_IP_);
+}
+
+/* For a caller that demotes the GDDR6 blocks of @fb_off itself right after. */
+void gsp_phys_verbatim_fb_pin_bar1_atomic_nq(struct nv_vgpu_device *vgpu,
+					     u64 fb_off, size_t len)
+{
+	verbatim_fb_pin_bar1_atomic(vgpu, fb_off, len, false, _RET_IP_);
 }
 #endif
 

@@ -200,6 +200,8 @@ void gsp_phys_verbatim_fb_unpin_bar1_before(struct nv_vgpu_device *vgpu,
 void gsp_phys_verbatim_fb_ensure_state(struct nv_vgpu_device *vgpu);
 void gsp_phys_verbatim_fb_pin_bar1_atomic(struct nv_vgpu_device *vgpu,
 					  u64 fb_off, size_t len);
+void gsp_phys_verbatim_fb_pin_bar1_atomic_nq(struct nv_vgpu_device *vgpu,
+					     u64 fb_off, size_t len);
 #endif
 
 #endif /* _GSP_PHYS_VERBATIM_H_ */

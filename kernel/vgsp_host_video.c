@@ -190,6 +190,7 @@ static inline unsigned int vgsp_host_vram_mb_effective(void)
 #define VGSP_HOST_SCANOUT_STRIPE_SHIFT	18U	/* 256 KiB per stripe */
 #define VGSP_HOST_SCANOUT_STRIPE_SIZE	(1U << VGSP_HOST_SCANOUT_STRIPE_SHIFT)
 #define VGSP_HOST_SCANOUT_MAX_STRIPES	256U	/* up to 64 MiB per surface */
+#define VGSP_HOST_BAR2_DEMOTE_PASSES 64U /* x 32 pages per BAR2 sync */
 
 struct vgsp_host_scanout_buf {
 	bool valid;
@@ -649,8 +650,8 @@ static u32 vgsp_host_bar2_collect_demotes(struct vgsp_host_video_dev *hdev,
 			 * page tables and descriptors stay CPU-coherent with a
 			 * 2 MiB GDDR6 floor.
 			 */
-			gsp_phys_verbatim_fb_pin_bar1_atomic(vgpu, cur_fb_pa,
-							     PAGE_SIZE);
+			gsp_phys_verbatim_fb_pin_bar1_atomic_nq(vgpu, cur_fb_pa,
+								PAGE_SIZE);
 		}
 		if (n_demote < max_demote &&
 		    gsp_phys_verbatim_fb_needs_sysmem(vgpu, cur_fb_pa,
@@ -727,7 +728,12 @@ static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
 		n_pages = hdev->bar2_n_pages;
 	pt_bytes = max_t(u64, (u64)n_pages * 8ULL, 0x10000ULL);
 
-	for (pass = 0; pass < 2U; pass++) {
+	/*
+	 * Demote in batches of ARRAY_SIZE(demote_pas) until a batch comes back
+	 * short, so no newly mapped page is mirrored from a stale shadow. The
+	 * last pass only mirrors, with the lock held.
+	 */
+	for (pass = 0; pass < VGSP_HOST_BAR2_DEMOTE_PASSES; pass++) {
 		spin_lock_irqsave(&hdev->bar2_sync_lock, flags);
 
 		if (READ_ONCE(hdev->bar2_resetting)) {
@@ -739,7 +745,7 @@ static void vgsp_host_sync_bar2_to_fb_impl(struct nv_vgpu_device *vgpu,
 			break;
 
 		pte_off = hdev->bar2_pte_off;
-		if (pass == 0U && allow_demote) {
+		if (pass + 1U < VGSP_HOST_BAR2_DEMOTE_PASSES && allow_demote) {
 			u32 max_d = ARRAY_SIZE(demote_pas);
 
 			n_demote = vgsp_host_bar2_collect_demotes(hdev, vgpu,
@@ -2770,9 +2776,20 @@ bool vgsp_host_disp_passthrough_enabled(void)
 	return vgsp_host_video_enabled() && vgsp_host_disp_pt_active();
 }
 
+/*
+ * vgsp_host_bar1_mb: cap the host client's BAR1. A BAR1 at least as large as
+ * its video memory lets the host driver keep all of it mapped (static BAR1),
+ * so any page can be touched by the CPU and none can move to GDDR6.
+ */
+static unsigned int vgsp_host_bar1_mb;
+module_param(vgsp_host_bar1_mb, uint, 0444);
+MODULE_PARM_DESC(
+	vgsp_host_bar1_mb,
+	"Experimental: cap the host-video client's BAR1 in MiB, rounded down to a power of two, at least 32 (default 0 = 256 with gsp_phys_host_gddr6, else half of the physical BAR1)");
+
 resource_size_t vgsp_host_video_bar1_reserve_len(struct pci_dev *phys_pdev)
 {
-	resource_size_t bar1_len;
+	resource_size_t bar1_len, cap;
 
 	if (!vgsp_exp_host_video_enabled() || !phys_pdev)
 		return 0;
@@ -2782,7 +2799,17 @@ resource_size_t vgsp_host_video_bar1_reserve_len(struct pci_dev *phys_pdev)
 		return 0;
 
 	/* Reserve lower half of physical BAR1 (power-of-two, >= 16 MiB) for host. */
-	return rounddown_pow_of_two(bar1_len >> 1);
+	bar1_len = rounddown_pow_of_two(bar1_len >> 1);
+	cap = vgsp_host_bar1_mb;
+	/* GDDR6 for the host needs on-demand BAR1 mappings. */
+	if (!cap && gsp_phys_host_gddr6_enabled())
+		cap = 256;
+	if (cap) {
+		cap = rounddown_pow_of_two(max_t(resource_size_t, 32, cap))
+		      << 20;
+		bar1_len = min(bar1_len, cap);
+	}
+	return bar1_len;
 }
 
 /*

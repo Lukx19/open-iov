@@ -1144,6 +1144,7 @@ bool gsp_phys_gddr6_mig_broken(void);
 u64 gsp_phys_gddr6_usable_mb(void);
 struct nv_vgpu_device;
 u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu);
+bool gsp_phys_host_gddr6_enabled(void);
 int gsp_phys_gddr6_slice_alloc(const void *owner, u64 bytes,
 			       u64 *out_slice_off, u64 *out_slice_bytes);
 void gsp_phys_gddr6_slice_free(const void *owner);

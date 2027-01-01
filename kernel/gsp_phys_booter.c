@@ -73998,10 +73998,31 @@ u64 gsp_phys_gddr6_min_off(const struct nv_vgpu_device *vgpu)
 		.wddm_low_mode = READ_ONCE(gsp_phys_gddr6_wddm_low),
 		.param = READ_ONCE(gsp_phys_gddr6_min_off_param),
 		.host_sysmem = vgsp_is_host_client(vgpu) &&
-			       vgsp_has_cap(vgpu, VGSP_CAP_HOST_FB_SYSMEM),
+			       vgsp_has_cap(vgpu, VGSP_CAP_HOST_FB_SYSMEM) &&
+			       !gsp_phys_host_gddr6_enabled(),
 	};
 
 	return vgsp_gddr6_min_off_pick(&in);
+}
+
+/*
+ * gsp_phys_host_gddr6: let the host-video client use GDDR6 on boards with
+ * VGSP_CAP_HOST_FB_SYSMEM. Host processes map BAR1 through nvidia.ko, whose
+ * CPU mappings vgsp cannot zap, so the host client keeps its BAR1 pins across
+ * MMU invalidates. The BAR1 invalidate handler demotes and pins each newly
+ * mapped block; a block first reached by a host CPU mapping (atomic kprobe)
+ * is pinned there and demoted before the task returns to user space, or
+ * from a workqueue for a kernel thread.
+ */
+static bool gsp_phys_host_gddr6;
+module_param_named(gsp_phys_host_gddr6, gsp_phys_host_gddr6, bool, 0444);
+MODULE_PARM_DESC(
+	gsp_phys_host_gddr6,
+	"Experimental: let the host-video client use physical GDDR6 on boards with VGSP_CAP_HOST_FB_SYSMEM; blocks the host maps through BAR1 move back to host RAM and stay pinned there (default 0)");
+
+bool gsp_phys_host_gddr6_enabled(void)
+{
+	return READ_ONCE(gsp_phys_host_gddr6);
 }
 
 static void gsp_phys_gddr6_state_show(struct seq_file *m)

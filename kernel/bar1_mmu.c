@@ -42,6 +42,7 @@
 #include "vgsp_compat.h"
 #include "gsp_phys_gpu.h"
 #include "gsp_phys_verbatim.h"
+#include "gsp_phys_booter.h"
 #include "vgsp_host_video.h"
 
 static bool nv_vgpu_bar1_mmu = true;
@@ -1634,6 +1635,61 @@ int nv_vgpu_bar1_write(struct nv_vgpu_device *vgpu, u64 bar1_off,
 	return 0;
 }
 
+/*
+ * The host-video client's CPU mappings of BAR1 belong to nvidia.ko, so vgsp
+ * cannot zap them and make the next access fault and demote. Such a client
+ * keeps its BAR1 pins for good.
+ */
+static bool bar1_host_keeps_pins(const struct nv_vgpu_device *vgpu)
+{
+	return vgsp_is_host_client(vgpu) && gsp_phys_host_gddr6_enabled();
+}
+
+/*
+ * Demote and pin the 64 KiB blocks of every BAR1 page whose translation is
+ * new in @snap (relative to @old). Runs before the invalidate completes, so
+ * the driver maps these pages to user space only after they are in SYSMEM.
+ */
+static void bar1_host_pin_new(struct nv_vgpu_device *vgpu, const u64 *snap,
+			      const u64 *old, u32 pages, u32 old_pages,
+			      u64 epoch)
+{
+	u64 last_blk = U64_MAX;
+	u32 i, pinned = 0, failed = 0;
+
+	for (i = 0; i < pages; i++) {
+		u64 ent = snap[i], blk;
+		int ret;
+
+		if ((ent & BAR1_SNAP_KIND_MASK) != BAR1_TGT_VIDMEM)
+			continue;
+		if (old && i < old_pages && old[i] == ent)
+			continue;
+		blk = (ent & BAR1_SNAP_PA_MASK) & ~0xffffULL;
+		if (blk == last_blk)
+			continue;
+		last_blk = blk;
+		if (!gsp_phys_verbatim_fb_needs_sysmem_epoch(vgpu, blk, SZ_64K,
+							     true, epoch))
+			continue;
+		ret = gsp_phys_verbatim_fb_require_sysmem_epoch(
+			vgpu, blk, SZ_64K, true, epoch);
+		if (ret)
+			failed++;
+		else
+			pinned++;
+		cond_resched();
+	}
+	if (pinned || failed)
+		pr_info_ratelimited(
+			"vgsp: host BAR1 invalidate: %u blocks pinned, %u failed\n",
+			pinned, failed);
+	if (failed)
+		nv_vgpu_err(vgpu,
+			    "host BAR1: %u blocks could not leave GDDR6\n",
+			    failed);
+}
+
 void nv_vgpu_bar1_on_mmu_invalidate(struct nv_vgpu_device *vgpu, u64 pdb_gpa,
 				    bool pdb_sys, bool all_pdb, u32 val)
 {
@@ -1646,6 +1702,8 @@ void nv_vgpu_bar1_on_mmu_invalidate(struct nv_vgpu_device *vgpu, u64 pdb_gpa,
 	struct page **old_pins = NULL;
 	u32 old_pin_count = 0;
 	u64 new_epoch;
+	u32 old_snap_pages = 0;
+	bool host_pin = false;
 
 	(void)val;
 
@@ -1699,19 +1757,29 @@ void nv_vgpu_bar1_on_mmu_invalidate(struct nv_vgpu_device *vgpu, u64 pdb_gpa,
 		    vgpu->bar1_pd2_pa == snap_pd2_pa &&
 		    vgpu->bar1_pd2_ap == snap_pd2_ap) {
 			old_snap = vgpu->bar1_snap;
+			old_snap_pages = vgpu->bar1_snap_pages;
 			vgpu->bar1_snap = new_snap;
 			vgpu->bar1_snap_pages = new_snap_pages;
+			host_pin = bar1_host_keeps_pins(vgpu);
 			new_snap = NULL;
 		}
 	}
 	bar1_sys_pins_steal(vgpu, &old_pins, &old_pin_count);
 	up_write(&vgpu->bar1_mmu_sem);
 
+	/*
+	 * Only this invalidate path replaces or frees vgpu->bar1_snap, so
+	 * it stays valid here without the lock.
+	 */
+	if (host_pin)
+		bar1_host_pin_new(vgpu, vgpu->bar1_snap, old_snap,
+				  new_snap_pages, old_snap_pages, new_epoch);
 	kvfree(new_snap);
 	kvfree(old_snap);
 
 	bar1_zap_vmas(vgpu);
-	gsp_phys_verbatim_fb_unpin_bar1_before(vgpu, new_epoch);
+	if (!bar1_host_keeps_pins(vgpu))
+		gsp_phys_verbatim_fb_unpin_bar1_before(vgpu, new_epoch);
 	bar1_sys_pins_release(old_pins, old_pin_count);
 }
 
@@ -1728,7 +1796,8 @@ void nv_vgpu_bar1_unpin_for_gddr6(struct nv_vgpu_device *vgpu)
 	u64 new_epoch;
 
 	if (!vgpu || !vgpu->bar1_sparse_page || !READ_ONCE(nv_vgpu_bar1_mmu) ||
-	    !gsp_phys_verbatim_fb_has_bar1_pins(vgpu))
+	    !gsp_phys_verbatim_fb_has_bar1_pins(vgpu) ||
+	    bar1_host_keeps_pins(vgpu))
 		return;
 
 	down_write(&vgpu->bar1_mmu_sem);

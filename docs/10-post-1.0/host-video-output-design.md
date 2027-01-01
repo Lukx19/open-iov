@@ -364,6 +364,44 @@ CUDA, EGL and GNOME on the slice (shell, X11 GL, GTK4 GL clients). Other
 boards keep the previous host-client behaviour; the RTX 3090 was validated
 with host driver `620.73.04`.
 
+#### 7.1.1 Experimental: GDDR6 for the host client (`gsp_phys_host_gddr6=1`)
+
+Why promotion breaks the host client, while guests are fine:
+
+* A guest's BAR1 CPU mapping belongs to vfio, so vgsp can zap it and
+  demote the block in a sleepable fault. The host's mappings belong to
+  `nvidia.ko`; vgsp only sees them through atomic kprobes
+  (`remap_pfn_range`, `vmf_insert_pfn`, `ioremap`), which can pin a block
+  but not move it.
+* Each BAR1 MMU invalidate used to drop the client's BAR1 pins. For a
+  guest that is safe, because the vfio mappings were zapped first. Host
+  mappings stay live, so their blocks (CE rings, USERD, GNOME surfaces)
+  were promoted under a live CPU mapping.
+* The host client's BAR1 is half the physical BAR1 (16 GiB on the RTX
+  A4000), larger than its video memory, so driver 595 keeps all of it
+  mapped (static BAR1) and no block could ever leave host RAM.
+* The host BAR2 sync demoted at most 32 pages per sync and mirrored the
+  rest from a stale shadow.
+
+With `gsp_phys_host_gddr6=1` the host client keeps the GDDR6 floor and:
+
+* keeps its BAR1 pins across MMU invalidates;
+* demotes and pins each block newly mapped by a BAR1 invalidate before
+  the invalidate completes;
+* has its BAR1 capped to 256 MiB (`vgsp_host_bar1_mb`), so the driver maps
+  BAR1 on demand;
+* a block first reached by a host CPU mapping in a kprobe is pinned there,
+  and demoted by `task_work` before the task returns to user space (a
+  workqueue for a kernel thread);
+* the BAR2 sync demotes in batches of 32 pages until a batch comes back
+  short (up to 64 batches).
+
+Limits: another thread of the same process can touch the new mapping
+before the task work runs, and the kernel-thread path is asynchronous.
+Keep the parameter off for production until this is closed. Measured on the
+RTX A4000 with host driver `595.99.02`: CUDA device copy about 280 GB/s,
+EGL, GNOME on the slice and 3 guests running, no stale reads seen.
+
 ## 8. Final `v1.0.5` Release Soak Record (2026-12-17, `b079af0d`)
 
 - **Localhost Turing `TU104` `EXP=0` Default-Off Regression Gate:**
