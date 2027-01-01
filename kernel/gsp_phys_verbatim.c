@@ -4016,12 +4016,17 @@ struct verbatim_host_demote {
 /*
  * Remember blocks [b0, b1] whose demotion failed while a host CPU mapping of
  * them may be live; the next BAR1 invalidate or demotion request retries
- * them. Atomic context is fine.
+ * them. Atomic context is fine. The lock keeps each block in one slot; the
+ * retry pass takes slots with atomic_xchg() and needs no lock.
  */
+static DEFINE_SPINLOCK(verbatim_host_retry_lock);
+
 static void verbatim_host_retry_add(struct nv_vgpu_device *vgpu, u32 b0, u32 b1)
 {
+	unsigned long flags;
 	u32 b, s;
 
+	spin_lock_irqsave(&verbatim_host_retry_lock, flags);
 	for (b = b0; b <= b1; b++) {
 		for (s = 0; s < ARRAY_SIZE(vgpu->host_retry_blk); s++)
 			if (atomic_read(&vgpu->host_retry_blk[s]) ==
@@ -4037,9 +4042,10 @@ static void verbatim_host_retry_add(struct nv_vgpu_device *vgpu, u32 b0, u32 b1)
 			pr_err_ratelimited(
 				"vgsp-gddr6: host retry list full; blks %u..%u may stay stale until a later demotion\n",
 				b, b1);
-			return;
+			break;
 		}
 	}
+	spin_unlock_irqrestore(&verbatim_host_retry_lock, flags);
 }
 
 void gsp_phys_verbatim_host_retry_blk(struct nv_vgpu_device *vgpu, u64 fb_off)
@@ -4049,9 +4055,14 @@ void gsp_phys_verbatim_host_retry_blk(struct nv_vgpu_device *vgpu, u64 fb_off)
 	verbatim_host_retry_add(vgpu, b, b);
 }
 
-/* Retry the failed host demotions of @vgpu. Sleeps. */
+/*
+ * Retry the failed host demotions of @vgpu. Sleeps. A block that is still
+ * in GDDR6 afterwards stays on the list: with gsp_phys_gddr6_vram switched
+ * off at run time the demotion call succeeds without moving it.
+ */
 void gsp_phys_verbatim_host_retry(struct nv_vgpu_device *vgpu)
 {
+	u64 off;
 	u32 s, b;
 
 	if (!gsp_phys_host_gddr6_active(vgpu))
@@ -4060,9 +4071,11 @@ void gsp_phys_verbatim_host_retry(struct nv_vgpu_device *vgpu)
 		b = (u32)atomic_xchg(&vgpu->host_retry_blk[s], 0);
 		if (!b--)
 			continue;
+		off = (u64)b << GSP_GDDR6_BLK_SHIFT;
 		if (gsp_phys_verbatim_fb_require_sysmem_epoch(
-			    vgpu, (u64)b << GSP_GDDR6_BLK_SHIFT, SZ_64K, true,
-			    (u64)atomic64_read(&vgpu->bar1_invals)))
+			    vgpu, off, SZ_64K, true,
+			    (u64)atomic64_read(&vgpu->bar1_invals)) ||
+		    gsp_phys_verbatim_fb_any_gddr6(vgpu, off, SZ_64K))
 			verbatim_host_retry_add(vgpu, b, b);
 	}
 }
