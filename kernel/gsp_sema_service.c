@@ -68945,6 +68945,26 @@ static bool svc_mv_read_wait(struct nv_vgpu_device *vgpu,
 	return true;
 }
 
+/* The entry that could not be read has been read: forget the wait. */
+static void svc_mv_read_wait_clear(struct nv_vgpu_device *vgpu,
+				   const struct svc_channel *ch)
+{
+	unsigned long flags;
+	int k;
+
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (k = 0; k < SVC_MAX_CHANNELS; k++) {
+		struct svc_channel *c = &svc.chan[k];
+
+		if (svc_chan_same(c, vgpu, ch->h_client, ch->h_object) &&
+		    c->reg_gen == ch->reg_gen && c->mv_seq == ch->mv_seq) {
+			c->mv_wait_since = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
+}
+
 /*
  * A move noted after this pass took its snapshot of the channel: take it
  * before the walk, or the entry that runs it could be consumed unseen.
@@ -69017,9 +69037,19 @@ static bool svc_chan_move_run(struct nv_vgpu_device *vgpu,
 	unsigned long flags;
 	int k, rc;
 
-	/* As the guest sees it now: an FB USERD may live in GDDR6. */
-	rc = svc_read_ap_live(vgpu, ch->mv_userd_pa + SVC_USERD_GP_GET,
-			      ch->mv_userd_as, &wg, sizeof(wg));
+	/*
+	 * The pump polls the USERD through the vidmem shadow from here on, so
+	 * an FB USERD must leave GDDR6 and stay out, as at channel allocation
+	 * (gsp_phys_verbatim_pin_userd()); one that cannot refuses the move.
+	 * Then read it as the guest sees it now.
+	 */
+	rc = gsp_phys_verbatim_pin_userd(vgpu, ch->mv_userd_pa,
+					 ch->mv_userd_as, ch->h_client,
+					 ch->h_object);
+	if (!rc)
+		rc = svc_read_ap_live(vgpu,
+				      ch->mv_userd_pa + SVC_USERD_GP_GET,
+				      ch->mv_userd_as, &wg, sizeof(wg));
 	if (!rc)
 		rc = svc_read_ap_live(vgpu,
 				      ch->mv_userd_pa + SVC_USERD_GP_PUT,
@@ -71019,6 +71049,10 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 								    ch->mv_h_api);
 				if (mv_rc > 0)
 					mv_cut = (u32)idx;
+				if (mv_rc >= 0 && ch->mv_wait_since) {
+					ch->mv_wait_since = 0;
+					svc_mv_read_wait_clear(vgpu, ch);
+				}
 				/*
 				 * Unread, the entry may run the move:
 				 * read it again on a later pass, for up
