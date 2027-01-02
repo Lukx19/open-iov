@@ -127,11 +127,14 @@ case (`svc_op_bl_source()`) and runs `svc_copy_bl2pitch()`:
   `SET_SRC_ORIGIN` (0x73c) are accepted, with at most 16384 rows of at most
   1 MiB. `LINE_COUNT` counts only with `MULTI_LINE_ENABLE`. Source and
   destination ranges, including a negative `PITCH_OUT`, are checked with
-  overflow-safe arithmetic before the first byte moves. Anything else keeps
-  the previous linear behaviour.
+  overflow-safe arithmetic before the first byte moves; a covered layout
+  with bad sizes or addresses is refused without writing. An uncovered
+  layout (another block shape, a NON_INC run over the source methods)
+  keeps the previous linear behaviour.
 * Every source and destination page is translated on its own through the
-  owning channel's VAS when it is known (never the cross-VAS walk), so a
-  WDDM process cannot reach another process's pages. One block row is
+  VAS the submitting channel declared (never the cross-VAS walk), so a
+  WDDM process cannot reach another process's pages. A WDDM channel with
+  no declared VAS gets no translation. One block row is
   staged at a time (at most 32 MiB, only the block columns the copy needs),
   with a scheduling point after each block row.
 * Reads go through `gsp_phys_verbatim_fb_access_now()`. The render target

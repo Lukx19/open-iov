@@ -11838,6 +11838,7 @@ struct svc_memset_op {
 	 */
 	u32 src_bl;
 	u32 src_blk, src_w, src_h, src_ox, src_oy;
+	u32 bl_vas; /* VAS the decoding channel declared, 0 if none */
 };
 
 /* Decoder state carried across the methods of one push. */
@@ -21172,8 +21173,8 @@ static bool svc_bl2pitch_ok(const struct svc_memset_op *m)
 	u64 block_bytes = 512ULL << gy, cols, end, last, nbr;
 	s64 step;
 
-	if (gx || gz || gy > 5u || gh != 1u || !m->bytes || m->bytes > SZ_1M ||
-	    !m->rows || m->rows > SVC_BL_MAX_ROWS ||
+	if (gx || gz || gy > 5u || gh != 1u || !m->dst || !m->bytes ||
+	    m->bytes > SZ_1M || !m->rows || m->rows > SVC_BL_MAX_ROWS ||
 	    (u64)m->src_ox + m->bytes > m->src_w ||
 	    (u64)m->src_oy + m->rows > m->src_h)
 		return false;
@@ -21212,19 +21213,22 @@ static int svc_copy_bl2pitch(struct nv_vgpu_device *vgpu, u32 ch_h,
 /*
  * Turn a decoded copy with a block-linear source (LAUNCH_DMA
  * SRC_MEMORY_LAYOUT = BLOCKLINEAR, pitch destination, no remap) into an
- * svc_copy_bl2pitch() op when the layout is covered; otherwise keep the
- * linear copy.
+ * svc_copy_bl2pitch() op when the layout is covered: one GOB wide and deep,
+ * up to 32 GOBs tall, Fermi-8 GOBs, depth 0 or 1, layer 0, no packed
+ * origin. Sizes and addresses are not checked here: svc_copy_bl2pitch()
+ * refuses bad ones without writing (a negative DST_ORIGIN leaves m->dst
+ * clamped to 0). An uncovered layout keeps the linear copy.
  */
 static void svc_op_bl_source(struct svc_memset_op *m,
 			     const struct svc_push_state *st, u32 dma,
 			     u32 blk_size, u32 width, u32 height,
-			     const struct svc_bl_src_ext *ext)
+			     const struct svc_bl_src_ext *ext, u32 ch_vas)
 {
 	struct svc_memset_op bl;
 
-	/* m->dst is 0 when the decoder clamped a negative DST_ORIGIN. */
-	if ((dma & 0x80u) || !(dma & 0x100u) || m->src_phys || !m->dst ||
-	    !width || !height || !st->line_length || ext->unknown ||
+	if ((dma & 0x80u) || !(dma & 0x100u) || m->src_phys ||
+	    (blk_size & 0xf0fu) || ((blk_size >> 4) & 0xfu) > 5u ||
+	    ((blk_size >> 12) & 0xfu) != 1u || ext->unknown ||
 	    ext->depth > 1u || ext->layer || ext->origin)
 		return;
 	bl = *m;
@@ -21241,8 +21245,8 @@ static void svc_op_bl_source(struct svc_memset_op *m,
 	bl.dpitch = st->have_pitch_out && st->pitch_out ? st->pitch_out :
 							  st->line_length;
 	bl.inline_src = NULL;
-	if (svc_bl2pitch_ok(&bl))
-		*m = bl;
+	bl.bl_vas = ch_vas;
+	*m = bl;
 }
 
 /*
@@ -32606,6 +32610,17 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 			 * Header-only methods (immediate data in the header
 			 * for op 4; end-of-push segment for op 7).
 			 */
+			if (op == 4 && addr >= CE_M_SET_SRC_BLOCK_SIZE &&
+			    addr <= CE_M_SET_SRC_ORIGIN) {
+				u32 imm = (hdr >> 16) & 0x1fffu;
+
+				if (addr < CE_M_SET_SRC_DEPTH)
+					ce_src_ext.unknown = true;
+				else
+					svc_bl_src_ext_note(&ce_src_ext,
+							    (const u8 *)&imm,
+							    addr, 1);
+			}
 			off += 4;
 			continue;
 		}
@@ -34620,7 +34635,8 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 					svc_op_bl_source(
 						m, &st, dma, ce_src_blk_size,
 						ce_src_width, ce_src_height,
-						&ce_src_ext);
+						&ce_src_ext,
+						READ_ONCE(ch->h_vaspace));
 					n_ops++;
 					ops_seq++;
 				} else if (gsp_sema_dbg && svc.dma_skip_log < 32) {
@@ -63691,33 +63707,6 @@ static inline u32 svc_gob_off(u32 x, u32 y)
 }
 
 /*
- * The VAS the channel @h_object itself declared, or 0 when none is recorded
- * or two records of the handle disagree. Unlike svc_channel_owner_vas() it
- * never guesses from the channel's object group.
- */
-static u32 svc_bl_owner_vas(struct nv_vgpu_device *vgpu, u32 h_object)
-{
-	unsigned long flags;
-	u32 i, vas = 0;
-
-	if (!h_object)
-		return 0;
-	spin_lock_irqsave(&svc.chan_lock, flags);
-	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
-		if (!svc.chan[i].valid || svc.chan[i].vgpu != vgpu ||
-		    svc.chan[i].h_object != h_object || !svc.chan[i].h_vaspace)
-			continue;
-		if (vas && vas != svc.chan[i].h_vaspace) {
-			vas = 0;
-			break;
-		}
-		vas = svc.chan[i].h_vaspace;
-	}
-	spin_unlock_irqrestore(&svc.chan_lock, flags);
-	return vas;
-}
-
-/*
  * Translate a VA of a block-linear copy. When the owning channel's VAS is
  * known it answers alone: the cross-VAS walk could hand one WDDM process
  * another's page (see svc_lookup_trusted()). A WDDM guest without a known
@@ -63830,7 +63819,7 @@ static int svc_copy_bl2pitch(struct nv_vgpu_device *vgpu, u32 ch_h,
 			     const struct svc_memset_op *m, u64 *done_out)
 {
 	u32 gy = (m->src_blk >> 4) & 0xfu, bh = 8u << gy;
-	u32 ovas = svc_bl_owner_vas(vgpu, ch_h);
+	u32 ovas = m->bl_vas;
 	u64 block_bytes = 512ULL << gy, blk_row, stage, br, c0, yend;
 	u8 *src = NULL, *row = NULL;
 	u64 written = 0;
