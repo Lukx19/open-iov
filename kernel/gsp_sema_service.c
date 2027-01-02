@@ -68945,6 +68945,29 @@ static bool svc_mv_read_wait(struct nv_vgpu_device *vgpu,
 	return true;
 }
 
+/* Is the snapshot's pending move still the stored channel's? */
+static bool svc_chan_move_current(struct nv_vgpu_device *vgpu,
+				  const struct svc_channel *ch)
+{
+	unsigned long flags;
+	bool cur = false;
+	int k;
+
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (k = 0; k < SVC_MAX_CHANNELS; k++) {
+		const struct svc_channel *c = &svc.chan[k];
+
+		if (svc_chan_same(c, vgpu, ch->h_client, ch->h_object) &&
+		    c->reg_gen == ch->reg_gen) {
+			cur = c->mv_h_api == ch->mv_h_api &&
+			      c->mv_seq == ch->mv_seq;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
+	return cur;
+}
+
 /* The entry that could not be read has been read: forget the wait. */
 static void svc_mv_read_wait_clear(struct nv_vgpu_device *vgpu,
 				   const struct svc_channel *ch)
@@ -69039,13 +69062,15 @@ static bool svc_chan_move_run(struct nv_vgpu_device *vgpu,
 
 	/*
 	 * The pump polls the USERD through the vidmem shadow from here on, so
-	 * an FB USERD must leave GDDR6 and stay out, as at channel allocation
-	 * (gsp_phys_verbatim_pin_userd()); one that cannot refuses the move.
-	 * Then read it as the guest sees it now.
+	 * an FB USERD must leave GDDR6 and stay out, as on a lane's move; one
+	 * that cannot refuses the move. The pin is for good, so only for a
+	 * move that is still the channel's (checked again at the commit).
+	 * Then read the USERD as the guest sees it now.
 	 */
-	rc = gsp_phys_verbatim_pin_userd(vgpu, ch->mv_userd_pa,
-					 ch->mv_userd_as, ch->h_client,
-					 ch->h_object);
+	rc = svc_chan_move_current(vgpu, ch) ? 0 : -ESTALE;
+	if (!rc)
+		rc = gsp_phys_verbatim_pin_moved_userd(vgpu, ch->mv_userd_pa,
+						       ch->mv_userd_as);
 	if (!rc)
 		rc = svc_read_ap_live(vgpu,
 				      ch->mv_userd_pa + SVC_USERD_GP_GET,
@@ -71037,19 +71062,24 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 			 */
 			if (ch->mv_h_api) {
 				int mv_rc = 0;
+				bool mv_scanned = false;
 
 				if (mv_cut != ~0u && (u32)idx != mv_cut)
 					break;
 				/* A replayed slot is skipped, not run. */
 				if (mv_cut == ~0u &&
 				    !(ch->engine_type &&
-				      svc_replay_seen(ch, idx, put)))
+				      svc_replay_seen(ch, idx, put))) {
 					mv_rc = svc_entry_runs_move(vgpu, ch,
 								    (u32)idx,
 								    ch->mv_h_api);
+					mv_scanned = true;
+				}
 				if (mv_rc > 0)
 					mv_cut = (u32)idx;
-				if (mv_rc >= 0 && ch->mv_wait_since) {
+				if (mv_scanned && mv_rc >= 0 &&
+				    ch->mv_wait_since &&
+				    ch->mv_wait_idx == (u32)idx) {
 					ch->mv_wait_since = 0;
 					svc_mv_read_wait_clear(vgpu, ch);
 				}

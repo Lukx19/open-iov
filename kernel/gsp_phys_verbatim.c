@@ -4338,6 +4338,30 @@ int gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
 }
 
 /*
+ * A channel the semaphore service runs moved to an FB USERD: move its block
+ * to system memory and keep it there for good, as
+ * verbatim_lane_apply_move_locked() does for a lane, whatever the board's
+ * channel mode (Windows guests included). An error when a block of it
+ * could not leave GDDR6.
+ */
+int gsp_phys_verbatim_pin_moved_userd(struct nv_vgpu_device *vgpu,
+				      u64 userd_pa, u32 userd_as)
+{
+	int ret;
+
+	if (!vgpu || !userd_pa || userd_as != GSP_VERBATIM_AP_FB ||
+	    !verbatim_userd_gddr6(vgpu, userd_pa, GSP_VERBATIM_USERD_SIZE))
+		return 0;
+	mutex_lock(&verbatim_lock);
+	ret = verbatim_userd_to_sysmem_locked(vgpu, userd_pa,
+					      GSP_VERBATIM_USERD_SIZE);
+	if (!ret)
+		verbatim_pt_ref_other(vgpu, userd_pa, GSP_VERBATIM_USERD_SIZE);
+	mutex_unlock(&verbatim_lock);
+	return ret;
+}
+
+/*
  * True when no block of [fb_off, fb_off + len) can be promoted: it is pinned
  * in the vidmem shadow for good, or never tracked. A pin a mirror's page
  * table holds counts only once the block is also marked VGSP_PT_REF_OTHER

@@ -72,6 +72,9 @@ void gsp_phys_verbatim_vas_mark_wddm_paging(struct nv_vgpu_device *vgpu,
 bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc);
 int gsp_phys_verbatim_pin_userd(struct nv_vgpu_device *vgpu, u64 userd_pa,
 				u32 userd_as, u32 h_client, u32 h_object);
+/* A software channel moved to this USERD: keep it out of GDDR6 for good. */
+int gsp_phys_verbatim_pin_moved_userd(struct nv_vgpu_device *vgpu,
+				      u64 userd_pa, u32 userd_as);
 bool gsp_phys_verbatim_on_child_alloc(struct nv_vgpu_device *vgpu,
 				      u32 h_client, u32 h_parent,
 				      u32 h_object, u32 class_id,
