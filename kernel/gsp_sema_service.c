@@ -21123,6 +21123,8 @@ static u32 gsp_sema_inline_log;
 /* Limits of one block-linear source copy (svc_copy_bl2pitch()). */
 #define SVC_BL_MAX_ROWS 16384u
 #define SVC_BL_MAX_STAGE (32ULL << 20)
+/* Bytes one copy may stage and write in total (an 8K RGBA frame). */
+#define SVC_BL_MAX_WORK (160ULL << 20)
 #define CE_M_SET_SRC_LAYER 0x738
 #define CE_M_SET_SRC_ORIGIN 0x73c
 
@@ -21130,23 +21132,22 @@ static u32 gsp_sema_inline_log;
  * The source methods a block-linear copy depends on beyond
  * SET_SRC_BLOCK_SIZE/WIDTH/HEIGHT: SET_SRC_DEPTH, SET_SRC_LAYER and the
  * packed SET_SRC_ORIGIN (0x734..0x73c). The copy path covers depth 0 or 1,
- * layer 0 and a zero packed origin only.
+ * layer 0 and a zero packed origin only. The decoder skips NON_INC and
+ * ONE_INC runs whole, so such a run over the source methods sets unknown.
  */
 struct svc_bl_src_ext {
 	u32 depth, layer, origin;
+	bool unknown;
 };
 
-/* Record the 0x734..0x73c words of one method run (op 1, 3 or 5). */
+/* Record the 0x734..0x73c words of one INC method run. */
 static void svc_bl_src_ext_note(struct svc_bl_src_ext *e, const u8 *data,
-				u32 op, u32 addr, u32 count)
+				u32 addr, u32 count)
 {
-	u32 k = op == 3u && count ? count - 1u : 0u;
-	u32 a, v;
+	u32 k, a, v;
 
-	for (; k < count && k < 8u; k++) {
-		a = op == 3u ? addr :
-		    op == 5u ? addr + 4u * min(k, 1u) :
-			       addr + 4u * k;
+	for (k = 0; k < count && k < 8u; k++) {
+		a = addr + 4u * k;
 		if (a < CE_M_SET_SRC_DEPTH || a > CE_M_SET_SRC_ORIGIN)
 			continue;
 		memcpy(&v, data + 4u * k, 4);
@@ -21168,7 +21169,7 @@ static bool svc_bl2pitch_ok(const struct svc_memset_op *m)
 {
 	u32 gx = m->src_blk & 0xfu, gy = (m->src_blk >> 4) & 0xfu;
 	u32 gz = (m->src_blk >> 8) & 0xfu, gh = (m->src_blk >> 12) & 0xfu;
-	u64 block_bytes = 512ULL << gy, cols, end, last;
+	u64 block_bytes = 512ULL << gy, cols, end, last, nbr;
 	s64 step;
 
 	if (gx || gz || gy > 5u || gh != 1u || !m->bytes || m->bytes > SZ_1M ||
@@ -21177,13 +21178,19 @@ static bool svc_bl2pitch_ok(const struct svc_memset_op *m)
 	    (u64)m->src_oy + m->rows > m->src_h)
 		return false;
 	cols = ((u64)m->src_ox + m->bytes - 1u) / 64u - m->src_ox / 64u + 1u;
-	if (cols * block_bytes > SVC_BL_MAX_STAGE)
+	nbr = ((u64)m->src_oy + m->rows - 1u) / (8ULL << gy) -
+	      m->src_oy / (8ULL << gy) + 1u;
+	/* Staged and written bytes; each factor is below 2^31. */
+	if (cols * block_bytes > SVC_BL_MAX_STAGE ||
+	    nbr * cols * block_bytes > SVC_BL_MAX_WORK ||
+	    (u64)m->rows * m->bytes > SVC_BL_MAX_WORK)
 		return false;
-	/* End of the last block row read; the row size is below 2^41. */
+	/* End of the last block row read, inside the GPU VA space. */
 	if (check_mul_overflow(
 		    ((u64)m->src_oy + m->rows - 1u) / (8ULL << gy) + 1u,
 		    DIV_ROUND_UP((u64)m->src_w, 64u) * block_bytes, &end) ||
-	    check_add_overflow(end, m->src, &end))
+	    check_add_overflow(end, m->src, &end) ||
+	    end > BIT_ULL(SVC_MMU_VA_BITS))
 		return false;
 	/* Every destination row; the pitch may be negative. */
 	step = (s64)(m->rows - 1u) * (s32)m->dpitch;
@@ -21194,7 +21201,9 @@ static bool svc_bl2pitch_ok(const struct svc_memset_op *m)
 	} else if (check_add_overflow(m->dst, (u64)step, &last)) {
 		return false;
 	}
-	return !check_add_overflow(last, (u64)m->bytes, &last);
+	if (check_add_overflow(last, (u64)m->bytes, &last))
+		return false;
+	return m->phys || last <= BIT_ULL(SVC_MMU_VA_BITS);
 }
 
 static int svc_copy_bl2pitch(struct nv_vgpu_device *vgpu, u32 ch_h,
@@ -21213,9 +21222,10 @@ static void svc_op_bl_source(struct svc_memset_op *m,
 {
 	struct svc_memset_op bl;
 
-	if ((dma & 0x80u) || !(dma & 0x100u) || m->src_phys || !width ||
-	    !height || !st->line_length || ext->depth > 1u || ext->layer ||
-	    ext->origin)
+	/* m->dst is 0 when the decoder clamped a negative DST_ORIGIN. */
+	if ((dma & 0x80u) || !(dma & 0x100u) || m->src_phys || !m->dst ||
+	    !width || !height || !st->line_length || ext->unknown ||
+	    ext->depth > 1u || ext->layer || ext->origin)
 		return;
 	bl = *m;
 	bl.src_bl = 1;
@@ -24414,8 +24424,9 @@ svc_wait_done:
 		}
 
 		{
-			u64 ce_len = (m->type == 1) ? m->bytes :
-				     (u64)m->elem * m->count;
+			u64 ce_len = (m->type != 1) ? (u64)m->elem * m->count :
+				     m->src_bl	    ? (u64)m->bytes * m->rows :
+						      m->bytes;
 			u64 ce_done = 0;
 
 			if (m->type == 1 && m->src_bl)
@@ -31789,7 +31800,7 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 {
 	struct svc_push_state st;
 	u32 ce_src_blk_size = 0, ce_src_width = 0, ce_src_height = 0;
-	struct svc_bl_src_ext ce_src_ext = {1u, 0u, 0u};
+	struct svc_bl_src_ext ce_src_ext = {1u, 0u, 0u, false};
 	/*
 	 * r166 Phase F: did THIS push open a GL section? Used to gate the
 	 * zero-head release-push census (a push that never opened a section
@@ -32873,6 +32884,9 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 			 * held INC-shaped words queued a bogus LAUNCH_DMA).
 			 * No release is decoded from these encodings.
 			 */
+			if (addr >= CE_M_SET_SRC_BLOCK_SIZE &&
+			    addr <= CE_M_SET_SRC_ORIGIN)
+				ce_src_ext.unknown = true;
 			if (gsp_sema_dbg && len >= 8192 && count >= 1024 &&
 			    svc.skiprun_log < 64) {
 				svc.skiprun_log++;
@@ -33853,26 +33867,26 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 				ce_src_width = v1;
 			if (count >= 3)
 				ce_src_height = v2;
-			svc_bl_src_ext_note(&ce_src_ext, buf + off + 4, op,
-					    addr, count);
+			svc_bl_src_ext_note(&ce_src_ext, buf + off + 4, addr,
+					    count);
 			break;
 		case CE_M_SET_SRC_WIDTH:
 			ce_src_width = v0;
 			if (count >= 2)
 				ce_src_height = v1;
-			svc_bl_src_ext_note(&ce_src_ext, buf + off + 4, op,
-					    addr, count);
+			svc_bl_src_ext_note(&ce_src_ext, buf + off + 4, addr,
+					    count);
 			break;
 		case CE_M_SET_SRC_HEIGHT:
 			ce_src_height = v0;
-			svc_bl_src_ext_note(&ce_src_ext, buf + off + 4, op,
-					    addr, count);
+			svc_bl_src_ext_note(&ce_src_ext, buf + off + 4, addr,
+					    count);
 			break;
 		case CE_M_SET_SRC_DEPTH:
 		case CE_M_SET_SRC_LAYER:
 		case CE_M_SET_SRC_ORIGIN:
-			svc_bl_src_ext_note(&ce_src_ext, buf + off + 4, op,
-					    addr, count);
+			svc_bl_src_ext_note(&ce_src_ext, buf + off + 4, addr,
+					    count);
 			break;
 		case CE_M_LINE_LENGTH_IN:
 			st.line_length = v0;
@@ -63677,16 +63691,46 @@ static inline u32 svc_gob_off(u32 x, u32 y)
 }
 
 /*
+ * The VAS the channel @h_object itself declared, or 0 when none is recorded
+ * or two records of the handle disagree. Unlike svc_channel_owner_vas() it
+ * never guesses from the channel's object group.
+ */
+static u32 svc_bl_owner_vas(struct nv_vgpu_device *vgpu, u32 h_object)
+{
+	unsigned long flags;
+	u32 i, vas = 0;
+
+	if (!h_object)
+		return 0;
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
+		if (!svc.chan[i].valid || svc.chan[i].vgpu != vgpu ||
+		    svc.chan[i].h_object != h_object || !svc.chan[i].h_vaspace)
+			continue;
+		if (vas && vas != svc.chan[i].h_vaspace) {
+			vas = 0;
+			break;
+		}
+		vas = svc.chan[i].h_vaspace;
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
+	return vas;
+}
+
+/*
  * Translate a VA of a block-linear copy. When the owning channel's VAS is
  * known it answers alone: the cross-VAS walk could hand one WDDM process
- * another's page (see svc_lookup_trusted()). Without an owner, the current
- * channel VAS, then the general lookup, which refuses WDDM guests.
+ * another's page (see svc_lookup_trusted()). A WDDM guest without a known
+ * owner gets no translation. Otherwise the current channel VAS, then the
+ * general lookup.
  */
 static int svc_bl_translate(struct nv_vgpu_device *vgpu, u32 ovas, u64 va,
 			    u64 *pa, int *ap)
 {
 	if (ovas)
 		return svc_vas_lookup_h(vgpu, ovas, va, pa, ap);
+	if (vgpu->is_wddm_guest)
+		return -ENOENT;
 	if (!svc_chanvas_lookup(vgpu, va, pa, ap))
 		return 0;
 	return svc_lookup(vgpu, va, pa, ap);
@@ -63726,10 +63770,13 @@ static int svc_bl_read(struct nv_vgpu_device *vgpu, u32 ovas, u64 va, u8 *dst,
 	return 0;
 }
 
-/* Write one destination row, one translated page at a time. */
+/*
+ * Write one destination row, one translated page at a time. Adds the bytes
+ * written, also those before a failure, to *@written.
+ */
 static int svc_bl_write(struct nv_vgpu_device *vgpu,
 			const struct svc_memset_op *m, u32 ovas, u64 va,
-			const u8 *row, u32 len)
+			const u8 *row, u32 len, u64 *written)
 {
 	u32 done = 0;
 
@@ -63750,6 +63797,7 @@ static int svc_bl_write(struct nv_vgpu_device *vgpu,
 		if (rc)
 			return rc == SVC_FB_UNREADY ? rc : -EIO;
 		done += chunk;
+		*written += chunk;
 	}
 	return 0;
 }
@@ -63782,9 +63830,10 @@ static int svc_copy_bl2pitch(struct nv_vgpu_device *vgpu, u32 ch_h,
 			     const struct svc_memset_op *m, u64 *done_out)
 {
 	u32 gy = (m->src_blk >> 4) & 0xfu, bh = 8u << gy;
-	u32 ovas = ch_h ? svc_channel_owner_vas(vgpu, ch_h) : 0;
+	u32 ovas = svc_bl_owner_vas(vgpu, ch_h);
 	u64 block_bytes = 512ULL << gy, blk_row, stage, br, c0, yend;
 	u8 *src = NULL, *row = NULL;
+	u64 written = 0;
 	u32 r = 0, x, y;
 	int rc = 0;
 
@@ -63825,7 +63874,7 @@ static int svc_copy_bl2pitch(struct nv_vgpu_device *vgpu, u32 ch_h,
 			rc = svc_bl_write(
 				vgpu, m, ovas,
 				m->dst + (u64)((s64)r * (s32)m->dpitch), row,
-				m->bytes);
+				m->bytes, &written);
 			if (!rc)
 				r++;
 		}
@@ -63833,7 +63882,7 @@ static int svc_copy_bl2pitch(struct nv_vgpu_device *vgpu, u32 ch_h,
 	}
 	svc_note_pte_dirty(vgpu);
 	if (done_out)
-		*done_out = (u64)r * m->bytes;
+		*done_out = written;
 out:
 	svc_bl2pitch_witness(ch_h, ovas, m, r, rc);
 	kvfree(row);
