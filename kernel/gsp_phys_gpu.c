@@ -2352,7 +2352,8 @@ static int gsp_phys_guest_ram_rec_add_extra(struct gsp_phys_guest_ram_rec *rec,
  * translation can never index a page beyond EOF) and overlaps no other
  * range. Returns 0, -EBUSY for a different path on the legacy record or a
  * GPA already held by memory outside RAM, -EEXIST for an overlap, -ENOSPC
- * with all four ranges in use, or the file/argument error. `who` is "" for
+ * with all four ranges in use, -ENAMETOOLONG for a first path that does
+ * not fit rec->path, or the file/argument error. `who` is "" for
  * the legacy record and " for mdev <uuid>" for a per-mdev record; the legacy
  * strings stay byte-identical.
  */
@@ -2417,6 +2418,11 @@ static int gsp_phys_guest_ram_rec_configure_locked(struct gsp_phys_guest_ram_rec
 		return -ENOSPC;
 
 	if (!rec->file) {
+		if (strlen(path) >= sizeof(rec->path)) {
+			pr_err("vgsp: guest RAM path longer than %zu bytes; refusing\n",
+			       sizeof(rec->path) - 1);
+			return -ENAMETOOLONG;
+		}
 		f = gsp_phys_guest_ram_open(path, file_offset, size);
 		if (IS_ERR(f))
 			return PTR_ERR(f);
@@ -2859,8 +2865,17 @@ int gsp_phys_gpa_to_hpa_vgpu(struct nv_vgpu_device *vgpu, u64 gpa,
 			    gpa - r->gpa_base >= r->size)
 				continue;
 
+			/*
+			 * Memory outside RAM is reached only through the
+			 * pinning translators: this one drops its page
+			 * reference before the caller uses the address.
+			 */
+			if (r->file) {
+				mutex_unlock(&guest_ram_lock);
+				return -ENOENT;
+			}
 			file_off = r->file_offset + (gpa - r->gpa_base);
-			page = gsp_phys_ram_get_page(r->file ?: rec->file,
+			page = gsp_phys_ram_get_page(rec->file,
 						     file_off >> PAGE_SHIFT);
 			mutex_unlock(&guest_ram_lock);
 			if (IS_ERR(page))
