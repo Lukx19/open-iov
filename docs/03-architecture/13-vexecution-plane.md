@@ -303,6 +303,15 @@ than 3 ms: one-session NVDEC decode in a Linux guest ran at about 100 fps
 and rose to about 180 fps when another job kept the vGPU busy
 (`logs/vexp1/`).
 
+Each GR and CE lane's TSG gets a 2048 us timeslice when the lane is built
+(`gsp_phys_verb_timeslice_us`, 64-2048 us; it is read only when a lane is
+built, so a running guest keeps its slice until its lanes are rebuilt). A
+batch that waits on a semaphore another lane releases can wait up to one
+slice per hop. With vkcube in a Windows guest on an A4000, three lanes that
+run in step took 2.3-2.6 ms per trivial batch at 2048 us and 0.4-0.7 ms at
+256 us, while the frame rate seen through Looking Glass did not change. The
+default stays at 2048 us until throughput at smaller slices is measured.
+
 When the thread finds a completed job it signals the guest interrupt
 through the guest's eventfd. KVM delivered almost none of a Windows
 guest's vectors (572.83) from that context: in a 4 s host-wide probe,
