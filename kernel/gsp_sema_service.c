@@ -21141,6 +21141,29 @@ struct svc_bl_src_ext {
 	bool unknown;
 };
 
+/*
+ * SRC_ORIGIN_X/Y (0x744/0x748) written by a NON_INC (op 3) or ONE_INC
+ * (op 5) run, which the decoder otherwise skips: word 0 goes to @addr, the
+ * last word to @addr (op 3) or @addr + 4 (op 5); the last write wins.
+ */
+static void svc_src_origin_note(struct svc_push_state *st, const u8 *data,
+				u32 op, u32 addr, u32 count)
+{
+	u32 i, a, v;
+
+	for (i = 0; i < 2u && i < count; i++) {
+		a = (i == 0 || op == 3u) ? addr : addr + 4u;
+		memcpy(&v, data + 4u * (i ? count - 1u : 0u), 4);
+		if (a == CE_M_SRC_ORIGIN_X) {
+			st->src_origin_x = v;
+			st->have_src_origin = 1;
+		} else if (a == CE_M_SRC_ORIGIN_Y) {
+			st->src_origin_y = v;
+			st->have_src_origin = 1;
+		}
+	}
+}
+
 /* Record the 0x734..0x73c words of one INC method run. */
 static void svc_bl_src_ext_note(struct svc_bl_src_ext *e, const u8 *data,
 				u32 addr, u32 count)
@@ -32621,6 +32644,15 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 							    (const u8 *)&imm,
 							    addr, 1);
 			}
+			/* Immediate SRC_ORIGIN_X/Y, as the INC case below. */
+			if (op == 4 && (addr == CE_M_SRC_ORIGIN_X ||
+					addr == CE_M_SRC_ORIGIN_Y)) {
+				if (addr == CE_M_SRC_ORIGIN_X)
+					st.src_origin_x = (hdr >> 16) & 0x1fffu;
+				else
+					st.src_origin_y = (hdr >> 16) & 0x1fffu;
+				st.have_src_origin = 1;
+			}
 			off += 4;
 			continue;
 		}
@@ -32902,6 +32934,8 @@ static void svc_decode_stream(struct nv_vgpu_device *vgpu, const u8 *buf,
 			if (addr >= CE_M_SET_SRC_BLOCK_SIZE &&
 			    addr <= CE_M_SET_SRC_ORIGIN)
 				ce_src_ext.unknown = true;
+			svc_src_origin_note(&st, buf + off + 4, op, addr,
+					    count);
 			if (gsp_sema_dbg && len >= 8192 && count >= 1024 &&
 			    svc.skiprun_log < 64) {
 				svc.skiprun_log++;

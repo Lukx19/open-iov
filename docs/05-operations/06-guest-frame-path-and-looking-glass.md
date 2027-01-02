@@ -121,22 +121,29 @@ case (`svc_op_bl_source()`) and runs `svc_copy_bl2pitch()`:
 * Inside a GOB the byte offset of `(x, y)` is
   `((x >> 5) & 1) << 8 | ((y >> 2) & 1) << 7 | ((x >> 4) & 1) << 6 |
   ((y >> 1) & 1) << 5 | (y & 1) << 4 | (x & 15)`. It was verified offline
-  against a captured surface (W/hvtest notes, detile variant 3).
+  against a surface captured from the guest, then live.
 * Only `gx == 0`, `gz == 0`, `gy <= 5`, Fermi-8 GOBs (`gh == 1`),
   `SET_SRC_DEPTH` 0 or 1, `SET_SRC_LAYER` 0 and a zero packed
   `SET_SRC_ORIGIN` (0x73c) are accepted, with at most 16384 rows of at most
-  1 MiB. `LINE_COUNT` counts only with `MULTI_LINE_ENABLE`. Source and
-  destination ranges, including a negative `PITCH_OUT`, are checked with
-  overflow-safe arithmetic before the first byte moves; a covered layout
-  with bad sizes or addresses is refused without writing. An uncovered
-  layout (another block shape, a NON_INC run over the source methods)
-  keeps the previous linear behaviour.
-* Every source and destination page is translated on its own through the
-  VAS the submitting channel declared (never the cross-VAS walk), so a
-  WDDM process cannot reach another process's pages. A WDDM channel with
-  no declared VAS gets no translation. One block row is
-  staged at a time (at most 32 MiB, only the block columns the copy needs),
-  with a scheduling point after each block row.
+  1 MiB. `LINE_COUNT` counts only with `MULTI_LINE_ENABLE`. The geometry
+  and the address arithmetic (source end, every destination row including
+  a negative `PITCH_OUT`, the 49-bit GPU VA limit) are checked before the
+  first byte moves; a covered layout that fails them is refused without
+  writing. An uncovered layout (another block shape, a NON_INC or
+  immediate run over the source methods that the decoder cannot follow)
+  keeps the previous linear behaviour. `SRC_ORIGIN_X/Y` are decoded from
+  INC, NON_INC, ONE_INC and immediate methods alike: the Windows driver
+  sets them with a NON_INC or ONE_INC run.
+* Virtual source and destination pages are translated one at a time while
+  the copy runs, through the VAS the submitting channel declared, never
+  the cross-VAS walk: a WDDM process cannot reach another process's pages,
+  and a WDDM channel with no declared VAS gets no translation. A page that
+  does not translate stops the copy there, so a copy can end partly
+  written (the written byte count is reported). A physical destination is
+  written at the guest-physical address the copy names.
+* One block row is staged at a time (at most 32 MiB, only the block
+  columns the copy needs), with a scheduling point after each block row;
+  a copy stages and writes at most 160 MiB each.
 * Reads go through `gsp_phys_verbatim_fb_access_now()`. The render target
   lives in GDDR6, so the raw shadow read used by the older detile helpers
   returns zeros. The M1 detile helper (`svc_detile_page_read`) uses the
