@@ -20918,11 +20918,13 @@ struct gsp_phys_rmcall_device_sched_params {
 #define GSP_PHYS_RMCALL_LANE_TIMESLICE		0x800u
 
 /*
- * Timeslice of the TSG of each verbatim GR and CE lane, in microseconds.
- * The GPU runs one TSG at a time and switches when the slice ends, so a
- * guest frame that passes through several lanes (application, DWM, the
- * Looking Glass IDD) can wait up to a slice at every hop. Read when a lane
- * is built.
+ * Timeslice requested for the TSG of each guest verbatim GR and CE lane, in
+ * microseconds. The GPU runs one TSG at a time and switches when the slice
+ * ends, so a guest frame that passes through several lanes (application,
+ * DWM, the Looking Glass IDD) can wait for a slice at a hop (observed, not
+ * a bound). Read when a lane builds its own TSG; a lane that joins another
+ * lane's TSG runs on that TSG's slice. The module's own lanes (GDDR6
+ * migration CE, test lanes) keep GSP_PHYS_RMCALL_LANE_TIMESLICE.
  */
 static uint gsp_phys_verb_timeslice_us = GSP_PHYS_RMCALL_LANE_TIMESLICE;
 module_param_named(gsp_phys_verb_timeslice_us, gsp_phys_verb_timeslice_us,
@@ -20930,7 +20932,7 @@ module_param_named(gsp_phys_verb_timeslice_us, gsp_phys_verb_timeslice_us,
 MODULE_PARM_DESC(gsp_phys_verb_timeslice_us,
 		 "TSG timeslice of verbatim GR and CE lanes in us, applied when a lane is built (default 2048; 64..2048)");
 
-static u32 gsp_phys_verb_lane_timeslice(void)
+u32 gsp_phys_verb_lane_timeslice(void)
 {
 	return clamp_t(u32, READ_ONCE(gsp_phys_verb_timeslice_us), 64u,
 		       GSP_PHYS_RMCALL_LANE_TIMESLICE);
@@ -72435,7 +72437,8 @@ int gsp_phys_hw_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 					&status, "verbatim TSG_GPFIFO_SCHEDULE");
 
 		memset(&ts, 0, sizeof(ts));
-		ts.timeslice = cpu_to_le32(gsp_phys_verb_lane_timeslice());
+		ts.timeslice = cpu_to_le32(cfg->timeslice_us ?:
+					    GSP_PHYS_RMCALL_LANE_TIMESLICE);
 		rpc = 0;
 		status = 0;
 		gsp_phys_rmcall_control(bar0, out->h_tsg,
@@ -73770,7 +73773,8 @@ int gsp_phys_hw_ce_lane_build(const struct gsp_phys_hw_lane_cfg *cfg,
 				&status, "verbatim CE TSG_GPFIFO_SCHEDULE");
 
 	memset(&ts, 0, sizeof(ts));
-	ts.timeslice = cpu_to_le32(gsp_phys_verb_lane_timeslice());
+	ts.timeslice = cpu_to_le32(cfg->timeslice_us ?:
+				    GSP_PHYS_RMCALL_LANE_TIMESLICE);
 	rpc = 0;
 	status = 0;
 	gsp_phys_rmcall_control(bar0, out->h_tsg,

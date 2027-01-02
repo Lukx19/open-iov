@@ -1017,7 +1017,11 @@ struct gsp_phys_hw_lane_cfg {
 	u32 ce_engine_type;	/* COPYn, NVENC0 or NVDEC0 on shared async slots */
 	u32 gp_fifo_entries;	/* 4096 (8-page ring = 32 KiB; 512 fallback) */
 	bool user_auth;		/* true -> USER privilege + DENY_PHYS_CE */
+	u32 timeslice_us;	/* own TSG's slice; 0 = GSP_PHYS_RMCALL_LANE_TIMESLICE */
 };
+
+/* Guest verbatim lanes' TSG timeslice in us (gsp_phys_verb_timeslice_us). */
+u32 gsp_phys_verb_lane_timeslice(void);
 
 enum gsp_phys_hw_lane_chunk_id {
 	GSP_PHYS_HW_C_CTLPT = 0,

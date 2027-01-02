@@ -15404,6 +15404,7 @@ static int verbatim_lane_ensure_hw_core(struct gsp_verbatim_lane *lane,
 
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.lane_slot = lane->hw_slot;
+	cfg.timeslice_us = gsp_phys_verb_lane_timeslice();
 	cfg.va_slot = lane->va_slot;
 	cfg.h_vas = vas->hw_vas.h_vas;
 	cfg.child_mask = lane->child_mask;

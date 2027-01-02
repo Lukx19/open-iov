@@ -703,9 +703,10 @@ int gsp_phys_gpa_write_vgpu_direct(struct nv_vgpu_device *vgpu, u64 gpa,
  * Guest RAM backing-file configuration (debugfs gsp-phys-guest-ram). One
  * record per guest session, up to four GPA->file-offset ranges keyed by
  * gpa_base. The first configure opens the file; the same path adds/replaces
- * ranges, a different path is refused -EBUSY, and the ranges are dropped and
- * the file closed by gsp_phys_guest_ram_clear() on physical-GPU release (or
- * gsp_phys_guest_ram_vgpu_clear() when one mdev is removed). The
+ * ranges, a different path is refused -EBUSY (a per-mdev record instead adds
+ * it once as memory outside RAM, sharing the four slots), and the ranges are
+ * dropped and the files closed by gsp_phys_guest_ram_clear() on physical-GPU
+ * release (or gsp_phys_guest_ram_vgpu_clear() when one mdev is removed). The
  * gsp_phys_guest_ram_configure() entry point configures the legacy record
  * (the historical top-level debugfs write: serves the first/only open mdev);
  * gsp_phys_guest_ram_configure_vgpu() binds the record to one mdev. The

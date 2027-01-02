@@ -2124,9 +2124,11 @@ u32 gsp_phys_gpu_fw_crc32(void)
  * Locking: guest_ram_lock serialises configure/clear against each other and
  * against the translators; it is held across read_cache_page() (which may
  * sleep) so a clear cannot fput the file while a translation is using it.
- * Within one record the historical rule is unchanged: the first configure
- * opens the file, a different path is refused -EBUSY, more ranges of the
- * same file may be added.
+ * Within one record the first configure opens the file and more ranges of
+ * the same file may be added. A different path is refused -EBUSY on the
+ * legacy record; on a per-mdev record it adds a range of memory outside RAM
+ * (an IVSHMEM BAR) backed by that file. All ranges of a record, of either
+ * kind, share the four slots and may not overlap.
  */
 #define GSP_PHYS_GUEST_RAM_RANGES	4
 /* Per-mdev guest-RAM records (up to 16 concurrent VMs). */
@@ -2271,28 +2273,21 @@ static struct file *gsp_phys_guest_ram_open(const char *path, u64 file_offset,
 }
 
 /*
- * Lock held: add or replace a range backed by a file other than the
- * record's RAM file (an IVSHMEM BAR). It may not overlap another range, so
- * it never redirects guest RAM.
+ * Lock held: refuse a range that overlaps another range of @rec than @self
+ * (the one it replaces), so a GPA never resolves by insertion order.
  */
-static int gsp_phys_guest_ram_rec_add_extra(struct gsp_phys_guest_ram_rec *rec,
-					    const char *path, u64 gpa_base,
-					    u64 file_offset, u64 size,
-					    const char *who)
+static int gsp_phys_guest_ram_overlap_locked(struct gsp_phys_guest_ram_rec *rec,
+					     const struct gsp_phys_guest_ram_range *self,
+					     const char *path, u64 gpa_base,
+					     u64 size)
 {
-	struct gsp_phys_guest_ram_range *range = NULL;
-	struct file *f;
 	unsigned int i;
 
-	if (!size || gpa_base + size < gpa_base)
-		return -EINVAL;
 	for (i = 0; i < rec->ranges_n; i++) {
-		struct gsp_phys_guest_ram_range *r = &rec->ranges[i];
+		const struct gsp_phys_guest_ram_range *r = &rec->ranges[i];
 
-		if (r->gpa_base == gpa_base && r->file) {
-			range = r;
+		if (r == self)
 			continue;
-		}
 		if (gpa_base < r->gpa_base + r->size &&
 		    r->gpa_base < gpa_base + size) {
 			pr_err("vgsp: guest memory range %s (gpa=0x%llx size=0x%llx) overlaps gpa=0x%llx size=0x%llx; refusing\n",
@@ -2300,16 +2295,43 @@ static int gsp_phys_guest_ram_rec_add_extra(struct gsp_phys_guest_ram_rec *rec,
 			return -EEXIST;
 		}
 	}
-	if (!range && rec->ranges_n >= GSP_PHYS_GUEST_RAM_RANGES)
+	return 0;
+}
+
+/*
+ * Lock held: add a range backed by a file other than the record's RAM file
+ * (an IVSHMEM BAR). It may not overlap another range, so it never redirects
+ * guest RAM, and it is not replaced: pinned pages and BAR1/BAR2 mappings
+ * would keep the old file's pages for the same GPA. The record keeps it
+ * until the mdev is removed.
+ */
+static int gsp_phys_guest_ram_rec_add_extra(struct gsp_phys_guest_ram_rec *rec,
+					    const char *path, u64 gpa_base,
+					    u64 file_offset, u64 size,
+					    const char *who)
+{
+	struct gsp_phys_guest_ram_range *range;
+	struct file *f;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < rec->ranges_n; i++)
+		if (rec->ranges[i].file && rec->ranges[i].gpa_base == gpa_base) {
+			pr_err("vgsp: guest memory outside RAM at gpa=0x%llx already configured%s; refusing %s\n",
+			       gpa_base, who, path);
+			return -EBUSY;
+		}
+	ret = gsp_phys_guest_ram_overlap_locked(rec, NULL, path, gpa_base,
+						size);
+	if (ret)
+		return ret;
+	if (rec->ranges_n >= GSP_PHYS_GUEST_RAM_RANGES)
 		return -ENOSPC;
 
 	f = gsp_phys_guest_ram_open(path, file_offset, size);
 	if (IS_ERR(f))
 		return PTR_ERR(f);
-	if (range)
-		fput(range->file);
-	else
-		range = &rec->ranges[rec->ranges_n++];
+	range = &rec->ranges[rec->ranges_n++];
 	range->gpa_base = gpa_base;
 	range->file_offset = file_offset;
 	range->size = size;
@@ -2320,30 +2342,32 @@ static int gsp_phys_guest_ram_rec_add_extra(struct gsp_phys_guest_ram_rec *rec,
 }
 
 /*
- * Shared configure body for one record: open the record's file (first call)
- * and add (or replace, keyed by gpa_base) one GPA window. The first call
- * opens the file read-only and fixes the path for the record's lifetime;
- * later calls add ranges of that same file. On a per-mdev record a
- * different path adds a range of memory outside RAM instead (see
- * gsp_phys_guest_ram_rec_add_extra()). Every file must be a regular file
- * and every range must fit inside its current size, so a translation can
- * never index a page beyond EOF. Returns 0, -EBUSY for a different path on
- * the legacy record or a RAM range at the base of an outside-RAM range,
- * -EEXIST for an overlapping outside-RAM range, -ENOSPC with all four
- * ranges in use, or the file/argument error. `who` is "" for the legacy
- * record and " for mdev <uuid>" for a per-mdev record; the legacy strings
- * stay byte-identical.
+ * Lock held. Shared configure body for one record: open the record's file
+ * (first call) and add (or replace, keyed by gpa_base) one GPA window. The
+ * first call opens the file read-only and fixes the path for the record's
+ * lifetime; later calls add ranges of that same file. On a per-mdev record
+ * a different path adds a range of memory outside RAM instead (see
+ * gsp_phys_guest_ram_rec_add_extra()). Every range is whole pages, not
+ * empty, does not wrap, fits inside its file's current size (so a
+ * translation can never index a page beyond EOF) and overlaps no other
+ * range. Returns 0, -EBUSY for a different path on the legacy record or a
+ * GPA already held by memory outside RAM, -EEXIST for an overlap, -ENOSPC
+ * with all four ranges in use, or the file/argument error. `who` is "" for
+ * the legacy record and " for mdev <uuid>" for a per-mdev record; the legacy
+ * strings stay byte-identical.
  */
-static int gsp_phys_guest_ram_rec_configure(struct gsp_phys_guest_ram_rec *rec,
-					    const char *path, u64 gpa_base,
-					    u64 file_offset, u64 size,
-					    const char *who)
+static int gsp_phys_guest_ram_rec_configure_locked(struct gsp_phys_guest_ram_rec *rec,
+						   const char *path,
+						   u64 gpa_base,
+						   u64 file_offset, u64 size,
+						   const char *who)
 {
 	struct gsp_phys_guest_ram_range *range;
-	struct file *f = NULL;
+	struct file *f;
 	unsigned int i;
-	int ret = 0;
+	int ret;
 
+	lockdep_assert_held(&guest_ram_lock);
 	if (!rec || !path || !*path)
 		return -EINVAL;
 	/*
@@ -2356,50 +2380,57 @@ static int gsp_phys_guest_ram_rec_configure(struct gsp_phys_guest_ram_rec *rec,
 		       gpa_base, file_offset, size);
 		return -EINVAL;
 	}
+	if (!size || gpa_base + size < gpa_base) {
+		pr_err("vgsp: guest RAM range (gpa=0x%llx size=0x%llx) is empty or wraps; refusing\n",
+		       gpa_base, size);
+		return -EINVAL;
+	}
 
-	mutex_lock(&guest_ram_lock);
-
-	if (!rec->file) {
-		f = gsp_phys_guest_ram_open(path, file_offset, size);
-		if (IS_ERR(f)) {
-			ret = PTR_ERR(f);
-			goto out;
-		}
-		rec->file = f;
-		strscpy(rec->path, path, sizeof(rec->path));
-	} else if (strcmp(rec->path, path)) {
+	if (rec->file && strcmp(rec->path, path)) {
 		/* Per-mdev records also take memory outside RAM. */
-		if (who[0]) {
-			ret = gsp_phys_guest_ram_rec_add_extra(rec, path,
-							       gpa_base,
-							       file_offset,
-							       size, who);
-			goto out;
-		}
+		if (who[0])
+			return gsp_phys_guest_ram_rec_add_extra(rec, path,
+								gpa_base,
+								file_offset,
+								size, who);
 		pr_err("vgsp: guest RAM already configured from %s; one file per module cycle (reload to switch); refusing %s\n",
 		       rec->path, path);
-		ret = -EBUSY;
-		goto out;
+		return -EBUSY;
 	}
 
 	for (i = 0, range = NULL; i < rec->ranges_n; i++) {
-		if (rec->ranges[i].file) {
-			if (rec->ranges[i].gpa_base == gpa_base) {
-				ret = -EBUSY;
-				goto out;
-			}
+		if (rec->ranges[i].gpa_base != gpa_base)
 			continue;
+		if (rec->ranges[i].file) {
+			pr_err("vgsp: guest memory outside RAM at gpa=0x%llx already configured%s; refusing %s\n",
+			       gpa_base, who, path);
+			return -EBUSY;
 		}
-		if (rec->ranges[i].gpa_base == gpa_base) {
-			range = &rec->ranges[i];
-			break;
-		}
+		range = &rec->ranges[i];
+		break;
 	}
+	ret = gsp_phys_guest_ram_overlap_locked(rec, range, path, gpa_base,
+						size);
+	if (ret)
+		return ret;
+	if (!range && rec->ranges_n >= GSP_PHYS_GUEST_RAM_RANGES)
+		return -ENOSPC;
+
+	if (!rec->file) {
+		f = gsp_phys_guest_ram_open(path, file_offset, size);
+		if (IS_ERR(f))
+			return PTR_ERR(f);
+		rec->file = f;
+		strscpy(rec->path, path, sizeof(rec->path));
+	} else if (file_offset + size < file_offset ||
+		   i_size_read(file_inode(rec->file)) < file_offset + size) {
+		pr_err("vgsp: guest RAM range (off=0x%llx size=0x%llx) does not fit %s (file size=0x%llx); refusing\n",
+		       file_offset, size, rec->path,
+		       (u64)i_size_read(file_inode(rec->file)));
+		return -ERANGE;
+	}
+
 	if (!range) {
-		if (rec->ranges_n >= GSP_PHYS_GUEST_RAM_RANGES) {
-			ret = -ENOSPC;
-			goto out;
-		}
 		range = &rec->ranges[rec->ranges_n++];
 		range->gpa_base = gpa_base;
 	}
@@ -2408,10 +2439,7 @@ static int gsp_phys_guest_ram_rec_configure(struct gsp_phys_guest_ram_rec *rec,
 
 	pr_info("vgsp: guest RAM configured%s: path=%s gpa=0x%llx off=0x%llx size=0x%llx (ranges=%u)\n",
 		who, rec->path, gpa_base, file_offset, size, rec->ranges_n);
-
-out:
-	mutex_unlock(&guest_ram_lock);
-	return ret;
+	return 0;
 }
 
 /*
@@ -2422,16 +2450,23 @@ out:
 int gsp_phys_guest_ram_configure(const char *path, u64 gpa_base,
 				 u64 file_offset, u64 size)
 {
-	return gsp_phys_guest_ram_rec_configure(&guest_ram_legacy, path,
-						gpa_base, file_offset, size,
-						"");
+	int ret;
+
+	mutex_lock(&guest_ram_lock);
+	ret = gsp_phys_guest_ram_rec_configure_locked(&guest_ram_legacy, path,
+						      gpa_base, file_offset,
+						      size, "");
+	mutex_unlock(&guest_ram_lock);
+	return ret;
 }
 
 /*
  * Configure the guest RAM record bound to one mdev (per-mdev selector on the
  * debugfs write). A record for this vgpu is created on first use and closed
- * by gsp_phys_guest_ram_vgpu_clear() when the mdev is removed. A failed
- * first configure leaves no bound record behind.
+ * by gsp_phys_guest_ram_vgpu_clear() when the mdev is removed. The lock is
+ * held from finding the record to configuring it, so a concurrent clear
+ * cannot hand the slot to another mdev in between. A failed first configure
+ * leaves no bound record behind.
  */
 int gsp_phys_guest_ram_configure_vgpu(struct nv_vgpu_device *vgpu,
 				      const char *path, u64 gpa_base,
@@ -2447,6 +2482,7 @@ int gsp_phys_guest_ram_configure_vgpu(struct nv_vgpu_device *vgpu,
 	if (!vgpu)
 		return -EINVAL;
 
+	scnprintf(who, sizeof(who), " for mdev %s", name);
 	mutex_lock(&guest_ram_lock);
 	rec = gsp_phys_guest_ram_rec_find_locked(vgpu);
 	if (!rec) {
@@ -2459,25 +2495,16 @@ int gsp_phys_guest_ram_configure_vgpu(struct nv_vgpu_device *vgpu,
 		}
 		fresh = true;
 	}
-	mutex_unlock(&guest_ram_lock);
-
-	scnprintf(who, sizeof(who), " for mdev %s", name);
-	ret = gsp_phys_guest_ram_rec_configure(rec, path, gpa_base,
-					       file_offset, size, who);
-
+	ret = gsp_phys_guest_ram_rec_configure_locked(rec, path, gpa_base,
+						      file_offset, size, who);
 	/*
 	 * A fresh record whose first configure failed must not hold the slot
 	 * (the vgpu pointer would otherwise be reserved with no file and the
 	 * next attempt could not create a clean record).
 	 */
-	if (ret && fresh) {
-		mutex_lock(&guest_ram_lock);
-		if (rec->file)
-			ret = 0;	/* raced with another configure; keep it */
-		else
-			rec->vgpu = NULL;
-		mutex_unlock(&guest_ram_lock);
-	}
+	if (ret && fresh && !rec->file)
+		rec->vgpu = NULL;
+	mutex_unlock(&guest_ram_lock);
 	return ret;
 }
 
