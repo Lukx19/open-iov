@@ -529,6 +529,8 @@ struct svc_channel {
 	 */
 	u32	mv_h_api;
 	u32	mv_seq;		/* svc_mv_seq when the move was noted */
+	u32	mv_wait_idx;	/* entry whose push could not be read */
+	unsigned long mv_wait_since;	/* jiffies of its first failure, 0: none */
 	u32	mv_h_api_client;
 	u32	mv_entries;
 	u32	mv_userd_as;
@@ -4825,6 +4827,7 @@ int gsp_sema_service_note_chan_move(struct nv_vgpu_device *vgpu,
 				h_api, ch->mv_h_api, h_object);
 		ch->mv_h_api = h_api;
 		ch->mv_seq = ++svc_mv_seq;
+		ch->mv_wait_since = 0;
 		ch->mv_h_api_client = h_api_client;
 		ch->mv_gpfifo_va = gpfifo_va;
 		ch->mv_entries = gpfifo_entries;
@@ -68845,6 +68848,8 @@ static bool svc_mv_run_hits(const u32 *w, u32 n, u32 i, u32 h_api)
 
 	if (op == 4)	/* IMMD_DATA_METHOD: the count field is the data */
 		return addr == SVC_MV_METHOD && cnt == h_api;
+	if (op != 1 && op != 3 && op != 5)
+		return false;
 	for (k = 0; k < cnt && i + 1 + k < n; k++) {
 		u32 m = op == 3 ? addr :
 			op == 5 ? addr + (k ? 4 : 0) : addr + 4 * k;
@@ -68907,25 +68912,37 @@ static int svc_entry_runs_move(struct nv_vgpu_device *vgpu,
  * The push of the entry at idx could not be read while a move is pending.
  * True while the pump should leave the entry for a later pass; after
  * SVC_MV_READ_WAIT_MS it goes on (the pump's own unreadable-push handling
- * then applies) and says so once. Service thread only.
+ * then applies). The wait is kept on the stored channel for this move and
+ * entry (the pump's snapshot is rebuilt every pass).
  */
-static bool svc_mv_read_wait(const struct svc_channel *ch, u32 idx)
+static bool svc_mv_read_wait(struct nv_vgpu_device *vgpu,
+			     const struct svc_channel *ch, u32 idx)
 {
-	static unsigned long since;
-	static u32 h, at;
+	unsigned long flags, now = jiffies;
+	int k;
 
-	if (!since || h != ch->h_object || at != idx) {
-		since = jiffies;
-		h = ch->h_object;
-		at = idx;
+	if (ch->mv_wait_since && ch->mv_wait_idx == idx) {
+		if (time_before(now, ch->mv_wait_since +
+				msecs_to_jiffies(SVC_MV_READ_WAIT_MS)))
+			return true;
+		pr_warn_ratelimited("sema-chan: channel move h=0x%x api=0x%x: entry %u unreadable for %u ms; the walk goes on without it\n",
+				    ch->h_object, ch->mv_h_api, idx,
+				    SVC_MV_READ_WAIT_MS);
+		return false;
 	}
-	if (time_before(jiffies,
-			since + msecs_to_jiffies(SVC_MV_READ_WAIT_MS)))
-		return true;
-	pr_warn_ratelimited("sema-chan: channel move h=0x%x api=0x%x: entry %u unreadable for %u ms; the walk goes on without it\n",
-			    ch->h_object, ch->mv_h_api, idx,
-			    SVC_MV_READ_WAIT_MS);
-	return false;
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (k = 0; k < SVC_MAX_CHANNELS; k++) {
+		struct svc_channel *c = &svc.chan[k];
+
+		if (!svc_chan_same(c, vgpu, ch->h_client, ch->h_object) ||
+		    c->reg_gen != ch->reg_gen || c->mv_seq != ch->mv_seq)
+			continue;
+		c->mv_wait_idx = idx;
+		c->mv_wait_since = now ? now : 1;
+		break;
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
+	return true;
 }
 
 /*
@@ -68942,10 +68959,13 @@ static void svc_chan_move_refresh(struct nv_vgpu_device *vgpu,
 	for (k = 0; k < SVC_MAX_CHANNELS; k++) {
 		const struct svc_channel *c = &svc.chan[k];
 
-		if (!svc_chan_same(c, vgpu, ch->h_client, ch->h_object))
+		if (!svc_chan_same(c, vgpu, ch->h_client, ch->h_object) ||
+		    c->reg_gen != ch->reg_gen)
 			continue;
 		ch->mv_h_api = c->mv_h_api;
 		ch->mv_seq = c->mv_seq;
+		ch->mv_wait_idx = c->mv_wait_idx;
+		ch->mv_wait_since = c->mv_wait_since;
 		ch->mv_h_api_client = c->mv_h_api_client;
 		ch->mv_entries = c->mv_entries;
 		ch->mv_userd_as = c->mv_userd_as;
@@ -69013,6 +69033,9 @@ static bool svc_chan_move_run(struct nv_vgpu_device *vgpu,
 		struct svc_channel *c = &svc.chan[k];
 
 		if (!svc_chan_same(c, vgpu, ch->h_client, ch->h_object))
+			continue;
+		/* Another registration of these handles. */
+		if (c->reg_gen != ch->reg_gen)
 			continue;
 		/* REMOVE_API, or a newer move, since the snapshot. */
 		if (c->mv_h_api != h_api || c->mv_seq != ch->mv_seq)
@@ -71002,7 +71025,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 				 * to SVC_MV_READ_WAIT_MS.
 				 */
 				if (mv_rc < 0 &&
-				    svc_mv_read_wait(ch, (u32)idx))
+				    svc_mv_read_wait(vgpu, ch, (u32)idx))
 					break;
 			}
 

@@ -11116,6 +11116,23 @@ bool gsp_phys_verbatim_on_chan_alloc(const struct sema_channel_desc *desc)
 			return false;
 		}
 	}
+	/*
+	 * The 8192-entry copy queue threshold (VGSP_CAP_WDDM_USER_CE_8K) is
+	 * qualified for user process VASes only: a paging-marked VAS keeps
+	 * 16384 entries for engines 12 and 13 outside Blackwell.
+	 */
+	if (is_ce_cand && desc->vgpu->is_wddm_guest &&
+	    !vgsp_arch_is_blackwell(desc->vgpu->arch) &&
+	    desc->raw_engine_type >= 12u && desc->raw_engine_type <= 13u &&
+	    desc->gpfifo_entries < 16384u &&
+	    verbatim_vas_is_wddm_kmd_locked(desc->vgpu, desc->h_client,
+					    desc->h_vaspace)) {
+		is_ce_cand = false;
+		if (!is_gr_cand) {
+			mutex_unlock(&verbatim_lock);
+			return false;
+		}
+	}
 	lane = verbatim_lane_find_locked(desc->vgpu, desc->h_client,
 					 desc->h_object);
 	if (lane) {

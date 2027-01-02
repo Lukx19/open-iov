@@ -199,12 +199,14 @@ enum vgsp_gpu_arch {
  *	host driver; validated with 595.99.02. R570/575 static info layouts
  *	(fb_origin0) keep the region at 0.
  * VGSP_CAP_WDDM_USER_CE_8K: a Windows WDDM user copy queue (engine 12 or
- *	13, outside the KMD and paging VASes) gets a hardware CE lane from
- *	8192 GPFIFO entries, as on Blackwell, instead of from 16384. The
- *	Looking Glass IDD's D3D12 copy queue has 8192 entries; in software
- *	its block-linear frame copies held the LG stream at about 36 frames
- *	a second with the semaphore service thread at 92% of a core. Set on
- *	the RTX A4000 only (validated with guest driver 570.144).
+ *	13) in a user process VAS gets a hardware CE lane from 8192 GPFIFO
+ *	entries instead of from 16384 (Blackwell already uses 8192). The KMD
+ *	VAS 0xff000870 and process 4 stay excluded, and a paging-marked VAS
+ *	keeps 16384. The Looking Glass IDD's D3D12 copy queue has 8192
+ *	entries; in software its block-linear frame copies held the LG
+ *	stream at about 36 frames a second with the semaphore service
+ *	thread at 92% of a core. Set on the RTX A4000 only (validated with
+ *	the Windows guest driver 572.83).
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)

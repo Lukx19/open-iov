@@ -158,8 +158,9 @@ desktop.
 The IDD copy channel also moves. About every two minutes the guest driver
 gives it a new 65536-entry GPFIFO and USERD with a deferred
 `NV2080_CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO`, run by method 0x200 in its
-push. This channel has no verbatim lane (the semaphore service runs it in
-software), so the move used to be ignored: the service kept reading the
+push. Until the change below the A4000 gave this channel no verbatim lane
+(the semaphore service ran it in software, as it still does for the other
+channels without a lane), and the service ignored the move: the service kept reading the
 old ring, the copies the guest put in the new ring never ran, the IDD
 logged `Failed to acquire CommandSlot(Copy:N)` and the LG client froze
 about 10 s after each swap chain assignment. The service now keeps such a
@@ -172,11 +173,13 @@ only the A4000 was tested; other boards are listed in the fork's
 untestable-problems issue.
 
 On the RTX A4000 the IDD copy queue now runs on a hardware copy engine
-(`VGSP_CAP_WDDM_USER_CE_8K`). A WDDM user copy queue on engine 12 or 13
-used to need 16384 GPFIFO entries for a hardware lane outside Blackwell,
-and the IDD's D3D12 copy queue has 8192, so its frame copies ran in
+(`VGSP_CAP_WDDM_USER_CE_8K`). Outside Blackwell, which already used 8192,
+a WDDM user copy queue on engine 12 or 13 needed 16384 GPFIFO entries for
+a hardware lane, and the IDD's D3D12 copy queue has 8192, so its frame
+copies ran in
 software: the LG stream stayed at about 36 frames a second with the
 semaphore service thread at 92% of a core. On the copy engine the stream
 averaged about 40 (32 to 50) frames a second with vkcube in the guest, and
-the thread dropped to 17%. The KMD and paging VASes stay excluded as
-before. Other boards keep 16384 until they are tested.
+the thread dropped to 17%. The KMD VAS 0xff000870 and process 4 stay
+excluded, and a paging-marked VAS keeps the 16384-entry threshold. Other
+boards keep 16384 until they are tested.

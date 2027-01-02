@@ -36,8 +36,10 @@ typedef uint64_t u64;
      VGSP_CAP_RPC_SEQ_MATCH | VGSP_CAP_CHAN_CONTAIN | VGSP_CAP_WDDM_SW_STRIP |                     \
      VGSP_CAP_GUEST_COMPR | VGSP_CAP_LOW_FB_GDDR6 | VGSP_CAP_QUICK_FREE_REPLY |                    \
      VGSP_CAP_WDDM_PAGING_CE)
-// The RTX A4000 adds the host video client's memory rule (host nvidia 595).
-#define A4000_CAPS (FULL_CAPS | VGSP_CAP_HOST_FB_SYSMEM)
+// The RTX A4000 adds the host video client's memory rule (host nvidia 595)
+// and hardware lanes for 8192-entry WDDM user copy queues.
+#define A4000_ONLY (VGSP_CAP_HOST_FB_SYSMEM | VGSP_CAP_WDDM_USER_CE_8K)
+#define A4000_CAPS (FULL_CAPS | A4000_ONLY)
 // Boards outside the GA10x/AD10x table (vgsp_arch_caps()).
 #define TU104_CAPS                                                                                 \
     (VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_LANE_VA_EXT | VGSP_CAP_SCRUB_EXEC |                        \
@@ -286,14 +288,27 @@ static void check_a4000_cap_bits(void) {
     expect_u64("VGSP_CAP_ZBC_TABLE is bit 16", VGSP_CAP_ZBC_TABLE, (u64)1 << 16);
     expect_u64("VGSP_CAP_RPC_SEQ_MATCH is bit 17", VGSP_CAP_RPC_SEQ_MATCH, (u64)1 << 17);
     expect_u64("VGSP_CAP_HOST_FB_SYSMEM is bit 24", VGSP_CAP_HOST_FB_SYSMEM, (u64)1 << 24);
-    expect_u64("consumer RTX 3090 == workstation RTX A4000 caps (but HOST_FB_SYSMEM)",
-               vgsp_ga10x_caps(0x2204), vgsp_ga10x_caps(0x24b0) & ~VGSP_CAP_HOST_FB_SYSMEM);
+    expect_u64("VGSP_CAP_WDDM_USER_CE_8K is bit 25", VGSP_CAP_WDDM_USER_CE_8K, (u64)1 << 25);
+    expect_u64("consumer RTX 3090 == workstation RTX A4000 caps (but the A4000-only ones)",
+               vgsp_ga10x_caps(0x2204), vgsp_ga10x_caps(0x24b0) & ~A4000_ONLY);
     expect_u64("consumer RTX 4090 == workstation RTX 6000 Ada caps", vgsp_ga10x_caps(0x2684),
                vgsp_ga10x_caps(0x26b1));
-    expect_u64("consumer RTX 4060 Ti (AD106) == RTX A4000 caps (but HOST_FB_SYSMEM)",
-               vgsp_ga10x_caps(0x2803), vgsp_ga10x_caps(0x24b0) & ~VGSP_CAP_HOST_FB_SYSMEM);
-    expect_u64("consumer RTX 4060 (AD107) == RTX A4000 caps (but HOST_FB_SYSMEM)",
-               vgsp_ga10x_caps(0x2882), vgsp_ga10x_caps(0x24b0) & ~VGSP_CAP_HOST_FB_SYSMEM);
+    expect_u64("consumer RTX 4060 Ti (AD106) == RTX A4000 caps (but the A4000-only ones)",
+               vgsp_ga10x_caps(0x2803), vgsp_ga10x_caps(0x24b0) & ~A4000_ONLY);
+    expect_u64("consumer RTX 4060 (AD107) == RTX A4000 caps (but the A4000-only ones)",
+               vgsp_ga10x_caps(0x2882), vgsp_ga10x_caps(0x24b0) & ~A4000_ONLY);
+}
+
+// WDDM user copy queues: 8192 entries on Blackwell and on the RTX A4000.
+static void check_wddm_user_ce_min_entries(void) {
+    expect_u64("A4000 WDDM user CE threshold",
+               vgsp_wddm_user_ce_min_entries(VGSP_ARCH_GA102, 0x24b0), 8192);
+    expect_u64("RTX 3090 WDDM user CE threshold",
+               vgsp_wddm_user_ce_min_entries(VGSP_ARCH_GA102, 0x2204), 16384);
+    expect_u64("TU104 WDDM user CE threshold", vgsp_wddm_user_ce_min_entries(VGSP_ARCH_TU104, 0),
+               16384);
+    expect_u64("GB202 WDDM user CE threshold", vgsp_wddm_user_ce_min_entries(VGSP_ARCH_GB202, 0),
+               8192);
 }
 
 // Every discrete non-Blackwell (GMMU v2) GPU gets runtime-checked guest
@@ -400,6 +415,7 @@ static void check_guests(void) {
         VGSP_CAP_ZBC_TABLE,        VGSP_CAP_RPC_SEQ_MATCH,  VGSP_CAP_CHAN_CONTAIN,
         VGSP_CAP_WDDM_SW_STRIP,    VGSP_CAP_GUEST_COMPR,    VGSP_CAP_LOW_FB_GDDR6,
         VGSP_CAP_QUICK_FREE_REPLY, VGSP_CAP_WDDM_PAGING_CE, VGSP_CAP_HOST_FB_SYSMEM,
+        VGSP_CAP_WDDM_USER_CE_8K,
     };
     char what[128];
 
@@ -1066,6 +1082,7 @@ int main(void) {
     check_chan_contain();
     check_wddm_sw_strip();
     check_a4000_cap_bits();
+    check_wddm_user_ce_min_entries();
     check_guest_compr();
     check_identity();
     check_guests();
