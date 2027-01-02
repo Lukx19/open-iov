@@ -68945,6 +68945,25 @@ static bool svc_mv_read_wait(struct nv_vgpu_device *vgpu,
 	return true;
 }
 
+/*
+ * GP_GET and GP_PUT of the pending move's USERD as the guest sees it now;
+ * -ERANGE when either is outside the new ring.
+ */
+static int svc_mv_read_userd(struct nv_vgpu_device *vgpu,
+			     const struct svc_channel *ch, u32 *get, u32 *put)
+{
+	int rc;
+
+	rc = svc_read_ap_live(vgpu, ch->mv_userd_pa + SVC_USERD_GP_GET,
+			      ch->mv_userd_as, get, sizeof(*get));
+	if (!rc)
+		rc = svc_read_ap_live(vgpu, ch->mv_userd_pa + SVC_USERD_GP_PUT,
+				      ch->mv_userd_as, put, sizeof(*put));
+	if (!rc && (*get >= ch->mv_entries || *put >= ch->mv_entries))
+		rc = -ERANGE;
+	return rc;
+}
+
 /* Is the snapshot's pending move still the stored channel's? */
 static bool svc_chan_move_current(struct nv_vgpu_device *vgpu,
 				  const struct svc_channel *ch)
@@ -69063,22 +69082,20 @@ static bool svc_chan_move_run(struct nv_vgpu_device *vgpu,
 	/*
 	 * The pump polls the USERD through the vidmem shadow from here on, so
 	 * an FB USERD must leave GDDR6 and stay out, as on a lane's move; one
-	 * that cannot refuses the move. The pin is for good, so only for a
-	 * move that is still the channel's (checked again at the commit).
-	 * Then read the USERD as the guest sees it now.
+	 * that cannot refuses the move. The pin is for good, so it is taken
+	 * only for a move that is still the channel's (checked again at the
+	 * commit) and whose USERD, read as the guest sees it now, holds
+	 * indexes inside the new ring. The indexes are read again once the
+	 * block is pinned.
 	 */
 	rc = svc_chan_move_current(vgpu, ch) ? 0 : -ESTALE;
+	if (!rc)
+		rc = svc_mv_read_userd(vgpu, ch, &wg, &wp);
 	if (!rc)
 		rc = gsp_phys_verbatim_pin_moved_userd(vgpu, ch->mv_userd_pa,
 						       ch->mv_userd_as);
 	if (!rc)
-		rc = svc_read_ap_live(vgpu,
-				      ch->mv_userd_pa + SVC_USERD_GP_GET,
-				      ch->mv_userd_as, &wg, sizeof(wg));
-	if (!rc)
-		rc = svc_read_ap_live(vgpu,
-				      ch->mv_userd_pa + SVC_USERD_GP_PUT,
-				      ch->mv_userd_as, &wp, sizeof(wp));
+		rc = svc_mv_read_userd(vgpu, ch, &wg, &wp);
 	if (ch->gpfifo_entries && old_put < ch->gpfifo_entries)
 		left = (old_put + ch->gpfifo_entries - ch->last_get) %
 		       ch->gpfifo_entries;
