@@ -11033,7 +11033,9 @@ static bool verbatim_cand_kind(const struct sema_channel_desc *desc,
 			 desc->raw_engine_type <=
 				 (vgsp_arch_is_blackwell(desc->vgpu->arch) ? 18u : 13u) &&
 			 desc->gpfifo_entries >=
-				 (vgsp_arch_is_blackwell(desc->vgpu->arch) ? 8192u : 16384u)))));
+				 vgsp_wddm_user_ce_min_entries(desc->vgpu->arch,
+							       desc->vgpu->pdev ?
+							       desc->vgpu->pdev->device : 0)))));
 	/* Video shares the async slot pool, never the copy engine object. */
 	if (ce_mode && desc->h_vaspace && verbatim_video_allowed(desc->vgpu) &&
 	    desc->ch_class == GSP_VERBATIM_CLASS_CH_AMPERE &&

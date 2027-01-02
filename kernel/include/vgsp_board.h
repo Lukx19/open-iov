@@ -198,6 +198,13 @@ enum vgsp_gpu_arch {
  *	copy. Set on the RTX A4000 only, whatever the
  *	host driver; validated with 595.99.02. R570/575 static info layouts
  *	(fb_origin0) keep the region at 0.
+ * VGSP_CAP_WDDM_USER_CE_8K: a Windows WDDM user copy queue (engine 12 or
+ *	13, outside the KMD and paging VASes) gets a hardware CE lane from
+ *	8192 GPFIFO entries, as on Blackwell, instead of from 16384. The
+ *	Looking Glass IDD's D3D12 copy queue has 8192 entries; in software
+ *	its block-linear frame copies held the LG stream at about 36 frames
+ *	a second with the semaphore service thread at 92% of a core. Set on
+ *	the RTX A4000 only (validated with guest driver 570.144).
  */
 #define VGSP_CAP_EXACT_CHANNELS		BIT(0)
 #define VGSP_CAP_WINDOWS		BIT(1)
@@ -223,6 +230,7 @@ enum vgsp_gpu_arch {
 #define VGSP_CAP_QUICK_FREE_REPLY	BIT(22)
 #define VGSP_CAP_WDDM_PAGING_CE		BIT(23)
 #define VGSP_CAP_HOST_FB_SYSMEM		BIT(24)
+#define VGSP_CAP_WDDM_USER_CE_8K	BIT(25)
 
 #define VGSP_GA10X_FULL_CAPS ( \
 	VGSP_CAP_EXACT_CHANNELS | VGSP_CAP_WINDOWS | \
@@ -368,7 +376,8 @@ static inline const struct vgsp_ga10x_variant *vgsp_ga10x_variant(u16 dev_id)
 			.vram_budget_mb = 13312,
 			.name = "NVIDIA RTX A4000",
 			.vbios_fw = "ga104_vbios.bin",
-			.caps = VGSP_GA10X_FULL_CAPS | VGSP_CAP_HOST_FB_SYSMEM,
+			.caps = VGSP_GA10X_FULL_CAPS | VGSP_CAP_HOST_FB_SYSMEM |
+				VGSP_CAP_WDDM_USER_CE_8K,
 			/* What the guest RM declares with 570.144 on GA104. */
 			.ce_fault_buf_size = 0x5000,
 			/* Measured sustained GPC floor on the RTX A4000. */
@@ -1008,6 +1017,19 @@ static inline bool vgsp_wddm_paging_ce_lanes(enum vgsp_gpu_arch arch,
 					     u16 host_dev)
 {
 	return vgsp_guest_has_cap(arch, host_dev, VGSP_CAP_WDDM_PAGING_CE);
+}
+
+/*
+ * The fewest GPFIFO entries a WDDM user copy queue on engine 12 or 13 needs
+ * for a hardware CE lane: 8192 on Blackwell and with
+ * VGSP_CAP_WDDM_USER_CE_8K, else 16384.
+ */
+static inline u32 vgsp_wddm_user_ce_min_entries(enum vgsp_gpu_arch arch,
+						u16 host_dev)
+{
+	return vgsp_arch_is_blackwell(arch) ||
+	       vgsp_guest_has_cap(arch, host_dev, VGSP_CAP_WDDM_USER_CE_8K) ?
+	       8192u : 16384u;
 }
 
 /* NV_PMC_BOOT_0 / NV_PMC_BOOT_42 for revision A1 of a GA10x or AD10x die. */

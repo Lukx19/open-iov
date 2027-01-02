@@ -167,6 +167,16 @@ move on the channel (`REMOVE_API` drops it), and once the pump has consumed
 the entry that runs the method it continues at the GP_GET of the new
 USERD. Entries left in the old ring are not run, as on the hardware, and a
 new USERD that cannot be read or holds indexes outside the new ring leaves
-the channel where it was. Both changes in this section apply to every
-board, but only the A4000 was tested; other boards are listed in the fork's
+the channel where it was. Both changes above apply to every board, but
+only the A4000 was tested; other boards are listed in the fork's
 untestable-problems issue.
+
+On the RTX A4000 the IDD copy queue now runs on a hardware copy engine
+(`VGSP_CAP_WDDM_USER_CE_8K`). A WDDM user copy queue on engine 12 or 13
+used to need 16384 GPFIFO entries for a hardware lane outside Blackwell,
+and the IDD's D3D12 copy queue has 8192, so its frame copies ran in
+software: the LG stream stayed at about 36 frames a second with the
+semaphore service thread at 92% of a core. On the copy engine the stream
+averaged about 40 (32 to 50) frames a second with vkcube in the guest, and
+the thread dropped to 17%. The KMD and paging VASes stay excluded as
+before. Other boards keep 16384 until they are tested.
