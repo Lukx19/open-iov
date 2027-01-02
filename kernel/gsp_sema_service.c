@@ -69086,7 +69086,9 @@ static bool svc_chan_move_run(struct nv_vgpu_device *vgpu,
 	 * only for a move that is still the channel's (checked again at the
 	 * commit) and whose USERD, read as the guest sees it now, holds
 	 * indexes inside the new ring. The indexes are read again once the
-	 * block is pinned.
+	 * block is pinned. The block still stays pinned when the move is
+	 * cancelled after the check, or when that second read fails or finds
+	 * the indexes changed, as on a lane's move.
 	 */
 	rc = svc_chan_move_current(vgpu, ch) ? 0 : -ESTALE;
 	if (!rc)
