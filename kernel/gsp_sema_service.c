@@ -11696,7 +11696,7 @@ vgsp_dbg_param_named(gsp_phys_verb_detile_witness, gsp_phys_verb_detile_witness,
 		   uint, 0644);
 vgsp_dbg_param_desc(
 	gsp_phys_verb_detile_witness,
-	"M1: VERB-CE-COPY source/destination page-hash witness for the first 16 verbatim BL->PITCH CE copies per boot (default 1)");
+	"M1: VERB-CE-COPY source/destination page-hash witness for the first 16 matching verbatim BL->PITCH CE copies, within the first 4096 CE submissions, per module load (default 1)");
 
 /*
  * M1 auto-pick: score the raw block-linear source against a bounded family
@@ -64723,13 +64723,18 @@ static int svc_detile_try_push(struct nv_vgpu_device *vgpu, u32 ch_h,
  * destination, the first 128 KiB of each operand is hashed before submit
  * and after completion. Two hashes per operand per copy, one line per
  * phase, no state outside this file. The budget bounds the work as well
- * as the log: after SVC_VERB_WIT_RECS records a copy is neither decoded
- * nor hashed (the hashes only feed the lines, and re-reading up to
- * 4 x 128 KiB per copy on the polling thread delays every later
- * verbatim CE submission by milliseconds).
+ * as the log, per module load: after SVC_VERB_WIT_RECS records, or after
+ * SVC_VERB_WIT_PROBES submissions probed (copies that never match, such
+ * as pitch-to-pitch ones), a submission is neither read nor hashed. The
+ * hashes only feed the lines, and re-reading up to 4 x 128 KiB per copy
+ * on the polling thread delays every later verbatim CE submission by
+ * milliseconds. A record is never evicted: with all slots in use a
+ * match is skipped. A record whose submission did not complete can
+ * still be closed by a later completion on the same lane.
  */
 #define SVC_VERB_WIT_SLOTS	8
 #define SVC_VERB_WIT_RECS 16
+#define SVC_VERB_WIT_PROBES 4096
 #define SVC_VERB_WIT_BYTES	(32ULL * SEMA_PAGE_SIZE)
 struct svc_verb_wit_rec {
 	bool	used;
@@ -64746,6 +64751,7 @@ struct svc_verb_wit_rec {
 static struct svc_verb_wit_rec svc_verb_wits[SVC_VERB_WIT_SLOTS];
 static u32 svc_verb_wit_log;
 static u32 svc_verb_wit_started;
+static u32 svc_verb_wit_probes;
 
 static u64 svc_verb_page_hash(struct nv_vgpu_device *vgpu, u64 va, u64 bytes)
 {
@@ -64878,8 +64884,10 @@ void gsp_sema_service_verbatim_ce_witness(struct nv_vgpu_device *vgpu, u32 ch_h,
 		static u8 buf[1024];	/* service thread only */
 		u32 e;
 
-		if (svc_verb_wit_started >= SVC_VERB_WIT_RECS)
+		if (svc_verb_wit_started >= SVC_VERB_WIT_RECS ||
+		    svc_verb_wit_probes >= SVC_VERB_WIT_PROBES)
 			return;
+		svc_verb_wit_probes++;
 		for (e = 0; e < n && e < 8u; e++) {
 			u64 src = 0, dst = 0;
 			u32 dma = 0, w = 0, h = 0, len;
@@ -64901,10 +64909,8 @@ void gsp_sema_service_verbatim_ce_witness(struct nv_vgpu_device *vgpu, u32 ch_h,
 					break;
 				}
 			}
-			if (!rec) {
-				rec = &svc_verb_wits[svc_verb_wit_log %
-						     ARRAY_SIZE(svc_verb_wits)];
-			}
+			if (!rec)
+				return;
 			memset(rec, 0, sizeof(*rec));
 			svc_verb_wit_started++;
 			rec->used = true;
