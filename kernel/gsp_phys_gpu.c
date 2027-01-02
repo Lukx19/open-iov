@@ -2136,6 +2136,12 @@ struct gsp_phys_guest_ram_range {
 	u64 gpa_base;
 	u64 file_offset;
 	u64 size;
+	/*
+	 * NULL: the record's guest RAM file. Otherwise a second file that
+	 * backs guest memory outside RAM, such as an IVSHMEM BAR, so that
+	 * guest GPU work can target it. Such a range does not count as RAM.
+	 */
+	struct file *file;
 };
 
 struct gsp_phys_guest_ram_rec {
@@ -2226,16 +2232,107 @@ struct nv_vgpu_device *gsp_phys_open_mdev_by_name(const char *name)
 }
 
 /*
+ * Open @path for a guest memory range. Refuses anything but a regular file
+ * that holds [file_offset, file_offset + size).
+ */
+static struct file *gsp_phys_guest_ram_open(const char *path, u64 file_offset,
+					    u64 size)
+{
+	struct file *f;
+
+	/*
+	 * O_LARGEFILE is required: the guest RAM file is multi-GiB and
+	 * generic_file_open() (shmem's open) refuses a file beyond
+	 * MAX_NON_LFS without it (-EOVERFLOW).
+	 */
+	f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
+	if (IS_ERR(f))
+		return f;
+	if (!S_ISREG(file_inode(f)->i_mode)) {
+		pr_err("vgsp: guest RAM %s is not a regular file; refusing\n",
+		       path);
+		fput(f);
+		return ERR_PTR(-EINVAL);
+	}
+	/*
+	 * Reject a range that does not fit the file, including a
+	 * file_offset + size overflow (a wrapped end would otherwise
+	 * pass the size check and index nonsense).
+	 */
+	if (file_offset + size < file_offset ||
+	    i_size_read(file_inode(f)) < file_offset + size) {
+		pr_err("vgsp: guest RAM range (off=0x%llx size=0x%llx) does not fit %s (file size=0x%llx); refusing\n",
+		       file_offset, size, path,
+		       (u64)i_size_read(file_inode(f)));
+		fput(f);
+		return ERR_PTR(-ERANGE);
+	}
+	return f;
+}
+
+/*
+ * Lock held: add or replace a range backed by a file other than the
+ * record's RAM file (an IVSHMEM BAR). It may not overlap another range, so
+ * it never redirects guest RAM.
+ */
+static int gsp_phys_guest_ram_rec_add_extra(struct gsp_phys_guest_ram_rec *rec,
+					    const char *path, u64 gpa_base,
+					    u64 file_offset, u64 size,
+					    const char *who)
+{
+	struct gsp_phys_guest_ram_range *range = NULL;
+	struct file *f;
+	unsigned int i;
+
+	if (!size || gpa_base + size < gpa_base)
+		return -EINVAL;
+	for (i = 0; i < rec->ranges_n; i++) {
+		struct gsp_phys_guest_ram_range *r = &rec->ranges[i];
+
+		if (r->gpa_base == gpa_base && r->file) {
+			range = r;
+			continue;
+		}
+		if (gpa_base < r->gpa_base + r->size &&
+		    r->gpa_base < gpa_base + size) {
+			pr_err("vgsp: guest memory range %s (gpa=0x%llx size=0x%llx) overlaps gpa=0x%llx size=0x%llx; refusing\n",
+			       path, gpa_base, size, r->gpa_base, r->size);
+			return -EEXIST;
+		}
+	}
+	if (!range && rec->ranges_n >= GSP_PHYS_GUEST_RAM_RANGES)
+		return -ENOSPC;
+
+	f = gsp_phys_guest_ram_open(path, file_offset, size);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	if (range)
+		fput(range->file);
+	else
+		range = &rec->ranges[rec->ranges_n++];
+	range->gpa_base = gpa_base;
+	range->file_offset = file_offset;
+	range->size = size;
+	range->file = f;
+	pr_info("vgsp: guest memory outside RAM configured%s: path=%s gpa=0x%llx off=0x%llx size=0x%llx (ranges=%u)\n",
+		who, path, gpa_base, file_offset, size, rec->ranges_n);
+	return 0;
+}
+
+/*
  * Shared configure body for one record: open the record's file (first call)
  * and add (or replace, keyed by gpa_base) one GPA window. The first call
  * opens the file read-only and fixes the path for the record's lifetime;
- * later calls may only add ranges of that same file. The file must be a
- * regular file and every range must fit inside its current size, so a
- * translation can never index a page beyond EOF. Returns 0, -EBUSY for a
- * different path, -ENOSPC with all four ranges in use, or the
- * file/argument error. `who` is "" for the legacy record and
- * " for mdev <uuid>" for a per-mdev record; the legacy strings stay
- * byte-identical.
+ * later calls add ranges of that same file. On a per-mdev record a
+ * different path adds a range of memory outside RAM instead (see
+ * gsp_phys_guest_ram_rec_add_extra()). Every file must be a regular file
+ * and every range must fit inside its current size, so a translation can
+ * never index a page beyond EOF. Returns 0, -EBUSY for a different path on
+ * the legacy record or a RAM range at the base of an outside-RAM range,
+ * -EEXIST for an overlapping outside-RAM range, -ENOSPC with all four
+ * ranges in use, or the file/argument error. `who` is "" for the legacy
+ * record and " for mdev <uuid>" for a per-mdev record; the legacy strings
+ * stay byte-identical.
  */
 static int gsp_phys_guest_ram_rec_configure(struct gsp_phys_guest_ram_rec *rec,
 					    const char *path, u64 gpa_base,
@@ -2263,49 +2360,36 @@ static int gsp_phys_guest_ram_rec_configure(struct gsp_phys_guest_ram_rec *rec,
 	mutex_lock(&guest_ram_lock);
 
 	if (!rec->file) {
-		/*
-		 * O_LARGEFILE is required: the guest RAM file is multi-GiB and
-		 * generic_file_open() (shmem's open) refuses a file beyond
-		 * MAX_NON_LFS without it (-EOVERFLOW).
-		 */
-		f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
+		f = gsp_phys_guest_ram_open(path, file_offset, size);
 		if (IS_ERR(f)) {
 			ret = PTR_ERR(f);
 			goto out;
 		}
-		if (!S_ISREG(file_inode(f)->i_mode)) {
-			pr_err("vgsp: guest RAM %s is not a regular file; refusing\n",
-			       path);
-			ret = -EINVAL;
-			goto out_fput;
-		}
-		/*
-		 * Reject a range that does not fit the file, including a
-		 * file_offset + size overflow (a wrapped end would otherwise
-		 * pass the size check and index nonsense).
-		 */
-		if (file_offset + size < file_offset ||
-		    i_size_read(file_inode(f)) < file_offset + size) {
-			pr_err("vgsp: guest RAM range (off=0x%llx size=0x%llx) does not fit %s (file size=0x%llx); refusing\n",
-			       file_offset, size, path,
-			       (u64)i_size_read(file_inode(f)));
-			ret = -ERANGE;
-			goto out_fput;
-		}
 		rec->file = f;
 		strscpy(rec->path, path, sizeof(rec->path));
 	} else if (strcmp(rec->path, path)) {
-		if (who[0])
-			pr_err("vgsp: guest RAM already configured from %s; one file per guest session (reload or mdev remove to switch); refusing %s\n",
-			       rec->path, path);
-		else
-			pr_err("vgsp: guest RAM already configured from %s; one file per module cycle (reload to switch); refusing %s\n",
-			       rec->path, path);
+		/* Per-mdev records also take memory outside RAM. */
+		if (who[0]) {
+			ret = gsp_phys_guest_ram_rec_add_extra(rec, path,
+							       gpa_base,
+							       file_offset,
+							       size, who);
+			goto out;
+		}
+		pr_err("vgsp: guest RAM already configured from %s; one file per module cycle (reload to switch); refusing %s\n",
+		       rec->path, path);
 		ret = -EBUSY;
 		goto out;
 	}
 
 	for (i = 0, range = NULL; i < rec->ranges_n; i++) {
+		if (rec->ranges[i].file) {
+			if (rec->ranges[i].gpa_base == gpa_base) {
+				ret = -EBUSY;
+				goto out;
+			}
+			continue;
+		}
 		if (rec->ranges[i].gpa_base == gpa_base) {
 			range = &rec->ranges[i];
 			break;
@@ -2328,10 +2412,6 @@ static int gsp_phys_guest_ram_rec_configure(struct gsp_phys_guest_ram_rec *rec,
 out:
 	mutex_unlock(&guest_ram_lock);
 	return ret;
-
-out_fput:
-	fput(f);
-	goto out;
 }
 
 /*
@@ -2446,6 +2526,11 @@ static void gsp_phys_guest_ram_unpin_rec(struct gsp_phys_guest_ram_rec *rec)
 static void gsp_phys_guest_ram_rec_close(struct gsp_phys_guest_ram_rec *rec,
 					 const char *release_log)
 {
+	unsigned int i;
+
+	for (i = 0; i < rec->ranges_n; i++)
+		if (rec->ranges[i].file)
+			fput(rec->ranges[i].file);
 	if (rec->file) {
 		pr_info("%s: path=%s ranges=%u\n", release_log,
 			rec->path, rec->ranges_n);
@@ -2554,6 +2639,8 @@ u64 gsp_phys_guest_ram_top(void)
 			u64 end = rec->ranges[j].gpa_base +
 				  rec->ranges[j].size;
 
+			if (rec->ranges[j].file)
+				continue;	/* not RAM */
 			if (end > top)
 				top = end;
 		}
@@ -2582,10 +2669,11 @@ static void gsp_phys_guest_ram_rec_state(char *buf, size_t len,
 			label, rec->path, rec->ranges_n);
 	for (i = 0; i < rec->ranges_n && *n < len; i++)
 		*n += scnprintf(buf + *n, len - *n,
-				" gpa=0x%llx off=0x%llx size=0x%llx",
+				" gpa=0x%llx off=0x%llx size=0x%llx%s",
 				rec->ranges[i].gpa_base,
 				rec->ranges[i].file_offset,
-				rec->ranges[i].size);
+				rec->ranges[i].size,
+				rec->ranges[i].file ? " (not RAM)" : "");
 }
 
 void gsp_phys_guest_ram_state(char *buf, size_t len)
@@ -2745,7 +2833,7 @@ int gsp_phys_gpa_to_hpa_vgpu(struct nv_vgpu_device *vgpu, u64 gpa,
 				continue;
 
 			file_off = r->file_offset + (gpa - r->gpa_base);
-			page = gsp_phys_ram_get_page(rec->file,
+			page = gsp_phys_ram_get_page(r->file ?: rec->file,
 						     file_off >> PAGE_SHIFT);
 			mutex_unlock(&guest_ram_lock);
 			if (IS_ERR(page))
@@ -2889,7 +2977,7 @@ int gsp_phys_gpa_to_hpa_pin_vgpu(struct nv_vgpu_device *vgpu, u64 gpa,
 				continue;
 
 			file_off = r->file_offset + (gpa - r->gpa_base);
-			page = gsp_phys_ram_get_page(rec->file,
+			page = gsp_phys_ram_get_page(r->file ?: rec->file,
 						     file_off >> PAGE_SHIFT);
 			mutex_unlock(&guest_ram_lock);
 			if (IS_ERR(page))
@@ -2957,7 +3045,7 @@ static int gsp_phys_guest_ram_lookup_direct(struct nv_vgpu_device *vgpu,
 			if (gpa < r->gpa_base || gpa - r->gpa_base >= r->size)
 				continue;
 
-			*file_out = get_file(rec->file);
+			*file_out = get_file(r->file ?: rec->file);
 			*file_off_out = r->file_offset + (gpa - r->gpa_base);
 			if (avail_out)
 				*avail_out = r->size - (gpa - r->gpa_base);

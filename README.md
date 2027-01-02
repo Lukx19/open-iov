@@ -174,7 +174,14 @@ per VM. The [Looking Glass capture app](https://looking-glass.io/docs/stable/ins
 runs in the guest and its [viewer](https://looking-glass.io/docs/stable/install_client/)
 runs on the host (use a capture build compatible with each guest OS).
 `display='off'` disables QEMU's own display path for this device while
-leaving guest rendering available.
+leaving guest rendering available. For the Windows capture driver to copy
+frames straight into the IVSHMEM region, register that region in
+`gsp-phys-guest-ram` under the VM's mdev UUID as well, at its BAR address
+(QEMU monitor `info pci`, device `1af4:1110`, BAR2); without it, set the
+driver's `ForceIndirectCopy` registry value. If the VM keeps an emulated VGA
+device, disable its adapter (Microsoft Basic Display Adapter) in Windows:
+Windows otherwise drives both displays, and Looking Glass gets about 30
+frames per second with stalls instead of 60.
 
 **Adding more VMs or tearing down:** Repeat steps 3 and 4 with a fresh UUID
 for each additional VM. To keep a device across boots, see
