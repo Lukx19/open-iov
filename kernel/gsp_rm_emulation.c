@@ -8953,6 +8953,7 @@ static void gsp_rm_note_deferred_api(struct gsp_emu_context *ctx,
 {
 	const u8 *b = params + GSPRM_DEFAPI_BUNDLE;
 	struct sema_channel_desc tmp = { };
+	const char *taken = "pending on its lane";
 	u32 h_api, cmd, h_client, h_chan, h_userd, entries;
 	u64 gpfifo_va, userd_off, va_lim;
 	int ret;
@@ -8965,6 +8966,8 @@ static void gsp_rm_note_deferred_api(struct gsp_emu_context *ctx,
 	if (req->cmd == GSPRM_CTRL_DEFAPI_REMOVE) {
 		gsp_phys_verbatim_drop_chan_move(ctx->vgpu, req->hClient,
 						 h_api);
+		gsp_sema_service_drop_chan_move(ctx->vgpu, req->hClient,
+						h_api);
 		return;
 	}
 	if (req->cmd != GSPRM_CTRL_DEFAPI_V2 &&
@@ -9003,10 +9006,19 @@ static void gsp_rm_note_deferred_api(struct gsp_emu_context *ctx,
 					       h_client, h_chan, gpfifo_va,
 					       entries, tmp.userd_pa,
 					       tmp.userd_as);
+	/* A channel the semaphore service runs in software moves there. */
+	if (ret == -ENOENT) {
+		ret = gsp_sema_service_note_chan_move(ctx->vgpu, req->hClient,
+						      h_api, h_client, h_chan,
+						      gpfifo_va, entries,
+						      tmp.userd_pa,
+						      tmp.userd_as);
+		taken = "pending in the semaphore service";
+	}
 	nv_vgpu_info(ctx->vgpu,
 		     "vgsp-rm: channel move api=0x%x hc=0x%x hChan=0x%x gpfifo=0x%llx/%u userd=0x%llx as=%u: %s (%d)\n",
 		     h_api, h_client, h_chan, gpfifo_va, entries, tmp.userd_pa,
-		     tmp.userd_as, ret ? "no lane takes it" : "pending", ret);
+		     tmp.userd_as, ret ? "no channel takes it" : taken, ret);
 }
 
 static void gsp_rm_gb10b_handle_rm_control(struct gsp_emu_context *ctx,

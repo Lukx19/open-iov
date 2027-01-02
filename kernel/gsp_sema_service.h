@@ -84,6 +84,14 @@ void gsp_sema_service_channel_move(struct nv_vgpu_device *vgpu, u32 h_client,
 				   u32 h_object, u64 gpfifo_va,
 				   u32 gpfifo_entries, u64 userd_pa,
 				   u32 userd_as);
+/* A deferred move of a channel no verbatim lane drives; -ENOENT: none. */
+int gsp_sema_service_note_chan_move(struct nv_vgpu_device *vgpu,
+				    u32 h_api_client, u32 h_api,
+				    u32 h_client, u32 h_object,
+				    u64 gpfifo_va, u32 gpfifo_entries,
+				    u64 userd_pa, u32 userd_as);
+void gsp_sema_service_drop_chan_move(struct nv_vgpu_device *vgpu,
+				     u32 h_api_client, u32 h_api);
 int gsp_sema_fb_shadow_page_vgpu(struct nv_vgpu_device *vgpu, u64 fb_off,
 				 u64 *hpa_out, struct page **page_out);
 int gsp_sema_service_guest_read(struct nv_vgpu_device *vgpu, u64 pa, u32 ap,

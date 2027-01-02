@@ -153,5 +153,20 @@ Windows display mode matters. With the IDD monitor in *extend* mode the LG
 client shows an empty second desktop (a thin strip at the top, black below),
 which looks like a copy bug but is not. Switch the guest to *clone* mode
 (`DisplaySwitch.exe /clone`, run as the console user) to see the real
-desktop. The change applies to every board, but only the A4000 was
-tested; other boards are listed in the fork's untestable-problems issue.
+desktop.
+
+The IDD copy channel also moves. About every two minutes the guest driver
+gives it a new 65536-entry GPFIFO and USERD with a deferred
+`NV2080_CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO`, run by method 0x200 in its
+push. This channel has no verbatim lane (the semaphore service runs it in
+software), so the move used to be ignored: the service kept reading the
+old ring, the copies the guest put in the new ring never ran, the IDD
+logged `Failed to acquire CommandSlot(Copy:N)` and the LG client froze
+about 10 s after each swap chain assignment. The service now keeps such a
+move on the channel (`REMOVE_API` drops it), and once the pump has consumed
+the entry that runs the method it continues at the GP_GET of the new
+USERD. Entries left in the old ring are not run, as on the hardware, and a
+new USERD that cannot be read or holds indexes outside the new ring leaves
+the channel where it was. Both changes in this section apply to every
+board, but only the A4000 was tested; other boards are listed in the fork's
+untestable-problems issue.

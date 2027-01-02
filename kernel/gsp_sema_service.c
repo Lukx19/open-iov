@@ -521,6 +521,18 @@ struct svc_channel {
 	u32	notifier_err_put;
 	u32	reg_gen;	/* sema_channel_desc.gen when registered */
 	u32	last_get;	/* next GPFIFO entry we have still to run */
+	/*
+	 * A deferred channel move (NV2080_CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO)
+	 * that no verbatim lane took. The pump runs it once it has consumed
+	 * the entry whose push carries the deferred-API method naming
+	 * mv_h_api (0: none pending).
+	 */
+	u32	mv_h_api;
+	u32	mv_h_api_client;
+	u32	mv_entries;
+	u32	mv_userd_as;
+	u64	mv_gpfifo_va;
+	u64	mv_userd_pa;
 	u64	submissions;	/* GPFIFO entries executed */
 	DECLARE_BITMAP(rel_done, SVC_GPFIFO_MAX_BITS);
 				/*
@@ -4734,6 +4746,20 @@ void gsp_sema_service_channel_mark_verbatim(struct nv_vgpu_device *vgpu,
 		svc_fwd_hold_abort(vgpu, h_object);
 }
 
+/* The ring fields gsp_sema_service_channel_add() sets from the descriptor. */
+static void svc_chan_set_ring(struct svc_channel *ch, u64 gpfifo_va,
+			      u32 gpfifo_entries, u64 userd_pa, u32 userd_as)
+{
+	ch->gpfifo_va = gpfifo_va;
+	ch->gpfifo_entries = gpfifo_entries;
+	ch->userd_pa = userd_pa;
+	ch->userd_as = userd_as ? userd_as : SVC_APERTURE_SYS;
+	ch->userd_wire = ch->userd_as == SVC_APERTURE_FB ? userd_pa : 0;
+	ch->userd_decl_sys = userd_as == SVC_APERTURE_SYS &&
+			     userd_pa >= 0x10000000ULL;
+	ch->userd_wire_sys = ch->userd_decl_sys ? userd_pa : 0;
+}
+
 /*
  * The guest moved the channel to another GPFIFO and USERD (a deferred
  * NV2080_CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO). The caller may hold
@@ -4758,16 +4784,71 @@ void gsp_sema_service_channel_move(struct nv_vgpu_device *vgpu, u32 h_client,
 			continue;
 		if (h_client && ch->h_client && ch->h_client != h_client)
 			continue;
-		/* The same fields as gsp_sema_service_channel_add(). */
-		ch->gpfifo_va = gpfifo_va;
-		ch->gpfifo_entries = gpfifo_entries;
-		ch->userd_pa = userd_pa;
-		ch->userd_as = userd_as ? userd_as : SVC_APERTURE_SYS;
-		ch->userd_wire = ch->userd_as == SVC_APERTURE_FB ? userd_pa : 0;
-		ch->userd_decl_sys = userd_as == SVC_APERTURE_SYS &&
-				     userd_pa >= 0x10000000ULL;
-		ch->userd_wire_sys = ch->userd_decl_sys ? userd_pa : 0;
+		svc_chan_set_ring(ch, gpfifo_va, gpfifo_entries, userd_pa,
+				  userd_as);
 		break;
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
+}
+
+/*
+ * A deferred channel move for a channel that no verbatim lane drives. It
+ * stays on the channel until the pump consumes the entry that runs the
+ * deferred-API method. Returns -ENOENT when the service does not pump the
+ * channel.
+ */
+int gsp_sema_service_note_chan_move(struct nv_vgpu_device *vgpu,
+				    u32 h_api_client, u32 h_api,
+				    u32 h_client, u32 h_object,
+				    u64 gpfifo_va, u32 gpfifo_entries,
+				    u64 userd_pa, u32 userd_as)
+{
+	unsigned long flags;
+	int i, ret = -ENOENT;
+
+	if (!vgpu || !h_api || !h_object)
+		return -EINVAL;
+
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
+		struct svc_channel *ch = &svc.chan[i];
+
+		if (!svc_chan_same(ch, vgpu, h_client, h_object) ||
+		    ch->verbatim_gl)
+			continue;
+		if (ch->mv_h_api && ch->mv_h_api != h_api)
+			pr_info("sema-chan: channel move api=0x%x replaces api=0x%x h=0x%x\n",
+				h_api, ch->mv_h_api, h_object);
+		ch->mv_h_api = h_api;
+		ch->mv_h_api_client = h_api_client;
+		ch->mv_gpfifo_va = gpfifo_va;
+		ch->mv_entries = gpfifo_entries;
+		ch->mv_userd_pa = userd_pa;
+		ch->mv_userd_as = userd_as;
+		ret = 0;
+		break;
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
+	return ret;
+}
+
+/* REMOVE_API: forget a move whose method the pump has not consumed yet. */
+void gsp_sema_service_drop_chan_move(struct nv_vgpu_device *vgpu,
+				     u32 h_api_client, u32 h_api)
+{
+	unsigned long flags;
+	int i;
+
+	if (!vgpu || !h_api)
+		return;
+
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (i = 0; i < SVC_MAX_CHANNELS; i++) {
+		struct svc_channel *ch = &svc.chan[i];
+
+		if (ch->valid && ch->vgpu == vgpu && ch->mv_h_api == h_api &&
+		    ch->mv_h_api_client == h_api_client)
+			ch->mv_h_api = 0;
 	}
 	spin_unlock_irqrestore(&svc.chan_lock, flags);
 }
@@ -68743,6 +68824,156 @@ static void svc_persist_userd_scan(struct nv_vgpu_device *vgpu,
 	spin_unlock_irqrestore(&svc.chan_lock, wb_flags);
 }
 
+/* NV50_DEFERRED_API_CLASS method that runs the deferred API it names. */
+#define SVC_MV_METHOD		0x200u
+/* Push bytes searched for it; the guest's move push is a few dwords. */
+#define SVC_MV_SCAN_MAX		4096u
+
+/*
+ * Does the push of GPFIFO entry idx run the deferred API h_api? The match is
+ * the verbatim strip's: method 0x200 on any subchannel with the handle as
+ * its data. Service thread only (static buffer).
+ */
+static bool svc_entry_runs_move(struct nv_vgpu_device *vgpu,
+				const struct svc_channel *ch, u32 idx,
+				u32 h_api)
+{
+	static u32 buf[SVC_MV_SCAN_MAX / 4];
+	u8 ent[SVC_GPFIFO_ENTRY_SIZE];
+	u32 e0, e1, len, n, i = 0;
+	u64 va;
+
+	if (svc_read_va(vgpu, ch->gpfifo_va +
+			(u64)idx * SVC_GPFIFO_ENTRY_SIZE, ent, sizeof(ent)))
+		return false;
+	memcpy(&e0, ent, 4);
+	memcpy(&e1, ent + 4, 4);
+	va = ((u64)(e1 & 0xff) << 32) | (u64)(e0 & 0xfffffffc);
+	len = min_t(u32, ((e1 >> 10) & 0x1fffff) << 2, SVC_MV_SCAN_MAX);
+	if (!va || !len || svc_read_va(vgpu, va, buf, len))
+		return false;
+	n = len / 4;
+	while (i < n) {
+		u32 hdr = buf[i];
+		u32 op = hdr >> 29;
+		u32 cnt = (hdr >> 16) & 0x1fff;
+		u32 addr = (hdr & 0xfff) << 2;
+		u32 k = ~0u;
+
+		if (op >= 6)	/* reserved, END_PB_SEGMENT */
+			return false;
+		/* Only INC, NON_INC and ONE_INC carry data words. */
+		if (op != 1 && op != 3 && op != 5) {
+			i++;
+			continue;
+		}
+		if (op == 1 && addr <= SVC_MV_METHOD &&
+		    addr + 4 * cnt > SVC_MV_METHOD)
+			k = (SVC_MV_METHOD - addr) / 4;
+		else if (addr == SVC_MV_METHOD && cnt)
+			k = 0;
+		else if (op == 5 && addr + 4 == SVC_MV_METHOD && cnt > 1)
+			k = 1;
+		if (k != ~0u && i + 1 + k < n && buf[i + 1 + k] == h_api)
+			return true;
+		i += 1 + cnt;
+	}
+	return false;
+}
+
+/* Walk state that names slots of the old ring. */
+static void svc_chan_move_reset(struct svc_channel *ch, u32 get, u32 put)
+{
+	ch->last_get = get;
+	ch->put_prev = put;
+	ch->userd_ok = true;
+	ch->userd_wait_fresh = false;
+	ch->defer_since = 0;
+	ch->rescue_fail = 0;
+	ch->wddm_acq_idx = ~0u;
+	ch->gr_nocap_idx = ~0u;
+	ch->gr_nocap_since = 0;
+	ch->gr_nocap_va = 0;
+	ch->unread_va = 0;
+	ch->unread_until = 0;
+	bitmap_zero(ch->slot_done_epoch, SVC_GPFIFO_MAX_BITS);
+	bitmap_zero(ch->rel_done, SVC_GPFIFO_MAX_BITS);
+	memset(ch->slot_pend_tries, 0, sizeof(ch->slot_pend_tries));
+	memset(ch->slot_ops_ident, 0, sizeof(ch->slot_ops_ident));
+	memset(ch->slot_ops_done, 0, sizeof(ch->slot_ops_done));
+	memset(ch->slot_ops_complete, 0, sizeof(ch->slot_ops_complete));
+	memset(ch->slot_ops_hash, 0, sizeof(ch->slot_ops_hash));
+}
+
+/*
+ * The pump consumed the entry that runs the channel's pending move. Move the
+ * channel as physical RM does when the GPU reaches the deferred API: it
+ * continues at the GP_GET the guest left in the new USERD, and the entries
+ * still in the old ring are not run (verbatim_lane_apply_move_locked() is
+ * the lane counterpart). A new USERD that cannot be read, or holds indexes
+ * outside the new ring, leaves the channel on the old ring. Updates both the
+ * pump's snapshot ch and the stored channel; true when the channel moved.
+ */
+static bool svc_chan_move_run(struct nv_vgpu_device *vgpu,
+			      struct svc_channel *ch, u32 old_put)
+{
+	u32 h_api = ch->mv_h_api, wg = ~0u, wp = ~0u, left = 0;
+	bool moved = false, live = false;
+	unsigned long flags;
+	int k, rc;
+
+	rc = svc_read_ap(vgpu, ch->mv_userd_pa + SVC_USERD_GP_GET,
+			 ch->mv_userd_as, &wg, sizeof(wg));
+	if (!rc)
+		rc = svc_read_ap(vgpu, ch->mv_userd_pa + SVC_USERD_GP_PUT,
+				 ch->mv_userd_as, &wp, sizeof(wp));
+	if (ch->gpfifo_entries && old_put < ch->gpfifo_entries)
+		left = (old_put + ch->gpfifo_entries - ch->last_get) %
+		       ch->gpfifo_entries;
+
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (k = 0; k < SVC_MAX_CHANNELS; k++) {
+		struct svc_channel *c = &svc.chan[k];
+
+		if (!svc_chan_same(c, vgpu, ch->h_client, ch->h_object))
+			continue;
+		/* REMOVE_API, or a newer move, since the snapshot. */
+		if (c->mv_h_api != h_api)
+			break;
+		live = true;
+		if (!rc && wg < ch->mv_entries && wp < ch->mv_entries) {
+			svc_chan_set_ring(c, ch->mv_gpfifo_va,
+					  ch->mv_entries, ch->mv_userd_pa,
+					  ch->mv_userd_as);
+			svc_chan_move_reset(c, wg, wp);
+			moved = true;
+		}
+		c->mv_h_api = 0;
+		break;
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
+
+	ch->mv_h_api = 0;
+	if (!live)
+		return false;
+	if (!moved) {
+		pr_warn("sema-chan: channel move refused h=0x%x api=0x%x userd=0x%llx as=%u rc=%d get=%u put=%u entries=%u; the channel stays on the old ring\n",
+			ch->h_object, h_api, ch->mv_userd_pa,
+			ch->mv_userd_as, rc, wg, wp, ch->mv_entries);
+		return false;
+	}
+	/* The write-back at the end of the pass stores the snapshot. */
+	svc_chan_set_ring(ch, ch->mv_gpfifo_va, ch->mv_entries,
+			  ch->mv_userd_pa, ch->mv_userd_as);
+	svc_chan_move_reset(ch, wg, wp);
+	(void)svc_write_ap(vgpu, ch->userd_pa + SVC_USERD_GP_GET,
+			   ch->userd_as, &wg, sizeof(wg));
+	pr_info("sema-chan: channel moved h=0x%x api=0x%x gpfifo=0x%llx/%u userd=0x%llx as=%u get=%u put=%u (old ring: %u entries not run)\n",
+		ch->h_object, h_api, ch->gpfifo_va, ch->gpfifo_entries,
+		ch->userd_pa, ch->userd_as, wg, wp, left);
+	return true;
+}
+
 static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 {
 	/*
@@ -69005,6 +69236,7 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 		u32 get_before;
 		u32 put_prev_wit;
 		u64 applied_before;
+		u32 mv_cut = ~0u;
 		bool held = false;
 
 		if (ch->verbatim_gl ||
@@ -70660,6 +70892,20 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 			u64 entry_ident = 0;
 			u64 entry_done = 0;
 			bool entry_replay = false;
+
+			/*
+			 * A pending channel move runs at the entry that
+			 * carries its method. Once that entry is
+			 * consumed the rest of the old ring is not run.
+			 */
+			if (ch->mv_h_api) {
+				if (mv_cut != ~0u && (u32)idx != mv_cut)
+					break;
+				if (mv_cut == ~0u &&
+				    svc_entry_runs_move(vgpu, ch, (u32)idx,
+							ch->mv_h_api))
+					mv_cut = (u32)idx;
+			}
 
 			/*
 			 * P6b wave 1.5: the held entry is resolved before
@@ -73471,6 +73717,11 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 					ch->userd_as, g, grad, pnow);
 			}
 		}
+
+		/* Consumed the move's entry: continue on the new ring. */
+		if (mv_cut != ~0u && (u32)ch->last_get != mv_cut &&
+		    svc_chan_move_run(vgpu, ch, put))
+			put = (u32)ch->last_get;
 
 		/*
 		 * eng89n: drain one queued slice of an admitted chunked window
