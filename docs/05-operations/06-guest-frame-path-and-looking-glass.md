@@ -122,10 +122,18 @@ case (`svc_op_bl_source()`) and runs `svc_copy_bl2pitch()`:
   `((x >> 5) & 1) << 8 | ((y >> 2) & 1) << 7 | ((x >> 4) & 1) << 6 |
   ((y >> 1) & 1) << 5 | (y & 1) << 4 | (x & 15)`. It was verified offline
   against a captured surface (W/hvtest notes, detile variant 3).
-* Only `gx == 0`, `gz == 0`, `gy <= 5`, GOB height 1, rows of at most
-  1 MiB and a source span of at most 160 MiB are accepted. Anything else
-  keeps the previous linear behaviour, so a wrong guest request cannot make
-  the host read outside the surface it named.
+* Only `gx == 0`, `gz == 0`, `gy <= 5`, Fermi-8 GOBs (`gh == 1`),
+  `SET_SRC_DEPTH` 0 or 1, `SET_SRC_LAYER` 0 and a zero packed
+  `SET_SRC_ORIGIN` (0x73c) are accepted, with at most 16384 rows of at most
+  1 MiB. `LINE_COUNT` counts only with `MULTI_LINE_ENABLE`. Source and
+  destination ranges, including a negative `PITCH_OUT`, are checked with
+  overflow-safe arithmetic before the first byte moves. Anything else keeps
+  the previous linear behaviour.
+* Every source and destination page is translated on its own through the
+  owning channel's VAS when it is known (never the cross-VAS walk), so a
+  WDDM process cannot reach another process's pages. One block row is
+  staged at a time (at most 32 MiB, only the block columns the copy needs),
+  with a scheduling point after each block row.
 * Reads go through `gsp_phys_verbatim_fb_access_now()`. The render target
   lives in GDDR6, so the raw shadow read used by the older detile helpers
   returns zeros. The M1 detile helper (`svc_detile_page_read`) uses the
