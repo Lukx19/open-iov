@@ -528,6 +528,7 @@ struct svc_channel {
 	 * mv_h_api (0: none pending).
 	 */
 	u32	mv_h_api;
+	u32	mv_seq;		/* svc_mv_seq when the move was noted */
 	u32	mv_h_api_client;
 	u32	mv_entries;
 	u32	mv_userd_as;
@@ -4760,6 +4761,9 @@ static void svc_chan_set_ring(struct svc_channel *ch, u64 gpfifo_va,
 	ch->userd_wire_sys = ch->userd_decl_sys ? userd_pa : 0;
 }
 
+/* Bumped under svc.chan_lock by every noted move: names one registration. */
+static u32 svc_mv_seq;
+
 /*
  * The guest moved the channel to another GPFIFO and USERD (a deferred
  * NV2080_CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO). The caller may hold
@@ -4820,6 +4824,7 @@ int gsp_sema_service_note_chan_move(struct nv_vgpu_device *vgpu,
 			pr_info("sema-chan: channel move api=0x%x replaces api=0x%x h=0x%x\n",
 				h_api, ch->mv_h_api, h_object);
 		ch->mv_h_api = h_api;
+		ch->mv_seq = ++svc_mv_seq;
 		ch->mv_h_api_client = h_api_client;
 		ch->mv_gpfifo_va = gpfifo_va;
 		ch->mv_entries = gpfifo_entries;
@@ -68826,59 +68831,129 @@ static void svc_persist_userd_scan(struct nv_vgpu_device *vgpu,
 
 /* NV50_DEFERRED_API_CLASS method that runs the deferred API it names. */
 #define SVC_MV_METHOD		0x200u
-/* Push bytes searched for it; the guest's move push is a few dwords. */
-#define SVC_MV_SCAN_MAX		4096u
+/* How long an unreadable push may hold up the pump while a move waits. */
+#define SVC_MV_READ_WAIT_MS	1000u
+
+/* Does any data word of this method run write method 0x200 with h_api? */
+static bool svc_mv_run_hits(const u32 *w, u32 n, u32 i, u32 h_api)
+{
+	u32 hdr = w[i];
+	u32 op = hdr >> 29;
+	u32 cnt = (hdr >> 16) & 0x1fff;
+	u32 addr = (hdr & 0xfff) << 2;
+	u32 k;
+
+	if (op == 4)	/* IMMD_DATA_METHOD: the count field is the data */
+		return addr == SVC_MV_METHOD && cnt == h_api;
+	for (k = 0; k < cnt && i + 1 + k < n; k++) {
+		u32 m = op == 3 ? addr :
+			op == 5 ? addr + (k ? 4 : 0) : addr + 4 * k;
+
+		if (m == SVC_MV_METHOD && w[i + 1 + k] == h_api)
+			return true;
+	}
+	return false;
+}
 
 /*
  * Does the push of GPFIFO entry idx run the deferred API h_api? The match is
  * the verbatim strip's: method 0x200 on any subchannel with the handle as
- * its data. Service thread only (static buffer).
+ * its data. The push is read the way the pump reads it to decode it
+ * (svc_read_va_push(), whole push, at most SVC_PUSH_MAX, which the pump does
+ * not decode either). 1: it does, 0: it does not, < 0: it could not be read.
  */
-static bool svc_entry_runs_move(struct nv_vgpu_device *vgpu,
-				const struct svc_channel *ch, u32 idx,
-				u32 h_api)
+static int svc_entry_runs_move(struct nv_vgpu_device *vgpu,
+			       struct svc_channel *ch, u32 idx, u32 h_api)
 {
-	static u32 buf[SVC_MV_SCAN_MAX / 4];
 	u8 ent[SVC_GPFIFO_ENTRY_SIZE];
 	u32 e0, e1, len, n, i = 0;
+	int rc, hit = 0;
+	u32 *w;
 	u64 va;
 
-	if (svc_read_va(vgpu, ch->gpfifo_va +
-			(u64)idx * SVC_GPFIFO_ENTRY_SIZE, ent, sizeof(ent)))
-		return false;
+	rc = svc_read_va(vgpu, ch->gpfifo_va +
+			 (u64)idx * SVC_GPFIFO_ENTRY_SIZE, ent, sizeof(ent));
+	if (rc)
+		return rc;
 	memcpy(&e0, ent, 4);
 	memcpy(&e1, ent + 4, 4);
 	va = ((u64)(e1 & 0xff) << 32) | (u64)(e0 & 0xfffffffc);
-	len = min_t(u32, ((e1 >> 10) & 0x1fffff) << 2, SVC_MV_SCAN_MAX);
-	if (!va || !len || svc_read_va(vgpu, va, buf, len))
-		return false;
+	len = ((e1 >> 10) & 0x1fffff) << 2;
+	if (!va || !len || len > SVC_PUSH_MAX)
+		return 0;
+	w = kmalloc(len, GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+	rc = svc_read_va_push(vgpu, ch, va, w, len);
 	n = len / 4;
-	while (i < n) {
-		u32 hdr = buf[i];
-		u32 op = hdr >> 29;
-		u32 cnt = (hdr >> 16) & 0x1fff;
-		u32 addr = (hdr & 0xfff) << 2;
-		u32 k = ~0u;
+	while (!rc && i < n) {
+		u32 op = w[i] >> 29;
 
 		if (op >= 6)	/* reserved, END_PB_SEGMENT */
-			return false;
-		/* Only INC, NON_INC and ONE_INC carry data words. */
-		if (op != 1 && op != 3 && op != 5) {
-			i++;
-			continue;
+			break;
+		if (svc_mv_run_hits(w, n, i, h_api)) {
+			hit = 1;
+			break;
 		}
-		if (op == 1 && addr <= SVC_MV_METHOD &&
-		    addr + 4 * cnt > SVC_MV_METHOD)
-			k = (SVC_MV_METHOD - addr) / 4;
-		else if (addr == SVC_MV_METHOD && cnt)
-			k = 0;
-		else if (op == 5 && addr + 4 == SVC_MV_METHOD && cnt > 1)
-			k = 1;
-		if (k != ~0u && i + 1 + k < n && buf[i + 1 + k] == h_api)
-			return true;
-		i += 1 + cnt;
+		/* Only INC, NON_INC and ONE_INC carry data words. */
+		i += (op == 1 || op == 3 || op == 5) ?
+		     1 + ((w[i] >> 16) & 0x1fff) : 1;
 	}
+	kfree(w);
+	return rc ? rc : hit;
+}
+
+/*
+ * The push of the entry at idx could not be read while a move is pending.
+ * True while the pump should leave the entry for a later pass; after
+ * SVC_MV_READ_WAIT_MS it goes on (the pump's own unreadable-push handling
+ * then applies) and says so once. Service thread only.
+ */
+static bool svc_mv_read_wait(const struct svc_channel *ch, u32 idx)
+{
+	static unsigned long since;
+	static u32 h, at;
+
+	if (!since || h != ch->h_object || at != idx) {
+		since = jiffies;
+		h = ch->h_object;
+		at = idx;
+	}
+	if (time_before(jiffies,
+			since + msecs_to_jiffies(SVC_MV_READ_WAIT_MS)))
+		return true;
+	pr_warn_ratelimited("sema-chan: channel move h=0x%x api=0x%x: entry %u unreadable for %u ms; the walk goes on without it\n",
+			    ch->h_object, ch->mv_h_api, idx,
+			    SVC_MV_READ_WAIT_MS);
 	return false;
+}
+
+/*
+ * A move noted after this pass took its snapshot of the channel: take it
+ * before the walk, or the entry that runs it could be consumed unseen.
+ */
+static void svc_chan_move_refresh(struct nv_vgpu_device *vgpu,
+				  struct svc_channel *ch)
+{
+	unsigned long flags;
+	int k;
+
+	spin_lock_irqsave(&svc.chan_lock, flags);
+	for (k = 0; k < SVC_MAX_CHANNELS; k++) {
+		const struct svc_channel *c = &svc.chan[k];
+
+		if (!svc_chan_same(c, vgpu, ch->h_client, ch->h_object))
+			continue;
+		ch->mv_h_api = c->mv_h_api;
+		ch->mv_seq = c->mv_seq;
+		ch->mv_h_api_client = c->mv_h_api_client;
+		ch->mv_entries = c->mv_entries;
+		ch->mv_userd_as = c->mv_userd_as;
+		ch->mv_gpfifo_va = c->mv_gpfifo_va;
+		ch->mv_userd_pa = c->mv_userd_pa;
+		break;
+	}
+	spin_unlock_irqrestore(&svc.chan_lock, flags);
 }
 
 /* Walk state that names slots of the old ring. */
@@ -68922,11 +68997,13 @@ static bool svc_chan_move_run(struct nv_vgpu_device *vgpu,
 	unsigned long flags;
 	int k, rc;
 
-	rc = svc_read_ap(vgpu, ch->mv_userd_pa + SVC_USERD_GP_GET,
-			 ch->mv_userd_as, &wg, sizeof(wg));
+	/* As the guest sees it now: an FB USERD may live in GDDR6. */
+	rc = svc_read_ap_live(vgpu, ch->mv_userd_pa + SVC_USERD_GP_GET,
+			      ch->mv_userd_as, &wg, sizeof(wg));
 	if (!rc)
-		rc = svc_read_ap(vgpu, ch->mv_userd_pa + SVC_USERD_GP_PUT,
-				 ch->mv_userd_as, &wp, sizeof(wp));
+		rc = svc_read_ap_live(vgpu,
+				      ch->mv_userd_pa + SVC_USERD_GP_PUT,
+				      ch->mv_userd_as, &wp, sizeof(wp));
 	if (ch->gpfifo_entries && old_put < ch->gpfifo_entries)
 		left = (old_put + ch->gpfifo_entries - ch->last_get) %
 		       ch->gpfifo_entries;
@@ -68938,7 +69015,7 @@ static bool svc_chan_move_run(struct nv_vgpu_device *vgpu,
 		if (!svc_chan_same(c, vgpu, ch->h_client, ch->h_object))
 			continue;
 		/* REMOVE_API, or a newer move, since the snapshot. */
-		if (c->mv_h_api != h_api)
+		if (c->mv_h_api != h_api || c->mv_seq != ch->mv_seq)
 			break;
 		live = true;
 		if (!rc && wg < ch->mv_entries && wp < ch->mv_entries) {
@@ -69034,6 +69111,8 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 	}
 	/* Only ever called from the service thread. */
 	static struct svc_channel local[SVC_MAX_CHANNELS];
+	/* Moves noted up to here are in the snapshot below. */
+	u32 mv_seq_pass = READ_ONCE(svc_mv_seq);
 	/*
 	 * Fixed GR counter pool total (see SVC_GR_COUNTER_TOTAL). The live
 	 * count grows as the client registers channels, so it must not be
@@ -70885,6 +70964,11 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 				put_prev_wit);
 		}
 
+		/* PUT is read: a move noted before it is in the snapshot. */
+		smp_rmb();
+		if (READ_ONCE(svc_mv_seq) != mv_seq_pass)
+			svc_chan_move_refresh(vgpu, ch);
+
 		while (ch->last_get != put && guard++ < ch->gpfifo_entries) {
 			u8 entry[SVC_GPFIFO_ENTRY_SIZE];
 			u64 va, idx = ch->last_get;
@@ -70899,12 +70983,27 @@ static void svc_pump_channels(struct nv_vgpu_device *vgpu)
 			 * consumed the rest of the old ring is not run.
 			 */
 			if (ch->mv_h_api) {
+				int mv_rc = 0;
+
 				if (mv_cut != ~0u && (u32)idx != mv_cut)
 					break;
+				/* A replayed slot is skipped, not run. */
 				if (mv_cut == ~0u &&
-				    svc_entry_runs_move(vgpu, ch, (u32)idx,
-							ch->mv_h_api))
+				    !(ch->engine_type &&
+				      svc_replay_seen(ch, idx, put)))
+					mv_rc = svc_entry_runs_move(vgpu, ch,
+								    (u32)idx,
+								    ch->mv_h_api);
+				if (mv_rc > 0)
 					mv_cut = (u32)idx;
+				/*
+				 * Unread, the entry may run the move:
+				 * read it again on a later pass, for up
+				 * to SVC_MV_READ_WAIT_MS.
+				 */
+				if (mv_rc < 0 &&
+				    svc_mv_read_wait(ch, (u32)idx))
+					break;
 			}
 
 			/*
