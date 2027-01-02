@@ -11694,8 +11694,9 @@ vgsp_dbg_param_desc(gsp_phys_verb_detile,
 unsigned int gsp_phys_verb_detile_witness = 1u;
 vgsp_dbg_param_named(gsp_phys_verb_detile_witness, gsp_phys_verb_detile_witness,
 		   uint, 0644);
-vgsp_dbg_param_desc(gsp_phys_verb_detile_witness,
-	"M1: bounded VERB-CE-COPY source/destination page-hash witness for verbatim CE copies (default 1; per-boot budget)");
+vgsp_dbg_param_desc(
+	gsp_phys_verb_detile_witness,
+	"M1: VERB-CE-COPY source/destination page-hash witness for the first 16 verbatim BL->PITCH CE copies per boot (default 1)");
 
 /*
  * M1 auto-pick: score the raw block-linear source against a bounded family
@@ -64720,10 +64721,15 @@ static int svc_detile_try_push(struct nv_vgpu_device *vgpu, u32 ch_h,
  * guest push is re-read through the same VA translation the software path
  * uses and, when it is a virtual BL->PITCH transfer with a source and a
  * destination, the first 128 KiB of each operand is hashed before submit
- * and after completion. Two hashes per operand per copy, one bounded line
- * per phase, no state outside this file.
+ * and after completion. Two hashes per operand per copy, one line per
+ * phase, no state outside this file. The budget bounds the work as well
+ * as the log: after SVC_VERB_WIT_RECS records a copy is neither decoded
+ * nor hashed (the hashes only feed the lines, and re-reading up to
+ * 4 x 128 KiB per copy on the polling thread delays every later
+ * verbatim CE submission by milliseconds).
  */
 #define SVC_VERB_WIT_SLOTS	8
+#define SVC_VERB_WIT_RECS 16
 #define SVC_VERB_WIT_BYTES	(32ULL * SEMA_PAGE_SIZE)
 struct svc_verb_wit_rec {
 	bool	used;
@@ -64739,6 +64745,7 @@ struct svc_verb_wit_rec {
 };
 static struct svc_verb_wit_rec svc_verb_wits[SVC_VERB_WIT_SLOTS];
 static u32 svc_verb_wit_log;
+static u32 svc_verb_wit_started;
 
 static u64 svc_verb_page_hash(struct nv_vgpu_device *vgpu, u64 va, u64 bytes)
 {
@@ -64871,6 +64878,8 @@ void gsp_sema_service_verbatim_ce_witness(struct nv_vgpu_device *vgpu, u32 ch_h,
 		static u8 buf[1024];	/* service thread only */
 		u32 e;
 
+		if (svc_verb_wit_started >= SVC_VERB_WIT_RECS)
+			return;
 		for (e = 0; e < n && e < 8u; e++) {
 			u64 src = 0, dst = 0;
 			u32 dma = 0, w = 0, h = 0, len;
@@ -64897,6 +64906,7 @@ void gsp_sema_service_verbatim_ce_witness(struct nv_vgpu_device *vgpu, u32 ch_h,
 						     ARRAY_SIZE(svc_verb_wits)];
 			}
 			memset(rec, 0, sizeof(*rec));
+			svc_verb_wit_started++;
 			rec->used = true;
 			rec->vgpu = vgpu;
 			rec->ch_h = ch_h;

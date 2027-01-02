@@ -364,6 +364,17 @@ CUDA, EGL and GNOME on the slice (shell, X11 GL, GTK4 GL clients). Other
 boards keep the previous host-client behaviour; the RTX 3090 was validated
 with host driver `620.73.04`.
 
+Copy-engine latency: every verbatim copy-engine submission (host readbacks
+such as `glReadPixels` and screen capture for remote desktop, texture
+uploads, guest copies) used to be decoded and hashed on the polling thread
+for the `VERB-CE-COPY` witness (`gsp_phys_verb_detile_witness`), although
+only its log lines had a budget. That added 4 to 16 ms to each copy and
+took the `gsp-verbatim` thread to about 90% of a core. The witness now
+stops after 16 copies per module load. Measured on the RTX A4000 (host
+driver `595.99.02`, 3 guests running), a 1920x1080 RGBA `glReadPixels` from
+an EGL pbuffer went from 75 ms to 2.6 ms (median); 1 MiB readbacks, which
+fit in one staging chunk, stayed at 1.0 ms.
+
 #### 7.1.1 Experimental: GDDR6 for the host client (`gsp_phys_host_gddr6=1`)
 
 Why promotion breaks the host client, while guests are fine:
