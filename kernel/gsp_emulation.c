@@ -1418,6 +1418,33 @@ static bool gsp_emu_ptimer_phys_wanted(const struct nv_vgpu_device *vgpu)
  * back; the guest still reads the two 32-bit shadow registers, which are
  * written one after the other, one at a time.
  */
+/*
+ * The host client runs stock nvidia.ko as on bare metal. It checks the
+ * GSP-RM and LibOS heartbeats, NV_PGSP_MAILBOX(0) and (1): GPU time in ms
+ * that the firmware keeps current. Nothing wrote them in the shadow, so the
+ * driver logged "Heartbeat timed out" about 1.4 times a second. Show the
+ * emulated PTIMER (the driver's clock) there every 100 ms; the driver's
+ * timeouts are seconds. Guest drivers do not read these registers. Not on
+ * Blackwell, where this is untested.
+ */
+#define GSP_EMU_PGSP_MAILBOX(i)		(0x110804u + (i) * 4u)
+#define GSP_EMU_HEARTBEAT_NS		(100ULL * NSEC_PER_MSEC)
+
+static void gsp_emu_tick_heartbeat(struct gsp_emu_context *ctx, u64 val)
+{
+	u32 ms;
+
+	if (!ctx->vgpu || !vgsp_is_host_client(ctx->vgpu) ||
+	    vgsp_arch_is_blackwell(ctx->vgpu->arch) ||
+	    ctx->bar0_size < GSP_EMU_PGSP_MAILBOX(2) ||
+	    (ctx->heartbeat_at && val - ctx->heartbeat_at < GSP_EMU_HEARTBEAT_NS))
+		return;
+	ms = (u32)div_u64(val, NSEC_PER_MSEC);
+	gsp_emu_shadow_write32(ctx, GSP_EMU_PGSP_MAILBOX(0), ms);
+	gsp_emu_shadow_write32(ctx, GSP_EMU_PGSP_MAILBOX(1), ms);
+	ctx->heartbeat_at = val;
+}
+
 static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 {
 	u64 now, val;
@@ -1502,6 +1529,7 @@ static void gsp_emu_tick_ptimer(struct gsp_emu_context *ctx)
 		gsp_emu_shadow_write32(ctx, 0xbb0080, (u32)val & ~0x1fu);
 		gsp_emu_shadow_write32(ctx, 0xbb0084, (u32)(val >> 32));
 	}
+	gsp_emu_tick_heartbeat(ctx, val);
 }
 
 static void gsp_emu_sleep_us(struct gsp_emu_context *ctx,
